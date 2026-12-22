@@ -17,12 +17,14 @@ ProcessResult :: struct {
 
 // One process for run_processes: the program words[0] with the arguments
 // words[1..], input as its standard input, in directory (the current one
-// when it is ""), ended after timeout_ms milliseconds (none when it is 0).
+// when it is ""), ended after timeout_ms milliseconds (none when it is 0),
+// shown as run_process says.
 Command :: struct {
     words: []string;
     input: string;
     directory: string;
     timeout_ms: s64;
+    show: bool;
 }
 
 // Starts the program words[0] with the arguments words[1..] (joined by
@@ -33,18 +35,25 @@ Command :: struct {
 // result and true, or false when the process could not start. The output
 // is new memory from allocator.
 //
+// With show, for a program that a person watches: first the command goes to
+// standard error, after "+ ". Then the process writes to the output of this
+// program, so output and errors of the result are "". It reads the input of this
+// program when input is "".
+//
 // On Windows the process runs in a job object, which gives its CPU time and
 // peak memory with those of the processes it starts, and ends them all
 // at a timeout. On Linux and macOS it runs in a process group of its own, whose
 // processes all end at a timeout; its CPU time has that of the processes it
 // waited for, both peaks are the most physical memory that one of them used,
-// and a signal n that ended it gives exit code 128 + n.
+// and a signal n that ended it gives exit code 128 + n. With show it stays in
+// the group of this program, so that Ctrl+C reaches it, and a timeout ends only it.
 // The output is read with no threads: the pipes are polled
 // in turn, so none fills up and stops the process. Between polls it waits
 // on the process for up to 1 ms, so its end is seen at once and wall_ns
 // is not made longer by the clock's 15.6 ms steps.
-run_process :: (words: []string, input: string = "", timeout_ms: s64 = -1, directory: string = "", allocator: Allocator = context.allocator) -> ProcessResult, bool {
-    r := start_running(words, input, directory, timeout_ms, allocator);
+run_process :: (words: []string, input: string = "", timeout_ms: s64 = -1, directory: string = "", allocator: Allocator = context.allocator, show: bool = false) -> ProcessResult, bool {
+    if show { show_command(words); }
+    r := start_running(words, input, directory, timeout_ms, allocator, show);
     while r.out_open || r.err_open {
         if !poll_running(*r) { wait_any(*r, 1); }
     }
@@ -52,12 +61,25 @@ run_process :: (words: []string, input: string = "", timeout_ms: s64 = -1, direc
     return result, result.started;
 }
 
-// Runs every command, at most workers of them at a time (at least one),
-// and gives their results in the order of commands, as run_process gives
-// them (a command that could not start has started false).
-run_processes :: (commands: []Command, workers_wanted: s64, allocator: Allocator = context.allocator) -> []ProcessResult {
+// Writes "+ " and the command to standard error.
+show_command :: (words: []string) {
+    line: str.Builder;
+    str.append(*line, "+ ");
+    text := command_line(words);
+    str.append(*line, text);
+    str.append(*line, "\n");
+    runtime_write(line.bytes.data, line.bytes.count);
+    free(text.data);
+    array_free(*line.bytes);
+}
+
+// Runs every command, at most workers_wanted of them at a time (as many as
+// there are processors when it is below 1), and gives their results in the order
+// of commands, as run_process gives them (a command that could not start has
+// started false).
+run_processes :: (commands: []Command, workers_wanted: s64 = 0, allocator: Allocator = context.allocator) -> []ProcessResult {
     workers := workers_wanted;
-    if workers < 1 { workers = 1; }
+    if workers < 1 { workers = thread.processors(); }
     results: [..]ProcessResult;
     results.allocator = allocator;
     array_reserve(*results, commands.count);
@@ -70,7 +92,8 @@ run_processes :: (commands: []Command, workers_wanted: s64, allocator: Allocator
             c := commands[next];
             timeout := c.timeout_ms;
             if timeout == 0 { timeout = -1; }
-            array_add(*running, start_running(c.words, c.input, c.directory, timeout, allocator));
+            if c.show { show_command(c.words); }
+            array_add(*running, start_running(c.words, c.input, c.directory, timeout, allocator, c.show));
             array_add(*which, next);
             next += 1;
         }

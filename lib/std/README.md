@@ -223,6 +223,11 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `make_directory` | Makes a directory. | `os.make_directory("d")` |
 | `remove_directory` | Removes an empty directory. | `os.remove_directory("d")` |
 | `list_directory` | Lists a directory's names and a bool. | `os.list_directory("d")` |
+| `make_directories` | Makes a folder and the missing ones above it. | `os.make_directories("d/e")` |
+| `copy_tree` | Copies a folder with everything in it. | `os.copy_tree("d", "f")` |
+| `remove_tree` | Deletes a file or a folder with everything in it. | `os.remove_tree("f")` |
+| `list_tree` | Lists the paths of all files in a folder and those below it, sorted, and a bool. | `os.list_tree("d")` |
+| `needs_rebuild` | Says whether a file is missing, or older than one of the files that it is made from. | `os.needs_rebuild("a.txt", words)` |
 | `current_directory` | Gives the current directory; always empty on WASI. | `os.current_directory()` |
 | `is_separator` | Says whether a byte is a path separator: `\` or `/` on Windows, `/` on Linux and WASI. | `os.is_separator(#char "\\")` |
 | `drive_length` | Gives the length of a drive prefix, 2 or 0; 0 on Linux and WASI. | `os.drive_length("C:\\a")` |
@@ -234,9 +239,9 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `same_drive` | Compares two drives without regard to case. | `os.same_drive("C:", "c:")` |
 | `lower` | Gives an ASCII letter in lowercase. | `os.lower(#char "A")` |
 | `ProcessResult` | A process's exit code, timeout flag, output, errors, times and peak memory. | `pr: os.ProcessResult;` |
-| `Command` | One process for `run_processes`: words, input, directory, timeout. | `cmd: os.Command;` |
-| `run_process` | Runs a program and gives its result and a bool. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. | `os.run_process(words2)` |
-| `run_processes` | Runs several programs, some at a time, and gives their results in order. On WASI none starts. | `os.run_processes(cmds, 4)` |
+| `Command` | One process for `run_processes`: words, input, directory, timeout, show. | `cmd: os.Command;` |
+| `run_process` | Runs a program and gives its result and a bool. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. With `show = true` it writes the command and lets the program use the terminal. | `os.run_process(words2)` |
+| `run_processes` | Runs several programs and gives their results in order: some at a time, or as many as there are processors. On WASI none starts. | `os.run_processes(cmds, 4)` |
 | `to_wide` | Converts UTF-8 to zero-terminated UTF-16. | `os.to_wide("a")` |
 | `from_wide` | Converts UTF-16 to UTF-8. | `os.from_wide(wide, 1)` |
 | `wide_count` | Counts UTF-16 units before the zero. | `os.wide_count(wide)` |

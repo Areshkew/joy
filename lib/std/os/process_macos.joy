@@ -11,6 +11,7 @@ Running :: struct {
     errors: str.Builder;
     buffer: *u8;
     started: bool;
+    show: bool;         // it has the output of this program: out_open until it ends
     timed_out: bool;
     timeout_ms: s64;
     start_ns: s64;
@@ -24,7 +25,7 @@ wait_any :: (r: *Running, n: s64) {
     count := 0;
     for i in 0..<n {
         if count + 2 > 128 { break; }
-        if r[i].out_open {
+        if r[i].out_open && !r[i].show {
             fds[count] = macos.Pollfd{macos.fd(r[i].out), macos.POLLIN, 0};
             count += 1;
         }
@@ -75,28 +76,37 @@ input_file :: (input: string) -> s32 {
 // is a file, so nothing waits for the process to read it. A
 // process that cannot start gives a Running with started false and both
 // pipes closed.
-start_running :: (words: []string, input: string, directory: string, timeout_ms: s64, allocator: Allocator) -> Running {
+start_running :: (words: []string, input: string, directory: string, timeout_ms: s64, allocator: Allocator, show: bool) -> Running {
     r: Running;
     r.output.bytes.allocator = allocator;
     r.errors.bytes.allocator = allocator;
     r.timeout_ms = timeout_ms;
+    r.show = show;
     list := cast(**u8) alloc((words.count + 1) * 8);
     for w, i in words { list[i] = to_zero_ended(w); }
     program := find_program(words[0]);
     folder := to_zero_ended(directory);
     in_file := input_file(input);
-    out_read, out_write := make_pipe();
-    err_read, err_write := make_pipe();
+    out_read: s32;
+    out_write: s32;
+    err_read: s32;
+    err_write: s32;
+    if !show {
+        out_read, out_write = make_pipe();
+        err_read, err_write = make_pipe();
+    }
     // The child writes to this pipe when it cannot start the program; when
     // it can, the pipe is closed with nothing in it.
     failed_read, failed_write := make_pipe();
     r.start_ns = clock_ns();
     r.pid = macos.fork();
     if r.pid == 0 {
-        macos.setpgid(0, 0);
-        macos.dup2(in_file, 0);
-        macos.dup2(out_write, 1);
-        macos.dup2(err_write, 2);
+        if !show { macos.setpgid(0, 0); }
+        if !show || input.count > 0 { macos.dup2(in_file, 0); }
+        if !show {
+            macos.dup2(out_write, 1);
+            macos.dup2(err_write, 2);
+        }
         if directory.count == 0 || macos.chdir(folder) >= 0 {
             macos.execve(program, list, environment());
         }
@@ -104,8 +114,10 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
         macos.exit(127);
     }
     macos.close(in_file);
-    macos.close(out_write);
-    macos.close(err_write);
+    if !show {
+        macos.close(out_write);
+        macos.close(err_write);
+    }
     macos.close(failed_write);
     said: [1]u8;
     n := cast(s64) macos.EINTR;
@@ -118,17 +130,20 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
     free(folder);
     if !r.started {
         if r.pid > 0 { macos.wait4(r.pid, null, 0, null); }
-        macos.close(out_read);
-        macos.close(err_read);
+        if !show {
+            macos.close(out_read);
+            macos.close(err_read);
+        }
         return r;
     }
+    r.out_open = true;
+    r.buffer = alloc(PIPE_BUFFER);
+    if show { return r; }
     macos.fcntl(out_read, macos.F_SETFL, macos.O_NONBLOCK);
     macos.fcntl(err_read, macos.F_SETFL, macos.O_NONBLOCK);
     r.out = cast(*u8) cast(s64) out_read;
     r.err = cast(*u8) cast(s64) err_read;
-    r.out_open = true;
     r.err_open = true;
-    r.buffer = alloc(PIPE_BUFFER);
     return r;
 }
 
@@ -170,10 +185,10 @@ has_ended :: (r: *Running, wait: bool) -> bool {
 }
 
 // Ends the process of r and those it started, if it has run longer than
-// its timeout.
+// its timeout. One that is shown has no group of its own, so only it ends.
 check_timeout :: (r: *Running) {
     if r.timeout_ms < 0 || r.timed_out || clock_ns() - r.start_ns <= r.timeout_ms * 1000000 { return; }
-    macos.kill(-r.pid, macos.SIGKILL);
+    if r.show { macos.kill(r.pid, macos.SIGKILL); } else { macos.kill(-r.pid, macos.SIGKILL); }
     r.timed_out = true;
 }
 
@@ -181,10 +196,10 @@ check_timeout :: (r: *Running) {
 // its timeout. Gives whether it read some bytes.
 poll_running :: (r: *Running) -> bool {
     moved := false;
-    if r.out_open && pump(r.out, *r.output, *r.out_open, r.buffer) { moved = true; }
+    if r.out_open && !r.show && pump(r.out, *r.output, *r.out_open, r.buffer) { moved = true; }
     if r.err_open && pump(r.err, *r.errors, *r.err_open, r.buffer) { moved = true; }
     if r.started {
-        has_ended(r, false);
+        if has_ended(r, false) && r.show { r.out_open = false; }
         // Checked at every poll, also while the process writes all the time.
         check_timeout(r);
     }
@@ -195,12 +210,14 @@ poll_running :: (r: *Running) -> bool {
 finish_running :: (r: *Running) -> ProcessResult {
     result: ProcessResult;
     result.started = r.started;
-    str.append_byte(*r.output, 0);
-    r.output.bytes.count -= 1;
-    str.append_byte(*r.errors, 0);
-    r.errors.bytes.count -= 1;
-    result.output = str.to_string(*r.output);
-    result.errors = str.to_string(*r.errors);
+    if !r.show {
+        str.append_byte(*r.output, 0);
+        r.output.bytes.count -= 1;
+        str.append_byte(*r.errors, 0);
+        r.errors.bytes.count -= 1;
+        result.output = str.to_string(*r.output);
+        result.errors = str.to_string(*r.errors);
+    }
     if !r.started { return result; }
     // A process that closed its pipes may still run: wait for it until the
     // time left, then end it.
@@ -212,7 +229,7 @@ finish_running :: (r: *Running) -> ProcessResult {
     has_ended(r, true);
     result.wall_ns = r.end_ns - r.start_ns;
     // The processes it started end with it, as in a job object of Windows.
-    macos.kill(-r.pid, macos.SIGKILL);
+    if !r.show { macos.kill(-r.pid, macos.SIGKILL); }
     status: s32;
     usage: macos.Rusage;
     while macos.wait4(r.pid, *status, 0, *usage) == macos.EINTR { }
@@ -223,8 +240,10 @@ finish_running :: (r: *Running) -> ProcessResult {
     // The system keeps no peak of the memory that all of them held.
     result.peak_memory = usage.max_resident;
     result.peak_working_set = usage.max_resident;
-    macos.close(macos.fd(r.out));
-    macos.close(macos.fd(r.err));
+    if !r.show {
+        macos.close(macos.fd(r.out));
+        macos.close(macos.fd(r.err));
+    }
     free(r.buffer);
     return result;
 }

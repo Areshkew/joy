@@ -466,6 +466,7 @@ def model_os(out, s):
         out.append("many 1 %d 0 [%d %s%s]" % (k, k, d[::-1], end))
     out.append("many 1 1 1 []")
     out.append("many 0 0 0 []")
+    out += ["shown input", "1 4 0 0 1", "1 1 1"] + ["1 3 0"] * 6
 
 
 def setup_io(mode):

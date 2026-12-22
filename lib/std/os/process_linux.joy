@@ -11,6 +11,7 @@ Running :: struct {
     errors: str.Builder;
     buffer: *u8;
     started: bool;
+    show: bool;         // it has the output of this program: out_open until it ends
     timed_out: bool;
     timeout_ms: s64;
     start_ns: s64;
@@ -24,7 +25,7 @@ wait_any :: (r: *Running, n: s64) {
     count := 0;
     for i in 0..<n {
         if count + 2 > 128 { break; }
-        if r[i].out_open {
+        if r[i].out_open && !r[i].show {
             fds[count] = linux.Pollfd{linux.fd(r[i].out), linux.POLLIN, 0};
             count += 1;
         }
@@ -57,11 +58,12 @@ make_pipe :: () -> s32, s32 {
 // is a file in memory, so nothing waits for the process to read it. A
 // process that cannot start gives a Running with started false and both
 // pipes closed.
-start_running :: (words: []string, input: string, directory: string, timeout_ms: s64, allocator: Allocator) -> Running {
+start_running :: (words: []string, input: string, directory: string, timeout_ms: s64, allocator: Allocator, show: bool) -> Running {
     r: Running;
     r.output.bytes.allocator = allocator;
     r.errors.bytes.allocator = allocator;
     r.timeout_ms = timeout_ms;
+    r.show = show;
     list := cast(**u8) alloc((words.count + 1) * 8);
     for w, i in words { list[i] = to_zero_ended(w); }
     program := find_program(words[0]);
@@ -69,19 +71,27 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
     in_file := cast(s32) linux.memfd_create("input", 1);        // 1: closed in a program it starts
     write_handle(cast(*u8) cast(s64) in_file, input);
     linux.lseek(in_file, 0, 0);
-    out_read, out_write := make_pipe();
-    err_read, err_write := make_pipe();
+    out_read: s32;
+    out_write: s32;
+    err_read: s32;
+    err_write: s32;
+    if !show {
+        out_read, out_write = make_pipe();
+        err_read, err_write = make_pipe();
+    }
     // The child writes to this pipe when it cannot start the program; when
     // it can, the pipe is closed with nothing in it.
     failed_read, failed_write := make_pipe();
     r.start_ns = clock_ns();
     r.pid = linux.fork();
     if r.pid == 0 {
-        linux.setpgid(0, 0);
+        if !show { linux.setpgid(0, 0); }
         linux.prctl(linux.PR_SET_PDEATHSIG, linux.SIGKILL);
-        linux.dup2(in_file, 0);
-        linux.dup2(out_write, 1);
-        linux.dup2(err_write, 2);
+        if !show || input.count > 0 { linux.dup2(in_file, 0); }
+        if !show {
+            linux.dup2(out_write, 1);
+            linux.dup2(err_write, 2);
+        }
         if directory.count == 0 || linux.chdir(folder) >= 0 {
             linux.execve(program, list, environment());
         }
@@ -89,8 +99,10 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
         linux.exit_group(127);
     }
     linux.close(in_file);
-    linux.close(out_write);
-    linux.close(err_write);
+    if !show {
+        linux.close(out_write);
+        linux.close(err_write);
+    }
     linux.close(failed_write);
     said: [1]u8;
     n := cast(s64) linux.EINTR;
@@ -103,17 +115,20 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
     free(folder);
     if !r.started {
         if r.pid > 0 { linux.wait4(r.pid, null, 0, null); }
-        linux.close(out_read);
-        linux.close(err_read);
+        if !show {
+            linux.close(out_read);
+            linux.close(err_read);
+        }
         return r;
     }
+    r.out_open = true;
+    r.buffer = alloc(PIPE_BUFFER);
+    if show { return r; }
     linux.fcntl(out_read, linux.F_SETFL, linux.O_NONBLOCK);
     linux.fcntl(err_read, linux.F_SETFL, linux.O_NONBLOCK);
     r.out = cast(*u8) cast(s64) out_read;
     r.err = cast(*u8) cast(s64) err_read;
-    r.out_open = true;
     r.err_open = true;
-    r.buffer = alloc(PIPE_BUFFER);
     return r;
 }
 
@@ -155,10 +170,10 @@ has_ended :: (r: *Running, wait: bool) -> bool {
 }
 
 // Ends the process of r and those it started, if it has run longer than
-// its timeout.
+// its timeout. One that is shown has no group of its own, so only it ends.
 check_timeout :: (r: *Running) {
     if r.timeout_ms < 0 || r.timed_out || clock_ns() - r.start_ns <= r.timeout_ms * 1000000 { return; }
-    linux.kill(-r.pid, linux.SIGKILL);
+    if r.show { linux.kill(r.pid, linux.SIGKILL); } else { linux.kill(-r.pid, linux.SIGKILL); }
     r.timed_out = true;
 }
 
@@ -166,10 +181,10 @@ check_timeout :: (r: *Running) {
 // its timeout. Gives whether it read some bytes.
 poll_running :: (r: *Running) -> bool {
     moved := false;
-    if r.out_open && pump(r.out, *r.output, *r.out_open, r.buffer) { moved = true; }
+    if r.out_open && !r.show && pump(r.out, *r.output, *r.out_open, r.buffer) { moved = true; }
     if r.err_open && pump(r.err, *r.errors, *r.err_open, r.buffer) { moved = true; }
     if r.started {
-        has_ended(r, false);
+        if has_ended(r, false) && r.show { r.out_open = false; }
         // Checked at every poll, also while the process writes all the time.
         check_timeout(r);
     }
@@ -180,12 +195,14 @@ poll_running :: (r: *Running) -> bool {
 finish_running :: (r: *Running) -> ProcessResult {
     result: ProcessResult;
     result.started = r.started;
-    str.append_byte(*r.output, 0);
-    r.output.bytes.count -= 1;
-    str.append_byte(*r.errors, 0);
-    r.errors.bytes.count -= 1;
-    result.output = str.to_string(*r.output);
-    result.errors = str.to_string(*r.errors);
+    if !r.show {
+        str.append_byte(*r.output, 0);
+        r.output.bytes.count -= 1;
+        str.append_byte(*r.errors, 0);
+        r.errors.bytes.count -= 1;
+        result.output = str.to_string(*r.output);
+        result.errors = str.to_string(*r.errors);
+    }
     if !r.started { return result; }
     // A process that closed its pipes may still run: wait for it until the
     // time left, then end it.
@@ -197,7 +214,7 @@ finish_running :: (r: *Running) -> ProcessResult {
     has_ended(r, true);
     result.wall_ns = r.end_ns - r.start_ns;
     // The processes it started end with it, as in a job object of Windows.
-    linux.kill(-r.pid, linux.SIGKILL);
+    if !r.show { linux.kill(-r.pid, linux.SIGKILL); }
     status: s32;
     usage: linux.Rusage;
     while linux.wait4(r.pid, *status, 0, *usage) == linux.EINTR { }
@@ -208,8 +225,10 @@ finish_running :: (r: *Running) -> ProcessResult {
     // The kernel keeps no peak of the memory that all of them held.
     result.peak_memory = usage.max_resident * 1024;
     result.peak_working_set = usage.max_resident * 1024;
-    linux.close(linux.fd(r.out));
-    linux.close(linux.fd(r.err));
+    if !r.show {
+        linux.close(linux.fd(r.out));
+        linux.close(linux.fd(r.err));
+    }
     free(r.buffer);
     return result;
 }

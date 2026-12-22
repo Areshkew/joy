@@ -388,6 +388,32 @@ main :: () -> s64 {
 }
 ```
 
+`build.joy` cannot start programs or write files, so you can build a project that you do not trust. When a build needs more steps, write them as a normal program. This `make.joy` builds the program if its source is newer, and puts it in a folder with its other files:
+
+```joy
+os :: #import "std/os";
+
+run :: (words: ..string) -> bool {
+    result, started := os.run_process(words, show = true);     // you see the command and its output
+    return started && result.exit_code == 0;
+}
+
+main :: () -> s64 {
+    sources, ok := os.list_tree("src");
+    if os.needs_rebuild("app.exe", sources) {
+        if !run("joy", "build", "--no-debug", "-o", "app.exe", "src/main.joy") { return 1; }
+    }
+    os.remove_tree("dist");
+    if !os.copy_tree("assets", "dist/assets") || !os.copy_file("app.exe", "dist/app.exe") { return 1; }
+    return 0;
+}
+```
+
+```text
+> joy run make.joy
++ joy build --no-debug -o app.exe src/main.joy
+```
+
 `packages.md` shows how to use code from other repositories.
 
 ## Programs for other systems
