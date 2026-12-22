@@ -14,8 +14,9 @@
 //     joyc parse <input.joy>          lex and parse one file; errors only
 //     joyc tree <input.joy>           print its syntax tree (tree.joy)
 //     joyc bench <input.joy> [lex]    time the steps (below)
-//     joyc build [-o <out.exe>] [--ir] [--verify] [--map <file>] [--no-debug | --guard] [--dll | --obj]
-//                [--run-steps <n> --run-memory <bytes>] <input.joy> ...
+//     joyc build [-o <out.exe>] [--ir] [--verify] [--map <file>] [--no-debug | --guard] [--no-trace] [--dll | --obj]
+//                [--run-steps <n> --run-memory <bytes>] [--window] [--icon <file.ico>]
+//                [--version-info <name>=<value>] <input.joy> ...
 //         check the program, build the IR of every procedure (ir*.joy)
 //         and its machine code (cg*.joy), and write the .exe: out.exe, or
 //         the first input's name with .exe in the current folder. --ir
@@ -25,10 +26,12 @@
 //         --dll writes a .dll that exports the #export procedures (pe.joy),
 //         with the name ending in .dll; it needs no main. --obj writes a
 //         COFF .obj for a C program to link (coff.joy), likewise.
-//         --no-debug leaves out the trace table (dbg.joy), so a failure
-//         prints no stack trace and no leak report. --guard puts each
+//         --no-debug leaves out the memory checks, the leak report and the
+//         PDB. --no-trace leaves out the trace table (dbg.joy), so a failure
+//         prints no stack trace. --guard puts each
 //         block on pages of its own (spec 31.8). --run-steps and
-//         --run-memory set the limits of each #run.
+//         --run-memory set the limits of each #run. --window, --icon and
+//         --version-info are for a Windows program (pe_rsrc.joy).
 //     joyc build [options]
 //         with no input files: run configure() of build.joy in the
 //         current folder, then build the files it names (bld.joy)
@@ -51,7 +54,7 @@
 // Ticks are QueryPerformanceCounter units; freq is ticks per second.
 // tokens does not count the EOF token; nodes does not count node 0.
 
-usage_text: *u8 = "usage: joy build [-o <out.exe>] [--ir] [--verify] [--time] [--map <file>] [--no-debug | --guard] [--no-check <group>] [--dll | --obj] [--target <target>] [--run-steps <n> --run-memory <bytes>] [<input.joy> ...]\n       joy run <input.joy> ... [-- <argument> ...]\n       joy test <input.joy> ...\n       joy check [--json] [--dll | --obj] [--target <target>] <input.joy> [<input.joy> ...]\n       joy get | update [--accept] [--min-age <days>] [<package> ...] | vendor\n       joy help\n       joy parse|tree|bench <input.joy> [lex]\n";
+usage_text: *u8 = "usage: joy build [-o <out.exe>] [--ir] [--verify] [--time] [--map <file>] [--no-debug | --guard] [--no-trace] [--no-check <group>] [--dll | --obj] [--target <target>] [--run-steps <n> --run-memory <bytes>] [--window] [--icon <file.ico>] [--version-info <name>=<value>] [<input.joy> ...]\n       joy run <input.joy> ... [-- <argument> ...]\n       joy test <input.joy> ...\n       joy check [--json] [--dll | --obj] [--target <target>] <input.joy> [<input.joy> ...]\n       joy get | update [--accept] [--min-age <days>] [<package> ...] | vendor\n       joy help\n       joy parse|tree|bench <input.joy> [lex]\n";
 
 // The parser, the checker and the tree printer recurse once per nesting
 // level; their limits (MAX_NESTING, CK_MAX_DEPTH, MAX_TREE_DEPTH) are set
@@ -267,6 +270,41 @@ check_bit :: (name: *u8) -> s64 {
     return 0;
 }
 
+// Takes the option at word first when it is --no-trace, --run-steps <n>,
+// --run-memory <bytes>, or one for a Windows program: --window, --icon
+// <file.ico> or --version-info <name>=<value>. Returns the number of its words,
+// or 0 when it is another option or a wrong one. An icon that cannot be used
+// ends joyc.
+main_build_option :: (first: s64) -> s64 {
+    if same_cstr(arg_words[first], "--no-trace") {
+        dbg_no_trace = true;
+        return 1;
+    }
+    if same_cstr(arg_words[first], "--window") {
+        pe_window = true;
+        return 1;
+    }
+    if first + 1 == arg_count { return 0; }
+    next := arg_words[first + 1];
+    if same_cstr(arg_words[first], "--run-steps") && bld_parse(next) > 0 {
+        ir_ct_step_limit = bld_parse(next);
+        return 2;
+    }
+    if same_cstr(arg_words[first], "--run-memory") && bld_parse(next) > 0 {
+        ir_ct_mem_limit = bld_parse(next);
+        return 2;
+    }
+    if same_cstr(arg_words[first], "--version-info") && rs_add_value(next) { return 2; }
+    if !same_cstr(arg_words[first], "--icon") { return 0; }
+    if !rs_read_icon(next) {
+        write_error("joy build: error: --icon: '");
+        write_error(next);
+        write_error("' cannot be read, or is not an .ico file with 1 to 64 images\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    return 2;
+}
+
 // joyc build [-o <out.exe>] [--ir] [--verify] <input.joy> ...
 main_build :: () -> s64 {
     first := 2;
@@ -276,6 +314,11 @@ main_build :: () -> s64 {
     map_path: *u8 = null;
     dbg_on = true;
     while first < arg_count && arg_words[first][0] == #char "-" {
+        taken := main_build_option(first);
+        if taken > 0 {
+            first += taken;
+            continue;
+        }
         if same_cstr(arg_words[first], "--ir") {
             want_ir = true;
         } else if same_cstr(arg_words[first], "--no-debug") {
@@ -306,12 +349,6 @@ main_build :: () -> s64 {
         } else if same_cstr(arg_words[first], "--map") && first + 1 < arg_count {
             first += 1;
             map_path = arg_words[first];
-        } else if same_cstr(arg_words[first], "--run-steps") && first + 1 < arg_count && bld_parse(arg_words[first + 1]) > 0 {
-            first += 1;
-            ir_ct_step_limit = bld_parse(arg_words[first]);
-        } else if same_cstr(arg_words[first], "--run-memory") && first + 1 < arg_count && bld_parse(arg_words[first + 1]) > 0 {
-            first += 1;
-            ir_ct_mem_limit = bld_parse(arg_words[first]);
         } else {
             write_error(usage_text);
             return EXIT_FILE_ERROR;

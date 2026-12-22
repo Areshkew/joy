@@ -5,27 +5,28 @@
 // no libc and no dynamic linker. A program that calls C libraries, and a
 // .so, has the tables of elf_dyn.joy for the dynamic linker.
 //
-// The image of an executable: base 0x400000, a fixed address (ET_EXEC).
-// Program headers: the headers and .text (read and execute), .rodata
-// (read), .data and .bss (read and write), and the stack (not executable).
+// The image has base 0 and is loaded at any address (ET_DYN), which Linux
+// chooses anew for each run of a program. Program headers: the headers and
+// .text (read and execute), .rodata, .data and .bss (read and write), and the
+// stack (not executable).
 // A segment starts at the address of its page that its offset in the file
 // asks for, so the file has no padding. A static executable with no debug
 // information ends there and has no section headers.
 //
-// A .so has base 0 and is loaded at any address (ET_DYN). The dynamic
-// linker fills in the addresses in its .rodata, which is then read only
-// (PT_GNU_RELRO).
+// The addresses in .rodata and .data are filled in at the start, and .rodata
+// is then read only. The dynamic linker does that when there is one
+// (PT_GNU_RELRO). A static executable does it itself: runtime_relocate, with the
+// table of elf_self_table.
 //
 // In a debug build (dbg_on) the sections of dwarf.joy, a symbol per
 // procedure and the section headers follow. The trace table (dbg.joy) has
 // the frame table, with which the runtime walks the stack.
 
-ELF_BASE :: 0x400000;
 ELF_PAGE :: 0x1000;
 
-elf_base: s64;                  // the address of the image
 elf_dynamic: bool;              // it has the tables of elf_dyn.joy
 elf_nphdrs: s64;                // the number of program headers
+elf_self_label: s64;            // the table of elf_self_table, which the start code uses
 elf_at: [5]s64;                 // the address of each SECT_*
 elf_file: [5]s64;               // its offset in the file
 elf_out: Arena;                 // the file
@@ -36,23 +37,19 @@ elf_names: Arena;               // .shstrtab
 // entry is the code label where it starts. false (after a message on
 // standard error) if a label is not placed or the file cannot be written.
 elf_write :: (path: *u8, entry: s64) -> bool {
-    elf_base = ELF_BASE;
     elf_nphdrs = 4;
     elf_dynamic = out_kind == OUT_DLL || obj_import_count > 0;
     if elf_dynamic {
         elf_nphdrs = 6;
-        if out_kind == OUT_DLL { elf_base = 0; }
+        if out_kind == OUT_EXE { elf_nphdrs = 8; }
         elf_dyn_tables(path, entry);
     }
+    if out_kind == OUT_EXE { elf_self_table(); }
     elf_layout();
     if !obj_relocate("elf", *elf_at[0], 0) { return false; }
-    if elf_dynamic { elf_dyn_relocations(); }
+    if elf_dynamic { elf_dyn_relocations(); } else { elf_self_fill(); }
     arena_init(*elf_out);
-    if out_kind == OUT_DLL {
-        elf_header(3, 0);                       // ET_DYN
-    } else {
-        elf_header(2, elf_at[SECT_TEXT] + obj_labels()[entry].pos);    // ET_EXEC
-    }
+    if out_kind == OUT_DLL { elf_header(3, 0); } else { elf_header(3, elf_at[SECT_TEXT] + obj_labels()[entry].pos); }
     elf_segments();
     elf_bytes(elf_file[SECT_TEXT], *obj_code);
     elf_bytes(elf_file[SECT_RDATA], *obj_rdata);
@@ -72,6 +69,42 @@ elf_save :: (path: *u8) -> bool {
     return true;
 }
 
+// Adds the table of runtime_relocate to .rodata, all zero: four numbers of 4
+// bytes, then one for each address in .rodata and .data. With a dynamic linker
+// only its label is needed, as the start code that uses it does not run.
+elf_self_table :: () {
+    obj_align(SECT_RDATA, 4);
+    l := *obj_labels()[elf_self_label];
+    l.sect = SECT_RDATA;
+    l.pos = obj_rdata.used;
+    if elf_dynamic { return; }
+    n := 4;
+    for i in 0..<obj_reloc_count {
+        if obj_relocs()[i].kind == RELOC_ABS64 { n += 1; }
+    }
+    for i in 0..<n { obj_int(SECT_RDATA, 0, 4); }
+}
+
+// Fills in that table, after the layout: its own place in the image, the
+// place and size of the pages of .rodata, the number of addresses, and the
+// place of each.
+elf_self_fill :: () {
+    first := obj_labels()[elf_self_label].pos;
+    pos := first + 16;
+    for i in 0..<obj_reloc_count {
+        r := *obj_relocs()[i];
+        if r.kind == RELOC_ABS64 {
+            obj_set(obj_rdata.base, pos, elf_at[r.sect] + r.pos, 4);
+            pos += 4;
+        }
+    }
+    pages := elf_at[SECT_RDATA] / ELF_PAGE * ELF_PAGE;
+    obj_set(obj_rdata.base, first, elf_at[SECT_RDATA] + first, 4);
+    obj_set(obj_rdata.base, first + 4, pages, 4);
+    obj_set(obj_rdata.base, first + 8, obj_align_up(elf_at[SECT_RDATA] + obj_rdata.used, ELF_PAGE) - pages, 4);
+    obj_set(obj_rdata.base, first + 12, (pos - first) / 4 - 4, 4);
+}
+
 // The places of the sections in the file, one after the other at
 // multiples of 16, and in memory, each segment on pages of its own.
 elf_layout :: () {
@@ -79,7 +112,7 @@ elf_layout :: () {
     elf_file[SECT_RDATA] = obj_align_up(elf_file[SECT_TEXT] + obj_code.used, 16);
     elf_file[SECT_DATA] = obj_align_up(elf_file[SECT_RDATA] + obj_rdata.used, 16);
     elf_file[SECT_BSS] = elf_file[SECT_DATA] + obj_data.used;
-    elf_at[SECT_TEXT] = elf_base + elf_file[SECT_TEXT];
+    elf_at[SECT_TEXT] = elf_file[SECT_TEXT];
     elf_at[SECT_RDATA] = elf_next(elf_at[SECT_TEXT] + obj_code.used, elf_file[SECT_RDATA]);
     elf_at[SECT_DATA] = elf_next(elf_at[SECT_RDATA] + obj_rdata.used, elf_file[SECT_DATA]);
     elf_at[SECT_BSS] = obj_align_up(elf_at[SECT_DATA] + obj_data.used, 16);
@@ -120,14 +153,15 @@ elf_header :: (kind: s64, entry: s64) {
 // The program headers.
 elf_segments :: () {
     text := elf_file[SECT_TEXT] + obj_code.used;
-    rdata_flags := 4;
-    if out_kind == OUT_DLL { rdata_flags = 6; }
-    if elf_dynamic && out_kind == OUT_EXE { elf_dyn_segment(3, 4, SECT_RDATA, ELF_INTERP); }    // PT_INTERP
-    elf_segment(1, 5, 0, elf_base, text, text);
-    elf_segment(1, rdata_flags, elf_file[SECT_RDATA], elf_at[SECT_RDATA], obj_rdata.used, obj_rdata.used);
+    if elf_dynamic && out_kind == OUT_EXE {
+        elf_segment(6, 4, 64, 64, 56 * elf_nphdrs, 56 * elf_nphdrs);        // PT_PHDR
+        elf_dyn_segment(3, 4, SECT_RDATA, ELF_INTERP);                      // PT_INTERP
+    }
+    elf_segment(1, 5, 0, 0, text, text);
+    elf_segment(1, 6, elf_file[SECT_RDATA], elf_at[SECT_RDATA], obj_rdata.used, obj_rdata.used);
     elf_segment(1, 6, elf_file[SECT_DATA], elf_at[SECT_DATA], obj_data.used, elf_at[SECT_BSS] + obj_bss_size - elf_at[SECT_DATA]);
-    if elf_dynamic { elf_dyn_segment(2, 6, SECT_DATA, ELF_DYNAMIC); }       // PT_DYNAMIC
-    if out_kind == OUT_DLL {
+    if elf_dynamic {
+        elf_dyn_segment(2, 6, SECT_DATA, ELF_DYNAMIC);      // PT_DYNAMIC
         // PT_GNU_RELRO: to the end of the last page of .rodata.
         at_end := obj_align_up(elf_at[SECT_RDATA] + obj_rdata.used, ELF_PAGE);
         elf_segment(0x6474E552, 4, elf_file[SECT_RDATA], elf_at[SECT_RDATA], obj_rdata.used, at_end - elf_at[SECT_RDATA]);

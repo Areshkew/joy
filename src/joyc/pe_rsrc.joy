@@ -1,0 +1,273 @@
+// pe_rsrc.joy: the resources of a Windows program: its icon and its version
+// data, which Explorer shows ("joy build --icon" and "--version-info", or
+// build.set_icon and build.set_version_info). pe.joy puts them in .rdata; the
+// data directory says where. An .obj, and a program for another system, leaves
+// them out.
+//
+// The resources are a tree of three levels: the type, the number and the
+// language (Microsoft's "PE Format", "The .rsrc Section"). The layouts of
+// the icon and of the version data are those of "ICONDIR", "GRPICONDIR" and
+// "VS_VERSIONINFO" in the Windows documentation.
+
+rs_icon_path: *u8;          // the .ico file, or null
+rs_icon: *u8;               // its bytes, or null
+rs_icon_size: s64;
+rs_values: [16]*u8;         // the version data: "<name>=<value>"
+rs_value_count: s64;
+
+RS_MAX_VALUES :: 16;
+RS_MAX_IMAGES :: 64;        // the images of an icon
+RS_ICON :: 3;               // the types
+RS_GROUP_ICON :: 14;
+RS_VERSION :: 16;
+RS_LANGUAGE :: 0x409;       // English (United States), for all of them
+
+RsLeaf :: struct {
+    kind: s64;
+    id: s64;
+    pos: s64;               // the place of its bytes in .rdata
+    size: s64;
+}
+rs_leaves: [66]RsLeaf;      // RS_MAX_IMAGES and the two others, in the order of the tree
+rs_leaf_count: s64;
+rs_next: s64;               // where the tree goes on, in .rdata
+
+// Reads the icon at path. false if it cannot be read or is not an .ico file with
+// 1 to 64 images.
+rs_read_icon :: (path: *u8) -> bool {
+    data, size := file_read(path);
+    if data == null || size < 6 { return false; }
+    count := rs_number(data, 4, 2);
+    if rs_number(data, 0, 2) != 0 || rs_number(data, 2, 2) != 1 { return false; }
+    if count == 0 || count > RS_MAX_IMAGES || size < 6 + count * 16 { return false; }
+    for i in 0..<count {
+        if rs_number(data, 6 + i * 16 + 12, 4) + rs_number(data, 6 + i * 16 + 8, 4) > size { return false; }
+    }
+    rs_icon_path = path;
+    rs_icon = data;
+    rs_icon_size = size;
+    return true;
+}
+
+// Adds a value of the version data, text as "<name>=<value>". false when it is
+// not that, or there are 16 already.
+rs_add_value :: (text: *u8) -> bool {
+    n := 0;
+    while text[n] != 0 && text[n] != #char "=" { n += 1; }
+    if n == 0 || text[n] == 0 || rs_value_count == RS_MAX_VALUES { return false; }
+    rs_values[rs_value_count] = text;
+    rs_value_count += 1;
+    return true;
+}
+
+// The number in the n bytes at p[pos], the low byte first.
+rs_number :: (p: *u8, pos: s64, n: s64) -> s64 {
+    v := 0;
+    for i in 0..<n { v = v | cast(s64) p[pos + i] << (8 * i); }
+    return v;
+}
+
+// Writes the resources at the end of .rdata, which is at rdata_rva. Returns
+// their place in .rdata and their size, 0 when there are none. The tree comes
+// first: the version calls of Windows find only what is after its start and
+// inside that size.
+rs_write :: (rdata_rva: s64) -> s64, s64 {
+    kinds := 0;
+    n := 0;
+    if rs_icon != null {
+        kinds = 2;
+        n = rs_number(rs_icon, 4, 2) + 1;
+    }
+    if rs_value_count > 0 {
+        kinds += 1;
+        n += 1;
+    }
+    if n == 0 { return 0, 0; }
+    obj_align(SECT_RDATA, 8);
+    start := obj_rdata.used;
+    for i in 0..<2 + kinds * 3 + n * 6 { obj_int(SECT_RDATA, 0, 8); }
+    rs_leaf_count = 0;
+    if rs_icon != null { rs_write_icon(); }
+    if rs_value_count > 0 { rs_write_version(); }
+    rs_next = start;
+    rs_write_tree(rdata_rva, kinds);
+    return start, obj_rdata.used - start;
+}
+
+// Starts the bytes of resource id of a type: the bytes after it, up to
+// rs_end, are its.
+rs_begin :: (kind: s64, id: s64) {
+    obj_align(SECT_RDATA, 8);
+    leaf := *rs_leaves[rs_leaf_count];
+    leaf.kind = kind;
+    leaf.id = id;
+    leaf.pos = obj_rdata.used;
+}
+
+// Ends the bytes of the resource that rs_begin started.
+rs_end :: () {
+    rs_leaves[rs_leaf_count].size = obj_rdata.used - rs_leaves[rs_leaf_count].pos;
+    rs_leaf_count += 1;
+}
+
+// Each image of the icon, and the list of them.
+rs_write_icon :: () {
+    count := rs_number(rs_icon, 4, 2);
+    for i in 0..<count {
+        rs_begin(RS_ICON, i + 1);
+        from := rs_number(rs_icon, 6 + i * 16 + 12, 4);
+        obj_bytes(SECT_RDATA, []u8{*rs_icon[from], rs_number(rs_icon, 6 + i * 16 + 8, 4)});
+        rs_end();
+    }
+    rs_begin(RS_GROUP_ICON, 1);
+    obj_bytes(SECT_RDATA, []u8{rs_icon, 6});
+    for i in 0..<count {
+        // As in the file, but the image's number is in place of its offset.
+        obj_bytes(SECT_RDATA, []u8{*rs_icon[6 + i * 16], 12});
+        obj_int(SECT_RDATA, i + 1, 2);
+    }
+    rs_end();
+}
+
+// The tree: the directories of the types, of the numbers of each type, and of
+// the language of each resource, then the place and size of each, at rs_next.
+rs_write_tree :: (rdata_rva: s64, kinds: s64) {
+    n := rs_leaf_count;
+    rs_directory(kinds);
+    next := 16 + kinds * 8;             // from the start of the tree
+    for i in 0..<n {
+        count := rs_kind_count(i);
+        if count > 0 {
+            rs_put(rs_leaves[i].kind, 4);
+            rs_put(next | 0x80000000, 4);
+            next += 16 + count * 8;
+        }
+    }
+    for i in 0..<n {
+        count := rs_kind_count(i);
+        if count > 0 { rs_directory(count); }
+        rs_put(rs_leaves[i].id, 4);
+        rs_put(next + i * 24 | 0x80000000, 4);
+    }
+    next += n * 24;
+    for i in 0..<n {
+        rs_directory(1);
+        rs_put(RS_LANGUAGE, 4);
+        rs_put(next + i * 16, 4);
+    }
+    for i in 0..<n {
+        rs_put(rdata_rva + rs_leaves[i].pos, 4);
+        rs_put(rs_leaves[i].size, 4);
+        rs_put(0, 8);
+    }
+}
+
+// The number of resources of the type that starts at i, or 0 when i is not
+// the first of its type.
+rs_kind_count :: (i: s64) -> s64 {
+    if i > 0 && rs_leaves[i].kind == rs_leaves[i - 1].kind { return 0; }
+    n := 1;
+    while i + n < rs_leaf_count && rs_leaves[i + n].kind == rs_leaves[i].kind { n += 1; }
+    return n;
+}
+
+// The head of a directory of count numbers.
+rs_directory :: (count: s64) {
+    rs_put(0, 8);
+    rs_put(0, 6);
+    rs_put(count, 2);
+}
+
+// The n low bytes of v, at rs_next.
+rs_put :: (v: s64, n: s64) {
+    obj_set(obj_rdata.base, rs_next, v, n);
+    rs_next += n;
+}
+
+// The version data: the numbers, the values and their language.
+rs_write_version :: () {
+    rs_begin(RS_VERSION, 1);
+    all := rs_block("VS_VERSION_INFO", 52, 0);
+    file := rs_version_of("FileVersion", null);
+    obj_int(SECT_RDATA, 0xFEEF04BD, 4);
+    obj_int(SECT_RDATA, 0x10000, 4);
+    rs_version_numbers(file);
+    rs_version_numbers(rs_version_of("ProductVersion", file));
+    obj_int(SECT_RDATA, 0x3F, 4);
+    obj_int(SECT_RDATA, 0, 4);
+    obj_int(SECT_RDATA, 0x40004, 4);                // Windows
+    if out_kind == OUT_DLL { obj_int(SECT_RDATA, 2, 4); } else { obj_int(SECT_RDATA, 1, 4); }
+    obj_int(SECT_RDATA, 0, 8);
+    obj_int(SECT_RDATA, 0, 4);
+    strings_at := rs_block("StringFileInfo", 0, 1);
+    table := rs_block("040904B0", 0, 1);            // RS_LANGUAGE, UTF-16
+    for i in 0..<rs_value_count {
+        name := bld_copy(rs_values[i]);
+        n := 0;
+        while name[n] != #char "=" { n += 1; }
+        name[n] = 0;
+        value := to_wide(*name[n + 1]);
+        count := 0;
+        while value[count] != 0 { count += 1; }
+        block := rs_block(name, count + 1, 1);
+        for k in 0..<count + 1 { obj_int(SECT_RDATA, cast(s64) value[k], 2); }
+        rs_block_end(block);
+    }
+    rs_block_end(table);
+    rs_block_end(strings_at);
+    languages := rs_block("VarFileInfo", 0, 1);
+    block := rs_block("Translation", 4, 0);
+    obj_int(SECT_RDATA, RS_LANGUAGE, 2);
+    obj_int(SECT_RDATA, 1200, 2);
+    rs_block_end(block);
+    rs_block_end(languages);
+    rs_block_end(all);
+    rs_end();
+}
+
+// Starts a block of the version data: its size, which rs_block_end fills in,
+// the size of its value, whether that is text (1), and its name. Returns its
+// place.
+rs_block :: (name: *u8, value_size: s64, text: s64) -> s64 {
+    obj_align(SECT_RDATA, 4);
+    block := obj_rdata.used;
+    obj_int(SECT_RDATA, 0, 2);
+    obj_int(SECT_RDATA, value_size, 2);
+    obj_int(SECT_RDATA, text, 2);
+    wide := to_wide(name);
+    for i in 0..<cstr_len(name) + 1 { obj_int(SECT_RDATA, cast(s64) wide[i], 2); }
+    obj_align(SECT_RDATA, 4);
+    return block;
+}
+
+// Ends the block at place block: fills in its size.
+rs_block_end :: (block: s64) { obj_set(obj_rdata.base, block, obj_rdata.used - block, 2); }
+
+// The value name of the version data, or otherwise.
+rs_version_of :: (name: *u8, otherwise: *u8) -> *u8 {
+    n := cstr_len(name);
+    for i in 0..<rs_value_count {
+        k := 0;
+        while k < n && rs_values[i][k] == name[k] { k += 1; }
+        if k == n && rs_values[i][n] == #char "=" { return *rs_values[i][n + 1]; }
+    }
+    return otherwise;
+}
+
+// The first four numbers of a version such as "1.2.3" as 8 bytes, the first
+// two before the others; 0 for one that is not there.
+rs_version_numbers :: (text: *u8) {
+    v: [4]s64;
+    n := 0;
+    i := 0;
+    while text != null && n < 4 && text[i] >= #char "0" && text[i] <= #char "9" {
+        while text[i] >= #char "0" && text[i] <= #char "9" {
+            v[n] = (v[n] * 10 + cast(s64) (text[i] - #char "0")) & 0xFFFF;
+            i += 1;
+        }
+        n += 1;
+        if text[i] == #char "." { i += 1; }
+    }
+    obj_int(SECT_RDATA, v[0] << 16 | v[1], 4);
+    obj_int(SECT_RDATA, v[2] << 16 | v[3], 4);
+}

@@ -14,11 +14,12 @@
 // - host.c, which loads the .so with dlopen or has the .o in it, calls the
 //   exports and prints host.out;
 // - with the argument "fail" a bounds check in the Joy code fails: exit code
-//   124 and fail.err on standard error (only its first line with
-//   --no-debug);
+//   124 and fail.err on standard error;
 // - threads.c calls threads.joy from eight threads: the heap and the memory
 //   checks give each its own blocks, and std/os knows the program's
-//   arguments.
+//   arguments;
+// - for Linux, a program is loaded at another address in each run, with its
+//   constants read only (check_address).
 //
 // Usage: joy run tests/abi/check_so.joy -- [--joyc build/joyc/joyc.exe] --target linux-x64
 // Work files go to tests/work/check_so-linux/ or -macos/.
@@ -94,7 +95,6 @@ check_run :: (exe: string, argument: string, code: s64, want: string) {
 check_host :: (exe: string) {
     check_run(exe, "", 0, kit.unix_lines(kit.read(os.join(lib_dir(), "host.out"))));
     fail := kit.target_text(kit.unix_lines(kit.read(os.join(lib_dir(), "fail.err"))), system);
-    if !debug { fail = fail[0..<str.find_byte(fail, #char "\n") + 1]; }
     check_run(exe, "fail", 124, fail);
 }
 
@@ -131,6 +131,45 @@ check_build :: () {
     check_run("threads_o", "x", 0, "arguments: 2\nbad blocks: 0\n");
 }
 
+// where.joy, as a static program and as one that calls C: three runs give three
+// addresses of its code, constant and global, which lie at the same distance, and
+// a write to the constant ends it.
+check_address :: () {
+    source := kit.read(os.join(lib_dir(), "where.joy"));
+    kit.write(os.join(folder, "where.joy"), source);
+    with_c := kit.replace(source, "    return", "    getppid();\n    return");
+    kit.write(os.join(folder, "where_c.joy"), kit.join(kit.words(with_c, "getppid :: () -> s32 #foreign libc;\nlibc :: #library \"libc.so.6\";\n"), ""));
+    for name in kit.words("where", "where_c") {
+        line := kit.words(joyc, "build", "--target", "linux-x64", "-o", name);
+        if !debug { array_add(*line, "--no-debug"); }
+        array_add(*line, fmt.sprint("%.joy", name));
+        step(line, folder);
+        exe := kit.program(os.join(folder, name), system);
+        seen: [3]s64;
+        for k in 0..<3 {
+            r := kit.run(exe, folder);
+            parts := str.split(str.trim(r.output), " ");
+            if r.exit_code != 3 || parts.count != 4 {
+                problem(fmt.sprint("% exit %: % %", name, r.exit_code, r.output, r.errors));
+                return;
+            }
+            code, code_ok := str.to_int(parts[0]);
+            constant, constant_ok := str.to_int(parts[1]);
+            global, global_ok := str.to_int(parts[2]);
+            seen[k] = code;
+            if code % 4096 != seen[0] % 4096 || constant < code || global < constant || global - code > 1 << 20 {
+                problem(fmt.sprint("% wrote %", name, r.output));
+            }
+        }
+        if seen[0] == seen[1] || seen[1] == seen[2] { problem(fmt.sprint("% is at % in two runs", name, seen[1])); }
+        array_add(*exe, "write");
+        r := kit.run(exe, folder);
+        if r.exit_code != kit.target_code(0xC0000005, system) || !str.starts_with(r.errors, "access violation (signal 11)\n") {
+            problem(fmt.sprint("% can write to a constant: exit %, %", name, r.exit_code, r.errors));
+        }
+    }
+}
+
 main :: () -> s64 {
     o := kit.options();
     joyc = kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
@@ -146,6 +185,7 @@ main :: () -> s64 {
         debug = str.equal(name, "debug");
         folder = os.join(work, name);
         check_build();
+        if system == .LINUX { check_address(); }
     }
     print("check_so: 2 builds, % problems\n", failed);
     if failed > 0 { return 1; }

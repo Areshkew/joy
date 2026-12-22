@@ -203,7 +203,7 @@ leak: 1 blocks, 8 bytes not freed
   leak.joy:2: main
 ```
 
-`joy build --no-debug` makes a smaller program without this report and without stack traces.
+`joy build --no-debug` makes a smaller and faster program without this report, for other people to use. When it fails it still says where. With `--no-trace` it does not.
 
 Procedures get their allocator from the `context`, a value that every call passes on. Section 20 of `language/spec.md` shows how to use another allocator for a part of the program.
 
