@@ -1,0 +1,353 @@
+// The addresses of a name from the files that Linux has for it, and from a name
+// server (DNS, RFC 1035 and 3596). Only names_linux.joy uses this: Linux has no
+// system call for it, and a program of joyc has no C library.
+
+random :: #import "std/random";
+
+DNS_A :: 1;             // the kinds of answers: IPv4 and IPv6 addresses
+DNS_AAAA :: 28;
+DNS_SEARCH :: 16;       // how many domains of a file are used
+
+// What the file /etc/resolv.conf says.
+NameServers :: struct {
+    servers: [3]Address;
+    count: s64;
+    search: [DNS_SEARCH]string;     // domains that a short name may be in: parts of the text
+    search_count: s64;
+    dots: s64;                      // a name with this many dots is first tried as it is
+    timeout_ms: s64;                // for one server
+    tries: s64;                     // of all servers
+}
+
+// Reads text, that of /etc/resolv.conf (man page resolv.conf(5)). With no server in
+// it, it is this computer.
+read_name_servers :: (text: string) -> NameServers {
+    c := NameServers{dots = 1, timeout_ms = 5000, tries = 2};
+    rest := text;
+    while rest.count > 0 {
+        line := take_line(*rest);
+        word := take_word(*line);
+        if str.equal(word, "nameserver") && c.count < 3 {
+            a, ok := parse_ip(take_word(*line), 53);
+            if ok {
+                c.servers[c.count] = a;
+                c.count += 1;
+            }
+        }
+        if str.equal(word, "search") || str.equal(word, "domain") {
+            c.search_count = 0;
+            domain := take_word(*line);
+            while domain.count > 0 && c.search_count < DNS_SEARCH {
+                c.search[c.search_count] = domain;
+                c.search_count += 1;
+                domain = take_word(*line);
+            }
+        }
+        if str.equal(word, "options") {
+            option := take_word(*line);
+            while option.count > 0 {
+                read_option(*c, option);
+                option = take_word(*line);
+            }
+        }
+    }
+    if c.count == 0 {
+        c.servers[0], c.count = parse_local();
+    }
+    return c;
+}
+
+// Adds the addresses that text, that of /etc/hosts, has for name.
+find_host :: (text: string, name: string, port: u16, list: *[..]Address) {
+    rest := text;
+    while rest.count > 0 {
+        line := take_line(*rest);
+        a, ok := parse_ip(take_word(*line), port);
+        if !ok { continue; }
+        word := take_word(*line);
+        while word.count > 0 {
+            if same_name(word, name) {
+                array_add(list, a);
+                break;
+            }
+            word = take_word(*line);
+        }
+    }
+}
+
+// Adds the addresses that the servers of c have for name: for it as it is, and in
+// the domains of c. A name that ends with a dot is only tried as it is.
+ask_names :: (c: *NameServers, name: string, port: u16, end: s64, list: *[..]Address) -> Error {
+    dots := 0;
+    for b in name {
+        if b == #char "." { dots += 1; }
+    }
+    whole := name[name.count - 1] == #char ".";
+    error := Error.NO_NAME;
+    if whole || dots >= c.dots {
+        error = ask_servers(c, name, "", port, end, list);
+        if whole || error != .NO_NAME { return error; }
+    }
+    for k in 0..<c.search_count {
+        error = ask_servers(c, name, c.search[k], port, end, list);
+        if error != .NO_NAME { return error; }
+    }
+    if dots < c.dots { error = ask_servers(c, name, "", port, end, list); }
+    return error;
+}
+
+// Are names a and b the same? Capital letters do not matter.
+same_name :: (a: string, b: string) -> bool {
+    if a.count != b.count { return false; }
+    for i in 0..<a.count {
+        if small(a[i]) != small(b[i]) { return false; }
+    }
+    return true;
+}
+
+// Takes the next line from text, without a comment.
+take_line :: (text: *string) -> string {
+    s := text.*;
+    n := str.find_byte(s, #char "\n");
+    if n < 0 { n = s.count; }
+    text.* = s[n..<s.count];
+    if n < s.count { text.* = s[n + 1..<s.count]; }
+    for i in 0..<n {
+        if s[i] == #char "#" || s[i] == #char ";" { return s[0..<i]; }
+    }
+    return s[0..<n];
+}
+
+// Takes the next word from text: "" when there is none.
+take_word :: (text: *string) -> string {
+    s := text.*;
+    start := 0;
+    while start < s.count && str.is_space(s[start]) { start += 1; }
+    stop := start;
+    while stop < s.count && !str.is_space(s[stop]) { stop += 1; }
+    text.* = s[stop..<s.count];
+    return s[start..<stop];
+}
+
+#private
+
+DNS_PART_END :: 266;        // the 0 after a name of the longest kind goes here
+
+// The question for one kind of address, as a message.
+Question :: struct {
+    bytes: [272]u8;         // the number of the question is the first 2
+    size: s64;
+    kind: s64;
+    done: bool;             // there is an answer
+}
+
+// The server on this computer, and that it is one.
+parse_local :: () -> Address, s64 {
+    a, ok := parse_ip("127.0.0.1", 53);
+    return a, 1;
+}
+
+// Sets what option of the file says, as in "ndots:2".
+read_option :: (c: *NameServers, option: string) {
+    colon := str.find_byte(option, #char ":");
+    if colon < 0 { return; }
+    n, ok := str.to_int(option[colon + 1..<option.count]);
+    if !ok || n < 0 { return; }
+    word := option[0..<colon];
+    if str.equal(word, "ndots") { c.dots = least(n, 15); }
+    if str.equal(word, "timeout") { c.timeout_ms = 1000 * least(n, 30); }
+    if str.equal(word, "attempts") { c.tries = least(n, 5); }
+    if c.timeout_ms == 0 { c.timeout_ms = 1000; }
+    if c.tries == 0 { c.tries = 1; }
+}
+
+least :: (a: s64, b: s64) -> s64 {
+    if a < b { return a; }
+    return b;
+}
+
+small :: (c: u8) -> u8 {
+    if c >= #char "A" && c <= #char "Z" { return c + 32; }
+    return c;
+}
+
+// The number of 2 bytes at s[at].
+number_at :: (s: string, at: s64) -> s64 { return cast(s64) s[at] << 8 | cast(s64) s[at + 1]; }
+
+// Adds the addresses of name in domain. The first server that knows it, or knows
+// that it does not exist, is right.
+ask_servers :: (c: *NameServers, name: string, domain: string, port: u16, end: s64, list: *[..]Address) -> Error {
+    q: [2]Question;
+    if !make_question(*q[0], name, domain, DNS_A) || !make_question(*q[1], name, domain, DNS_AAAA) { return .NO_NAME; }
+    for try in 0..<c.tries {
+        for k in 0..<c.count {
+            server_end := end_of(c.timeout_ms);
+            if end != 0 && end < server_end { server_end = end; }
+            ask_server(c.servers[k], *q[0], port, server_end, list);
+            if q[0].done && q[1].done {
+                if list.count == 0 { return .NO_NAME; }
+                return .NONE;
+            }
+            if ms_left(end) == 0 { return .TIMED_OUT; }
+        }
+    }
+    // A server that knows one kind of address and fails for the other is enough.
+    if list.count > 0 { return .NONE; }
+    return .NO_ANSWER;
+}
+
+// Makes the message that asks for one kind of address of name in domain. False
+// when the name is too long.
+make_question :: (q: *Question, name: string, domain: string, kind: s64) -> bool {
+    number: [2]u8;
+    random.secure_bytes(number);
+    q.bytes[0] = number[0];
+    q.bytes[1] = number[1];
+    q.bytes[2] = 1;             // the server asks others when it does not know
+    q.bytes[5] = 1;             // one question
+    q.size = 12;
+    q.kind = kind;
+    if !put_name(q, name) || !put_name(q, domain) { return false; }
+    q.bytes[q.size] = 0;
+    q.bytes[q.size + 2] = cast(u8) kind;
+    q.bytes[q.size + 4] = 1;    // of the internet
+    q.size += 5;
+    return true;
+}
+
+// Adds each part of name to q, with its size before it.
+put_name :: (q: *Question, name: string) -> bool {
+    start := 0;
+    while start < name.count {
+        stop := start;
+        while stop < name.count && name[stop] != #char "." { stop += 1; }
+        n := stop - start;
+        if n == 0 || n > 63 || q.size + n + 1 > DNS_PART_END { return false; }
+        q.bytes[q.size] = cast(u8) n;
+        for i in 0..<n { q.bytes[q.size + 1 + i] = name[start + i]; }
+        q.size += n + 1;
+        start = stop + 1;
+    }
+    return true;
+}
+
+// Asks server the two questions at q that are not done, until the time end.
+ask_server :: (server: Address, q: *Question, port: u16, end: s64, list: *[..]Address) {
+    s: Socket;
+    s.handle = system_open(server.v6, false);
+    if s.handle < 0 { return; }
+    s.open = true;
+    defer close(s);
+    // Connected: only this server's packets come, and an error when it is not there.
+    place: [ADDRESS_SIZE]u8;
+    size := pack_address(*place[0], server);
+    if system_connect(s.handle, *place[0], size, false) < 0 { return; }
+    for k in 0..<2 {
+        if !q[k].done && send(s, string{*q[k].bytes[0], q[k].size}) != .NONE { return; }
+    }
+    reply: [1500]u8;
+    while !q[0].done || !q[1].done {
+        s.timeout_ms = ms_left(end);
+        if s.timeout_ms == 0 { return; }
+        n, error := receive(s, reply);
+        if error != .NONE { return; }
+        answer := string{*reply[0], n};
+        k := 0;
+        while k < 2 && (q[k].done || !is_answer(answer, *q[k])) { k += 1; }
+        if k == 2 { continue; }
+        if (answer[2] & 2) != 0 {
+            // It did not fit in a packet.
+            if !ask_long(server, *q[k], port, end, list) { return; }
+        } else if !read_answer(answer, *q[k], port, list) { return; }
+    }
+}
+
+// Asks server the question q over a connection.
+ask_long :: (server: Address, q: *Question, port: u16, end: s64, list: *[..]Address) -> bool {
+    left := ms_left(end);
+    if left == 0 { return false; }
+    s, error := connect_address(server, left);
+    if error != .NONE { return false; }
+    defer close(s);
+    message: [274]u8;           // the size of the question, and the question
+    message[0] = cast(u8) (q.size >> 8);
+    message[1] = cast(u8) (q.size & 0xFF);
+    for i in 0..<q.size { message[2 + i] = q.bytes[i]; }
+    s.timeout_ms = left;
+    if send(s, string{*message[0], q.size + 2}) != .NONE { return false; }
+    head: [2]u8;
+    if !receive_all(s, string{*head[0], 2}, end) { return false; }
+    size := number_at(string{*head[0], 2}, 0);
+    if size == 0 { return false; }
+    answer := string{alloc(size), size};
+    defer free(answer.data);
+    return receive_all(s, answer, end) && is_answer(answer, q) && read_answer(answer, q, port, list);
+}
+
+// Fills buffer with bytes from s, until the time end.
+receive_all :: (s: Socket, buffer: string, end: s64) -> bool {
+    limited := s;
+    done := 0;
+    while done < buffer.count {
+        limited.timeout_ms = ms_left(end);
+        if limited.timeout_ms == 0 { return false; }
+        n, error := receive(limited, buffer[done..<buffer.count]);
+        if n == 0 { return false; }
+        done += n;
+    }
+    return true;
+}
+
+// Is answer a server's message with the question q?
+is_answer :: (answer: string, q: *Question) -> bool {
+    if answer.count < q.size || answer[0] != q.bytes[0] || answer[1] != q.bytes[1] { return false; }
+    if (answer[2] & 0x80) == 0 || number_at(answer, 4) != 1 { return false; }
+    for i in 12..<q.size {
+        if small(answer[i]) != small(q.bytes[i]) { return false; }
+    }
+    return true;
+}
+
+// Adds the addresses in answer, one to the question q. False when the server
+// could not do it, or the message is broken.
+read_answer :: (answer: string, q: *Question, port: u16, list: *[..]Address) -> bool {
+    code := answer[3] & 15;
+    if code != 0 && code != 3 { return false; }     // 3: there is no such name
+    before := list.count;
+    at := q.size;
+    for i in 0..<number_at(answer, 6) {
+        at = after_name(answer, at);
+        if at < 0 || at + 10 > answer.count || at + 10 + number_at(answer, at + 8) > answer.count {
+            list.count = before;
+            return false;
+        }
+        kind := number_at(answer, at);
+        size := number_at(answer, at + 8);
+        a: Address;
+        a.port = port;
+        a.v6 = kind == DNS_AAAA;
+        wanted := 4;
+        if a.v6 { wanted = 16; }
+        // The others are the names (CNAME) that lead to the address.
+        if kind == q.kind && number_at(answer, at + 2) == 1 && size == wanted {
+            for k in 0..<size { a.bytes[k] = answer[at + 10 + k]; }
+            array_add(list, a);
+        }
+        at += 10 + size;
+    }
+    q.done = true;
+    return true;
+}
+
+// Where the name at answer[at] ends, or -1 when the message ends before.
+after_name :: (answer: string, at: s64) -> s64 {
+    i := at;
+    while i < answer.count {
+        n := cast(s64) answer[i];
+        if n == 0 { return i + 1; }
+        if n >= 0xC0 { return i + 2; }      // the rest is elsewhere in the message
+        if n > 63 { return -1; }
+        i += n + 1;
+    }
+    return -1;
+}

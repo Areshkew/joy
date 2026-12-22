@@ -1,0 +1,105 @@
+// Tests of the packets of std/net (UDP): both ends are in this program.
+
+#load "common/common.joy";
+net :: #import "std/net";
+time :: #import "std/time";
+
+// A socket at an address of this computer. It is not open when that kind of address
+// does not work here.
+open_at :: (text: string) -> net.Socket {
+    a, ok := net.parse_ip(text);
+    s, error := net.open_udp(a);
+    assert(ok && (error == .NONE || error == .NOT_SUPPORTED || error == .UNREACHABLE), net.error_text(error));
+    s.timeout_ms = 10000;
+    return s;
+}
+
+fill :: (p: *u8, n: s64, seed: s64) {
+    for i in 0..<n { p[i] = cast(u8) ((i * 7 + seed) & 0xFF); }
+}
+
+// Packets from a socket at from to one at to, by the address by, and one back.
+check_packets :: (from: string, to: string, by: string) {
+    a := open_at(from);
+    b := open_at(to);
+    if !a.open || !b.open { return; }
+    target, ok := net.parse_ip(by, net.local_address(b).port);
+    data: [1400]u8;
+    buffer: [1400]u8;
+    source: net.Address;
+    sizes: [4]s64;
+    sizes[0] = 5;
+    sizes[1] = 0;
+    sizes[2] = 1400;
+    sizes[3] = 1;
+    // Each packet comes as it was sent, also an empty one.
+    for size, k in sizes {
+        fill(*data[0], size, k);
+        error := net.send_to(a, string{*data[0], size}, target);
+        assert(error == .NONE, net.error_text(error));
+        n: s64;
+        n, source, error = net.receive_from(b, buffer);
+        assert(error == .NONE && n == size, "a packet");
+        fill(*data[0], size, k);
+        for i in 0..<n { assert(buffer[i] == data[i], "the bytes of a packet"); }
+    }
+    assert(source.port == net.local_address(a).port && source.v6 == target.v6, "the address of a packet");
+    assert(net.send_to(b, "back", source) == .NONE, "send_to");
+    n, source2, error := net.receive_from(a, buffer);
+    assert(n == 4 && error == .NONE && net.same_address(source2, target), "a packet back");
+    net.close(a);
+    net.close(b);
+}
+
+test_packets :: () @test {
+    check_packets("127.0.0.1", "127.0.0.1", "127.0.0.1");
+    check_packets("0.0.0.0", "0.0.0.0", "127.0.0.1");
+    check_packets("::1", "::1", "::1");
+    check_packets("::", "::", "::1");
+    check_packets("::", "::", "127.0.0.1");         // both kinds with one socket
+    check_packets("127.0.0.1", "::", "127.0.0.1");
+}
+
+test_sizes :: () @test {
+    a := open_at("127.0.0.1");
+    b := open_at("127.0.0.1");
+    to := net.local_address(b);
+    // Of a packet that is longer than the buffer the rest is lost.
+    assert(net.send_to(a, "0123456789", to) == .NONE && net.send_to(a, "next", to) == .NONE, "send_to");
+    buffer: [6]u8;
+    n, from, error := net.receive_from(b, buffer);
+    assert(error == .NONE && n == 6 && str.equal(string{*buffer[0], n}, "012345"), "a long packet");
+    n, from, error = net.receive_from(b, buffer);
+    assert(error == .NONE && str.equal(string{*buffer[0], n}, "next"), "the packet after a long one");
+    big := string{alloc(70000), 70000};
+    assert(net.send_to(a, big, to) == .TOO_LONG, "a packet that is too long");
+    free(big.data);
+    net.close(a);
+    net.close(b);
+}
+
+test_nobody :: () @test {
+    a := open_at("127.0.0.1");
+    b := open_at("127.0.0.1");
+    to := net.local_address(b);
+    net.close(b);
+    // Nobody is there: no call fails for it, and nothing comes.
+    for k in 0..<3 {
+        error := net.send_to(a, "x", to);
+        assert(error == .NONE, net.error_text(error));
+    }
+    a.timeout_ms = 50;
+    buffer: [10]u8;
+    start := time.monotonic_ns();
+    n, from, error := net.receive_from(a, buffer);
+    took := (time.monotonic_ns() - start) / 1000000;
+    assert(error == .TIMED_OUT && took >= 50 && took < 5000, net.error_text(error));
+    net.close(a);
+}
+
+main :: () -> s64 {
+    test_packets();
+    test_sizes();
+    test_nobody();
+    return 0;
+}

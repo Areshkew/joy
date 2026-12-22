@@ -1,0 +1,47 @@
+// How names.joy looks up a name on Windows, which does it while this waits: that
+// can have a time limit.
+
+os :: #import "std/os";
+
+system_look_up :: (name: string, port: u16, end: s64, list: *[..]Address) -> Error {
+    begun := system_begin();
+    if begun < 0 { return error_of(begun); }
+    wide := os.to_wide(name);
+    defer free(cast(*u8) wide);
+    hints: windows.AddrinfoEx;
+    hints.kind = windows.SOCK_STREAM;       // else each address comes once for each kind
+    first: *windows.AddrinfoEx;
+    o: windows.Overlapped;
+    o.event = windows.CreateEventW(null, 1, 0, null);
+    if o.event == null { return .NO_ROOM; }
+    defer windows.CloseHandle(o.event);
+    cancel: *u8;
+    late := false;
+    code := windows.GetAddrInfoExW(wide, null, 0, null, *hints, *first, null, *o, null, *cancel);
+    if code == windows.WSA_IO_PENDING {
+        limit: u32 = windows.INFINITE;
+        if end != 0 { limit = cast(u32) ms_left(end); }
+        if windows.WaitForSingleObject(o.event, limit) == windows.WAIT_TIMEOUT {
+            late = true;
+            windows.GetAddrInfoExCancel(*cancel);
+            windows.WaitForSingleObject(o.event, windows.INFINITE);
+        }
+        code = windows.GetAddrInfoExOverlappedResult(*o);
+    }
+    if code == 0 {
+        at := first;
+        while at != null {
+            if at.family == windows.AF_INET || at.family == windows.AF_INET6 {
+                a := unpack_address(at.address);
+                a.port = port;
+                array_add(list, a);
+            }
+            at = at.next;
+        }
+        windows.FreeAddrInfoExW(first);
+        return .NONE;
+    }
+    if late { return .TIMED_OUT; }
+    if code == windows.WSAHOST_NOT_FOUND || code == windows.WSANO_DATA { return .NO_NAME; }
+    return .NO_ANSWER;
+}

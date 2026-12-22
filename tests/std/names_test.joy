@@ -1,0 +1,331 @@
+// Tests of the names of computers in std/net: with the names that every system knows,
+// and with a name server of this program, which also gives wrong answers.
+
+#load "common/common.joy";
+net :: #import "std/net";
+thread :: #import "std/thread";
+atomic :: #import "std/atomic";
+time :: #import "std/time";
+
+// A name server. What it does with a question depends on the name.
+Server :: struct {
+    packets: net.Socket;
+    connections: net.Socket;
+    bad: bool;              // it can answer nothing
+    stop: bool;
+    lost: [2]s64;           // how often it was asked for the addresses of lost.test
+}
+
+// A message that the server makes.
+Reply :: struct {
+    bytes: [1300]u8;
+    size: s64;
+    answers: s64;
+}
+
+add_byte :: (r: *Reply, b: s64) {
+    r.bytes[r.size] = cast(u8) (b & 0xFF);
+    r.size += 1;
+}
+
+add_number :: (r: *Reply, n: s64) {
+    add_byte(r, n >> 8);
+    add_byte(r, n);
+}
+
+// Adds an answer of a kind (1 A, 28 AAAA, 5 CNAME) with this data, for the name of
+// the question.
+add_answer :: (r: *Reply, kind: s64, data: string) {
+    add_number(r, 0xC00C);
+    add_number(r, kind);
+    add_number(r, 1);
+    add_number(r, 0);
+    add_number(r, 60);
+    add_number(r, data.count);
+    for b in data { add_byte(r, cast(s64) b); }
+    r.answers += 1;
+}
+
+// The name in a question, with small letters.
+name_in :: (question: string, name: []u8) -> string {
+    n := 0;
+    at := 12;
+    while question[at] != 0 {
+        if n > 0 {
+            name[n] = #char ".";
+            n += 1;
+        }
+        for i in 1..cast(s64) question[at] {
+            c := question[at + i];
+            if c >= #char "A" && c <= #char "Z" { c += 32; }
+            name[n] = c;
+            n += 1;
+        }
+        at += cast(s64) question[at] + 1;
+    }
+    return string{name.data, n};
+}
+
+// Makes the answer to question at r. False when there is to be none. long is for a
+// question over a connection.
+answer :: (v: *Server, question: string, r: *Reply, long: bool) -> bool {
+    memory: [256]u8;
+    name := name_in(question, memory);
+    v6 := question[question.count - 3] == 28;
+    kind := 1;
+    address := "\xC0\x00\x02\x01";              // 192.0.2.1
+    if v6 {
+        kind = 28;
+        address = "\x20\x01\x0D\xB8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";       // 2001:db8::1
+    }
+    r.size = 0;
+    r.answers = 0;
+    for b in question { add_byte(r, cast(s64) b); }
+    r.bytes[2] = 0x81;
+    code: u8 = 0;
+    if v.bad { code = 2; }
+    else if str.equal(name, "one.test") || str.equal(name, "short.corp.test") { add_answer(r, kind, address); }
+    else if str.equal(name, "alias.test") {
+        add_answer(r, 5, "\x04real\xC0\x12");   // real.test, with "test" from the question
+        add_answer(r, kind, address);
+    }
+    else if str.equal(name, "half.test") { if v6 { code = 2; } else { add_answer(r, kind, address); } }
+    else if str.equal(name, "lost.test") {
+        k := cast(s64) v6;
+        v.lost[k] += 1;
+        if v.lost[k] == 1 { return false; }
+        add_answer(r, kind, address);
+    }
+    else if str.equal(name, "long.test") {
+        if long {
+            for i in 0..<40 { add_answer(r, kind, address); }
+        } else {
+            r.bytes[2] = 0x83;                  // it does not fit
+        }
+    }
+    else if str.equal(name, "broken.test") { r.answers = 5; }
+    else if str.equal(name, "fuzz.test") {
+        for i in 0..<4 { add_answer(r, kind, address); }
+        for i in 0..<rand_below(4) + 1 {
+            at := question.count + rand_below(r.size - question.count);
+            r.bytes[at] = cast(u8) rand_below(256);
+        }
+        if rand_below(3) == 0 { r.size = question.count + rand_below(r.size - question.count); }
+    }
+    else if !str.equal(name, "empty.test") { code = 3; }
+    r.bytes[3] = 0x80 | code;
+    r.bytes[7] = cast(u8) r.answers;
+    return true;
+}
+
+serve_connection :: (v: *Server) {
+    s, from, error := net.accept(v.connections);
+    if error != .NONE { return; }
+    s.timeout_ms = 5000;
+    question: [300]u8;
+    n: s64;
+    n, error = net.receive(s, question);
+    r: Reply;
+    answer(v, string{*question[2], n - 2}, *r, true);
+    head: [2]u8;
+    head[0] = cast(u8) (r.size >> 8);
+    head[1] = cast(u8) (r.size & 0xFF);
+    net.send(s, string{*head[0], 2});
+    net.send(s, string{*r.bytes[0], r.size});
+    net.close(s);
+}
+
+flip :: (p: *u8) { p.* = p.* ^ 1; }
+
+serve :: (v: *Server) {
+    while !atomic.load(*v.stop) {
+        question: [512]u8;
+        n, from, error := net.receive_from(v.packets, question);
+        if error != .NONE { continue; }
+        r: Reply;
+        asked := string{*question[0], n};
+        if !answer(v, asked, *r, false) { continue; }
+        text := string{*r.bytes[0], r.size};
+        if str.contains(asked, "\x04evil") {
+            // Answers to other questions, and pieces, come before the right one.
+            flip(*r.bytes[0]);
+            net.send_to(v.packets, text, from);
+            flip(*r.bytes[0]);
+            flip(*r.bytes[14]);
+            net.send_to(v.packets, text, from);
+            flip(*r.bytes[14]);
+            net.send_to(v.packets, text[0..<11], from);
+            net.send_to(v.packets, asked, from);
+            net.send_to(v.packets, "", from);
+            r.bytes[3] = 0x80;
+            v6 := question[n - 3] == 28;
+            if !v6 { add_answer(*r, 1, "\x01\x02\x03\x04"); }
+            r.bytes[7] = cast(u8) r.answers;
+            text.count = r.size;
+        }
+        net.send_to(v.packets, text, from);
+        if (r.bytes[2] & 2) != 0 { serve_connection(v); }
+    }
+}
+
+// Starts a server on a free port, which is the same for packets and connections.
+start_server :: (v: *Server) -> *thread.Thread {
+    a, ok := net.parse_ip("127.0.0.1");
+    error: net.Error;
+    while !v.packets.open {
+        v.connections, error = net.listen(a);
+        assert(error == .NONE, net.error_text(error));
+        v.packets, error = net.open_udp(net.local_address(v.connections));
+        if error != .NONE { net.close(v.connections); }
+    }
+    v.packets.timeout_ms = 50;
+    v.connections.timeout_ms = 5000;
+    t: *thread.Thread;
+    t, ok = thread.start(serve, v);
+    assert(ok, "start");
+    return t;
+}
+
+stop_server :: (v: *Server, t: *thread.Thread) {
+    atomic.store(*v.stop, true);
+    thread.join(t);
+    net.close(v.packets);
+    net.close(v.connections);
+}
+
+// Asks for name: the answer must be count addresses, or the error.
+check_name :: (c: *net.NameServers, name: string, count: s64, want: net.Error) {
+    list: [..]net.Address;
+    error := net.ask_names(c, name, 80, 0, *list);
+    assert(error == want && list.count == count, name);
+    for a in list { assert(a.port == 80, "the port"); }
+    array_free(*list);
+}
+
+test_name_server :: () @test {
+    good: Server;
+    bad := Server{bad = true};
+    t := start_server(*good);
+    t2 := start_server(*bad);
+    c := net.read_name_servers("search corp.test example.test\noptions ndots:1");
+    c.servers[0] = net.local_address(good.packets);
+    c.timeout_ms = 5000;
+    check_name(*c, "one.test", 2, .NONE);
+    check_name(*c, "ONE.Test.", 2, .NONE);
+    check_name(*c, "alias.test", 2, .NONE);
+    check_name(*c, "short", 2, .NONE);          // in the domain corp.test
+    check_name(*c, "short.", 0, .NO_NAME);
+    check_name(*c, "none.test", 0, .NO_NAME);
+    check_name(*c, "empty.test", 0, .NO_NAME);
+    check_name(*c, "long.test", 80, .NONE);
+    check_name(*c, "evil.test", 1, .NONE);
+    check_name(*c, "broken.test", 0, .NO_ANSWER);
+    check_name(*c, "half.test", 1, .NONE);
+    c.timeout_ms = 300;
+    check_name(*c, "lost.test", 2, .NONE);
+    // The first server fails, and then the second one is asked.
+    c.servers[1] = c.servers[0];
+    c.count = 2;
+    c.servers[0] = net.local_address(bad.packets);
+    check_name(*c, "one.test", 2, .NONE);
+    c.count = 1;
+    check_name(*c, "one.test", 0, .NO_ANSWER);
+    stop_server(*bad, t2);
+    // Nobody is at the address of the first server.
+    c.count = 2;
+    check_name(*c, "one.test", 2, .NONE);
+    c.count = 1;
+    check_name(*c, "one.test", 0, .NO_ANSWER);
+
+    // Answers with wrong bytes: no more than an error.
+    c.servers[0] = net.local_address(good.packets);
+    c.search_count = 0;
+    c.tries = 1;
+    for k in 0..<300 {
+        list: [..]net.Address;
+        error := net.ask_names(*c, "fuzz.test", 80, 0, *list);
+        assert((error == .NONE) == (list.count > 0), "fuzz.test");
+        array_free(*list);
+    }
+    stop_server(*good, t);
+}
+
+test_files :: () @test {
+    list: [..]net.Address;
+    hosts := "# 192.0.2.1 a\n127.0.0.1\tlocalhost\r\n192.0.2.2  a.test b # c\n\n::1 localhost ip6\nx b\n192.0.2.3 B";
+    net.find_host(hosts, "b", 7, *list);
+    assert(list.count == 2 && list[0].bytes[3] == 2 && list[1].bytes[3] == 3 && list[1].port == 7, "find_host");
+    net.find_host(hosts, "c", 7, *list);
+    net.find_host(hosts, "a", 7, *list);
+    assert(list.count == 2, "a name in a comment");
+    net.find_host(hosts, "localhost", 7, *list);
+    assert(list.count == 4 && list[3].v6, "localhost");
+    array_free(*list);
+    c := net.read_name_servers("");
+    assert(c.count == 1 && c.servers[0].bytes[0] == 127 && c.servers[0].port == 53 && c.dots == 1 && c.tries == 2, "an empty file");
+    c = net.read_name_servers("; x\nnameserver 192.0.2.1\nnameserver ::1\nnameserver bad\ndomain x.test\nsearch a.test b.test\noptions ndots:3 timeout:2 attempts:9 rotate\nnameserver 1.1.1.1\nnameserver 2.2.2.2\n");
+    assert(c.count == 3 && c.servers[1].v6 && c.servers[2].bytes[0] == 1, "nameserver");
+    assert(c.search_count == 2 && str.equal(c.search[1], "b.test"), "search");
+    assert(c.dots == 3 && c.timeout_ms == 2000 && c.tries == 5, "options");
+}
+
+test_resolve :: () @test {
+    list, error := net.resolve("localhost", 80, 20000);
+    assert(error == .NONE && list.count > 0, "localhost");
+    for a in list { assert(a.port == 80 && (a.v6 || a.bytes[0] == 127), "the address of localhost"); }
+    free(cast(*u8) list.data);
+    list, error = net.resolve("2001:db8::7", 81);
+    assert(error == .NONE && list.count == 1 && list[0].v6 && list[0].port == 81, "an address");
+    free(cast(*u8) list.data);
+    part := "a123456789b123456789c123456789d123456789e123456789f123456789g123";
+    for name in str.split(",.,..,a..b,.a,a b,\xC3\xA9.test,1.2.3.4:80,[::1],127.1,1,0x7F.1,a.0x4,1.2.3.4.", ",", context.temp_allocator) {
+        list, error = net.resolve(name);
+        assert(error == .NO_NAME && list.count == 0, name);
+    }
+    list, error = net.resolve(part);
+    assert(error == .NO_NAME, "a part of 64 bytes");
+    list, error = net.resolve("nobody.invalid", 80, 10000);
+    assert(error != .NONE && list.count == 0, "nobody.invalid");
+    reset_temp();
+}
+
+test_connect :: () @test {
+    a, ok := net.parse_ip("127.0.0.1");
+    l, error := net.listen(a);
+    port := net.local_address(l).port;
+    s: net.Socket;
+    s, error = net.connect("localhost", port, 20000);
+    assert(error == .NONE && s.open, net.error_text(error));
+    net.close(s);
+    s, error = net.connect("127.0.0.1", port);
+    assert(error == .NONE, net.error_text(error));
+    net.close(s);
+
+    // Several addresses: one that refuses, one that gives no answer, one that works.
+    gone: net.Socket;
+    gone, error = net.listen(a);
+    list: [3]net.Address;
+    list[0] = net.local_address(gone);
+    net.close(gone);
+    list[1], ok = net.parse_ip("192.0.2.1", 9);
+    list[2] = net.local_address(l);
+    start := time.monotonic_ns();
+    handle: s64;
+    handle, error = net.connect_first(list, 20000);
+    assert(error == .NONE, net.error_text(error));
+    assert(time.monotonic_ns() - start < 5000000000, "the time of connect_first");
+    net.close(net.Socket{handle = handle, open = true});
+    handle, error = net.connect_first(list[0..<1], 20000);
+    assert(error == .REFUSED, net.error_text(error));
+    net.close(l);
+    s, error = net.connect("localhost", port, 20000);
+    assert(error == .REFUSED && !s.open, net.error_text(error));
+}
+
+main :: () -> s64 {
+    test_name_server();
+    test_files();
+    test_resolve();
+    test_connect();
+    return 0;
+}

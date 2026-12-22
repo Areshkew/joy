@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <linux/futex.h>
 #include <math.h>
+#include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -1573,6 +1574,7 @@ static int sh_pthread_create(pthread_t *t, const struct a_pthread_attr *a, uint6
   int e = pthread_create(t, 0, thread_main, s);
   return e ? a_errno(e) : 0;
 }
+static int sh_pthread_detach(pthread_t t) { int e = pthread_detach(t); return e ? a_errno(e) : 0; }
 static int sh_pthread_join(pthread_t t, void **r) { int e = pthread_join(t, r); return e ? a_errno(e) : 0; }
 static pthread_t sh_pthread_self(void) { return pthread_self(); }
 
@@ -1904,6 +1906,31 @@ static int sh_getsockopt(int fd, int level, int name, int *v, unsigned *size) {
   return r;
 }
 
+struct a_addrinfo { int flags, family, kind, protocol; unsigned size; char *canonical; uint8_t *address; struct a_addrinfo *next; };
+static int sh_getaddrinfo(const char *name, const char *service, const struct a_addrinfo *h, struct a_addrinfo **out) {
+  struct addrinfo hints = { 0 }, *first;
+  if (h) {
+    if (h->flags) die("getaddrinfo with flags %#x is not in the loader", h->flags);
+    hints.ai_family = h->family == A_AF_INET6 ? AF_INET6 : h->family, hints.ai_socktype = h->kind, hints.ai_protocol = h->protocol;
+  }
+  int e = getaddrinfo(name, service, &hints, &first);
+  if (e) return e == EAI_NONAME ? A_EAI_NONAME : e == EAI_NODATA ? A_EAI_NODATA : e == EAI_AGAIN ? A_EAI_AGAIN : A_EAI_FAIL;
+  struct a_addrinfo **place = out;
+  for (struct addrinfo *l = first; l; l = l->ai_next) {
+    struct a_addrinfo *a = calloc(1, sizeof *a + sizeof(struct sockaddr_storage));
+    struct sockaddr_storage s = { 0 };
+    memcpy(&s, l->ai_addr, l->ai_addrlen);
+    *a = (struct a_addrinfo){ 0, l->ai_family == AF_INET6 ? A_AF_INET6 : l->ai_family, l->ai_socktype, l->ai_protocol, sizeof s, 0, (uint8_t *)(a + 1), 0 };
+    addr_l2a(&s, l->ai_addrlen, a->address, &a->size);
+    *place = a;
+    place = &a->next;
+  }
+  *place = 0;
+  freeaddrinfo(first);
+  return 0;
+}
+static void sh_freeaddrinfo(struct a_addrinfo *a) { while (a) { struct a_addrinfo *next = a->next; free(a); a = next; } }
+
 // ---------------------------------------------------------------- the table of shims
 
 // args: result, ':', arguments. i int, x hex, n 64-bit number, p address, s text, f double, v nothing, N does not return,
@@ -1946,6 +1973,7 @@ static const struct shim { const char *name; void *fn; const char *args; } shims
   AS(sin, sin, "f:f"), AS(cos, cos, "f:f"), AS(sqrt, sqrt, "f:f"), AS(pow, pow, "f:ff"),
   AS(qsort, qsort, "v:pnnp"), AS(bsearch, bsearch, "p:ppnnp"), SH(arc4random_buf, "v:pn"), SH(getentropy, "i:pn"),
   SH(socket, "i:iii"), SH(connect, "i:ipi"), SH(bind, "i:ipi"), SH(listen, "i:ii"), SH(accept, "i:ipp"), SH(sendto, "n:ipnxpi"), SH(recvfrom, "n:ipnxpp"),
+  SH(getaddrinfo, "i:sspp"), SH(freeaddrinfo, "v:p"), SH(pthread_detach, "i:p"),
   SH(shutdown, "i:ii"), SH(getsockname, "i:ipp"), SH(getpeername, "i:ipp"), SH(setsockopt, "i:ixxpi"), SH(getsockopt, "i:ixxpp"),
   AS(sys_icache_invalidate, sh_icache, "v:pn"), { "dyld_stub_binder", sh_stub_binder, "v:" },
 };

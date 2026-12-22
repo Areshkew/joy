@@ -1,6 +1,7 @@
-// std/net: connections of the network (TCP).
+// std/net: connections (TCP) and packets (UDP) of the network, and the names of
+// computers (names.joy).
 //
-//     s, error := net.connect_address(a, timeout_ms = 5000);
+//     s, error := net.connect("example.com", 80, timeout_ms = 5000);
 //     if error != .NONE { print("%\n", net.error_text(error)); return 1; }
 //     defer net.close(s);
 //     s.timeout_ms = 5000;
@@ -29,6 +30,8 @@ time :: #import "std/time";
 Error :: enum u8 {
     NONE;               // it did not
     REFUSED;            // nothing listens at the address
+    NO_NAME;            // no computer has this name
+    NO_ANSWER;          // the name servers cannot tell: a later try may work
     TIMED_OUT;          // the time limit is over, or the other end gives no answer
     UNREACHABLE;        // there is no way to the address
     RESET;              // the connection broke, or the other end closed it
@@ -36,20 +39,25 @@ Error :: enum u8 {
     NOT_ALLOWED;        // this program may not do it, or a firewall says no
     NOT_SUPPORTED;      // the system has no network, or no IPv6
     NO_ROOM;            // too many open sockets or files, or no memory
+    TOO_LONG;           // more bytes than fit in one packet
     OTHER;
 }
 
-// One end of a connection, or a listener. A copy is the same socket.
+// One end of a connection, a listener, or what sends and receives packets. A
+// copy is the same socket.
 Socket :: struct {
     handle: s64;        // the system's
     open: bool;         // false for the socket of a call that failed
     timeout_ms: s64;    // the longest time of one accept, receive or send; 0 for no limit
+    v6: bool;           // of open_udp for an IPv6 address
 }
 
 // What e says, for people.
 error_text :: (e: Error) -> string {
     if e == .NONE { return "no error"; }
     if e == .REFUSED { return "connection refused"; }
+    if e == .NO_NAME { return "no such name"; }
+    if e == .NO_ANSWER { return "no answer from the name servers"; }
     if e == .TIMED_OUT { return "timed out"; }
     if e == .UNREACHABLE { return "address not reachable"; }
     if e == .RESET { return "connection broken"; }
@@ -57,6 +65,7 @@ error_text :: (e: Error) -> string {
     if e == .NOT_ALLOWED { return "not allowed"; }
     if e == .NOT_SUPPORTED { return "not supported"; }
     if e == .NO_ROOM { return "too many open sockets, or no memory"; }
+    if e == .TOO_LONG { return "packet too long"; }
     return "network error";
 }
 
@@ -127,16 +136,9 @@ accept :: (l: Socket) -> Socket, Address, Error {
 // of the other end sent, or of several. 0 with no error means that the other
 // end sends no more.
 receive :: (s: Socket, buffer: []u8) -> s64, Error {
-    if !s.open { return 0, .OTHER; }
-    if buffer.count == 0 { return 0, .NONE; }
-    end := end_of(s.timeout_ms);
-    while true {
-        code := system_receive(s.handle, buffer.data, at_most(buffer.count), null, null);
-        if code >= 0 { return code, .NONE; }
-        error := after(s.handle, code, false, end);
-        if error != .NONE { return 0, error; }
-    }
-    return 0, .OTHER;
+    if s.open && buffer.count == 0 { return 0, .NONE; }
+    n, error := receive_at(s, buffer, null, null);
+    return n, error;
 }
 
 // Sends all of data to the other end of s. It waits while the other end has
@@ -164,6 +166,67 @@ end_send :: (s: Socket) -> Error {
     return error_of(system_end_send(s.handle));
 }
 
+// A socket for packets (UDP) that go out from address a and come in to it: with
+// port 0 the system picks a free port, and the address 0.0.0.0 or :: is every
+// one of this computer. A packet to 0.0.0.0 comes with IPv4 only, one to :: with
+// both kinds. A packet can get lost, come twice, or come after a later one.
+open_udp :: (a: Address) -> Socket, Error {
+    s: Socket;
+    code := system_open(a.v6, false);
+    if code < 0 { return s, error_of(code); }
+    s.handle = code;
+    system_set_packets(s.handle);
+    place: [ADDRESS_SIZE]u8;
+    size := pack_address(*place[0], a);
+    code = system_bind(s.handle, *place[0], size);
+    if code < 0 {
+        system_close(s.handle);
+        return s, error_of(code);
+    }
+    s.open = true;
+    s.v6 = a.v6;
+    return s, .NONE;
+}
+
+// Sends data as one packet to address to. No error does not mean that it arrives.
+// A packet over 1,400 bytes or so goes in parts. More than 65,507 bytes is TOO_LONG,
+// and on macOS more than 9,216.
+send_to :: (s: Socket, data: string, to: Address) -> Error {
+    if !s.open { return .OTHER; }
+    a := to;
+    if s.v6 && !to.v6 {
+        // An IPv6 socket has IPv4 addresses as ::ffff:192.0.2.7.
+        a.v6 = true;
+        for k in 0..<4 {
+            a.bytes[k] = 0;
+            a.bytes[12 + k] = to.bytes[k];
+        }
+        a.bytes[10] = 0xFF;
+        a.bytes[11] = 0xFF;
+    }
+    place: [ADDRESS_SIZE]u8;
+    size := pack_address(*place[0], a);
+    end := end_of(s.timeout_ms);
+    while true {
+        code := system_send(s.handle, data.data, at_most(data.count), *place[0], size);
+        if code >= 0 { return .NONE; }
+        error := after(s.handle, code, true, end);
+        if error != .NONE { return error; }
+    }
+    return .OTHER;
+}
+
+// Waits for the next packet to s: puts it in buffer, and gives its size and the
+// address it comes from. What does not fit in buffer is lost.
+receive_from :: (s: Socket, buffer: []u8) -> s64, Address, Error {
+    from: Address;
+    place: [ADDRESS_SIZE]u8;
+    size: s32 = ADDRESS_SIZE;
+    n, error := receive_at(s, buffer, *place[0], *size);
+    if error == .NONE { from = unpack_address(*place[0]); }
+    return n, from, error;
+}
+
 // Closes s, and with it every copy of it. Nothing happens for the socket of a
 // call that failed.
 close :: (s: Socket) {
@@ -177,8 +240,6 @@ local_address :: (s: Socket) -> Address { return address_of(s, false); }
 peer_address :: (s: Socket) -> Address { return address_of(s, true); }
 
 CANNOT_WAIT :: -2;          // of system_wait: its error is no time limit and no signal
-
-#private
 
 CONNECTS :: 16;             // how many connects run at the same time, at most
 CONNECT_DELAY_MS :: 250;    // how long one runs before the next starts too
@@ -235,6 +296,39 @@ connect_first :: (list: []Address, timeout_ms: s64) -> s64, Error {
     return won, .NONE;
 }
 
+// The time of time.monotonic_ns in ms milliseconds, or 0 when ms is no limit.
+end_of :: (ms: s64) -> s64 {
+    if ms <= 0 { return 0; }
+    return time.monotonic_ns() + ms * 1000000;
+}
+
+// The milliseconds until the time end, rounded up, and 0 when it is over; -1
+// when there is no limit.
+ms_left :: (end: s64) -> s64 {
+    if end == 0 { return -1; }
+    ns := end - time.monotonic_ns();
+    if ns <= 0 { return 0; }
+    ms := (ns + 999999) / 1000000;
+    if ms > 0x7FFFFFFF { return 0x7FFFFFFF; }
+    return ms;
+}
+
+#private
+
+// Receives into buffer, and the sender's address at place, which has room for size
+// bytes, when that is not null.
+receive_at :: (s: Socket, buffer: []u8, place: *u8, size: *s32) -> s64, Error {
+    if !s.open { return 0, .OTHER; }
+    end := end_of(s.timeout_ms);
+    while true {
+        code := system_receive(s.handle, buffer.data, at_most(buffer.count), place, size);
+        if code >= 0 { return code, .NONE; }
+        error := after(s.handle, code, false, end);
+        if error != .NONE { return 0, error; }
+    }
+    return 0, .OTHER;
+}
+
 // Starts to connect to address a. Gives a new socket, and 0 when it is
 // connected or IN_PROGRESS when it is not yet. For another code there is no
 // socket.
@@ -273,23 +367,6 @@ after :: (handle: s64, code: s64, write: bool, end: s64) -> Error {
         if k >= 0 { return .NONE; }
     }
     return .NONE;
-}
-
-// The time of time.monotonic_ns in ms milliseconds, or 0 when ms is no limit.
-end_of :: (ms: s64) -> s64 {
-    if ms <= 0 { return 0; }
-    return time.monotonic_ns() + ms * 1000000;
-}
-
-// The milliseconds until the time end, rounded up, and 0 when it is over; -1
-// when there is no limit.
-ms_left :: (end: s64) -> s64 {
-    if end == 0 { return -1; }
-    ns := end - time.monotonic_ns();
-    if ns <= 0 { return 0; }
-    ms := (ns + 999999) / 1000000;
-    if ms > 0x7FFFFFFF { return 0x7FFFFFFF; }
-    return ms;
 }
 
 // n, or the most bytes that one system call takes.

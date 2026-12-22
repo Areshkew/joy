@@ -24,6 +24,7 @@ error_of :: (code: s64) -> Error {
     if e == windows.WSAEACCES { return .NOT_ALLOWED; }
     if e == windows.WSAEAFNOSUPPORT || e == windows.WSAEPROTONOSUPPORT { return .NOT_SUPPORTED; }
     if e == windows.WSAEMFILE || e == windows.WSAENOBUFS { return .NO_ROOM; }
+    if e == windows.WSAEMSGSIZE { return .TOO_LONG; }
     return .OTHER;
 }
 
@@ -33,16 +34,22 @@ checked :: (code: s64) -> s64 {
     return code;
 }
 
+// What Windows needs before any other call: 0, or an error.
+system_begin :: () -> s64 {
+    if atomic.load(*started) != 0 { return 0; }
+    // Two threads may both do this: Windows counts the calls.
+    data: [408]u8;
+    code := windows.WSAStartup(0x0202, *data[0]);
+    if code != 0 { return -cast(s64) code; }
+    atomic.store(*started, 1);
+    return 0;
+}
+
 // A new socket for IPv6 or IPv4, and for TCP when stream is set, else for UDP.
 // One for IPv6 takes IPv4 too.
 system_open :: (v6: bool, stream: bool) -> s64 {
-    if atomic.load(*started) == 0 {
-        // Two threads may both do this: Windows counts the calls.
-        data: [408]u8;
-        code := windows.WSAStartup(0x0202, *data[0]);
-        if code != 0 { return -cast(s64) code; }
-        atomic.store(*started, 1);
-    }
+    code := system_begin();
+    if code < 0 { return code; }
     family: s32 = windows.AF_INET;
     if v6 { family = windows.AF_INET6; }
     kind: s32 = windows.SOCK_DGRAM;
@@ -64,6 +71,15 @@ system_close :: (handle: s64) { windows.closesocket(handle); }
 // No other program can listen at the address of a listener, which SO_REUSEADDR
 // would allow here.
 system_set_listener :: (handle: s64) { set_option(handle, windows.SOL_SOCKET, windows.SO_EXCLUSIVEADDRUSE, 1); }
+
+// Packets may go to every computer of a network at once. One that nobody took
+// is no error of the next receive, as on the other systems.
+system_set_packets :: (handle: s64) {
+    set_option(handle, windows.SOL_SOCKET, windows.SO_BROADCAST, 1);
+    no: u32;
+    written: u32;
+    windows.WSAIoctl(handle, windows.SIO_UDP_CONNRESET, cast(*u8) *no, 4, null, 0, *written, null, null);
+}
 
 // Small sends go out at once, and not after a wait for more.
 system_set_connection :: (handle: s64) { set_option(handle, windows.IPPROTO_TCP, windows.TCP_NODELAY, 1); }
@@ -98,7 +114,9 @@ system_accept :: (handle: s64, address: *u8, size: *s32) -> s64 {
 }
 
 system_receive :: (handle: s64, bytes: *u8, n: s64, address: *u8, size: *s32) -> s64 {
-    return checked(cast(s64) windows.recvfrom(handle, bytes, cast(s32) n, 0, address, size));
+    code := checked(cast(s64) windows.recvfrom(handle, bytes, cast(s32) n, 0, address, size));
+    if code == -10040 { return n; }         // WSAEMSGSIZE: the packet was longer
+    return code;
 }
 
 system_send :: (handle: s64, bytes: *u8, n: s64, address: *u8, size: s32) -> s64 {

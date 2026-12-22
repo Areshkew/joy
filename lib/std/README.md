@@ -180,20 +180,25 @@ Constants: `PI`, `E`, `INF`, `NAN`, `SIGN_BIT`, `ABS_MASK`, `EXP_MASK`, `FRAC_MA
 
 ## net
 
-Connections of the network (TCP), and addresses. Every call that waits can have a time limit. WASI has no network, so each open gives the error `NOT_SUPPORTED` there.
+Connections (TCP) and packets (UDP) of the network, names of computers, and addresses. Every call that waits can have a time limit. WASI has no network, so each open gives the error `NOT_SUPPORTED` there.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
+| `connect` | Connects to a computer by its name, with a time limit in milliseconds; gives a socket and an error. | `s, error := net.connect("example.com", 80, 5000)` |
+| `resolve` | Gives the addresses of a name and an error. | `list, error := net.resolve("example.com")` |
 | `connect_address` | Connects to an address, with a time limit in milliseconds; gives a socket and an error. | `s, error := net.connect_address(a, 5000)` |
 | `listen` | Waits for connections to an address; gives a socket and an error. | `l, error := net.listen(net.Address{port = 8080})` |
 | `accept` | Gives the next connection to a listener, its address and an error. | `s, from, error := net.accept(l)` |
 | `receive` | Receives bytes; gives how many and an error. 0 and no error is the end. | `n, error := net.receive(s, buffer)` |
 | `send` | Sends all of a string. | `error := net.send(s, "hello")` |
 | `end_send` | Tells the other end that nothing more is sent. | `net.end_send(s)` |
+| `open_udp` | Opens a socket for packets; gives a socket and an error. | `s, error := net.open_udp(net.Address{port = 9000})` |
+| `send_to` | Sends one packet to an address. | `error := net.send_to(s, "hello", a)` |
+| `receive_from` | Receives one packet; gives its size, the sender and an error. | `n, from, error := net.receive_from(s, buffer)` |
 | `close` | Closes a socket. | `net.close(s)` |
 | `local_address` | Gives the address of this end. | `net.local_address(l).port` |
 | `peer_address` | Gives the address of the other end. | `net.peer_address(s)` |
-| `Socket` | One end of a connection, or a listener, with its time limit. | `s.timeout_ms = 5000;` |
+| `Socket` | One end of a connection, a listener, or a socket for packets, with its time limit. | `s.timeout_ms = 5000;` |
 | `Error` | Why a call failed; the same on every system. | `if error == .REFUSED { }` |
 | `error_text` | Gives an error as text for people. | `net.error_text(error)` |
 | `Address` | An IPv4 or IPv6 address with a port. | `a: net.Address;` |

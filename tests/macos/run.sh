@@ -11,7 +11,7 @@ if old; then
   exec 9> "$work/lock"
   flock 9       # the runners start many programs at once
   if old; then
-    TMPDIR="$work" aarch64-linux-gnu-gcc -O1 -g -Wall -Wno-format-truncation -U_FORTIFY_SOURCE -static-pie -o "$bin.new" "$here/loader.c" -lm || exit 125
+    TMPDIR="$work" aarch64-linux-gnu-gcc -O1 -g -Wall -Wno-format-truncation -U_FORTIFY_SOURCE -static-pie -Wl,--no-warnings -o "$bin.new" "$here/loader.c" -lm || exit 125
     mv -f "$bin.new" "$bin"
   fi
   exec 9>&-

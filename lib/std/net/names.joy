@@ -1,0 +1,92 @@
+// The names of computers: their addresses, and a connection to one.
+//
+// Windows and macOS look a name up themselves (names_windows.joy and
+// names_macos.joy). On Linux this module does it, by the files /etc/hosts and
+// /etc/resolv.conf (names_linux.joy and dns.joy). A name with letters outside ASCII
+// must be in its form with "xn--".
+
+// Connects to port of the computer name, which may also be an address as in
+// "192.0.2.7" or "2001:db8::7". It takes at most timeout_ms milliseconds, or as long
+// as the system tries when that is 0. The name can have several addresses: one
+// that gives no answer costs little time, as the next is soon tried too.
+connect :: (name: string, port: u16, timeout_ms: s64 = 0) -> Socket, Error {
+    s: Socket;
+    end := end_of(timeout_ms);
+    list, error := resolve(name, port, timeout_ms);
+    if error != .NONE { return s, error; }
+    defer free(cast(*u8) list.data);
+    take_turns(list);
+    left := ms_left(end);
+    if left == 0 { return s, .TIMED_OUT; }
+    if left < 0 { left = 0; }
+    s.handle, error = connect_first(list, left);
+    s.open = error == .NONE;
+    return s, error;
+}
+
+// The addresses of the computer name, each with port, in new memory from
+// allocator. The best one is the first. The time limit is as for connect.
+resolve :: (name: string, port: u16 = 0, timeout_ms: s64 = 0, allocator: Allocator = context.allocator) -> []Address, Error {
+    list: [..]Address;
+    list.allocator = allocator;
+    none: []Address;
+    a, ok := parse_ip(name, port);
+    if ok {
+        array_add(*list, a);
+        return list, .NONE;
+    }
+    error := Error.NO_NAME;
+    if is_name(name) { error = system_look_up(name, port, end_of(timeout_ms), *list); }
+    if error == .NONE && list.count == 0 { error = .NO_NAME; }
+    if error != .NONE {
+        array_free(*list);
+        return none, error;
+    }
+    return list, .NONE;
+}
+
+#private
+
+// Can name be the name of a computer? It has at most 253 bytes in parts of 1 to 63
+// letters, digits, "-" and "_" between dots, and may end with a dot. The last part
+// is no number: some systems take "127.1" and "0x7F.1" for addresses.
+is_name :: (name: string) -> bool {
+    n := name.count;
+    if n > 0 && name[n - 1] == #char "." { n -= 1; }
+    if n == 0 || n > 253 { return false; }
+    start := 0;             // of the part
+    number := true;         // has it only digits so far?
+    for i in 0..<n {
+        c := name[i];
+        if c == #char "." {
+            if i == start { return false; }
+            start = i + 1;
+            number = true;
+            continue;
+        }
+        digit := str.digit_value(c);
+        if digit > 35 && c != #char "-" && c != #char "_" { return false; }
+        if digit > 9 { number = false; }
+        if i - start >= 63 { return false; }
+    }
+    hex := n - start > 1 && name[start] == #char "0" && (name[start + 1] | 32) == #char "x";
+    return n > start && !number && !hex;
+}
+
+// Changes the order of list so that IPv4 and IPv6 take turns, from the kind of the
+// first one (RFC 8305): when one kind does not work here, the second try is of the
+// other.
+take_turns :: (list: []Address) {
+    for k in 1..<list.count {
+        if list[k].v6 != list[k - 1].v6 { continue; }
+        other := k + 1;
+        while other < list.count && list[other].v6 == list[k].v6 { other += 1; }
+        if other == list.count { return; }
+        a := list[other];
+        while other > k {
+            list[other] = list[other - 1];
+            other -= 1;
+        }
+        list[k] = a;
+    }
+}

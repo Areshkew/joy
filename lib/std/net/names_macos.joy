@@ -1,0 +1,76 @@
+// How names.joy looks up a name on macOS. getaddrinfo has no time limit, so a
+// thread of its own does it, and goes on alone when the time is over.
+
+thread :: #import "std/thread";
+
+system_look_up :: (name: string, port: u16, end: s64, list: *[..]Address) -> Error {
+    l := cast(*Lookup) rt_pages_get(size_of(Lookup));
+    if l == null { return .NO_ROOM; }
+    for c, i in name { l.name[i] = c; }
+    pthread: *u8;
+    if macos.pthread_create(*pthread, null, look_up, cast(*u8) l) != 0 {
+        rt_pages_free(cast(*u8) l, size_of(Lookup));
+        return .NO_ROOM;
+    }
+    macos.pthread_detach(pthread);
+    thread.lock(*l.m);
+    while !l.done {
+        ms := ms_left(end);
+        if ms == 0 { break; }
+        if ms < 0 { thread.wait(*l.ended, *l.m); } else { thread.wait_for(*l.ended, *l.m, ms); }
+    }
+    done := l.done;
+    l.alone = !done;
+    thread.unlock(*l.m);
+    if !done { return .TIMED_OUT; }
+    code := l.code;
+    at := l.first;
+    while at != null {
+        if at.family == macos.AF_INET || at.family == macos.AF_INET6 {
+            a := unpack_address(at.address);
+            a.port = port;
+            array_add(list, a);
+        }
+        at = at.next;
+    }
+    end_lookup(l);
+    if code == 0 { return .NONE; }
+    if code == macos.EAI_NONAME || code == macos.EAI_NODATA { return .NO_NAME; }
+    return .NO_ANSWER;
+}
+
+#private
+
+// The memory that the two threads share. The last one that uses it frees it.
+Lookup :: struct {
+    m: thread.Mutex;
+    ended: thread.Condition;
+    name: [256]u8;
+    first: *macos.Addrinfo;
+    code: s32;
+    done: bool;         // code and first are there
+    alone: bool;        // nobody waits for them any more
+}
+
+// The work of the new thread.
+look_up :: (data: *u8) -> *u8 #c_abi {
+    l := cast(*Lookup) data;
+    hints: macos.Addrinfo;
+    hints.kind = macos.SOCK_STREAM;         // else each address comes once for each kind
+    first: *macos.Addrinfo;
+    code := macos.getaddrinfo(*l.name[0], null, *hints, *first);
+    thread.lock(*l.m);
+    l.code = code;
+    if code == 0 { l.first = first; }
+    l.done = true;
+    alone := l.alone;
+    thread.signal(*l.ended);
+    thread.unlock(*l.m);
+    if alone { end_lookup(l); }
+    return null;
+}
+
+end_lookup :: (l: *Lookup) {
+    if l.first != null { macos.freeaddrinfo(l.first); }
+    rt_pages_free(cast(*u8) l, size_of(Lookup));
+}

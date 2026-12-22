@@ -1,0 +1,73 @@
+// How names.joy looks up a name on Linux: in the file /etc/hosts, and then by the
+// name servers of /etc/resolv.conf.
+
+os :: #import "std/os";
+
+system_look_up :: (name: string, port: u16, end: s64, list: *[..]Address) -> Error {
+    bare := name;
+    if bare[bare.count - 1] == #char "." { bare = bare[0..<bare.count - 1]; }
+    hosts, ok := os.read_file("/etc/hosts");
+    find_host(hosts, bare, port, list);
+    free(hosts.data);
+    if list.count == 0 && is_local(bare) {
+        a: Address;
+        a, ok = parse_ip("::1", port);
+        array_add(list, a);
+        a, ok = parse_ip("127.0.0.1", port);
+        array_add(list, a);
+    }
+    if list.count == 0 {
+        text: string;
+        text, ok = os.read_file("/etc/resolv.conf");
+        servers := read_name_servers(text);
+        error := ask_names(*servers, name, port, end, list);
+        free(text.data);
+        if error != .NONE { return error; }
+    }
+    best_first(list);
+    return .NONE;
+}
+
+#private
+
+// Is name "localhost", or in that domain (RFC 6761)?
+is_local :: (name: string) -> bool {
+    n := name.count - 9;
+    if n < 0 || !same_name(name[n..<name.count], "localhost") { return false; }
+    return n == 0 || name[n - 1] == #char ".";
+}
+
+// Puts the addresses that this computer has a way to before the others, and in
+// each of the two parts IPv6 before IPv4.
+best_first :: (list: *[..]Address) {
+    ranks := cast(*s64) alloc(list.count * 8);
+    for k in 0..<list.count {
+        a := list.*[k];
+        rank := 0;
+        if !has_way(a) { rank = 2; }
+        if !a.v6 { rank += 1; }
+        // Into its place among those before it.
+        at := k;
+        while at > 0 && ranks[at - 1] > rank {
+            ranks[at] = ranks[at - 1];
+            list.*[at] = list.*[at - 1];
+            at -= 1;
+        }
+        ranks[at] = rank;
+        list.*[at] = a;
+    }
+    free(cast(*u8) ranks);
+}
+
+// Is there a way to address a? A connect for packets finds it and sends nothing.
+has_way :: (a: Address) -> bool {
+    handle := system_open(a.v6, false);
+    if handle < 0 { return false; }
+    b := a;
+    b.port = 53;
+    place: [ADDRESS_SIZE]u8;
+    size := pack_address(*place[0], b);
+    code := system_connect(handle, *place[0], size, false);
+    system_close(handle);
+    return code >= 0;
+}
