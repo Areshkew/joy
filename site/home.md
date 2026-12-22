@@ -45,7 +45,7 @@ The largest square is 81.
 | Size of the compiler with its library | 1.1 MB |
 | Size of a hello world program on Windows, without debug data | 12 KB |
 
-Measured on one Windows PC with Joy's [release check](../tests/release/check_release.joy).
+Measured on one Windows PC with Joy's [release check](../tests/release/check_release.joy). The [comparison](comparison.md) has the same numbers for nine other compilers.
 
 ## Where it runs
 
