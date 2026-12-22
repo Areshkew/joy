@@ -1,0 +1,309 @@
+// std/net: connections of the network (TCP).
+//
+//     s, error := net.connect_address(a, timeout_ms = 5000);
+//     if error != .NONE { print("%\n", net.error_text(error)); return 1; }
+//     defer net.close(s);
+//     s.timeout_ms = 5000;
+//     error = net.send(s, "hello");
+//     n: s64;
+//     n, error = net.receive(s, buffer);      // n is 0 when the other end is done
+//
+// and the other end, which waits for connections:
+//
+//     l, error := net.listen(net.Address{port = 8080});
+//     while true {
+//         s, from, e := net.accept(l);
+//         if e == .NONE { serve(s); }          // or give s to a thread
+//     }
+//
+// A call waits until it is done; for more than one connection at a time, use
+// threads (std/thread). One thread may send while another receives, but no
+// two may do the same with one socket. The system calls are in net_windows.joy,
+// net_linux.joy and net_macos.joy. WASI has no network (net_wasi.joy), and
+// neither has compile-time code.
+
+str :: #import "std/str";
+time :: #import "std/time";
+
+// Why a call failed.
+Error :: enum u8 {
+    NONE;               // it did not
+    REFUSED;            // nothing listens at the address
+    TIMED_OUT;          // the time limit is over, or the other end gives no answer
+    UNREACHABLE;        // there is no way to the address
+    RESET;              // the connection broke, or the other end closed it
+    IN_USE;             // something else listens at the address
+    NOT_ALLOWED;        // this program may not do it, or a firewall says no
+    NOT_SUPPORTED;      // the system has no network, or no IPv6
+    NO_ROOM;            // too many open sockets or files, or no memory
+    OTHER;
+}
+
+// One end of a connection, or a listener. A copy is the same socket.
+Socket :: struct {
+    handle: s64;        // the system's
+    open: bool;         // false for the socket of a call that failed
+    timeout_ms: s64;    // the longest time of one accept, receive or send; 0 for no limit
+}
+
+// What e says, for people.
+error_text :: (e: Error) -> string {
+    if e == .NONE { return "no error"; }
+    if e == .REFUSED { return "connection refused"; }
+    if e == .TIMED_OUT { return "timed out"; }
+    if e == .UNREACHABLE { return "address not reachable"; }
+    if e == .RESET { return "connection broken"; }
+    if e == .IN_USE { return "address in use"; }
+    if e == .NOT_ALLOWED { return "not allowed"; }
+    if e == .NOT_SUPPORTED { return "not supported"; }
+    if e == .NO_ROOM { return "too many open sockets, or no memory"; }
+    return "network error";
+}
+
+// Connects to address a, in at most timeout_ms milliseconds, or as long as
+// the system tries when that is 0. The limit is for connecting only: set
+// timeout_ms of the socket for what comes after.
+connect_address :: (a: Address, timeout_ms: s64 = 0) -> Socket, Error {
+    s: Socket;
+    list: [1]Address;
+    list[0] = a;
+    error: Error;
+    s.handle, error = connect_first(list, timeout_ms);
+    s.open = error == .NONE;
+    return s, error;
+}
+
+// Waits for connections to address a: the socket is for accept. The address
+// 0.0.0.0 (that of a new Address) is every IPv4 address of this computer, and
+// :: is every one of both kinds. Port 0 is a free port that the system picks,
+// which local_address gives. Up to waiting connections wait for an accept.
+listen :: (a: Address, waiting: s64 = 128) -> Socket, Error {
+    s: Socket;
+    code := system_open(a.v6, true);
+    if code < 0 { return s, error_of(code); }
+    s.handle = code;
+    system_set_listener(s.handle);
+    place: [ADDRESS_SIZE]u8;
+    size := pack_address(*place[0], a);
+    code = system_bind(s.handle, *place[0], size);
+    if code >= 0 { code = system_listen(s.handle, waiting); }
+    if code < 0 {
+        system_close(s.handle);
+        return s, error_of(code);
+    }
+    s.open = true;
+    return s, .NONE;
+}
+
+// The next connection to listener l, and the address it comes from. To end
+// a thread that waits here, give l a timeout_ms and look for the end after each
+// TIMED_OUT: a close of l by another thread does not wake it on every system.
+accept :: (l: Socket) -> Socket, Address, Error {
+    s: Socket;
+    from: Address;
+    if !l.open { return s, from, .OTHER; }
+    end := end_of(l.timeout_ms);
+    while true {
+        place: [ADDRESS_SIZE]u8;
+        size: s32 = ADDRESS_SIZE;
+        code := system_accept(l.handle, *place[0], *size);
+        if code >= 0 {
+            s.handle = code;
+            s.open = true;
+            system_set_connection(code);
+            from = unpack_address(*place[0]);
+            return s, from, .NONE;
+        }
+        // A connection that broke before it was taken is not the caller's.
+        if error_of(code) == .RESET { continue; }
+        error := after(l.handle, code, false, end);
+        if error != .NONE { return s, from, error; }
+    }
+    return s, from, .OTHER;
+}
+
+// Waits for bytes from the other end of s, and puts what is there in buffer: how
+// many bytes it is, from 1 to buffer.count. It may be a part of what one send
+// of the other end sent, or of several. 0 with no error means that the other
+// end sends no more.
+receive :: (s: Socket, buffer: []u8) -> s64, Error {
+    if !s.open { return 0, .OTHER; }
+    if buffer.count == 0 { return 0, .NONE; }
+    end := end_of(s.timeout_ms);
+    while true {
+        code := system_receive(s.handle, buffer.data, at_most(buffer.count), null, null);
+        if code >= 0 { return code, .NONE; }
+        error := after(s.handle, code, false, end);
+        if error != .NONE { return 0, error; }
+    }
+    return 0, .OTHER;
+}
+
+// Sends all of data to the other end of s. It waits while the other end has
+// no room for more. After an error it is not known how much has arrived.
+send :: (s: Socket, data: string) -> Error {
+    if !s.open { return .OTHER; }
+    end := end_of(s.timeout_ms);
+    done := 0;
+    while done < data.count {
+        code := system_send(s.handle, *data.data[done], at_most(data.count - done), null, 0);
+        if code >= 0 {
+            done += code;
+            continue;
+        }
+        error := after(s.handle, code, true, end);
+        if error != .NONE { return error; }
+    }
+    return .NONE;
+}
+
+// Tells the other end of s that nothing more is sent: its receive gives 0
+// after the last byte. s can still receive.
+end_send :: (s: Socket) -> Error {
+    if !s.open { return .OTHER; }
+    return error_of(system_end_send(s.handle));
+}
+
+// Closes s, and with it every copy of it. Nothing happens for the socket of a
+// call that failed.
+close :: (s: Socket) {
+    if s.open { system_close(s.handle); }
+}
+
+// The address of this end of s; that of 0.0.0.0:0 when it has none.
+local_address :: (s: Socket) -> Address { return address_of(s, false); }
+
+// The address of the other end of s; that of 0.0.0.0:0 when it has none.
+peer_address :: (s: Socket) -> Address { return address_of(s, true); }
+
+CANNOT_WAIT :: -2;          // of system_wait: its error is no time limit and no signal
+
+#private
+
+CONNECTS :: 16;             // how many connects run at the same time, at most
+CONNECT_DELAY_MS :: 250;    // how long one runs before the next starts too
+
+// Connects to one of the addresses of list, which are those of one computer, and
+// gives the socket's handle. The next address is tried when the one before failed,
+// or gave no answer for a while (RFC 8305), so an address with no way to it costs
+// little time. The first connection wins, and the error is that of the first
+// address that failed.
+connect_first :: (list: []Address, timeout_ms: s64) -> s64, Error {
+    handles: [CONNECTS]s64;
+    count := 0;
+    next := 0;
+    end: s64;
+    won := -1;
+    failed := Error.NONE;
+    while won < 0 && (count > 0 || next < list.count) {
+        if next < list.count && count < CONNECTS {
+            handle, code := begin_connect(list[next]);
+            if next == 0 { end = end_of(timeout_ms); }
+            next += 1;
+            if code == 0 {
+                won = handle;
+                break;
+            }
+            if code != IN_PROGRESS {
+                if failed == .NONE { failed = error_of(code); }
+                continue;
+            }
+            handles[count] = handle;
+            count += 1;
+        }
+        ms := ms_left(end);
+        if ms == 0 {
+            failed = .TIMED_OUT;
+            break;
+        }
+        if next < list.count && count < CONNECTS && (ms < 0 || ms > CONNECT_DELAY_MS) { ms = CONNECT_DELAY_MS; }
+        k := system_wait(handles[0..<count], true, ms);
+        if k == CANNOT_WAIT {
+            failed = .OTHER;
+            break;
+        }
+        if k < 0 { continue; }
+        code := system_result(handles[k]);
+        if code == 0 { won = handles[k]; } else { system_close(handles[k]); }
+        if code != 0 && failed == .NONE { failed = error_of(code); }
+        count -= 1;
+        handles[k] = handles[count];
+    }
+    for k in 0..<count { system_close(handles[k]); }
+    if won < 0 { return 0, failed; }
+    system_set_connection(won);
+    return won, .NONE;
+}
+
+// Starts to connect to address a. Gives a new socket, and 0 when it is
+// connected or IN_PROGRESS when it is not yet. For another code there is no
+// socket.
+begin_connect :: (a: Address) -> s64, s64 {
+    handle := system_open(a.v6, true);
+    if handle < 0 { return 0, handle; }
+    place: [ADDRESS_SIZE]u8;
+    size := pack_address(*place[0], a);
+    code := system_connect(handle, *place[0], size, is_loopback(a));
+    if code == INTERRUPTED { code = IN_PROGRESS; }
+    if code < 0 && code != IN_PROGRESS { system_close(handle); }
+    return handle, code;
+}
+
+// Is a the address of this computer itself?
+is_loopback :: (a: Address) -> bool {
+    if !a.v6 { return a.bytes[0] == 127; }
+    for k in 0..<15 {
+        if a.bytes[k] != 0 { return false; }
+    }
+    return a.bytes[15] == 1;
+}
+
+// A call on the socket handle gave the error code. Waits until it is worth
+// another try, at most until the time end, and gives NONE; or gives the error.
+after :: (handle: s64, code: s64, write: bool, end: s64) -> Error {
+    if code == INTERRUPTED { return .NONE; }
+    if code != WOULD_BLOCK { return error_of(code); }
+    handles: [1]s64;
+    handles[0] = handle;
+    while true {
+        ms := ms_left(end);
+        if ms == 0 { return .TIMED_OUT; }
+        k := system_wait(handles, write, ms);
+        if k == CANNOT_WAIT { return .OTHER; }
+        if k >= 0 { return .NONE; }
+    }
+    return .NONE;
+}
+
+// The time of time.monotonic_ns in ms milliseconds, or 0 when ms is no limit.
+end_of :: (ms: s64) -> s64 {
+    if ms <= 0 { return 0; }
+    return time.monotonic_ns() + ms * 1000000;
+}
+
+// The milliseconds until the time end, rounded up, and 0 when it is over; -1
+// when there is no limit.
+ms_left :: (end: s64) -> s64 {
+    if end == 0 { return -1; }
+    ns := end - time.monotonic_ns();
+    if ns <= 0 { return 0; }
+    ms := (ns + 999999) / 1000000;
+    if ms > 0x7FFFFFFF { return 0x7FFFFFFF; }
+    return ms;
+}
+
+// n, or the most bytes that one system call takes.
+at_most :: (n: s64) -> s64 {
+    if n > 0x40000000 { return 0x40000000; }
+    return n;
+}
+
+// The address of one end of s.
+address_of :: (s: Socket, peer: bool) -> Address {
+    none: Address;
+    if !s.open { return none; }
+    place: [ADDRESS_SIZE]u8;
+    size: s32 = ADDRESS_SIZE;
+    if system_address(s.handle, peer, *place[0], *size) < 0 { return none; }
+    return unpack_address(*place[0]);
+}

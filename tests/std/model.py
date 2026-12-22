@@ -11,6 +11,7 @@ linux, files only in the program's folder, and no child processes.
 import bisect
 import datetime
 import hashlib
+import ipaddress
 import json
 import math
 import ntpath
@@ -839,6 +840,51 @@ def model_thread(out, s=None):
         out.append(" ".join("%d" % v for v in sums + [sum(sums) & M64]))
 
 
+def ip_text(text):
+    """The address text as RFC 5952 writes it, or "no"."""
+    ip, _, scope = text.partition("%")
+    if "%" in text and not (scope.isdigit() and scope[0] != "0" and int(scope) < 1 << 32):
+        return "no"
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return "no"
+    if a.version == 4:
+        return "no" if "%" in text else str(a)
+    if a.ipv4_mapped:           # Python before 3.13 writes it with no dots
+        ip = "::ffff:%s" % a.ipv4_mapped
+    else:
+        ip = str(a)
+    return ip + "%" + scope if scope else ip
+
+
+def model_net(out, s=None):
+    r = Rand(21)
+    for _ in range(4000):
+        parts = r.below(10) if r.below(8) == 0 else 8
+        if r.below(6) == 0:
+            text = ".".join(str(r.below(260)) for _ in range(4))
+        else:
+            gap = r.below(12)
+            text = ""
+            k = 0
+            while k < parts:
+                if k == gap:
+                    text += ":"
+                if k > 0:
+                    text += ":"
+                text += "0" if r.below(3) == 0 else "%x" % (r.next() & 0xFFFF)
+                if k > gap:
+                    parts -= r.below(2)
+                k += 1
+            if r.below(5) == 0:
+                text += ":1.2.3.4"
+        if text and r.below(4) == 0:
+            i = r.below(len(text))
+            text = text[:i] + ":.0f%g"[r.below(6)] + text[i + 1:]
+        out.append("%s %s" % (text, ip_text(text)))
+
+
 MODELS = {
     "atomic": model_atomic,
     "fmt": model_fmt,
@@ -850,11 +896,13 @@ MODELS = {
     "io": model_io,
     "map": model_map,
     "math": model_math,
+    "net": model_net,
     "os": model_os,
     "random": model_random,
     "set": model_set,
     "sort": model_sort,
     "str": model_str,
+    "tcp": lambda out, s: None,         # its checks are its own
     "thread": model_thread,
     "time": model_time,
 }

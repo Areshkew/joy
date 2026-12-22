@@ -1,0 +1,103 @@
+// The sockets of Linux. The procedures here give an error below 0, and a
+// socket never waits in a call: system_wait does.
+
+linux :: #import "std/linux";
+
+FAMILY_V6 :: linux.AF_INET6;
+INTERRUPTED :: linux.EINTR;
+WOULD_BLOCK :: linux.EAGAIN;
+IN_PROGRESS :: linux.EINPROGRESS;
+
+// What the error code of a call means.
+error_of :: (code: s64) -> Error {
+    if code >= 0 { return .NONE; }
+    if code == linux.ECONNREFUSED { return .REFUSED; }
+    if code == linux.ETIMEDOUT { return .TIMED_OUT; }
+    if code == linux.ENETUNREACH || code == linux.EHOSTUNREACH || code == linux.ENETDOWN || code == linux.EHOSTDOWN { return .UNREACHABLE; }
+    if code == linux.EADDRNOTAVAIL { return .UNREACHABLE; }
+    if code == linux.ECONNRESET || code == linux.ECONNABORTED || code == linux.EPIPE { return .RESET; }
+    if code == linux.EADDRINUSE { return .IN_USE; }
+    if code == linux.EACCES || code == linux.EPERM { return .NOT_ALLOWED; }
+    if code == linux.EAFNOSUPPORT || code == linux.EPROTONOSUPPORT { return .NOT_SUPPORTED; }
+    if code == linux.EMFILE || code == linux.ENFILE || code == linux.ENOBUFS || code == linux.ENOMEM { return .NO_ROOM; }
+    return .OTHER;
+}
+
+// A new socket for IPv6 or IPv4, and for TCP when stream is set, else for UDP.
+// One for IPv6 takes IPv4 too.
+system_open :: (v6: bool, stream: bool) -> s64 {
+    family: s32 = linux.AF_INET;
+    if v6 { family = linux.AF_INET6; }
+    kind: s32 = linux.SOCK_DGRAM;
+    if stream { kind = linux.SOCK_STREAM; }
+    handle := linux.socket(family, kind | linux.SOCK_NONBLOCK | linux.SOCK_CLOEXEC, 0);
+    if handle >= 0 && v6 { set_option(handle, linux.IPPROTO_IPV6, linux.IPV6_V6ONLY, 0); }
+    return handle;
+}
+
+system_close :: (handle: s64) { linux.close(cast(s32) handle); }
+
+// A listener takes an address of which old connections are still ending.
+system_set_listener :: (handle: s64) { set_option(handle, linux.SOL_SOCKET, linux.SO_REUSEADDR, 1); }
+
+// Small sends go out at once, and not after a wait for more.
+system_set_connection :: (handle: s64) { set_option(handle, linux.IPPROTO_TCP, linux.TCP_NODELAY, 1); }
+
+set_option :: (handle: s64, level: s32, name: s32, value: s32) {
+    linux.setsockopt(cast(s32) handle, level, name, *value, 4);
+}
+
+system_connect :: (handle: s64, address: *u8, size: s32, loopback: bool) -> s64 {
+    return linux.connect(cast(s32) handle, address, size);
+}
+
+system_bind :: (handle: s64, address: *u8, size: s32) -> s64 { return linux.bind(cast(s32) handle, address, size); }
+
+system_listen :: (handle: s64, waiting: s64) -> s64 { return linux.listen(cast(s32) handle, cast(s32) waiting); }
+
+system_accept :: (handle: s64, address: *u8, size: *s32) -> s64 {
+    return linux.accept4(cast(s32) handle, address, size, linux.SOCK_NONBLOCK | linux.SOCK_CLOEXEC);
+}
+
+system_receive :: (handle: s64, bytes: *u8, n: s64, address: *u8, size: *s32) -> s64 {
+    return linux.recvfrom(cast(s32) handle, bytes, n, 0, address, size);
+}
+
+system_send :: (handle: s64, bytes: *u8, n: s64, address: *u8, size: s32) -> s64 {
+    return linux.sendto(cast(s32) handle, bytes, n, linux.MSG_NOSIGNAL, address, size);
+}
+
+system_end_send :: (handle: s64) -> s64 { return linux.shutdown(cast(s32) handle, linux.SHUT_WR); }
+
+system_address :: (handle: s64, peer: bool, address: *u8, size: *s32) -> s64 {
+    if peer { return linux.getpeername(cast(s32) handle, address, size); }
+    return linux.getsockname(cast(s32) handle, address, size);
+}
+
+// How the connect of the socket ended: 0, or its error.
+system_result :: (handle: s64) -> s64 {
+    code: s32;
+    size: s32 = 4;
+    failed := linux.getsockopt(cast(s32) handle, linux.SOL_SOCKET, linux.SO_ERROR, *code, *size);
+    if failed < 0 { return failed; }
+    return -cast(s64) code;
+}
+
+// Waits until one of the sockets, at most 16, can receive, or send when write
+// is set, for at most ms milliseconds, or with no limit when ms is -1. Gives
+// its index, or -1 when the time is over or a signal came, or CANNOT_WAIT.
+system_wait :: (handles: []s64, write: bool, ms: s64) -> s64 {
+    list: [16]linux.Pollfd;
+    for handle, k in handles {
+        list[k].fd = cast(s32) handle;
+        list[k].events = linux.POLLIN;
+        if write { list[k].events = linux.POLLOUT; }
+    }
+    n := linux.poll(*list[0], handles.count, cast(s32) ms);
+    if n < 0 && n != linux.EINTR { return CANNOT_WAIT; }
+    if n <= 0 { return -1; }
+    for k in 0..<handles.count {
+        if list[k].revents != 0 { return k; }
+    }
+    return -1;
+}

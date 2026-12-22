@@ -1,0 +1,154 @@
+// The sockets of Windows. The procedures here give an error below 0, and a
+// socket never waits in a call: system_wait does.
+
+atomic :: #import "std/atomic";
+windows :: #import "std/windows";
+
+FAMILY_V6 :: windows.AF_INET6;
+INTERRUPTED :: -10004;      // WSAEINTR
+WOULD_BLOCK :: -10035;      // WSAEWOULDBLOCK
+IN_PROGRESS :: -10035;      // a connect gives the same
+
+started: s32;               // was WSAStartup called?
+
+// What the error code of a call means.
+error_of :: (code: s64) -> Error {
+    if code >= 0 { return .NONE; }
+    e := -code;
+    if e == windows.WSAECONNREFUSED { return .REFUSED; }
+    if e == windows.WSAETIMEDOUT { return .TIMED_OUT; }
+    if e == windows.WSAENETUNREACH || e == windows.WSAEHOSTUNREACH || e == windows.WSAENETDOWN || e == windows.WSAEHOSTDOWN { return .UNREACHABLE; }
+    if e == windows.WSAEADDRNOTAVAIL { return .UNREACHABLE; }
+    if e == windows.WSAECONNRESET || e == windows.WSAECONNABORTED || e == windows.WSAENETRESET || e == windows.WSAESHUTDOWN { return .RESET; }
+    if e == windows.WSAEADDRINUSE { return .IN_USE; }
+    if e == windows.WSAEACCES { return .NOT_ALLOWED; }
+    if e == windows.WSAEAFNOSUPPORT || e == windows.WSAEPROTONOSUPPORT { return .NOT_SUPPORTED; }
+    if e == windows.WSAEMFILE || e == windows.WSAENOBUFS { return .NO_ROOM; }
+    return .OTHER;
+}
+
+// code, the result of a call, or its error below 0 when code is -1.
+checked :: (code: s64) -> s64 {
+    if code == -1 { return -cast(s64) windows.WSAGetLastError(); }
+    return code;
+}
+
+// A new socket for IPv6 or IPv4, and for TCP when stream is set, else for UDP.
+// One for IPv6 takes IPv4 too.
+system_open :: (v6: bool, stream: bool) -> s64 {
+    if atomic.load(*started) == 0 {
+        // Two threads may both do this: Windows counts the calls.
+        data: [408]u8;
+        code := windows.WSAStartup(0x0202, *data[0]);
+        if code != 0 { return -cast(s64) code; }
+        atomic.store(*started, 1);
+    }
+    family: s32 = windows.AF_INET;
+    if v6 { family = windows.AF_INET6; }
+    kind: s32 = windows.SOCK_DGRAM;
+    if stream { kind = windows.SOCK_STREAM; }
+    handle := checked(windows.WSASocketW(family, kind, 0, null, 0, windows.WSA_FLAG_OVERLAPPED | windows.WSA_FLAG_NO_HANDLE_INHERIT));
+    if handle < 0 { return handle; }
+    set_no_wait(handle);
+    if v6 { set_option(handle, windows.IPPROTO_IPV6, windows.IPV6_V6ONLY, 0); }
+    return handle;
+}
+
+set_no_wait :: (handle: s64) {
+    yes: u32 = 1;
+    windows.ioctlsocket(handle, windows.FIONBIO, *yes);
+}
+
+system_close :: (handle: s64) { windows.closesocket(handle); }
+
+// No other program can listen at the address of a listener, which SO_REUSEADDR
+// would allow here.
+system_set_listener :: (handle: s64) { set_option(handle, windows.SOL_SOCKET, windows.SO_EXCLUSIVEADDRUSE, 1); }
+
+// Small sends go out at once, and not after a wait for more.
+system_set_connection :: (handle: s64) { set_option(handle, windows.IPPROTO_TCP, windows.TCP_NODELAY, 1); }
+
+set_option :: (handle: s64, level: s32, name: s32, value: s32) {
+    windows.setsockopt(handle, level, name, *value, 4);
+}
+
+// Windows tries a refused connect again for 2 seconds. On this computer itself
+// that is of no use.
+system_connect :: (handle: s64, address: *u8, size: s32, loopback: bool) -> s64 {
+    if loopback {
+        rto: windows.TcpInitialRto;
+        rto.rtt = windows.TCP_INITIAL_RTO_UNSPECIFIED_RTT;
+        rto.retransmissions = windows.TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS;
+        written: u32;
+        windows.WSAIoctl(handle, windows.SIO_TCP_INITIAL_RTO, cast(*u8) *rto, size_of(windows.TcpInitialRto), null, 0, *written, null, null);
+    }
+    return checked(cast(s64) windows.connect(handle, address, size));
+}
+
+system_bind :: (handle: s64, address: *u8, size: s32) -> s64 { return checked(cast(s64) windows.bind(handle, address, size)); }
+
+system_listen :: (handle: s64, waiting: s64) -> s64 { return checked(cast(s64) windows.listen(handle, cast(s32) waiting)); }
+
+system_accept :: (handle: s64, address: *u8, size: *s32) -> s64 {
+    new := checked(windows.accept(handle, address, size));
+    if new < 0 { return new; }
+    set_no_wait(new);
+    windows.SetHandleInformation(cast(*u8) new, windows.HANDLE_FLAG_INHERIT, 0);
+    return new;
+}
+
+system_receive :: (handle: s64, bytes: *u8, n: s64, address: *u8, size: *s32) -> s64 {
+    return checked(cast(s64) windows.recvfrom(handle, bytes, cast(s32) n, 0, address, size));
+}
+
+system_send :: (handle: s64, bytes: *u8, n: s64, address: *u8, size: s32) -> s64 {
+    return checked(cast(s64) windows.sendto(handle, bytes, cast(s32) n, 0, address, size));
+}
+
+system_end_send :: (handle: s64) -> s64 { return checked(cast(s64) windows.shutdown(handle, windows.SD_SEND)); }
+
+system_address :: (handle: s64, peer: bool, address: *u8, size: *s32) -> s64 {
+    if peer { return checked(cast(s64) windows.getpeername(handle, address, size)); }
+    return checked(cast(s64) windows.getsockname(handle, address, size));
+}
+
+// How the connect of the socket ended: 0, or its error.
+system_result :: (handle: s64) -> s64 {
+    code: s32;
+    size: s32 = 4;
+    failed := checked(cast(s64) windows.getsockopt(handle, windows.SOL_SOCKET, windows.SO_ERROR, *code, *size));
+    if failed < 0 { return failed; }
+    return -cast(s64) code;
+}
+
+// Waits until one of the sockets, at most 16, can receive, or send when write
+// is set, for at most ms milliseconds, or with no limit when ms is -1. Gives
+// its index, or -1 when the time is over, or CANNOT_WAIT. It is select and not
+// WSAPoll, which on older Windows does not see a connect that failed.
+system_wait :: (handles: []s64, write: bool, ms: s64) -> s64 {
+    wanted: [17]u64;        // an fd_set: the number of sockets, then each
+    failures: [17]u64;
+    wanted[0] = cast(u64) handles.count;
+    for handle, k in handles { wanted[k + 1] = cast(u64) handle; }
+    failures = wanted;
+    t: windows.Timeval;
+    t.seconds = cast(s32) (ms / 1000);
+    t.us = cast(s32) (ms % 1000 * 1000);
+    limit := *t;
+    if ms < 0 { limit = null; }
+    n: s32;
+    if write { n = windows.select(0, null, *wanted[0], *failures[0], limit); } else { n = windows.select(0, *wanted[0], null, *failures[0], limit); }
+    if n < 0 { return CANNOT_WAIT; }
+    for handle, k in handles {
+        if in_set(*wanted[0], handle) || in_set(*failures[0], handle) { return k; }
+    }
+    return -1;
+}
+
+// Is the socket in the fd_set at p?
+in_set :: (p: *u64, handle: s64) -> bool {
+    for k in 0..<cast(s64) (p[0] & 0xFFFFFFFF) {
+        if p[k + 1] == cast(u64) handle { return true; }
+    }
+    return false;
+}

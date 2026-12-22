@@ -1,0 +1,116 @@
+// The sockets of macOS. The procedures here give an error below 0, and a
+// socket never waits in a call: system_wait does.
+
+macos :: #import "std/macos";
+
+FAMILY_V6 :: macos.AF_INET6;
+INTERRUPTED :: macos.EINTR;
+WOULD_BLOCK :: macos.EAGAIN;
+IN_PROGRESS :: macos.EINPROGRESS;
+
+// What the error code of a call means.
+error_of :: (code: s64) -> Error {
+    if code >= 0 { return .NONE; }
+    if code == macos.ECONNREFUSED { return .REFUSED; }
+    if code == macos.ETIMEDOUT { return .TIMED_OUT; }
+    if code == macos.ENETUNREACH || code == macos.EHOSTUNREACH || code == macos.ENETDOWN || code == macos.EHOSTDOWN { return .UNREACHABLE; }
+    if code == macos.EADDRNOTAVAIL { return .UNREACHABLE; }
+    if code == macos.ECONNRESET || code == macos.ECONNABORTED || code == macos.EPIPE { return .RESET; }
+    if code == macos.EPROTOTYPE { return .RESET; }     // a send while the connection is closed
+    if code == macos.EADDRINUSE { return .IN_USE; }
+    if code == macos.EACCES || code == macos.EPERM { return .NOT_ALLOWED; }
+    if code == macos.EAFNOSUPPORT || code == macos.EPROTONOSUPPORT { return .NOT_SUPPORTED; }
+    if code == macos.EMFILE || code == macos.ENFILE || code == macos.ENOBUFS || code == macos.ENOMEM { return .NO_ROOM; }
+    return .OTHER;
+}
+
+// A new socket for IPv6 or IPv4, and for TCP when stream is set, else for UDP.
+// One for IPv6 takes IPv4 too.
+system_open :: (v6: bool, stream: bool) -> s64 {
+    family: s32 = macos.AF_INET;
+    if v6 { family = macos.AF_INET6; }
+    kind: s32 = macos.SOCK_DGRAM;
+    if stream { kind = macos.SOCK_STREAM; }
+    handle := macos.socket(family, kind, 0);
+    if handle < 0 { return handle; }
+    set_new(handle);
+    if v6 { set_option(handle, macos.IPPROTO_IPV6, macos.IPV6_V6ONLY, 0); }
+    return handle;
+}
+
+// What every new socket has: its calls do not wait, a program that this one
+// starts does not get it, and a send to nobody gives an error and no signal.
+set_new :: (handle: s64) {
+    macos.fcntl(cast(s32) handle, macos.F_SETFD, macos.FD_CLOEXEC);
+    macos.fcntl(cast(s32) handle, macos.F_SETFL, macos.O_NONBLOCK);
+    set_option(handle, macos.SOL_SOCKET, macos.SO_NOSIGPIPE, 1);
+}
+
+system_close :: (handle: s64) { macos.close(cast(s32) handle); }
+
+// A listener takes an address of which old connections are still ending.
+system_set_listener :: (handle: s64) { set_option(handle, macos.SOL_SOCKET, macos.SO_REUSEADDR, 1); }
+
+// Small sends go out at once, and not after a wait for more.
+system_set_connection :: (handle: s64) { set_option(handle, macos.IPPROTO_TCP, macos.TCP_NODELAY, 1); }
+
+set_option :: (handle: s64, level: s32, name: s32, value: s32) {
+    macos.setsockopt(cast(s32) handle, level, name, *value, 4);
+}
+
+system_connect :: (handle: s64, address: *u8, size: s32, loopback: bool) -> s64 {
+    return macos.connect(cast(s32) handle, address, size);
+}
+
+system_bind :: (handle: s64, address: *u8, size: s32) -> s64 { return macos.bind(cast(s32) handle, address, size); }
+
+system_listen :: (handle: s64, waiting: s64) -> s64 { return macos.listen(cast(s32) handle, cast(s32) waiting); }
+
+system_accept :: (handle: s64, address: *u8, size: *s32) -> s64 {
+    new := macos.accept(cast(s32) handle, address, size);
+    if new >= 0 { set_new(new); }
+    return new;
+}
+
+system_receive :: (handle: s64, bytes: *u8, n: s64, address: *u8, size: *s32) -> s64 {
+    return macos.recvfrom(cast(s32) handle, bytes, n, 0, address, size);
+}
+
+system_send :: (handle: s64, bytes: *u8, n: s64, address: *u8, size: s32) -> s64 {
+    return macos.sendto(cast(s32) handle, bytes, n, 0, address, size);
+}
+
+system_end_send :: (handle: s64) -> s64 { return macos.shutdown(cast(s32) handle, macos.SHUT_WR); }
+
+system_address :: (handle: s64, peer: bool, address: *u8, size: *s32) -> s64 {
+    if peer { return macos.getpeername(cast(s32) handle, address, size); }
+    return macos.getsockname(cast(s32) handle, address, size);
+}
+
+// How the connect of the socket ended: 0, or its error.
+system_result :: (handle: s64) -> s64 {
+    code: s32;
+    size: s32 = 4;
+    failed := macos.getsockopt(cast(s32) handle, macos.SOL_SOCKET, macos.SO_ERROR, *code, *size);
+    if failed < 0 { return failed; }
+    return -cast(s64) code;
+}
+
+// Waits until one of the sockets, at most 16, can receive, or send when write
+// is set, for at most ms milliseconds, or with no limit when ms is -1. Gives
+// its index, or -1 when the time is over or a signal came, or CANNOT_WAIT.
+system_wait :: (handles: []s64, write: bool, ms: s64) -> s64 {
+    list: [16]macos.Pollfd;
+    for handle, k in handles {
+        list[k].fd = cast(s32) handle;
+        list[k].events = macos.POLLIN;
+        if write { list[k].events = macos.POLLOUT; }
+    }
+    n := macos.poll(*list[0], cast(u32) handles.count, cast(s32) ms);
+    if n < 0 && macos.error_place().* != -macos.EINTR { return CANNOT_WAIT; }
+    if n <= 0 { return -1; }
+    for k in 0..<handles.count {
+        if list[k].revents != 0 { return k; }
+    }
+    return -1;
+}

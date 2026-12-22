@@ -26,6 +26,9 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -590,7 +593,7 @@ static uint64_t find_flat(const char *name) {
 }
 
 // kind: 0 bind, 1 lazy bind (done at once), 2 weak bind.
-static void bind(struct image *im, uint32_t start, uint32_t size, int kind) {
+static void bind_opcodes(struct image *im, uint32_t start, uint32_t size, int kind) {
   const uint8_t *p = im->file + start, *end = p + size;
   int type = kind == 1 ? A_BIND_TYPE_POINTER : 0, seg = -1, weak = 0, unknown = 0, set = kind == 2;
   int64_t lib = 0, addend = 0;
@@ -712,9 +715,9 @@ static struct image *load(struct image *parent, const char *path, uint8_t *file,
   if (showmap) dprintf(2, "macloader: map %s base 0x%lx slide 0x%lx end 0x%lx\n", path, im->base, im->slide, im->seg[im->nseg - 1].vmaddr + im->seg[im->nseg - 1].vmsize + im->slide);
   for (int i = 0; i < im->ndep; i++) im->dep[i].im = load_library(im, im->dep[i].name, im->dep[i].weak);
   rebase(im);
-  bind(im, im->info->bind_off, im->info->bind_size, 0);
-  bind(im, im->info->lazy_bind_off, im->info->lazy_bind_size, 1);
-  if (im->info->weak_bind_size) bind(im, im->info->weak_bind_off, im->info->weak_bind_size, 2);
+  bind_opcodes(im, im->info->bind_off, im->info->bind_size, 0);
+  bind_opcodes(im, im->info->lazy_bind_off, im->info->lazy_bind_size, 1);
+  if (im->info->weak_bind_size) bind_opcodes(im, im->info->weak_bind_off, im->info->weak_bind_size, 2);
   protect_image(im);
   return im;
 }
@@ -1807,6 +1810,100 @@ static int sh_getentropy(void *p, size_t n) { if (n > 256) return FAIL(A_EINVAL)
 static void sh_icache(char *p, size_t n) { __builtin___clear_cache(p, p + n); }
 static void sh_stub_binder(void) { die("dyld_stub_binder was called; the loader binds lazy symbols at the start"); }
 
+// ---------------------------------------------------------------- sockets
+
+static uint8_t no_sigpipe[65536 / 8]; // the sockets with SO_NOSIGPIPE, one bit each
+#define NO_SIGPIPE(fd) ((fd) >= 0 && (fd) < 65536 && no_sigpipe[(fd) / 8] >> ((fd) % 8) & 1)
+
+// Apple's sockaddr has a length byte and then the family in one byte; the rest is the same.
+static socklen_t addr_a2l(const uint8_t *a, unsigned n, struct sockaddr_storage *l) {
+  memset(l, 0, sizeof *l);
+  if (n > sizeof *l) n = sizeof *l;
+  memcpy(l, a, n);
+  l->ss_family = a[1] == A_AF_INET6 ? AF_INET6 : a[1];
+  return n;
+}
+static void addr_l2a(const struct sockaddr_storage *l, socklen_t n, uint8_t *a, unsigned *size) {
+  uint8_t b[sizeof *l];
+  if (!a) return;
+  memcpy(b, l, sizeof b);
+  b[0] = n, b[1] = l->ss_family == AF_INET6 ? A_AF_INET6 : l->ss_family;
+  memcpy(a, b, n < *size ? n : *size);
+  *size = n;
+}
+static int sh_socket(int family, int kind, int protocol) {
+  int fd = RET(socket(family == A_AF_INET6 ? AF_INET6 : family, kind, protocol));
+  if (fd >= 0 && fd < 65536) no_sigpipe[fd / 8] &= ~(1 << fd % 8);
+  return fd;
+}
+static int sh_connect(int fd, const uint8_t *a, unsigned n) { struct sockaddr_storage l; socklen_t k = addr_a2l(a, n, &l); return RET(connect(fd, (void *)&l, k)); }
+static int sh_bind(int fd, const uint8_t *a, unsigned n) { struct sockaddr_storage l; socklen_t k = addr_a2l(a, n, &l); return RET(bind(fd, (void *)&l, k)); }
+static int sh_listen(int fd, int n) { return RET(listen(fd, n)); }
+static int sh_accept(int fd, uint8_t *a, unsigned *size) {
+  struct sockaddr_storage l;
+  socklen_t n = sizeof l;
+  int r = RET(accept4(fd, (void *)&l, &n, fcntl(fd, F_GETFL) & O_NONBLOCK ? SOCK_NONBLOCK : 0)); // O_NONBLOCK is inherited on macOS
+  if (r < 0) return r;
+  if (r < 65536) no_sigpipe[r / 8] &= ~(1 << r % 8);
+  addr_l2a(&l, n, a, size);
+  return r;
+}
+static ssize_t sh_sendto(int fd, const void *p, size_t n, int flags, const uint8_t *a, unsigned size) {
+  struct sockaddr_storage l;
+  if (flags) die("sendto with flags %#x is not in the loader", flags);
+  socklen_t k = a ? addr_a2l(a, size, &l) : 0;
+  return RET(sendto(fd, p, n, NO_SIGPIPE(fd) ? MSG_NOSIGNAL : 0, a ? (void *)&l : 0, k));
+}
+static ssize_t sh_recvfrom(int fd, void *p, size_t n, int flags, uint8_t *a, unsigned *size) {
+  struct sockaddr_storage l;
+  socklen_t k = sizeof l;
+  if (flags) die("recvfrom with flags %#x is not in the loader", flags);
+  ssize_t r = RET(recvfrom(fd, p, n, 0, (void *)&l, &k));
+  if (r >= 0 && a) addr_l2a(&l, k, a, size);
+  return r;
+}
+static int sh_shutdown(int fd, int how) { return RET(shutdown(fd, how)); }
+static int sh_getsockname(int fd, uint8_t *a, unsigned *size) {
+  struct sockaddr_storage l;
+  socklen_t n = sizeof l;
+  int r = RET(getsockname(fd, (void *)&l, &n));
+  if (!r) addr_l2a(&l, n, a, size);
+  return r;
+}
+static int sh_getpeername(int fd, uint8_t *a, unsigned *size) {
+  struct sockaddr_storage l;
+  socklen_t n = sizeof l;
+  int r = RET(getpeername(fd, (void *)&l, &n));
+  if (!r) addr_l2a(&l, n, a, size);
+  return r;
+}
+// Linux's level and name of an option; false for one that is not in the loader.
+static int opt_a2l(int level, int name, int *l, int *n) {
+  *l = level, *n = name;
+  if (level == A_SOL_SOCKET) {
+    *l = SOL_SOCKET;
+    *n = name == A_SO_REUSEADDR ? SO_REUSEADDR : name == A_SO_KEEPALIVE ? SO_KEEPALIVE : name == A_SO_BROADCAST ? SO_BROADCAST : name == A_SO_ERROR ? SO_ERROR : -1;
+  } else if (level == IPPROTO_IPV6 && name == A_IPV6_V6ONLY) *n = IPV6_V6ONLY;
+  else if (level != IPPROTO_TCP || name != TCP_NODELAY) *n = -1;
+  if (*n < 0) dprintf(2, "macloader: socket option %#x of level %#x is not in the loader, it fails with ENOPROTOOPT\n", name, level);
+  return *n >= 0;
+}
+static int sh_setsockopt(int fd, int level, int name, const int *v, unsigned size) {
+  int l, n;
+  if (level == A_SOL_SOCKET && name == A_SO_NOSIGPIPE && fd >= 0 && fd < 65536) {
+    if (*v) no_sigpipe[fd / 8] |= 1 << fd % 8; else no_sigpipe[fd / 8] &= ~(1 << fd % 8);
+    return 0;
+  }
+  return opt_a2l(level, name, &l, &n) ? RET(setsockopt(fd, l, n, v, size)) : FAIL(A_ENOPROTOOPT);
+}
+static int sh_getsockopt(int fd, int level, int name, int *v, unsigned *size) {
+  int l, n;
+  if (!opt_a2l(level, name, &l, &n)) return FAIL(A_ENOPROTOOPT);
+  int r = RET(getsockopt(fd, l, n, v, size));
+  if (!r && l == SOL_SOCKET && n == SO_ERROR && *v) *v = a_errno(*v);
+  return r;
+}
+
 // ---------------------------------------------------------------- the table of shims
 
 // args: result, ':', arguments. i int, x hex, n 64-bit number, p address, s text, f double, v nothing, N does not return,
@@ -1848,6 +1945,8 @@ static const struct shim { const char *name; void *fn; const char *args; } shims
   AS(div, div, "n:ii"), AS(ldiv, ldiv, "n:nn"), AS(toupper, toupper, "i:i"), AS(conj, conj, "f:ff"), AS(cabs, cabs, "f:ff"), AS(conjf, conjf, "f:ff"),
   AS(sin, sin, "f:f"), AS(cos, cos, "f:f"), AS(sqrt, sqrt, "f:f"), AS(pow, pow, "f:ff"),
   AS(qsort, qsort, "v:pnnp"), AS(bsearch, bsearch, "p:ppnnp"), SH(arc4random_buf, "v:pn"), SH(getentropy, "i:pn"),
+  SH(socket, "i:iii"), SH(connect, "i:ipi"), SH(bind, "i:ipi"), SH(listen, "i:ii"), SH(accept, "i:ipp"), SH(sendto, "n:ipnxpi"), SH(recvfrom, "n:ipnxpp"),
+  SH(shutdown, "i:ii"), SH(getsockname, "i:ipp"), SH(getpeername, "i:ipp"), SH(setsockopt, "i:ixxpi"), SH(getsockopt, "i:ixxpp"),
   AS(sys_icache_invalidate, sh_icache, "v:pn"), { "dyld_stub_binder", sh_stub_binder, "v:" },
 };
 enum { NSHIMS = sizeof shims / sizeof *shims };

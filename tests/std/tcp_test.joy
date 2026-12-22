@@ -1,0 +1,260 @@
+// Tests of the connections of std/net: both ends are in this program, on
+// different threads. tests/std/peer.py has the tests with a Python at the other end.
+
+#load "common/common.joy";
+net :: #import "std/net";
+thread :: #import "std/thread";
+time :: #import "std/time";
+
+// Byte i of the stream number seed.
+stream_byte :: (seed: s64, i: s64) -> u8 { return cast(u8) ((i * 7 + i / 251 + seed) & 0xFF); }
+
+listen_at :: (text: string) -> net.Socket, net.Error {
+    a, ok := net.parse_ip(text);
+    assert(ok, text);
+    l, error := net.listen(a);
+    return l, error;
+}
+
+// One end of a connection: sends one stream and gets another.
+End :: struct {
+    s: net.Socket;
+    send_seed: s64;
+    receive_seed: s64;
+    bytes: s64;             // of each stream
+    received: s64;
+    wrong: s64;
+    error: net.Error;
+}
+
+send_stream :: (e: *End) {
+    piece: [3000]u8;
+    done := 0;
+    while done < e.bytes {
+        n := min(3000, e.bytes - done);
+        for i in 0..<n { piece[i] = stream_byte(e.send_seed, done + i); }
+        error := net.send(e.s, string{*piece[0], n});
+        assert(error == .NONE, net.error_text(error));
+        done += n;
+    }
+    assert(net.end_send(e.s) == .NONE, "end_send");
+}
+
+receive_stream :: (e: *End) {
+    piece: [2048]u8;
+    while true {
+        n, error := net.receive(e.s, piece);
+        e.error = error;
+        if n == 0 { break; }
+        for i in 0..<n {
+            if piece[i] != stream_byte(e.receive_seed, e.received + i) { e.wrong += 1; }
+        }
+        e.received += n;
+    }
+}
+
+min :: (a: s64, b: s64) -> s64 {
+    if a < b { return a; }
+    return b;
+}
+
+// Two streams at the same time over one connection to an address of this
+// computer, and the addresses of both ends.
+check_streams :: (address: string, to: string, bytes: s64) {
+    l, error := listen_at(address);
+    if error == .NOT_SUPPORTED || error == .UNREACHABLE { return; }     // no IPv6 here
+    assert(error == .NONE, net.error_text(error));
+    l.timeout_ms = 20000;
+    a, ok := net.parse_ip(to, net.local_address(l).port);
+    ends: [2]End;
+    ends[0].s, error = net.connect_address(a, 20000);
+    assert(ok && error == .NONE, net.error_text(error));
+    from: net.Address;
+    ends[1].s, from, error = net.accept(l);
+    assert(error == .NONE, net.error_text(error));
+    assert(net.same_address(from, net.local_address(ends[0].s)), "the address of accept");
+    assert(net.same_address(from, net.peer_address(ends[1].s)), "peer_address");
+    assert(net.same_address(a, net.peer_address(ends[0].s)), "peer_address of the client");
+    assert(net.same_address(a, net.local_address(ends[1].s)), "local_address");
+    threads: [4]*thread.Thread;
+    for k in 0..<2 {
+        ends[k].s.timeout_ms = 20000;
+        ends[k].bytes = bytes;
+        ends[k].send_seed = k + 1;
+        ends[k].receive_seed = 2 - k;
+        threads[2 * k], ok = thread.start(send_stream, *ends[k]);
+        threads[2 * k + 1], ok = thread.start(receive_stream, *ends[k]);
+    }
+    for t in threads { thread.join(t); }
+    for k in 0..<2 {
+        assert(ends[k].error == .NONE && ends[k].received == bytes && ends[k].wrong == 0, "a stream");
+        net.close(ends[k].s);
+    }
+    net.close(l);
+}
+
+test_streams :: () @test {
+    check_streams("127.0.0.1", "127.0.0.1", 1000000);
+    check_streams("::1", "::1", 100000);
+    check_streams("0.0.0.0", "127.0.0.1", 1000);
+    check_streams("::", "127.0.0.1", 1000);        // an IPv6 listener takes IPv4 too
+    check_streams("::", "::1", 0);
+}
+
+CLIENTS :: 8;
+CONNECTIONS :: 20;
+
+Client :: struct {
+    to: net.Address;
+    index: s64;
+    good: s64;
+}
+
+// Each connection sends a line, and gets it back.
+run_client :: (c: *Client) {
+    for k in 0..<CONNECTIONS {
+        s, error := net.connect_address(c.to, 20000);
+        assert(error == .NONE, net.error_text(error));
+        s.timeout_ms = 20000;
+        line: [4]u8;
+        line[0] = cast(u8) c.index;
+        line[1] = cast(u8) k;
+        line[3] = #char "\n";
+        net.send(s, string{*line[0], 4});
+        back: [100]u8;
+        n := receive_line(s, back);
+        if n == 4 && back[0] == line[0] && back[1] == line[1] { c.good += 1; }
+        net.close(s);
+    }
+}
+
+// Receives until a line has ended. Gives the bytes.
+receive_line :: (s: net.Socket, buffer: []u8) -> s64 {
+    n := 0;
+    while n < buffer.count && (n == 0 || buffer[n - 1] != #char "\n") {
+        got, error := net.receive(s, buffer[n..<buffer.count]);
+        if got == 0 { break; }
+        n += got;
+    }
+    return n;
+}
+
+test_clients :: () @test {
+    l, error := listen_at("127.0.0.1");
+    assert(error == .NONE, net.error_text(error));
+    l.timeout_ms = 20000;
+    clients: [CLIENTS]Client;
+    threads: [CLIENTS]*thread.Thread;
+    ok: bool;
+    for k in 0..<CLIENTS {
+        clients[k].to = net.local_address(l);
+        clients[k].index = k;
+        threads[k], ok = thread.start(run_client, *clients[k]);
+    }
+    for k in 0..<CLIENTS * CONNECTIONS {
+        s, from, e := net.accept(l);
+        assert(e == .NONE, net.error_text(e));
+        s.timeout_ms = 20000;
+        line: [100]u8;
+        n := receive_line(s, line);
+        net.send(s, string{*line[0], n});
+        net.close(s);
+    }
+    for k in 0..<CLIENTS {
+        thread.join(threads[k]);
+        assert(clients[k].good == CONNECTIONS, "a client");
+    }
+    net.close(l);
+}
+
+// A call with the time limit ms began at start and is over now.
+check_time :: (start: s64, ms: s64, what: string) {
+    took := (time.monotonic_ns() - start) / 1000000;
+    assert(took >= ms && took < ms + 5000, what);
+}
+
+test_time_limits :: () @test {
+    l, error := listen_at("127.0.0.1");
+    l.timeout_ms = 50;
+    start := time.monotonic_ns();
+    s, from, e := net.accept(l);
+    assert(e == .TIMED_OUT && !s.open, "accept");
+    check_time(start, 50, "the time of accept");
+
+    client: net.Socket;
+    client, error = net.connect_address(net.local_address(l), 20000);
+    s, from, e = net.accept(l);
+    assert(error == .NONE && e == .NONE, "connect");
+    client.timeout_ms = 50;
+    buffer: [100]u8;
+    start = time.monotonic_ns();
+    n: s64;
+    n, error = net.receive(client, buffer);
+    assert(n == 0 && error == .TIMED_OUT, "receive");
+    check_time(start, 50, "the time of receive");
+
+    // Nobody takes these bytes, so at some point there is no room for more.
+    big := string{alloc(0x1000000), 0x1000000};
+    start = time.monotonic_ns();
+    error = .NONE;
+    for k in 0..<64 {
+        if error == .NONE { error = net.send(client, big); }
+    }
+    assert(error == .TIMED_OUT, "send");
+    check_time(start, 50, "the time of send");
+    free(big.data);
+    net.close(client);
+    net.close(s);
+    net.close(l);
+}
+
+test_errors :: () @test {
+    l, error := listen_at("127.0.0.1");
+    a := net.local_address(l);
+    second: net.Socket;
+    second, error = net.listen(a);
+    assert(error == .IN_USE && !second.open, "two listeners");
+    client: net.Socket;
+    client, error = net.connect_address(a);
+    s, from, e := net.accept(l);
+    assert(error == .NONE && e == .NONE, "connect");
+    net.close(l);
+
+    // Nothing listens any more. That is known at once.
+    refused: net.Socket;
+    start := time.monotonic_ns();
+    refused, error = net.connect_address(a, 20000);
+    assert(error == .REFUSED && !refused.open, net.error_text(error));
+    check_time(start, 0, "the time of a refused connect");
+    net.close(refused);
+
+    // The connection stays when the listener is closed. A send to an end that
+    // is closed fails, soon but not always at once.
+    assert(net.send(client, "x") == .NONE, "send");
+    net.close(s);
+    tries := 0;
+    error = .NONE;
+    while error == .NONE && tries < 2000 {
+        error = net.send(client, "x");
+        time.sleep_ms(1);
+        tries += 1;
+    }
+    assert(error == .RESET, net.error_text(error));
+    net.close(client);
+
+    // A socket that was never open.
+    none: net.Socket;
+    buffer: [1]u8;
+    n: s64;
+    n, error = net.receive(none, buffer);
+    assert(n == 0 && error == .OTHER && net.send(none, "x") == .OTHER && net.end_send(none) == .OTHER, "a socket that is not open");
+    assert(net.peer_address(none).port == 0, "the address of a socket that is not open");
+}
+
+main :: () -> s64 {
+    test_streams();
+    test_clients();
+    test_time_limits();
+    test_errors();
+    return 0;
+}

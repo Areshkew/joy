@@ -1,0 +1,254 @@
+// Addresses of the network and their text: "192.0.2.7" for IPv4, "2001:db8::7"
+// for IPv6, and "192.0.2.7:80" or "[2001:db8::7]:80" with a port. IPv6 is read
+// as RFC 4291 has it and written as RFC 5952 has it.
+
+Address :: struct {
+    bytes: [16]u8;      // in the order of the text; an IPv4 address has the first 4
+    v6: bool;
+    port: u16;
+    scope: u32;         // which network card a link-local address (fe80::1%3) is for, or 0
+}
+
+// The address in text, which has no port, with port; and whether it is one.
+parse_ip :: (text: string, port: u16 = 0) -> Address, bool {
+    a: Address;
+    a.port = port;
+    ok := false;
+    if str.find_byte(text, #char ":") < 0 {
+        ok = parse_v4(text, *a.bytes[0]);
+        return a, ok;
+    }
+    a.v6 = true;
+    ip := text;
+    percent := str.find_byte(text, #char "%");
+    if percent >= 0 {
+        scope, scope_ok := parse_number(text[percent + 1..<text.count], 0xFFFFFFFF);
+        if !scope_ok || scope == 0 { return a, false; }
+        a.scope = cast(u32) scope;
+        ip = text[0..<percent];
+    }
+    ok = parse_v6(ip, *a);
+    return a, ok;
+}
+
+// The address and port in text; and whether it is one.
+parse_address :: (text: string) -> Address, bool {
+    none: Address;
+    colon := str.find_last(text, ":");
+    if colon < 0 { return none, false; }
+    port, ok := parse_number(text[colon + 1..<text.count], 65535);
+    if !ok { return none, false; }
+    ip := text[0..<colon];
+    boxed := ip.count > 1 && ip[0] == #char "[" && ip[ip.count - 1] == #char "]";
+    if boxed { ip = ip[1..<ip.count - 1]; }
+    a: Address;
+    a, ok = parse_ip(ip, cast(u16) port);
+    return a, ok && a.v6 == boxed;
+}
+
+// The text of address a with no port, in new memory from allocator.
+ip_text :: (a: Address, allocator: Allocator = context.allocator) -> string {
+    b: str.Builder;
+    b.bytes.allocator = allocator;
+    append_ip(*b, a);
+    return str.to_string(*b);
+}
+
+// The text of address a with its port, in new memory from allocator.
+address_text :: (a: Address, allocator: Allocator = context.allocator) -> string {
+    b: str.Builder;
+    b.bytes.allocator = allocator;
+    if a.v6 { str.append_byte(*b, #char "["); }
+    append_ip(*b, a);
+    if a.v6 { str.append_byte(*b, #char "]"); }
+    str.append_byte(*b, #char ":");
+    str.append_u64(*b, cast(u64) a.port);
+    return str.to_string(*b);
+}
+
+// Do a and b have the same address, port and scope?
+same_address :: (a: Address, b: Address) -> bool {
+    for i in 0..<16 {
+        if a.bytes[i] != b.bytes[i] { return false; }
+    }
+    return a.v6 == b.v6 && a.port == b.port && a.scope == b.scope;
+}
+
+ADDRESS_SIZE :: 28;         // bytes of the longest sockaddr: that of IPv6
+
+// Puts address a at p as the sockaddr of the system calls, which has room for
+// ADDRESS_SIZE bytes. Gives its size.
+pack_address :: (p: *u8, a: Address) -> s32 {
+    size: s32 = 16;
+    family := 2;
+    if a.v6 {
+        size = ADDRESS_SIZE;
+        family = FAMILY_V6;
+    }
+    for k in 0..<ADDRESS_SIZE { p[k] = 0; }
+    p[0] = cast(u8) family;
+    #if TARGET_OS == .MACOS {
+        p[0] = cast(u8) size;
+        p[1] = cast(u8) family;
+    }
+    p[2] = cast(u8) (a.port >> 8);
+    p[3] = cast(u8) (a.port & 0xFF);
+    if !a.v6 {
+        for k in 0..<4 { p[4 + k] = a.bytes[k]; }
+        return size;
+    }
+    for k in 0..<16 { p[8 + k] = a.bytes[k]; }
+    (cast(*u32) *p[24]).* = a.scope;
+    return size;
+}
+
+// The address of the sockaddr at p. An IPv4 address that a socket for both kinds
+// gives as ::ffff:192.0.2.7 is an IPv4 address here.
+unpack_address :: (p: *u8) -> Address {
+    a: Address;
+    a.port = cast(u16) p[2] << 8 | cast(u16) p[3];
+    family := p[0];
+    #if TARGET_OS == .MACOS { family = p[1]; }
+    if family != FAMILY_V6 {
+        for k in 0..<4 { a.bytes[k] = p[4 + k]; }
+        return a;
+    }
+    inside := p[18] == 0xFF && p[19] == 0xFF;
+    for k in 8..<18 {
+        if p[k] != 0 { inside = false; }
+    }
+    if inside {
+        for k in 0..<4 { a.bytes[k] = p[20 + k]; }
+        return a;
+    }
+    a.v6 = true;
+    for k in 0..<16 { a.bytes[k] = p[8 + k]; }
+    a.scope = (cast(*u32) *p[24]).*;
+    return a;
+}
+
+#private
+
+// The number in text, which has digits only, no 0 before others, and at most
+// most; and whether it is one.
+parse_number :: (text: string, most: s64) -> s64, bool {
+    if text.count == 0 || text.count > 10 || (text[0] == #char "0" && text.count > 1) { return 0, false; }
+    n := 0;
+    for c in text {
+        if c < #char "0" || c > #char "9" { return 0, false; }
+        n = n * 10 + cast(s64) (c - #char "0");
+    }
+    return n, n <= most;
+}
+
+// Puts the 4 bytes of the IPv4 address text at p. False when it is none.
+parse_v4 :: (text: string, p: *u8) -> bool {
+    start := 0;
+    for k in 0..<4 {
+        stop := start;
+        while stop < text.count && text[stop] != #char "." { stop += 1; }
+        n, ok := parse_number(text[start..<stop], 255);
+        if !ok || (stop == text.count) != (k == 3) { return false; }
+        p[k] = cast(u8) n;
+        start = stop + 1;
+    }
+    return true;
+}
+
+// Puts the bytes of the IPv6 address text in a. False when it is none.
+parse_v6 :: (text: string, a: *Address) -> bool {
+    n := 0;             // bytes so far
+    gap := -1;          // where "::" is, in bytes
+    i := 0;
+    if str.starts_with(text, "::") {
+        gap = 0;
+        i = 2;
+    }
+    while i < text.count {
+        stop := i;
+        while stop < text.count && text[stop] != #char ":" { stop += 1; }
+        part := text[i..<stop];
+        if stop == text.count && str.find_byte(part, #char ".") >= 0 {
+            // The last 4 bytes may be written as an IPv4 address.
+            if n > 12 || !parse_v4(part, *a.bytes[n]) { return false; }
+            n += 4;
+            break;
+        }
+        if n == 16 || part.count == 0 || part.count > 4 { return false; }
+        value := 0;
+        for c in part {
+            d := str.digit_value(c);
+            if d < 0 || d > 15 { return false; }
+            value = value * 16 + d;
+        }
+        a.bytes[n] = cast(u8) (value >> 8);
+        a.bytes[n + 1] = cast(u8) (value & 0xFF);
+        n += 2;
+        if stop == text.count { break; }
+        i = stop + 1;
+        if i == text.count { return false; }        // a ":" at the end
+        if text[i] == #char ":" {
+            if gap >= 0 { return false; }
+            gap = n;
+            i += 1;
+        }
+    }
+    if gap < 0 { return n == 16; }
+    if n == 16 { return false; }
+    // What came after "::" goes to the end, zeros in between.
+    moved := n - gap;
+    for k in 1..moved {
+        a.bytes[16 - k] = a.bytes[n - k];
+        a.bytes[n - k] = 0;
+    }
+    return true;
+}
+
+// Adds the text of address a with no port to b.
+append_ip :: (b: *str.Builder, a: Address) {
+    if !a.v6 {
+        append_v4(b, *a.bytes[0]);
+        return;
+    }
+    groups: [8]u64;
+    for k in 0..<8 { groups[k] = cast(u64) a.bytes[2 * k] << 8 | cast(u64) a.bytes[2 * k + 1]; }
+    // The longest run of two or more zeros, the first of those, is "::".
+    from := -1;
+    count := 1;
+    for k in 0..<8 {
+        n := 0;
+        while k + n < 8 && groups[k + n] == 0 { n += 1; }
+        if n > count {
+            from = k;
+            count = n;
+        }
+    }
+    v4 := from == 0 && count == 5 && groups[5] == 0xFFFF;       // ::ffff:192.0.2.7
+    k := 0;
+    while k < 8 {
+        if k == from {
+            str.append(b, "::");
+            k += count;
+            continue;
+        }
+        if k > 0 && k != from + count { str.append_byte(b, #char ":"); }
+        if v4 && k == 6 {
+            append_v4(b, *a.bytes[12]);
+            break;
+        }
+        str.append_u64(b, groups[k], 16);
+        k += 1;
+    }
+    if a.scope != 0 {
+        str.append_byte(b, #char "%");
+        str.append_u64(b, cast(u64) a.scope);
+    }
+}
+
+// Adds the IPv4 address with the 4 bytes at p to b.
+append_v4 :: (b: *str.Builder, p: *u8) {
+    for k in 0..<4 {
+        if k > 0 { str.append_byte(b, #char "."); }
+        str.append_u64(b, cast(u64) p[k]);
+    }
+}

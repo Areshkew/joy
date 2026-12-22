@@ -178,6 +178,31 @@ Constants: `PI`, `E`, `INF`, `NAN`, `SIGN_BIT`, `ABS_MASK`, `EXP_MASK`, `FRAC_MA
 | `round` | Rounds an f64 to the nearest whole number. | `math.round(1.5)` |
 | `sqrt` | Gives the square root of an f64, rounded to nearest. | `math.sqrt(2.0)` |
 
+## net
+
+Connections of the network (TCP), and addresses. Every call that waits can have a time limit. WASI has no network, so each open gives the error `NOT_SUPPORTED` there.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `connect_address` | Connects to an address, with a time limit in milliseconds; gives a socket and an error. | `s, error := net.connect_address(a, 5000)` |
+| `listen` | Waits for connections to an address; gives a socket and an error. | `l, error := net.listen(net.Address{port = 8080})` |
+| `accept` | Gives the next connection to a listener, its address and an error. | `s, from, error := net.accept(l)` |
+| `receive` | Receives bytes; gives how many and an error. 0 and no error is the end. | `n, error := net.receive(s, buffer)` |
+| `send` | Sends all of a string. | `error := net.send(s, "hello")` |
+| `end_send` | Tells the other end that nothing more is sent. | `net.end_send(s)` |
+| `close` | Closes a socket. | `net.close(s)` |
+| `local_address` | Gives the address of this end. | `net.local_address(l).port` |
+| `peer_address` | Gives the address of the other end. | `net.peer_address(s)` |
+| `Socket` | One end of a connection, or a listener, with its time limit. | `s.timeout_ms = 5000;` |
+| `Error` | Why a call failed; the same on every system. | `if error == .REFUSED { }` |
+| `error_text` | Gives an error as text for people. | `net.error_text(error)` |
+| `Address` | An IPv4 or IPv6 address with a port. | `a: net.Address;` |
+| `parse_ip` | Reads an address with no port in its text; gives the address and a bool. | `net.parse_ip("2001:db8::7", 80)` |
+| `parse_address` | Reads an address and its port; gives the address and a bool. | `net.parse_address("192.0.2.7:80")` |
+| `ip_text` | Writes an address with no port. | `net.ip_text(a)` |
+| `address_text` | Writes an address with its port. | `net.address_text(a)` |
+| `same_address` | Says whether two addresses are the same, with their ports. | `net.same_address(a, b)` |
+
 ## os
 
 Operating system calls for files, directories, paths, arguments, environment, processes and exit.
