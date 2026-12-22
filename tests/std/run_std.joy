@@ -11,7 +11,8 @@
 // program for that system and runs it in WSL (kit.joy).
 //
 // It also runs tests/std/stop.joy, which asks itself to stop (test_stop),
-// and tests/std/zone.joy, in many time zones (test_zones).
+// tests/std/zone.joy, in many time zones (test_zones), and
+// tests/std/crash.joy, whose threads stop the program (test_crash).
 //
 // Usage: joy run tests/std/run_std.joy [--joyc build/joyc/joyc.exe] [--target <name>] [name ...]
 // Work files go to tests/work/run_std/, run_std-linux/ or run_std-macos/.
@@ -328,6 +329,45 @@ test_stop :: (joyc: string, work: string, system: kit.System) -> string {
     return "";
 }
 
+// Threads that stop the program (std/thread, crash.joy): the message, and the
+// line of the thread that did it. For Linux also with threads of the C library,
+// and at last under joy run, which has another limit for deep calls.
+test_crash :: (joyc: string, work: string, system: kit.System) -> string {
+    source := kit.path(kit.root(), "tests", "std", "crash.joy");
+    with_c := os.join(work, "crash_c.joy");
+    kit.write(with_c, str.replace(kit.read(source), "C_LIBRARY :: 0;", "C_LIBRARY :: 1;"));
+    for build in 0..<4 {
+        if build == 2 && system != .LINUX { continue; }
+        if build == 3 && system != kit.host() { break; }
+        exe := os.join(work, kit.exe_name(fmt.sprint("crash%", build)));
+        cmd := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe);
+        if build == 1 { array_add(*cmd, "--guard"); }
+        if build == 2 { array_add(*cmd, with_c); } else { array_add(*cmd, source); }
+        if build < 3 {
+            built := kit.run(cmd);
+            if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
+        }
+        for word in str.split("work deep bad freed", " ") {
+            if build != 1 && str.equal(word, "freed") { break; }
+            if build == 3 && str.equal(word, "deep") { continue; }
+            run := kit.program(exe, system);
+            if build == 3 { run = kit.words(joyc, "run", source, "--"); }
+            array_add(*run, word);
+            r := kit.run(run, "", "", 60000);
+            want := "access violation";
+            place := concat(": ", word);
+            if str.equal(word, "deep") {
+                want = "stack overflow";
+                place = ": down";
+            }
+            good := r.exit_code != 0 && str.starts_with(r.errors, want) && str.contains(str.split(kit.unix_lines(r.errors), "\n")[1], place);
+            if str.equal(word, "work") { good = r.exit_code == 0 && r.errors.count == 0 && str.equal(kit.unix_lines(r.output), "128\n"); }
+            if !good { return fmt.sprint("build % %: exit %, output %, errors %", build, word, r.exit_code, r.output, chars_head(r.errors, 300)); }
+        }
+    }
+    return "";
+}
+
 // The offsets that zone.joy must print, by .NET on Windows and by the C library
 // on the other systems.
 ZONE_WINDOWS :: "$z = [TimeZoneInfo]::Local; for ($t = -2208988800; $t -lt 4102444800; $t += 500009) { $z.GetUtcOffset([DateTimeOffset]::FromUnixTimeSeconds($t)).TotalSeconds }";
@@ -435,6 +475,16 @@ main :: () -> s64 {
             failed += 1;
         } else {
             print("PASS zone.joy\n");
+        }
+    }
+    if selected.count == 0 || name_in("crash", selected) {
+        ran += 1;
+        problem := test_crash(joyc, work, system);
+        if problem.count > 0 {
+            print("FAIL crash.joy: %\n", crlf_text(problem));
+            failed += 1;
+        } else {
+            print("PASS crash.joy\n");
         }
     }
     print("% tests, % passed, % failed\n", ran, ran - failed, failed);

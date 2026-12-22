@@ -8,6 +8,18 @@ str :: #import "std/str";
 
 `Maybe` and `some` are in the runtime and need no import. The `windows`, `linux`, `macos` and `wasi` modules hold internal bindings and are not listed here. The names below are the same on Windows, Linux, macOS and WASI, unless the table says otherwise. A file named `*_windows.joy`, `*_linux.joy`, `*_macos.joy` or `*_wasi.joy` has the part for that system. Examples assume the variables they use exist, as shown by the call itself.
 
+## atomic
+
+Values that several threads use with no lock. Each operation is one step for every other thread. The value has 1, 2, 4 or 8 bytes.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `load` | Gives the value at an address. | `atomic.load(*n)` |
+| `store` | Puts a value at an address. | `atomic.store(*n, 1)` |
+| `swap` | Puts a value at an address and gives the old one. | `atomic.swap(*n, 1)` |
+| `add` | Adds to an integer and gives the old value. | `atomic.add(*n, 1)` |
+| `compare_swap` | Puts a value at an address if another is there. | `atomic.compare_swap(*n, 0, 1)` |
+
 ## fmt
 
 Formats values as text, into a builder, a new string, or standard error.
@@ -337,6 +349,29 @@ Constants: `RUNE_ERROR`, `RUNE_MAX`.
 | `encode` | Writes a rune as UTF-8 at a pointer. | `str.encode(65, p)` |
 | `valid` | Says whether a string is valid UTF-8. | `str.valid("a")` |
 | `rune_count` | Counts the runes in a string. | `str.rune_count("a")` |
+
+## thread
+
+Work that runs at the same time as the rest of the program. WASI has no threads.
+
+Constants: `THREAD_STACK`.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `start` | Starts a thread that runs a procedure on some data. | `t, ok := thread.start(add_up, *job)` |
+| `join` | Waits for the end of a thread and frees it. | `thread.join(t)` |
+| `finished` | Tells whether the work of a thread has ended. | `thread.finished(t)` |
+| `processors` | Gives how many threads can run at the same time. | `thread.processors()` |
+| `Thread` | A thread that `start` gave. | `t: *thread.Thread;` |
+| `Mutex` | A lock that one thread at a time has. A new one is free. | `m: thread.Mutex;` |
+| `lock` | Waits until the lock is free and takes it. | `thread.lock(*m)` |
+| `try_lock` | Takes the lock if it is free. | `thread.try_lock(*m)` |
+| `unlock` | Gives the lock back. | `thread.unlock(*m)` |
+| `Condition` | What threads wait on until another one signals. | `more: thread.Condition;` |
+| `wait` | Unlocks, waits for a signal and locks again. | `thread.wait(*more, *m)` |
+| `wait_for` | As `wait`, with a limit in milliseconds. | `thread.wait_for(*more, *m, 100)` |
+| `signal` | Wakes one thread that waits. | `thread.signal(*more)` |
+| `broadcast` | Wakes all threads that wait. | `thread.broadcast(*more)` |
 
 ## time
 

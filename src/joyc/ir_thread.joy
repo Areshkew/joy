@@ -1,0 +1,151 @@
+// ir_thread.joy: the threads of a program that "joy run" runs.
+//
+// Each is a thread of the system. But the interpreter (ir_run.joy) has its
+// state in globals, so only the thread that has the turn runs Joy code. It gives
+// the turn away while it runs machine code, which may wait for another thread,
+// and after IR_TURN_STEPS instructions. Who wants the turn waits in a line.
+//
+// ir_host_<system>.joy has the lock and the bells: a thread waits on its bell
+// with the lock, and another one rings it.
+
+IR_TURN_STEPS :: 20000;
+IR_THREAD_STACK :: 0x4000000;   // 64 MB for IR_MAX_DEPTH calls, as main has
+
+IrThread :: struct {
+    start: u64;             // the procedure value that it runs, and its argument
+    data: u64;
+    id: u64;                // what ir_host_self gives in it
+    next: *IrThread;        // in the list of all threads
+    behind: *IrThread;      // in the line for the turn
+    bell: [6]u64;
+    // The interpreter's state while another thread has the turn.
+    stack: Arena;
+    frames: Arena;
+    top: s64;
+    depth: s64;
+    fault_pc: s64;
+}
+
+ir_threads: *IrThread;      // all of them, or null in a program that started none
+ir_turn: *IrThread;         // the one that has the turn, or null
+ir_line_first: *IrThread;
+ir_line_last: *IrThread;
+ir_turn_lock: [8]u64;       // for the four above
+
+// A new record in the list of threads.
+ir_thread_record :: () -> *IrThread {
+    t := cast(*IrThread) VirtualAlloc(null, size_of(IrThread), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if t == null { out_of_memory(); }
+    t.bell[0] = IR_BELL_FIRST;
+    ir_host_lock(*ir_turn_lock[0]);
+    t.next = ir_threads;
+    ir_threads = t;
+    ir_host_unlock(*ir_turn_lock[0]);
+    return t;
+}
+
+// A thread that will run procedure value start with the argument data, for a
+// new thread of the system that calls ir_thread_run.
+ir_thread_new :: (start: u64, data: u64) -> *IrThread {
+    if ir_threads == null {
+        ir_turn_lock[0] = IR_LOCK_FIRST;
+        own := ir_thread_record();
+        own.id = ir_host_self();
+        ir_turn = own;
+        ir_steps_left = IR_TURN_STEPS;
+    }
+    t := ir_thread_record();
+    t.start = start;
+    t.data = data;
+    arena_init(*t.stack);
+    arena_init(*t.frames);
+    arena_commit(*t.frames, (IR_MAX_DEPTH + 2) * 8);
+    return t;
+}
+
+// Frees thread t, which does not run.
+ir_thread_drop :: (t: *IrThread) {
+    ir_host_lock(*ir_turn_lock[0]);
+    place := *ir_threads;
+    while place.* != t { place = *place.*.next; }
+    place.* = t.next;
+    ir_host_unlock(*ir_turn_lock[0]);
+    memory_release(t.stack.base, t.stack.reserved);
+    memory_release(t.frames.base, t.frames.reserved);
+    memory_release(cast(*u8) t, size_of(IrThread));
+}
+
+// The work of a new thread of the system: that of thread t. Gives its result.
+ir_thread_run :: (t: *IrThread) -> u64 {
+    t.id = ir_host_self();
+    ir_turn_take(t);
+    c: IrCode;
+    c.aux = 1;
+    r := ir_call_value(t.start, *t.data, *c);
+    ir_turn_give();
+    ir_thread_drop(t);
+    return r;
+}
+
+// Gives the turn of this thread to the first in the line. Gives the thread, for
+// ir_turn_take, or null in a program that started none.
+ir_turn_give :: () -> *IrThread {
+    t := ir_turn;
+    if t == null { return null; }
+    RtlMoveMemory(cast(*u8) *t.stack, cast(*u8) *ir_istack, size_of(Arena));
+    RtlMoveMemory(cast(*u8) *t.frames, cast(*u8) *ir_frame_arena, size_of(Arena));
+    t.top = ir_top;
+    t.depth = ir_depth;
+    t.fault_pc = ir_fault_pc;
+    ir_host_lock(*ir_turn_lock[0]);
+    first := ir_line_first;
+    ir_turn = first;
+    if first != null {
+        ir_line_first = first.behind;
+        ir_host_ring(*first.bell[0]);
+    }
+    ir_host_unlock(*ir_turn_lock[0]);
+    return t;
+}
+
+// Waits until this thread, t, has the turn.
+ir_turn_take :: (t: *IrThread) {
+    if t == null { return; }
+    ir_host_lock(*ir_turn_lock[0]);
+    if ir_turn == null {
+        ir_turn = t;
+    } else {
+        t.behind = null;
+        if ir_line_first == null { ir_line_first = t; } else { ir_line_last.behind = t; }
+        ir_line_last = t;
+        while ir_turn != t { ir_host_wait(*t.bell[0], *ir_turn_lock[0]); }
+    }
+    ir_host_unlock(*ir_turn_lock[0]);
+    RtlMoveMemory(cast(*u8) *ir_istack, cast(*u8) *t.stack, size_of(Arena));
+    RtlMoveMemory(cast(*u8) *ir_frame_arena, cast(*u8) *t.frames, size_of(Arena));
+    ir_frame_fns = cast(*u32) ir_frame_arena.base;
+    ir_frame_pcs = cast(*u32) *ir_frame_arena.base[(IR_MAX_DEPTH + 2) * 4];
+    ir_top = t.top;
+    ir_depth = t.depth;
+    ir_fault_pc = t.fault_pc;
+}
+
+// The interpreter ran its last step: another thread gets the turn. In a #run,
+// which has a limit, it is an error.
+ir_steps_end :: () {
+    if ir_ct_mode { ir_ct_steps_fail(); }
+    ir_steps_left = IR_TURN_STEPS;
+    ir_turn_take(ir_turn_give());
+}
+
+// For a fault: gives this thread the turn, if it ran machine code without it.
+ir_turn_own :: () {
+    if ir_threads == null { return; }
+    id := ir_host_self();
+    ir_host_lock(*ir_turn_lock[0]);
+    t := ir_threads;
+    while t != null && t.id != id { t = t.next; }
+    has := t == ir_turn;
+    ir_host_unlock(*ir_turn_lock[0]);
+    if !has { ir_turn_take(t); }
+}

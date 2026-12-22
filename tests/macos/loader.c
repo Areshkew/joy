@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/futex.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -1598,6 +1599,30 @@ static int sh_mutex_init(struct a_pthread_mutex *m, const void *attr) {
 }
 static int sh_mutex_lock(struct a_pthread_mutex *m) { pthread_mutex_t *l = mutex_of(m); int e = l ? pthread_mutex_lock(l) : EINVAL; return e ? a_errno(e) : 0; }
 static int sh_mutex_unlock(struct a_pthread_mutex *m) { pthread_mutex_t *l = mutex_of(m); int e = l ? pthread_mutex_unlock(l) : EINVAL; return e ? a_errno(e) : 0; }
+static int sh_mutex_trylock(struct a_pthread_mutex *m) { pthread_mutex_t *l = mutex_of(m); int e = l ? pthread_mutex_trylock(l) : EINVAL; return e ? a_errno(e) : 0; }
+
+// Apple's condition has 40 bytes after its signature, too few for glibc's. The count of signals is what a thread waits on.
+struct a_pthread_cond { int64_t sig; int32_t count; char opaque[36]; };
+enum { COND_SIG_INIT = 0x3CB0B1BB }; // PTHREAD_COND_INITIALIZER
+static int cond_wait(struct a_pthread_cond *c, struct a_pthread_mutex *m, const struct a_timespec *rel) {
+  if (c->sig != COND_SIG_INIT) return A_EINVAL;
+  int n = atomic_load((_Atomic int *)&c->count);
+  int e = sh_mutex_unlock(m);
+  if (e) return e;
+  int late = syscall(SYS_futex, &c->count, FUTEX_WAIT_PRIVATE, n, rel, 0, 0) < 0 && errno == ETIMEDOUT;
+  e = sh_mutex_lock(m);
+  return e ? e : late ? a_errno(ETIMEDOUT) : 0;
+}
+static int cond_wake(struct a_pthread_cond *c, int n) {
+  if (c->sig != COND_SIG_INIT) return A_EINVAL;
+  atomic_fetch_add((_Atomic int *)&c->count, 1);
+  syscall(SYS_futex, &c->count, FUTEX_WAKE_PRIVATE, n, 0, 0, 0);
+  return 0;
+}
+static int sh_cond_wait(struct a_pthread_cond *c, struct a_pthread_mutex *m) { return cond_wait(c, m, 0); }
+static int sh_cond_timedwait_rel(struct a_pthread_cond *c, struct a_pthread_mutex *m, const struct a_timespec *t) { return cond_wait(c, m, t); }
+static int sh_cond_signal(struct a_pthread_cond *c) { return cond_wake(c, 1); }
+static int sh_cond_broadcast(struct a_pthread_cond *c) { return cond_wake(c, INT_MAX); }
 static int sh_pthread_once(struct a_pthread_once *o, void (*f)(void)) {
   if (o->sig != A__PTHREAD_ONCE_SIG_init) return A_EINVAL;
   int zero = 0;
@@ -1815,6 +1840,9 @@ static const struct shim { const char *name; void *fn; const char *args; } shims
   SH(pthread_create, "i:pppp"), SH(pthread_join, "i:pp"), SH(pthread_self, "p:"), AS(pthread_attr_init, sh_attr_init, "i:p"),
   AS(pthread_attr_setstacksize, sh_attr_setstacksize, "i:pn"), AS(pthread_attr_destroy, sh_attr_destroy, "i:p"),
   AS(pthread_mutex_init, sh_mutex_init, "i:pp"), AS(pthread_mutex_lock, sh_mutex_lock, "i:p"), AS(pthread_mutex_unlock, sh_mutex_unlock, "i:p"),
+  AS(pthread_mutex_trylock, sh_mutex_trylock, "i:p"), AS(pthread_cond_wait, sh_cond_wait, "i:pp"),
+  AS(pthread_cond_timedwait_relative_np, sh_cond_timedwait_rel, "i:ppp"),
+  AS(pthread_cond_signal, sh_cond_signal, "i:p"), AS(pthread_cond_broadcast, sh_cond_broadcast, "i:p"),
   SH(pthread_once, "i:pp"), SH(sched_yield, "i:"), SH(dlopen, "p:sx"), SH(dlsym, "p:ps"), SH(dlclose, "i:p"), SH(dlerror, "p:"), SH(dladdr, "i:pp"),
   SH(printf, "i:s"), SH(snprintf, "i:pns"), SH(puts, "i:s"), SH(putchar, "i:i"), SH(fflush, "i:p"), SH(strtod, "f:sp"),
   AS(div, div, "n:ii"), AS(ldiv, ldiv, "n:nn"), AS(toupper, toupper, "i:i"), AS(conj, conj, "f:ff"), AS(cabs, cabs, "f:ff"), AS(conjf, conjf, "f:ff"),

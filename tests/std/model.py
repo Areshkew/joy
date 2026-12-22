@@ -798,7 +798,48 @@ def model_utf8suite(out, s):
             out.append("%d 0" % n)
 
 
+def model_atomic(out, s=None):
+    r = Rand(11)
+    for bits in (8, 16, 32, 64):
+        for signed in (False, True):
+            def cut(v):
+                v &= (1 << bits) - 1
+                return v - (1 << bits) if signed and v >> (bits - 1) else v
+            cells = [cut(r.next()) for _ in range(3)]
+            for _ in range(200):
+                op = r.below(5)
+                v = cut(r.next())
+                now = cells[1]
+                if op == 0:
+                    out.append("load %d" % now)
+                elif op == 1:
+                    cells[1] = v
+                elif op == 2:
+                    out.append("swap %d" % now)
+                    cells[1] = v
+                elif op == 3:
+                    out.append("add %d" % now)
+                    cells[1] = cut(now + v)
+                else:
+                    same = r.below(2) != 0
+                    out.append("compare_swap %s" % ("true" if same else "false"))
+                    if same:
+                        cells[1] = v
+            out.append("%d %d %d" % tuple(cells))
+
+
+def model_thread(out, s=None):
+    def mix(n):
+        z = n * 0x9E3779B97F4A7C15 & M64
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9 & M64
+        return z ^ (z >> 27)
+    for round in range(20):
+        sums = [sum(mix(round * 100000 + k * 1000 + i) for i in range(100 * (k + 1))) & M64 for k in range(16)]
+        out.append(" ".join("%d" % v for v in sums + [sum(sums) & M64]))
+
+
 MODELS = {
+    "atomic": model_atomic,
     "fmt": model_fmt,
     "hash": model_hash,
     "json": model_json,
@@ -813,6 +854,7 @@ MODELS = {
     "set": model_set,
     "sort": model_sort,
     "str": model_str,
+    "thread": model_thread,
     "time": model_time,
 }
 

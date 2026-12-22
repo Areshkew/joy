@@ -1,0 +1,79 @@
+// std/thread: work that runs at the same time as the rest of the program.
+//
+//     Job :: struct { from: s64; to: s64; sum: s64; }
+//     add_up :: (j: *Job) { for i in j.from..<j.to { j.sum += i; } }
+//
+//     job := Job{0, 1000000, 0};
+//     t, ok := thread.start(add_up, *job);
+//     ...                         // both run now
+//     thread.join(t);             // job.sum is ready
+//
+// Every thread that starts must be joined. The data stays in use until then,
+// so it must not be a local of a procedure that returns before. Two threads
+// that use the same value, one of them to change it, need a lock (lock.joy) or
+// std/atomic. The program ends when main returns, also when threads still run.
+//
+// The system calls are in thread_windows.joy, thread_linux.joy and
+// thread_macos.joy. WASI has no threads (thread_wasi.joy), and neither has
+// compile-time code.
+
+atomic :: #import "std/atomic";
+
+THREAD_STACK :: 0x800000;       // 8 MB: the stack of a thread
+
+Thread :: struct {
+    work: (*u8);
+    data: *u8;
+    index: s64;             // context.thread_index in it: 1 for the first, 0 is main
+    done: bool;
+    temp: RuntimeTemp;      // its temporary memory
+    system: SystemThread;
+}
+
+// Starts a thread that runs work(data). Gives it and true, or null and false
+// when the system has no room for another. The thread has the default
+// context, with temporary memory of its own that is freed at its end, and
+// its own number in context.thread_index.
+start :: (work: (*T), data: *$T) -> *Thread, bool {
+    w := work;
+    return start_thread((cast(*(*u8)) *w).*, cast(*u8) data);
+}
+
+// Waits until thread t has ended, and frees it: t is of no use after this.
+join :: (t: *Thread) {
+    system_join(t);
+    rt_pages_free(cast(*u8) t, size_of(Thread));
+}
+
+// Has the work of thread t ended? It still needs a join.
+finished :: (t: *Thread) -> bool { return atomic.load(*t.done); }
+
+// What the new thread t does, called by its system's first procedure.
+run_thread :: (t: *Thread) {
+    temp := context.temp_allocator;
+    temp.data = cast(*u8) *t.temp;
+    with_context { temp_allocator = temp; thread_index = t.index; } {
+        t.work(t.data);
+        reset_temp();
+    }
+    first := t.temp.first;
+    if first != null { rt_pages_free(cast(*u8) first, first.size); }
+    atomic.store(*t.done, true);
+}
+
+#private
+
+thread_count: s64;          // the threads that have started
+
+start_thread :: (work: (*u8), data: *u8) -> *Thread, bool {
+    t := cast(*Thread) rt_pages_get(size_of(Thread));
+    if t == null { return null, false; }
+    t.work = work;
+    t.data = data;
+    t.index = atomic.add(*thread_count, 1) + 1;
+    if !system_start(t) {
+        rt_pages_free(cast(*u8) t, size_of(Thread));
+        return null, false;
+    }
+    return t, true;
+}

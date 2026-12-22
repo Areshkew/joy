@@ -13,9 +13,7 @@ ir_Sleep :: (ms: u32) #foreign kernel32 "Sleep";
 PAGE_EXECUTE_READ :: 0x20;
 IR_CRASH_ACCESS :: 0xC0000005;  // the exception codes of faults (ir_crash)
 IR_CRASH_DIVIDE :: 0xC0000094;
-IR_THREAD :: 0x4A4F59;          // the handle CreateThread gives
 IR_HOST_THREAD :: 2;            // the kinds of ir_host_kind
-IR_HOST_WAIT :: 3;
 IR_HOST_COMMAND_LINE :: 4;
 IR_HOST_COMMAND_LINE_W :: 5;
 IR_HOST_CTRL :: 6;
@@ -24,30 +22,50 @@ IR_HOST_CTRL :: 6;
 // call, or one that ir_host_call does.
 ir_host_kind :: (d: u32, dll: *u8, fname: *u8) -> u8 {
     if same_cstr(fname, "CreateThread") { return IR_HOST_THREAD; }
-    if same_cstr(fname, "WaitForSingleObject") { return IR_HOST_WAIT; }
     if same_cstr(fname, "GetCommandLineA") { return IR_HOST_COMMAND_LINE; }
     if same_cstr(fname, "GetCommandLineW") { return IR_HOST_COMMAND_LINE_W; }
     if same_cstr(fname, "SetConsoleCtrlHandler") { return IR_HOST_CTRL; }
     return 1;
 }
 
-// Does the call of foreign procedure d, whose kind is not 1. CreateThread
-// runs its start procedure at once, on this thread; WaitForSingleObject on
-// that thread returns 0.
+// Does the call of foreign procedure d, whose kind is not 1.
 ir_host_call :: (d: u32, v: *u64) -> u64 {
-    if ir_fkind[d] == IR_HOST_THREAD {
-        // CreateThread(sec, stack, start, param, flags, id).
-        c: IrCode;
-        c.aux = 1;
-        ir_call_value(v[2], *v[3], *c);
-        return IR_THREAD;
-    }
+    if ir_fkind[d] == IR_HOST_THREAD { return ir_host_thread(v); }
     if ir_fkind[d] == IR_HOST_COMMAND_LINE { return cast(u64) cast(s64) ir_cmdline; }
     if ir_fkind[d] == IR_HOST_COMMAND_LINE_W { return cast(u64) cast(s64) to_wide(ir_cmdline); }
-    if ir_fkind[d] == IR_HOST_CTRL { return ir_host_ctrl(v[0], cast(s32) v[1]); }
-    if v[0] == IR_THREAD { return 0; }
-    return cast(u64) WaitForSingleObject(cast(*u8) cast(s64) v[0], cast(u32) v[1]);
+    return ir_host_ctrl(v[0], cast(s32) v[1]);
 }
+
+// --- Threads (ir_thread.joy) ---
+
+IR_LOCK_FIRST :: 0;             // the first 8 bytes of a new lock and bell
+IR_BELL_FIRST :: 0;
+ir_host_lock :: (lock: *u64) #foreign kernel32 "AcquireSRWLockExclusive";
+ir_host_unlock :: (lock: *u64) #foreign kernel32 "ReleaseSRWLockExclusive";
+ir_host_ring :: (bell: *u64) #foreign kernel32 "WakeConditionVariable";
+ir_SleepConditionVariableSRW :: (bell: *u64, lock: *u64, ms: u32, flags: u32) -> s32 #foreign kernel32 "SleepConditionVariableSRW";
+ir_GetCurrentThreadId :: () -> u32 #foreign kernel32 "GetCurrentThreadId";
+
+// Lets the lock go, and has it again when bell rings.
+ir_host_wait :: (bell: *u64, lock: *u64) { ir_SleepConditionVariableSRW(bell, lock, 0xFFFFFFFF, 0); }
+
+// The number of this thread.
+ir_host_self :: () -> u64 { return cast(u64) ir_GetCurrentThreadId(); }
+
+// CreateThread(security, stack, start, parameter, flags, id) of the program.
+ir_host_thread :: (v: *u64) -> u64 {
+    t := ir_thread_new(v[2], v[3]);
+    // STACK_SIZE_PARAM_IS_A_RESERVATION
+    flags := cast(u32) v[4] | 0x10000;
+    h := CreateThread(cast(*u8) cast(s64) v[0], IR_THREAD_STACK, ir_thread_start, cast(*u8) t, flags, cast(*u32) cast(s64) v[5]);
+    if h == null { ir_thread_drop(t); }
+    return cast(u64) cast(s64) h;
+}
+
+// The first procedure of the system's thread for the thread t (ir_thread.joy).
+ir_thread_start :: (t: *u8) -> u32 { return cast(u32) ir_thread_run(cast(*IrThread) t); }
+
+// --- Signals ---
 
 // SetConsoleCtrlHandler(handler, add) of the program, which has at most one
 // handler.
@@ -174,7 +192,9 @@ ir_ffi :: (addr: u64, v: *u64, c: *IrCode) -> u64 {
     call := ir_call_machine;
     (cast(*u64) *call).* = cast(u64) cast(s64) ir_machine_code;
     float: u64 = 0;
+    t := ir_turn_give();
     r := call(addr, v, slots * 8, *float);
+    ir_turn_take(t);
     if c.ty == .F32 || c.ty == .F64 { return float; }
     return r;
 }

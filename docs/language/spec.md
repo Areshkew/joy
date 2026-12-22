@@ -694,3 +694,17 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 **36.7** At compile time these procedures of `libSystem` are allowed, by the rules and limits of 22.8 to 22.12. They are `write` to standard output and standard error, `read`, `open` to read a file of the folder, `fstat`, `close`, `mmap` of new memory to read and write, `munmap`, `__error` and `_exit`. Of what `fstat` writes only the size is set. Any other procedure is denied (E0801). Tests: `tests/joy2/sec/029_macos_file_write.joy`, `tests/joy2/sec/030_macos_process.joy`
 
 **36.8** `joyc` itself runs on macOS arm64, with the same commands, messages and exit codes as on Windows, and makes the same bytes for the same target. There `joy run`, `#run` and `build.joy` run code made for macOS. Such a program has no memory below 4 GB, so in a build for `wasm32-wasi` on a Mac a `#run` is an error (E0801). Tests: `tests/cli/check_cli.joy`, `tests/joy2/meta/029_build_host.joy`
+
+## 37. Atomic operations and threads
+
+**37.1** The library `"atomic"` in `#library` is no file: its procedures are code of `joyc` itself, on every target. `load`, `store`, `swap`, `add` and `compare_swap`, each with the size `1`, `2`, `4` or `8` at the end of its name, work on that many bytes at an address. The address must be a multiple of the size. Each is one step for every other thread, and all threads see these steps in one order. `swap`, `add` and `compare_swap` give the value from before the step, and `compare_swap` stores its third argument only if that value is the second one. They work at compile time too. `std/atomic` has them for a value of any type of these sizes. Tests: `tests/std/run_std.joy`
+
+**37.2** `std/thread` starts a thread with a procedure and the pointer that it gets. The thread runs with the default context (20.5), not that of its creator, and has a stack of 8 MB. Its `context.temp_allocator` has memory of its own, which is freed when the thread ends. Its `context.thread_index` is a number above 0 that no other thread of the program gets, and `main` has 0. The program ends when `main` returns, also when threads still run. Tests: `tests/std/run_std.joy`
+
+**37.3** A failed check or a fault in a thread stops the whole program, with the message and the trace of 31.2, 34.2 or 36.2. The trace is that of the thread. A full stack of a thread is `stack overflow`, as in `main`. Tests: `tests/std/run_std.joy`
+
+**37.4** A program for Linux that uses a C library, and every `.so` and `.o`, makes its threads with `pthread_create`, with the stack size that the C library chooses. Any other program for Linux makes them itself. Tests: `tests/std/run_std.joy`
+
+**37.5** A `Mutex` and a `Condition` of `std/thread` are ready when all their bytes are 0, so a new variable needs no call before its first use, and nothing is freed. All that a thread wrote before an `unlock` is seen by the next one that gets the lock. A `wait` can return with no signal. Tests: `tests/std/run_std.joy`
+
+**37.6** A program for `wasm32-wasi` cannot start a thread: `thread.start` gives `false` as its second result. At compile time a start is denied (E0801). In both, a lock is free and a `wait` returns at once. Tests: `tests/joy2/lang/049_wasi_no_threads.joy`, `tests/joy2/sec/008_thread.joy`, `tests/joy2/sec/031_linux_thread.joy`, `tests/joy2/sec/032_macos_thread.joy`

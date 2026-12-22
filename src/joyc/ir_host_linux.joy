@@ -1,9 +1,10 @@
 // ir_host_linux.joy: how joyc run (ir_run.joy) calls foreign procedures on
 // Linux, in place of ir_host_windows.joy: a system call is made for the
-// program, and a C procedure is found with dlopen and dlsym. Those two are
-// all that joyc uses of libc (docs/plan/phase3.md, choice 1).
+// program, and a C procedure is found with dlopen and dlsym. Those two and the
+// threads are all that joyc uses of libc.
 
 libc :: #library "libc.so.6";
+ir_pthreads :: #library "libpthread.so.0";
 ir_dlopen :: (name: *u8, flags: s32) -> *u8 #foreign libc "dlopen";
 ir_dlsym :: (library: *u8, name: *u8) -> *u8 #foreign libc "dlsym";
 ir_sigaction :: (signal: s64, action: *RtSigaction, old: *u8, mask_size: s64) -> s64 #foreign linux "rt_sigaction";
@@ -32,15 +33,21 @@ IR_HOST_SWAP :: 3;
 IR_HOST_JOY_SYSCALL :: 4;      // these two are for a joyc in the interpreter
 IR_HOST_JOY_CALL :: 5;
 IR_HOST_SIGACTION :: 6;
+IR_HOST_THREAD :: 7;
+IR_HOST_JOIN :: 8;
+IR_HOST_LIBC :: 9;
 
 // The kind of foreign procedure d, fname of dll: 1 for one to find and
 // call, or one that ir_host_call does. For a system call ir_gaddr[d]
 // becomes its number.
 ir_host_kind :: (d: u32, dll: *u8, fname: *u8) -> u8 {
+    if same_cstr(fname, "pthread_create") || same_cstr(fname, "joy_pthread_create") { return IR_HOST_THREAD; }
     if !tg_is_syscall(cast(s64) d) { return 1; }
     if same_cstr(fname, "joy_swap") { return IR_HOST_SWAP; }
     if same_cstr(fname, "joy_syscall") { return IR_HOST_JOY_SYSCALL; }
     if same_cstr(fname, "joy_call") { return IR_HOST_JOY_CALL; }
+    if same_cstr(fname, "joy_pthread_join") { return IR_HOST_JOIN; }
+    if same_cstr(fname, "joy_libc") { return IR_HOST_LIBC; }
     ir_gaddr[d] = cast(u64) sysv64_number(fname);
     if same_cstr(fname, "rt_sigaction") { return IR_HOST_SIGACTION; }
     return IR_HOST_SYSCALL;
@@ -49,7 +56,6 @@ ir_host_kind :: (d: u32, dll: *u8, fname: *u8) -> u8 {
 // Does the call of foreign procedure d, whose kind is not 1.
 ir_host_call :: (d: u32, v: *u64) -> u64 {
     if ir_fkind[d] == IR_HOST_SWAP {
-        // The program has one thread.
         old := ir_peek(v[0], .I64);
         ir_poke(v[0], v[1], .I64);
         return old;
@@ -60,6 +66,9 @@ ir_host_call :: (d: u32, v: *u64) -> u64 {
         return 0;
     }
     if ir_fkind[d] == IR_HOST_SIGACTION && v[1] != 0 { return ir_host_sigaction(v); }
+    if ir_fkind[d] == IR_HOST_THREAD { return ir_host_thread(v); }
+    if ir_fkind[d] == IR_HOST_JOIN { return ir_host_join(v); }
+    if ir_fkind[d] == IR_HOST_LIBC { return 1; }        // joyc has the C library
     block: [7]u64;
     block[0] = ir_gaddr[d];
     // A parameter of less than 64 bits is widened by its type: the kernel
@@ -71,8 +80,50 @@ ir_host_call :: (d: u32, v: *u64) -> u64 {
         if ty_table[t].signed { block[i + 1] = cast(u64) ir_sx(v[i], ir_ty_of(t)); }
         f = ty_fields[f].next;
     }
-    return ir_trunc_bits(cast(u64) ir_joy_syscall(*block[0]), ir_ret_ty(ck_decls[d].ty));
+    t := ir_turn_give();
+    r := cast(u64) ir_joy_syscall(*block[0]);
+    ir_turn_take(t);
+    return ir_trunc_bits(r, ir_ret_ty(ck_decls[d].ty));
 }
+
+// --- Threads (ir_thread.joy) ---
+
+IR_LOCK_FIRST :: 0;             // the first 8 bytes of a new lock and bell
+IR_BELL_FIRST :: 0;
+ir_host_lock :: (lock: *u64) #foreign ir_pthreads "pthread_mutex_lock";
+ir_host_unlock :: (lock: *u64) #foreign ir_pthreads "pthread_mutex_unlock";
+ir_host_wait :: (bell: *u64, lock: *u64) #foreign ir_pthreads "pthread_cond_wait";
+ir_host_ring :: (bell: *u64) #foreign ir_pthreads "pthread_cond_signal";
+ir_host_self :: () -> u64 #foreign ir_pthreads "pthread_self";
+ir_pthread_attr_init :: (attributes: *u64) -> s32 #foreign ir_pthreads "pthread_attr_init";
+ir_pthread_attr_setstacksize :: (attributes: *u64, size: s64) -> s32 #foreign ir_pthreads "pthread_attr_setstacksize";
+ir_pthread_create :: (thread: *u64, attributes: *u64, start: (*u8) -> *u8, data: *u8) -> s32 #foreign ir_pthreads "pthread_create";
+ir_pthread_join :: (thread: u64, result: **u8) -> s32 #foreign ir_pthreads "pthread_join";
+
+// pthread_join(thread, result) of the program.
+ir_host_join :: (v: *u64) -> u64 {
+    t := ir_turn_give();
+    r := ir_pthread_join(v[0], cast(**u8) cast(s64) v[1]);
+    ir_turn_take(t);
+    return cast(u64) r;
+}
+
+// pthread_create(thread, attributes, start, argument) of the program, with
+// joyc's own attributes.
+ir_host_thread :: (v: *u64) -> u64 {
+    t := ir_thread_new(v[2], v[3]);
+    a: [8]u64;
+    ir_pthread_attr_init(*a[0]);
+    ir_pthread_attr_setstacksize(*a[0], IR_THREAD_STACK);
+    failed := ir_pthread_create(cast(*u64) cast(s64) v[0], *a[0], ir_thread_start, cast(*u8) t);
+    if failed != 0 { ir_thread_drop(t); }
+    return cast(u64) failed;
+}
+
+// The first procedure of the system's thread for the thread t (ir_thread.joy).
+ir_thread_start :: (t: *u8) -> *u8 #c_abi { return cast(*u8) cast(s64) ir_thread_run(cast(*IrThread) t); }
+
+// --- Signals ---
 
 // rt_sigaction(signal, action, old, mask_size) of the program.
 ir_host_sigaction :: (v: *u64) -> u64 {
@@ -183,7 +234,9 @@ ir_ffi :: (addr: u64, v: *u64, c: *IrCode) -> u64 {
         }
     }
     b.size = b.size | 8;
+    t := ir_turn_give();
     ir_joy_call(addr, *b);
+    ir_turn_take(t);
     if pair == 0 {
         if c.ty == .F32 || c.ty == .F64 { return b.floats[0]; }
         return b.ints[0];

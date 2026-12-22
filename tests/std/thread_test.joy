@@ -1,0 +1,294 @@
+// Tests of std/thread: threads that add up numbers, use the heap and their
+// own temporary memory, and start other threads, and threads that share a counter
+// and a queue with locks. The sums are those that tests/std/model.py computes.
+
+#load "common/common.joy";
+thread :: #import "std/thread";
+atomic :: #import "std/atomic";
+time :: #import "std/time";
+
+THREADS :: 16;
+
+// The numbers from a seed, added up by one thread.
+Job :: struct {
+    seed: u64;
+    count: s64;
+    sum: u64;
+    index: s64;         // context.thread_index of the thread
+    temp_ok: bool;
+}
+
+total: u64;             // of all jobs, by atomic.add
+
+// A number by itself for each step, as rand_next has one state for all.
+mix :: (n: u64) -> u64 {
+    z := n * 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    return z ^ (z >> 27);
+}
+
+add_up :: (j: *Job) {
+    j.index = context.thread_index;
+    for i in 0..<j.count {
+        v := mix(j.seed + cast(u64) i);
+        j.sum += v;
+        atomic.add(*total, v);
+    }
+}
+
+run_jobs :: (jobs: []Job, work: (*Job)) {
+    threads: [THREADS]*thread.Thread;
+    for *j, k in jobs {
+        t, ok := thread.start(work, j);
+        assert(ok, "a thread does not start");
+        threads[k] = t;
+    }
+    for k in 0..<jobs.count { thread.join(threads[k]); }
+}
+
+test_index :: () @test {
+    assert(context.thread_index == 0, "the index of main");
+    jobs: [THREADS]Job;
+    run_jobs(jobs[0..<THREADS], add_up);
+    for a in 0..<THREADS {
+        assert(jobs[a].index > 0, "the index of a thread");
+        for b in 0..<a { assert(jobs[a].index != jobs[b].index, "two threads with one index"); }
+    }
+    assert(context.thread_index == 0, "the index of main after threads");
+}
+
+// Blocks of the heap and of temporary memory that no other thread changes.
+use_memory :: (j: *Job) {
+    j.temp_ok = true;
+    for round in 0..<2 {
+        blocks: [50]*u64;
+        for *b, k in blocks {
+            b.* = cast(*u64) temp_alloc(8 * (k + 1));
+            if k % 2 == 0 { b.* = cast(*u64) alloc(8 * (k + 1)); }
+            for i in 0..k { b.*[i] = j.seed + cast(u64) i; }
+        }
+        for b, k in blocks {
+            for i in 0..k {
+                if b[i] != j.seed + cast(u64) i { j.temp_ok = false; }
+            }
+            if k % 2 == 0 { free(cast(*u8) b); }
+        }
+        // More than one chunk of temporary memory.
+        big := temp_alloc(1200000);
+        big[1199999] = 1;
+        reset_temp();
+    }
+}
+
+test_memory :: () @test {
+    mine := cast(*u64) temp_alloc(8);
+    mine.* = 77;
+    jobs: [THREADS]Job;
+    for *j, k in jobs { j.seed = cast(u64) k * 1000; }
+    run_jobs(jobs[0..<THREADS], use_memory);
+    for j in jobs { assert(j.temp_ok, "a block that another thread changed"); }
+    assert(mine.* == 77, "the temporary memory of main");
+}
+
+nested :: (j: *Job) {
+    inner := Job{j.seed, j.count, 0, 0, false};
+    t, ok := thread.start(add_up, *inner);
+    assert(ok, "a thread does not start in a thread");
+    thread.join(t);
+    j.sum = inner.sum;
+}
+
+deep :: (n: *s64) { n.* = down(n.*); }
+
+down :: (n: s64) -> s64 {
+    room: [100]s64;
+    room[n % 100] = n;
+    if n == 0 { return 0; }
+    return down(n - 1) + room[n % 100];
+}
+
+test_deep :: () @test {
+    n := 5000;
+    t, ok := thread.start(deep, *n);
+    assert(ok, "a thread does not start");
+    thread.join(t);
+    assert(n == 5000 * 5001 / 2, "a deep call in a thread");
+}
+
+test_finished :: () @test {
+    n := 3;
+    t, ok := thread.start(deep, *n);
+    assert(ok, "a thread does not start");
+    while !thread.finished(t) { }
+    assert(n == 6, "the result of a finished thread");
+    thread.join(t);
+}
+
+// A counter that needs its lock: another thread sees it halfway.
+Counter :: struct {
+    m: thread.Mutex;
+    n: s64;
+    twice: s64;         // always 2 * n when m is free
+    bad: s64;
+    tries: s64;         // times that try_lock got it
+}
+
+count_up :: (c: *Counter) {
+    for i in 0..<2000 {
+        if i % 4 == 0 && thread.try_lock(*c.m) {
+            c.tries += 1;
+        } else {
+            thread.lock(*c.m);
+        }
+        if c.twice != 2 * c.n { c.bad += 1; }
+        c.n += 1;
+        c.twice += 2;
+        thread.unlock(*c.m);
+    }
+}
+
+run_all :: (work: (*T), data: *$T) {
+    threads: [THREADS]*thread.Thread;
+    for k in 0..<THREADS {
+        t, ok := thread.start(work, data);
+        assert(ok, "a thread does not start");
+        threads[k] = t;
+    }
+    for t in threads { thread.join(t); }
+}
+
+test_mutex :: () @test {
+    c: Counter;
+    run_all(count_up, *c);
+    assert(c.n == THREADS * 2000 && c.twice == 2 * c.n && c.bad == 0, "a counter with a lock");
+    assert(c.tries > 0 && thread.try_lock(*c.m), "try_lock of a free lock");
+}
+
+try_it :: (c: *Counter) { if thread.try_lock(*c.m) { c.bad = 1; } }
+
+test_try_lock :: () @test {
+    c: Counter;
+    thread.lock(*c.m);
+    t, ok := thread.start(try_it, *c);
+    assert(ok, "a thread does not start");
+    thread.join(t);
+    thread.unlock(*c.m);
+    assert(c.bad == 0, "try_lock of a lock that another thread has");
+}
+
+// A queue with room for 4 numbers. Half of the threads put the numbers from 1
+// to 500 in it and the others take them out.
+Queue :: struct {
+    m: thread.Mutex;
+    room: thread.Condition;
+    more: thread.Condition;
+    items: [4]s64;
+    count: s64;
+    first: s64;
+    started: s64;
+    taken: s64;         // the sum of what came out
+}
+
+use_queue :: (q: *Queue) {
+    puts := atomic.add(*q.started, 1) % 2 == 0;
+    for i in 1..500 {
+        thread.lock(*q.m);
+        if puts {
+            while q.count == 4 { thread.wait(*q.room, *q.m); }
+            q.items[(q.first + q.count) % 4] = i;
+            q.count += 1;
+            thread.signal(*q.more);
+        } else {
+            while q.count == 0 { thread.wait(*q.more, *q.m); }
+            q.taken += q.items[q.first];
+            q.first = (q.first + 1) % 4;
+            q.count -= 1;
+            thread.signal(*q.room);
+        }
+        thread.unlock(*q.m);
+    }
+}
+
+test_queue :: () @test {
+    q: Queue;
+    run_all(use_queue, *q);
+    assert(q.count == 0 && q.taken == THREADS / 2 * (500 * 501 / 2), "a queue");
+}
+
+// All threads wait until the last one is here.
+Gate :: struct {
+    m: thread.Mutex;
+    open: thread.Condition;
+    here: s64;
+    passed: s64;
+}
+
+pass_gate :: (g: *Gate) {
+    thread.lock(*g.m);
+    g.here += 1;
+    if g.here == THREADS { thread.broadcast(*g.open); }
+    while g.here < THREADS { thread.wait(*g.open, *g.m); }
+    g.passed += 1;
+    thread.unlock(*g.m);
+}
+
+test_broadcast :: () @test {
+    g: Gate;
+    run_all(pass_gate, *g);
+    assert(g.passed == THREADS, "a broadcast");
+}
+
+test_wait_for :: () @test {
+    g: Gate;
+    thread.lock(*g.m);
+    start := time.monotonic_ns();
+    // It may wake for no reason, but not many times.
+    rounds := 0;
+    while thread.wait_for(*g.open, *g.m, 50) { rounds += 1; }
+    passed := time.monotonic_ns() - start;
+    assert(passed >= 30000000 && rounds < 100, "a wait of 50 ms");
+    assert(!thread.wait_for(*g.open, *g.m, -5) && !thread.try_lock(*g.m), "a wait of no time");
+    thread.unlock(*g.m);
+}
+
+// At compile time a lock is free and no wait waits.
+LOCKED :: #run lock_it();
+
+lock_it :: () -> s64 {
+    g: Gate;
+    thread.lock(*g.m);
+    thread.wait(*g.open, *g.m);
+    if thread.wait_for(*g.open, *g.m, 1000) { return 1; }
+    thread.signal(*g.open);
+    thread.broadcast(*g.open);
+    thread.unlock(*g.m);
+    if !thread.try_lock(*g.m) { return 2; }
+    return 7;
+}
+
+test_locks_run :: () @test { assert(LOCKED == 7, "locks in a #run"); }
+
+main :: () -> s64 {
+    test_index();
+    test_memory();
+    test_deep();
+    test_finished();
+    test_mutex();
+    test_try_lock();
+    test_queue();
+    test_broadcast();
+    test_wait_for();
+    test_locks_run();
+    assert(thread.processors() >= 1, "no processor");
+    jobs: [THREADS]Job;
+    for round in 0..<20 {
+        atomic.store(*total, 0);
+        for *j, k in jobs { j.* = Job{cast(u64) (round * 100000 + k * 1000), 100 * (k + 1), 0, 0, false}; }
+        work := add_up;
+        if round % 2 == 1 { work = nested; }
+        run_jobs(jobs[0..<THREADS], work);
+        for j in jobs { print("% ", j.sum); }
+        print("%\n", total);
+    }
+    return 0;
+}

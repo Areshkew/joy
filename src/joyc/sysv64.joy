@@ -183,10 +183,16 @@ sysv64_is_syscall :: (d: s64) -> bool {
 // address of its own return address, where a stack trace starts. "joy_swap"
 // is an atomic exchange: it puts its second argument at the address in the
 // first, and gives what was there. "joy_syscall" and "joy_call" are for the
-// interpreter (ir_host_linux.joy). The other names with "joy_" are for
-// compile-time code (ct_syscall.joy): no program gets to a call of them.
+// interpreter (ir_host_linux.joy). "joy_clone" starts a thread
+// (sysv64_clone), and those of sysv64_libc_name wait for sysv64_threads. The
+// other names with "joy_" are for compile-time code (ct_syscall.joy): no
+// program gets to a call of them.
 sysv64_syscall :: (d: s64) {
     dll, name := ir_foreign_names(cast(u32) d);
+    if sysv64_libc_name(name) >= 0 {
+        sysv64_libc_procs[sysv64_libc_name(name)] = d;
+        return;
+    }
     start := obj_pos();
     prologue := 0;
     dbg_proc_start();
@@ -210,6 +216,8 @@ sysv64_syscall :: (d: s64) {
         obj_byte(0x05);
     } else if same_cstr(name, "joy_call") {
         prologue = sysv64_joy_call(start);
+    } else if same_cstr(name, "joy_clone") {
+        sysv64_clone();
     } else if same_cstr(name, "joy_heap") || same_cstr(name, "joy_start") {
         x64_mov_ri(4, X64_RAX, 0);
     } else {
@@ -219,6 +227,75 @@ sysv64_syscall :: (d: s64) {
     x64_ret();
     x64_unwind_end(obj_pos(), prologue);
     dbg_proc_done(cast(u32) d, start, obj_pos());
+}
+
+// The code of "joy_clone" up to its ret, joy_clone(stack, id, start, data): a
+// new thread runs start(data) on the stack that ends at stack, and then ends.
+// Gives its number, or an error. The kernel puts the number at id too, and 0
+// when the thread has ended, and wakes who waits there. For a program with no
+// C library: that needs to make its threads itself.
+sysv64_clone :: () {
+    x64_alu_ri(X64_SUB, 8, X64_RDI, 16);
+    x64_mov_mr(8, x64_mem(X64_RDI, 0), X64_RDX);
+    x64_mov_mr(8, x64_mem(X64_RDI, 8), X64_RCX);
+    x64_mov_rr(8, X64_RDX, X64_RSI);
+    x64_mov_rr(8, CG_R10, X64_RSI);
+    x64_mov_rr(8, X64_RSI, X64_RDI);
+    // CLONE_VM, FS, FILES, SIGHAND, THREAD, SYSVSEM, PARENT_SETTID and
+    // CHILD_CLEARTID.
+    x64_mov_ri(4, X64_RDI, 0x350F00);
+    sysv64_kernel_call(56);
+    x64_test_rr(8, X64_RAX, X64_RAX);
+    parent := obj_label();
+    x64_jcc(X64_CC_NE, parent);
+    x64_pop(X64_RAX);
+    x64_pop(X64_RDI);
+    x64_call_r(X64_RAX);
+    x64_mov_ri(4, X64_RDI, 0);
+    sysv64_kernel_call(60);
+    obj_place(parent);
+}
+
+// The procedures that are different in a program with a C library, by the
+// number that sysv64_libc_name gives their name, or 0 if it has none:
+// "joy_libc" gives 1 there and else 0, and the others are those of the C
+// library, or give -1.
+sysv64_libc_procs: [3]s64;
+
+// The number of name in sysv64_libc_procs, or -1.
+sysv64_libc_name :: (name: *u8) -> s64 {
+    if same_cstr(name, "joy_libc") { return 0; }
+    if same_cstr(name, "joy_pthread_create") { return 1; }
+    if same_cstr(name, "joy_pthread_join") { return 2; }
+    return -1;
+}
+
+// Their code, when all other procedures are built, so that all imports are
+// known. "libpthread.so.0" is there with every version of glibc; since 2.34
+// its procedures are in libc.so.6, where the dynamic linker finds them.
+sysv64_threads :: () {
+    with_c := out_kind != OUT_EXE || obj_import_count > 0;
+    for k in 0..<3 {
+        d := sysv64_libc_procs[k];
+        if d == 0 { continue; }
+        start := obj_pos();
+        dbg_proc_start();
+        x64_unwind_begin(start);
+        obj_place(cg_proc_label(d));
+        if k == 0 {
+            x64_mov_ri(4, X64_RAX, cast(s64) with_c);
+            x64_ret();
+        } else if with_c {
+            name: *u8 = "pthread_create";
+            if k == 2 { name = "pthread_join"; }
+            x64_jmp_m(x64_mem_rip(obj_import("libpthread.so.0", cg_cstring(name)), 0));
+        } else {
+            x64_mov_ri(8, X64_RAX, -1);
+            x64_ret();
+        }
+        x64_unwind_end(obj_pos(), 0);
+        dbg_proc_done(cast(u32) d, start, obj_pos());
+    }
 }
 
 // The code of "joy_call", which starts at code offset start: calls the C
@@ -256,7 +333,7 @@ sysv64_joy_call :: (start: s64) -> s64 {
 // The number of the system call name (arch/x86/entry/syscalls/
 // syscall_64.tbl of Linux). Stops for a name that is not in the list.
 sysv64_number :: (name: *u8) -> s64 {
-    list: *u8 = "read 0 write 1 close 3 fstat 5 lseek 8 mmap 9 mprotect 10 munmap 11 rt_sigaction 13 rt_sigreturn 15 pread64 17 sched_yield 24 pipe2 293 madvise 28 dup2 33 nanosleep 35 getpid 39 fork 57 execve 59 exit 60 wait4 61 kill 62 fcntl 72 fsync 74 ftruncate 77 getcwd 79 chdir 80 rename 82 mkdir 83 rmdir 84 unlink 87 readlink 89 getrlimit 97 setrlimit 160 sigaltstack 131 getdents64 217 clock_gettime 228 exit_group 231 openat 257 newfstatat 262 poll 7 access 21 chmod 90 setpgid 109 prctl 157 waitid 247 getrandom 318 memfd_create 319 ";
+    list: *u8 = "read 0 write 1 close 3 fstat 5 lseek 8 mmap 9 mprotect 10 munmap 11 rt_sigaction 13 rt_sigreturn 15 pread64 17 sched_yield 24 futex 202 sched_getaffinity 204 pipe2 293 madvise 28 dup2 33 nanosleep 35 getpid 39 fork 57 execve 59 exit 60 wait4 61 kill 62 fcntl 72 fsync 74 ftruncate 77 getcwd 79 chdir 80 rename 82 mkdir 83 rmdir 84 unlink 87 readlink 89 getrlimit 97 setrlimit 160 sigaltstack 131 getdents64 217 clock_gettime 228 exit_group 231 openat 257 newfstatat 262 poll 7 access 21 chmod 90 setpgid 109 prctl 157 waitid 247 getrandom 318 memfd_create 319 ";
     n := cstr_len(name);
     i := 0;
     while list[i] != 0 {

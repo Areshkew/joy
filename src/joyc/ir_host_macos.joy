@@ -23,7 +23,6 @@ IrCallBlock :: struct {
 IR_CRASH_ACCESS :: 11;          // the signals of faults (ir_crash)
 IR_CRASH_DIVIDE :: 5;
 IR_HOST_THREAD :: 2;            // the kinds of ir_host_kind
-IR_HOST_JOIN :: 3;
 IR_HOST_STACK :: 4;
 IR_HOST_SWAP :: 5;
 IR_HOST_JOY_CALL :: 6;          // for a joyc in the interpreter
@@ -33,7 +32,6 @@ IR_HOST_SIGACTION :: 7;
 // call, or one that ir_host_call does.
 ir_host_kind :: (d: u32, dll: *u8, fname: *u8) -> u8 {
     if same_cstr(fname, "pthread_create") { return IR_HOST_THREAD; }
-    if same_cstr(fname, "pthread_join") { return IR_HOST_JOIN; }
     if same_cstr(fname, "sigaction") { return IR_HOST_SIGACTION; }
     if !tg_is_syscall(cast(s64) d) { return 1; }
     if same_cstr(fname, "joy_swap") { return IR_HOST_SWAP; }
@@ -41,16 +39,10 @@ ir_host_kind :: (d: u32, dll: *u8, fname: *u8) -> u8 {
     return IR_HOST_STACK;
 }
 
-// Does the call of foreign procedure d, whose kind is not 1. pthread_create
-// runs its start procedure at once, on this thread, and pthread_join has
-// nothing to wait for. An interpreted procedure has no frame.
+// Does the call of foreign procedure d, whose kind is not 1. An interpreted
+// procedure has no frame.
 ir_host_call :: (d: u32, v: *u64) -> u64 {
-    if ir_fkind[d] == IR_HOST_THREAD {
-        // pthread_create(thread, attributes, start, argument).
-        c: IrCode;
-        c.aux = 1;
-        ir_call_value(v[2], *v[3], *c);
-    }
+    if ir_fkind[d] == IR_HOST_THREAD { return ir_host_thread(v); }
     if ir_fkind[d] == IR_HOST_SWAP {
         old := ir_peek(v[0], .I64);
         ir_poke(v[0], v[1], .I64);
@@ -60,6 +52,36 @@ ir_host_call :: (d: u32, v: *u64) -> u64 {
     if ir_fkind[d] == IR_HOST_JOY_CALL { ir_joy_call(v[0], cast(*IrCallBlock) cast(s64) v[1]); }
     return 0;
 }
+
+// --- Threads (ir_thread.joy) ---
+
+IR_LOCK_FIRST :: 0x32AAABA7;    // the first 8 bytes of a new lock and bell
+IR_BELL_FIRST :: 0x3CB0B1BB;
+ir_host_lock :: (lock: *u64) #foreign apple_c "pthread_mutex_lock";
+ir_host_unlock :: (lock: *u64) #foreign apple_c "pthread_mutex_unlock";
+ir_host_wait :: (bell: *u64, lock: *u64) #foreign apple_c "pthread_cond_wait";
+ir_host_ring :: (bell: *u64) #foreign apple_c "pthread_cond_signal";
+ir_host_self :: () -> u64 #foreign apple_c "pthread_self";
+ir_pthread_attr_init :: (attributes: *u64) -> s32 #foreign apple_c "pthread_attr_init";
+ir_pthread_attr_setstacksize :: (attributes: *u64, size: s64) -> s32 #foreign apple_c "pthread_attr_setstacksize";
+ir_pthread_create :: (thread: *u64, attributes: *u64, start: (*u8) -> *u8, data: *u8) -> s32 #foreign apple_c "pthread_create";
+
+// pthread_create(thread, attributes, start, argument) of the program, with
+// joyc's own attributes.
+ir_host_thread :: (v: *u64) -> u64 {
+    t := ir_thread_new(v[2], v[3]);
+    a: [8]u64;
+    ir_pthread_attr_init(*a[0]);
+    ir_pthread_attr_setstacksize(*a[0], IR_THREAD_STACK);
+    failed := ir_pthread_create(cast(*u64) cast(s64) v[0], *a[0], ir_thread_start, cast(*u8) t);
+    if failed != 0 { ir_thread_drop(t); }
+    return cast(u64) failed;
+}
+
+// The first procedure of the system's thread for the thread t (ir_thread.joy).
+ir_thread_start :: (t: *u8) -> *u8 #c_abi { return cast(*u8) cast(s64) ir_thread_run(cast(*IrThread) t); }
+
+// --- Signals ---
 
 // sigaction(signal, action, old) of the program.
 ir_host_sigaction :: (v: *u64) -> u64 {
@@ -165,7 +187,9 @@ ir_ffi :: (addr: u64, v: *u64, c: *IrCode) -> u64 {
             b.size = round_up(cast(s64) how[k], 16);
         }
     }
+    t := ir_turn_give();
     ir_joy_call(addr, *b);
+    ir_turn_take(t);
     if (aux & IR_PAIR) == 0 {
         if c.ty == .F32 || c.ty == .F64 { return b.floats[0]; }
         return b.ints[0];
