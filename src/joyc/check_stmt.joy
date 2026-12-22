@@ -5,8 +5,9 @@
 // locals count toward the 4096-byte limit (joy0.md section 6). The
 // offset of a local is the distance from rbp to its first byte.
 //
-// The first error in a body makes the rest of it silent: the statement
-// loops stop.
+// The first error in a statement makes the rest of it silent (ck_silent);
+// the next statement starts clean (ck_go_on). A local whose declaration
+// failed has the type ty_err, so a use of it gives no message.
 
 // What checking a body changes; a body checked on demand (ct.joy), in
 // the middle of another body or declaration, saves and restores it.
@@ -16,6 +17,7 @@ CkBodyState :: struct {
     cur: u32;
     inst: u32;
     silent: bool;
+    bad: bool;
     local_count: s64;
     local_base: s64;
     locals_end: s64;
@@ -30,16 +32,17 @@ ck_check_body :: (n: u32) {
     if nodes[n].kind != .D_PROC || ck_flag(n, F_FOREIGN) { return; }
     d := node_ref[n];
     if ck_decls[d].kind != .PROC || ck_decls[d].state != 2 || ck_decls[d].body != 0 { return; }
-    s := CkBodyState{ck_proc, ck_module, ck_cur, ck_inst_cur, ck_silent, ck_local_count, ck_local_base, ck_locals_end, ck_loops, ck_defer, ck_defer_loops};
+    s := CkBodyState{ck_proc, ck_module, ck_cur, ck_inst_cur, ck_silent, ck_body_bad, ck_local_count, ck_local_base, ck_locals_end, ck_loops, ck_defer, ck_defer_loops};
     ck_local_base = ck_local_count;
     ck_check_body_now(n, d);
     ck_decls[d].body = 1;
-    if ck_silent { ck_decls[d].body = 2; }
+    if ck_silent || ck_body_bad { ck_decls[d].body = 2; }
     ck_proc = s.proc;
     ck_module = s.module;
     ck_cur = s.cur;
     ck_inst_cur = s.inst;
     ck_silent = s.silent;
+    ck_body_bad = s.bad;
     ck_local_count = s.local_count;
     ck_local_base = s.local_base;
     ck_locals_end = s.locals_end;
@@ -58,6 +61,7 @@ ck_check_body_now :: (n: u32, d: u32) {
     ck_inst_cur = ck_inst_of(d);
     ck_cur = 0;
     ck_silent = false;
+    ck_body_bad = false;
     ck_locals_end = 0;
     ck_loops = 0;
     ck_defer = 0;
@@ -87,7 +91,7 @@ ck_check_body_now :: (n: u32, d: u32) {
     }
     body := nodes[n].c;
     ck_block(body);
-    if ck_silent { return; }
+    if ck_body_bad { return; }
     if ty_table[ck_decls[d].ty].ret != 0 {
         s := nodes[body].a;
         while s != 0 && nodes[s].next != 0 { s = nodes[s].next; }
@@ -136,13 +140,42 @@ ck_declare_local :: (name: u32, t: s64, ty: u32) -> u32 {
     return d;
 }
 
-// Checks the statements of block b in order, stopping after an error.
-// The locals of the block go out of scope at its end.
+// After an error in the declaration of local name: declares it with the
+// type ty_err, if the name is free.
+ck_declare_bad :: (name: u32) {
+    if ty_builtin_of[name] != 0 || ck_lookup_own(name) != 0 { return; }
+    d := ck_new_decl(.LOCAL, name, 0, ck_module);
+    ck_decls[d].ty = ty_err;
+    ck_push_local(d);
+}
+
+// Ends the silence after an error, so the next part of the body can give
+// errors of its own.
+ck_go_on :: () {
+    if ck_silent { ck_body_bad = true; }
+    ck_silent = false;
+}
+
+// May names that statement s declares be missing after an error in it?
+// Those of an #if or #insert are not known, and a local with the name of a
+// type cannot be declared.
+ck_names_lost :: (s: u32) -> bool {
+    k := nodes[s].kind;
+    return k == .S_STATIC_IF || k == .S_INSERT || (k == .S_VAR && ty_builtin_of[ck_nm(s)] != 0);
+}
+
+// Checks the statements of block b in order. An error in one stops the
+// others only when they may miss names of it (ck_names_lost). The locals of
+// the block go out of scope at its end.
 ck_block :: (b: u32) {
+    ck_go_on();
     saved := ck_local_count;
     s := nodes[b].a;
-    while s != 0 && !ck_silent {
+    while s != 0 {
         ck_statement(s);
+        stop := ck_silent && ck_names_lost(s);
+        ck_go_on();
+        if stop { break; }
         s = nodes[s].next;
     }
     ck_local_count = saved;
@@ -161,14 +194,15 @@ ck_statement :: (s: u32) {
     } else if k == .S_EXPR {
         ck_expr_statement(s);
     } else if k == .S_IF {
-        if !ck_expect(a, ty_bool) { return; }
+        ck_expect(a, ty_bool);
         ck_block(nodes[s].b);
         c := nodes[s].c;
-        if c != 0 && !ck_silent {
+        if c != 0 {
             if nodes[c].kind == .S_BLOCK { ck_block(c); } else { ck_statement(c); }
         }
     } else if k == .S_WHILE {
-        if !ck_expect(a, ty_bool) { return; }
+        ck_expect(a, ty_bool);
+        ck_go_on();
         if !ck_push_loop(s) { return; }
         ck_block(nodes[s].b);
         ck_pop_loop();
@@ -200,16 +234,16 @@ ck_var_statement :: (s: u32) {
     ty := ty_err;
     if nodes[s].b != 0 {
         ty = ck_resolve_type(nodes[s].b);
-        if !ck_complete(ty, t) { return; }
         // No value: the default values of the type (Joy-2); "---":
         // none at all.
-        if a == 0 { ck_default_image(ty); }
-        if a != 0 && nodes[a].kind != .UNINIT && !ck_expect(a, ty) { return; }
+        if !ck_complete(ty, t) { ty = ty_err; }
+        else if a == 0 { ck_default_image(ty); }
+        else if nodes[a].kind != .UNINIT { ck_expect(a, ty); }
     } else {
         ty = ck_value(a, 0);
-        if ty == ty_err { return; }
     }
-    node_ref[s] = ck_declare_local(ck_nm(s), t, ty);
+    if ty != ty_err { node_ref[s] = ck_declare_local(ck_nm(s), t, ty); }
+    if ck_silent { ck_declare_bad(ck_nm(s)); }
 }
 
 // An expression statement: it must be a call, and not of a #must_use
@@ -290,9 +324,15 @@ ck_defer_statement :: (s: u32) {
     ck_defer_loops = saved;
 }
 
-// with_context { member = value; ... } { body }: each NAMED gets its
-// Context member in node_ref.
+// with_context { member = value; ... } { body }
 ck_with :: (s: u32) {
+    ck_with_members(s);
+    ck_block(nodes[s].b);
+}
+
+// The members of with_context s: each NAMED gets its Context member in
+// node_ref.
+ck_with_members :: (s: u32) {
     ct := ck_context_type(ck_tok(s));
     if ct == ty_err { return; }
     m := nodes[s].a;
@@ -315,7 +355,6 @@ ck_with :: (s: u32) {
         node_ref[m] = f;
         m = nodes[m].next;
     }
-    ck_block(nodes[s].b);
 }
 
 // Checks assignment statement s: the target must not be a constant
@@ -348,6 +387,17 @@ ck_assign :: (s: u32) {
 
 // a, b := f(); or a, b = f(); (joy1.md section 8)
 ck_multi :: (s: u32) {
+    ck_multi_now(s);
+    if !ck_silent || nodes[s].op != .DEFINE { return; }
+    v := nodes[s].b;
+    while v != 0 {
+        ck_declare_bad(ck_nm(v));
+        v = nodes[v].next;
+    }
+}
+
+// The call and the places of S_MULTI statement s.
+ck_multi_now :: (s: u32) {
     call := nodes[s].a;
     if nodes[call].kind != .CALL {
         ck_fail(ck_tok(call), 609, "several values can only come from a call");
@@ -559,6 +609,22 @@ ck_pop_loop :: () {
 // a pointer to the element.
 ck_for :: (s: u32) {
     saved := ck_local_count;
+    ck_for_head(s);
+    if ck_silent {
+        var_tok := for_var_tok(s);
+        ck_declare_bad(tokens[var_tok].val);
+        if ck_flag(s, F_INDEX) { ck_declare_bad(tokens[var_tok + 2].val); }
+    }
+    ck_go_on();
+    if ck_push_loop(s) {
+        ck_block(nodes[s].c);
+        ck_pop_loop();
+    }
+    ck_local_count = saved;
+}
+
+// The range or value of for loop s, and its variables.
+ck_for_head :: (s: u32) {
     var_tok := for_var_tok(s);
     a := nodes[s].a;
     if nodes[s].op != .EOF {
@@ -595,11 +661,6 @@ ck_for :: (s: u32) {
         if ck_silent { return; }
         if ck_flag(s, F_INDEX) { ck_declare_local(tokens[var_tok + 2].val, var_tok + 2, ty_s64); }
     }
-    if ck_silent { return; }
-    if !ck_push_loop(s) { return; }
-    ck_block(nodes[s].c);
-    ck_pop_loop();
-    ck_local_count = saved;
 }
 
 // Has some case before value stop a value equal to (neg, mag)? With stop
@@ -619,40 +680,47 @@ ck_case_used :: (cases: u32, stop: u32, neg: bool, mag: u64) -> bool {
     return false;
 }
 
-// switch (joy1.md section 7).
+// The values of case c of a switch on type ty (cases: its first case).
+// False after an error.
+ck_case_values :: (cases: u32, c: u32, ty: u32) -> bool {
+    if nodes[c].a == 0 && nodes[c].next != 0 {
+        ck_fail(ck_tok(c), 617, "'case:' with no values must be the last case");
+        return false;
+    }
+    v := nodes[c].a;
+    while v != 0 {
+        if !ck_expect(v, ty) { return false; }
+        if !ck_is_marked_const(v) {
+            ck_fail(ck_tok(v), 618, "a case value must be a constant");
+            return false;
+        }
+        k := *ck_consts[node_ref[v]];
+        if ck_case_used(cases, v, k.neg, k.bits) {
+            ck_fail(ck_tok(v), 619, "this value already has a case");
+            return false;
+        }
+        v = nodes[v].next;
+    }
+    return true;
+}
+
+// switch (joy1.md section 7). After an error in a value the other values
+// are not checked: they are compared with each other.
 ck_switch :: (s: u32) {
     ty := ck_value(nodes[s].a, 0);
-    if ty == ty_err { return; }
-    if !is_int(ty) && !is_enum(ty) {
+    good := ty != ty_err;
+    if good && !is_int(ty) && !is_enum(ty) {
         ck_fail_type(ck_tok(nodes[s].a), 622, "switch needs an integer or an enum, got ", ty, "");
-        return;
+        good = false;
     }
     cases := nodes[s].b;
     c := cases;
     while c != 0 {
-        if nodes[c].a == 0 && nodes[c].next != 0 {
-            ck_fail(ck_tok(c), 617, "'case:' with no values must be the last case");
-            return;
-        }
-        v := nodes[c].a;
-        while v != 0 {
-            if !ck_expect(v, ty) { return; }
-            if !ck_is_marked_const(v) {
-                ck_fail(ck_tok(v), 618, "a case value must be a constant");
-                return;
-            }
-            k := *ck_consts[node_ref[v]];
-            if ck_case_used(cases, v, k.neg, k.bits) {
-                ck_fail(ck_tok(v), 619, "this value already has a case");
-                return;
-            }
-            v = nodes[v].next;
-        }
+        if good { good = ck_case_values(cases, c, ty); }
         ck_block(nodes[c].b);
-        if ck_silent { return; }
         c = nodes[c].next;
     }
-    if ck_flag(s, F_ALL_CASES) {
+    if good && ck_flag(s, F_ALL_CASES) {
         if !is_enum(ty) {
             ck_fail(ck_tok(s), 620, "#all_cases needs a switch on an enum");
             return;
