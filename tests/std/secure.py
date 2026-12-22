@@ -98,8 +98,11 @@ def late(c):
     """Is slow to take what the client sends before it ends."""
     time.sleep(0.5)
     n = 0
-    while piece := c.recv(65536):
-        n += len(piece)
+    try:
+        while piece := c.recv(65536):
+            n += len(piece)
+    except OSError as e:
+        return "%s after %d bytes" % (type(e).__name__, n)
     finish(c)
     return n
 
@@ -275,7 +278,6 @@ def main():
             cases.append(("open", "::1", Server(x, nothing, socket.AF_INET6), "NONE", [newest, "end"]))
         except OSError:
             pass        # this computer has no IPv6
-    cases.append(("quit", "localhost", Server(older, late), "NONE NONE", ["TLSv1.2", 3000000]))
 
     roots = os.path.join(FOLDER.name, "roots.pem")
     with open(roots, "w") as f:
@@ -284,7 +286,7 @@ def main():
     for what, name, server, _, _ in cases:
         args += [what, name, str(server.port)]
     r = subprocess.run(words + args, capture_output=True, timeout=100)
-    time.sleep(1)           # the last server may still read
+    time.sleep(0.2)
     problems = []
     if r.returncode or r.stderr:
         problems.append("exit code %d: %s" % (r.returncode, r.stderr.decode()[-1500:]))
@@ -293,6 +295,13 @@ def main():
         line = lines[k].rstrip("\r") if k < len(lines) else "nothing"
         if line != said or (saw and server.seen != saw):
             problems.append("case %d, %s %s: %r, want %r; the server: %r" % (k, what, name, line, said, server.seen))
+    # The end of the program right after a finish, with a close and without.
+    for what in ("finish", "quit"):
+        server = Server(x, late)
+        q = subprocess.run(words + [roots, what, "localhost", str(server.port)], capture_output=True, timeout=100)
+        time.sleep(1)       # the server may still read
+        if q.stdout.strip() != b"NONE NONE" or q.returncode or server.seen != [newest, 3000000]:
+            problems.append("%s: %r, exit code %d; the server: %r" % (what, q.stdout, q.returncode, server.seen))
     if first.name != "localhost" or by_address.name:
         problems.append("the names that the servers got: %r, %r" % (first.name, by_address.name))
     if pages.connections != 6:
