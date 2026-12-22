@@ -4,6 +4,8 @@ Joy is an open-source (MIT) systems language like Jai. It compiles to small nati
 
 It builds programs for Windows x64, Linux x64 and WebAssembly (WASI and the browser). macOS arm64 is being tested now. The compiler runs on Windows and Linux. There is no release yet, and the language may still change.
 
+The website is https://joy.areshk.dev.
+
 ## Get the compiler
 
 Clone the repository and run this in its folder, on Windows in Git Bash. It needs Python 3. It downloads the assembler fasm and builds the compiler from its assembly source, in under a minute.
