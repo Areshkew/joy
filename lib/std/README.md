@@ -184,9 +184,17 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `set_env` | Sets an environment variable. | `os.set_env("JOY_README", "1")` |
 | `read_file` | Reads a file's bytes and a bool. | `os.read_file("a.txt")` |
 | `write_file` | Writes a string to a file. | `os.write_file("a.txt", "x")` |
+| `append_file` | Adds a string at the end of a file, or makes the file. | `os.append_file("a.txt", "x")` |
 | `write_handle` | Writes a string to a handle. | `os.write_handle(oh2, "x")` |
 | `open_file` | Opens a file for reading. | `os.open_file("a.txt")` |
 | `create_file` | Creates or empties a file for writing. | `os.create_file("a.txt")` |
+| `open_append` | Opens or makes a file for writing at its end. | `os.open_append("a.txt")` |
+| `open_read_write` | Opens or makes a file for reading and writing; its bytes stay. | `os.open_read_write("a.txt")` |
+| `read_handle` | Reads some bytes from a handle: how many, 0 at the end, -1 for an error. | `os.read_handle(oh1, p, 10)` |
+| `SeekFrom` | Where `seek` counts from: `START`, `CURRENT` or `END`. | `from: os.SeekFrom = .END;` |
+| `seek` | Moves the place in a file for the next read or write; gives the place and a bool. | `os.seek(oh1, 0)` |
+| `flush_to_disk` | Waits until the bytes written to a file are on the disk. | `os.flush_to_disk(oh2)` |
+| `copy_handle` | Writes what is left in one file to another. | `os.copy_handle(oh1, oh2)` |
 | `close_file` | Closes a file handle. | `os.close_file(oh1)` |
 | `FileInfo` | A file's size, change time, and whether it is a folder or read-only (never on WASI). | `fi: os.FileInfo;` |
 | `file_info` | Gives a file's FileInfo and a bool. | `os.file_info("a.txt")` |
@@ -196,6 +204,8 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `is_directory` | Says whether a path is a directory. | `os.is_directory("a.txt")` |
 | `attributes` | Gives a path's Windows attributes; on Linux, the same bits for a folder, a link and a read-only file; on WASI, for a folder and a link. | `os.attributes("a.txt")` |
 | `delete_file` | Deletes a file. | `os.delete_file("a.txt")` |
+| `rename` | Gives a file or folder a new path on the same disk, and replaces a file there. | `os.rename("a.txt", "b.txt")` |
+| `copy_file` | Copies a file, and replaces a file at the new path. | `os.copy_file("a.txt", "b.txt")` |
 | `make_directory` | Makes a directory. | `os.make_directory("d")` |
 | `remove_directory` | Removes an empty directory. | `os.remove_directory("d")` |
 | `list_directory` | Lists a directory's names and a bool. | `os.list_directory("d")` |
@@ -219,7 +229,7 @@ On WASI a program reaches files only through the folders that the host opened fo
 
 ## random
 
-Pseudo-random numbers: Mersenne Twister, seeded as Python's `random.Random(seed)` and giving the same numbers.
+Pseudo-random numbers: Mersenne Twister, seeded as Python's `random.Random(seed)` and giving the same numbers. For keys and passwords use `secure_bytes` and `secure_u64`, which nobody can guess.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
@@ -234,6 +244,8 @@ Pseudo-random numbers: Mersenne Twister, seeded as Python's `random.Random(seed)
 | `next_f64` | Gives a float from 0 to 1, as `random()`. | `random.next_f64(*rg)` |
 | `choice` | Gives one item of a slice. | `random.choice(*rg, words2)` |
 | `shuffle` | Puts a slice's items in a random order. | `random.shuffle(*rg, words2)` |
+| `secure_bytes` | Fills bytes with random numbers from the system, for keys and passwords. | `random.secure_bytes(key)` |
+| `secure_u64` | Gives 64 random bits from the system. | `random.secure_u64()` |
 | `free_random` | Gives a generator's state memory back. | `random.free_random(*rg)` |
 
 ## set
@@ -292,6 +304,11 @@ Constants: `RUNE_ERROR`, `RUNE_MAX`.
 | `trim` | Removes spaces from both ends. | `str.trim(" a ")` |
 | `trim_left` | Removes spaces from the start. | `str.trim_left(" a ")` |
 | `trim_right` | Removes spaces from the end. | `str.trim_right(" a ")` |
+| `join` | Puts strings together with a separator between them. | `str.join(parts, ", ")` |
+| `replace` | Gives a string with every place of one text changed to another. | `str.replace("a-b", "-", "+")` |
+| `to_upper` | Gives a string with its ASCII letters as capital letters. | `str.to_upper("abc")` |
+| `to_lower` | Gives a string with its ASCII letters as small letters. | `str.to_lower("ABC")` |
+| `put` | Writes a string's bytes to memory and gives how many. | `str.put(p, "ab")` |
 | `copy` | Copies a string into new memory. | `str.copy("a")` |
 | `allocate` | Allocates zeroed memory with an allocator. | `str.allocate(context.allocator, 8)` |
 | `Builder` | A string made in parts. | `b: str.Builder;` |

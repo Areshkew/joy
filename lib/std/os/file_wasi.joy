@@ -47,27 +47,65 @@ write_handle :: (h: *u8, data: string) -> bool {
     return true;
 }
 
+// Reads up to n bytes from the file or pipe h to p: how many, 0 at the
+// end, or -1 when that failed.
+read_handle :: (h: *u8, p: *u8, n: s64) -> s64 {
+    done := wasi.read(wasi.fd(h), p, n);
+    while done == wasi.EINTR { done = wasi.read(wasi.fd(h), p, n); }
+    if done < 0 { return -1; }
+    return done;
+}
+
 // Opens the file at path for reading: its handle and true, or false.
 open_file :: (path: string) -> *u8, bool {
-    return open_with(path, 0, wasi.RIGHT_FD_READ | wasi.RIGHT_FD_FILESTAT_GET);
+    return open_with(path, 0, wasi.RIGHT_FD_READ | RIGHTS_ALL);
 }
+
+RIGHTS_ALL :: wasi.RIGHT_FD_FILESTAT_GET | wasi.RIGHT_FD_SEEK | wasi.RIGHT_FD_TELL;
 
 // Makes a new file at path, or empties the file there, and opens it for
 // writing: its handle and true, or false.
 create_file :: (path: string) -> *u8, bool {
-    return open_with(path, wasi.O_CREAT | wasi.O_TRUNC, wasi.RIGHT_FD_WRITE | wasi.RIGHT_FD_FILESTAT_GET);
+    return open_with(path, wasi.O_CREAT | wasi.O_TRUNC, wasi.RIGHT_FD_WRITE | wasi.RIGHT_FD_SYNC | RIGHTS_ALL);
+}
+
+// Opens the file at path for writing at its end, or makes it: its handle
+// and true, or false.
+open_append :: (path: string) -> *u8, bool {
+    return open_with(path, wasi.O_CREAT, wasi.RIGHT_FD_WRITE | wasi.RIGHT_FD_SYNC | RIGHTS_ALL, wasi.FDFLAG_APPEND);
+}
+
+// Opens the file at path for reading and writing, or makes it; its bytes
+// stay. Gives its handle, at the start of the file, and true, or false.
+open_read_write :: (path: string) -> *u8, bool {
+    return open_with(path, wasi.O_CREAT, wasi.RIGHT_FD_READ | wasi.RIGHT_FD_WRITE | wasi.RIGHT_FD_SYNC | RIGHTS_ALL);
 }
 
 // A host may refuse rights that the folder does not have, so rights holds
 // only those that the handle needs.
-open_with :: (path: string, flags: u16, rights: u64) -> *u8, bool {
+open_with :: (path: string, flags: u16, rights: u64, fdflags: u16 = 0) -> *u8, bool {
     folder, name := find_folder(path);
     f: s32;
-    error := wasi.path_open(folder, wasi.LOOKUP_SYMLINK_FOLLOW, name.data, cast(u32) name.count, flags, rights, 0, 0, *f);
+    error := wasi.path_open(folder, wasi.LOOKUP_SYMLINK_FOLLOW, name.data, cast(u32) name.count, flags, rights, 0, fdflags, *f);
     return cast(*u8) cast(s64) f, error == 0;
 }
 
-// Closes a handle that open_file or create_file gave.
+// Moves the place in the file h where the next read or write starts: offset
+// bytes from its start, from the place now, or from its end. Gives the new
+// place from the start and true, or false.
+seek :: (h: *u8, offset: s64, from: SeekFrom = .START) -> s64, bool {
+    at: s64;
+    error := wasi.fd_seek(wasi.fd(h), offset, cast(u8) from, *at);
+    return at, error == 0;
+}
+
+// Waits until all bytes written to the file h are on the disk, so that they
+// stay when the power goes off. Gives whether that worked.
+flush_to_disk :: (h: *u8) -> bool {
+    return wasi.fd_sync(wasi.fd(h)) == 0;
+}
+
+// Closes a handle that one of the procedures above gave.
 close_file :: (h: *u8) {
     wasi.fd_close(wasi.fd(h));
 }
@@ -124,6 +162,33 @@ make_read_only :: (path: string) -> bool { return false; }
 delete_file :: (path: string) -> bool {
     folder, name := find_folder(path);
     return wasi.path_unlink_file(folder, name.data, cast(u32) name.count) == 0;
+}
+
+// Gives the file or folder at path the path new_path, on the same disk. A
+// file at new_path is replaced. Gives whether that worked.
+rename :: (path: string, new_path: string) -> bool {
+    folder, name := find_folder(path);
+    new_folder, new_name := find_folder(new_path);
+    return wasi.path_rename(folder, name.data, cast(u32) name.count, new_folder, new_name.data, cast(u32) new_name.count) == 0;
+}
+
+// Makes the file at new_path a copy of the one at path. A file at new_path
+// is replaced. Gives whether that worked.
+copy_file :: (path: string, new_path: string) -> bool {
+    stat, ok := stat_of(path, wasi.LOOKUP_SYMLINK_FOLLOW);
+    if !ok || stat.filetype == wasi.FILETYPE_DIRECTORY { return false; }
+    old, exists_now := stat_of(new_path, wasi.LOOKUP_SYMLINK_FOLLOW);
+    if exists_now && old.dev == stat.dev && old.ino == stat.ino { return false; }       // the same file
+    source: *u8;
+    source, ok = open_file(path);
+    if !ok { return false; }
+    defer close_file(source);
+    target: *u8;
+    target, ok = create_file(new_path);
+    if !ok { return false; }
+    ok = copy_handle(source, target);
+    close_file(target);
+    return ok;
 }
 
 // Makes a directory at path (its parent must exist); gives whether that

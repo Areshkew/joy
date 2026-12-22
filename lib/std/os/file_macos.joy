@@ -45,6 +45,15 @@ write_handle :: (h: *u8, data: string) -> bool {
     return true;
 }
 
+// Reads up to n bytes from the file or pipe h to p: how many, 0 at the
+// end, or -1 when that failed.
+read_handle :: (h: *u8, p: *u8, n: s64) -> s64 {
+    done := macos.read(macos.fd(h), p, n);
+    while done == macos.EINTR { done = macos.read(macos.fd(h), p, n); }
+    if done < 0 { return -1; }
+    return done;
+}
+
 // Opens the file at path for reading: its handle and true, or false.
 open_file :: (path: string) -> *u8, bool {
     return open_with(path, macos.O_RDONLY);
@@ -56,6 +65,18 @@ create_file :: (path: string) -> *u8, bool {
     return open_with(path, macos.O_WRONLY | macos.O_CREAT | macos.O_TRUNC);
 }
 
+// Opens the file at path for writing at its end, or makes it: its handle
+// and true, or false.
+open_append :: (path: string) -> *u8, bool {
+    return open_with(path, macos.O_WRONLY | macos.O_CREAT | macos.O_APPEND);
+}
+
+// Opens the file at path for reading and writing, or makes it; its bytes
+// stay. Gives its handle, at the start of the file, and true, or false.
+open_read_write :: (path: string) -> *u8, bool {
+    return open_with(path, macos.O_RDWR | macos.O_CREAT);
+}
+
 open_with :: (path: string, flags: s32) -> *u8, bool {
     p := to_zero_ended(path);
     n := macos.open(p, flags | macos.O_CLOEXEC, 0x1B6);     // rw-rw-rw-
@@ -63,7 +84,22 @@ open_with :: (path: string, flags: s32) -> *u8, bool {
     return cast(*u8) cast(s64) n, n >= 0;
 }
 
-// Closes a handle that open_file or create_file gave.
+// Moves the place in the file h where the next read or write starts: offset
+// bytes from its start, from the place now, or from its end. Gives the new
+// place from the start and true, or false.
+seek :: (h: *u8, offset: s64, from: SeekFrom = .START) -> s64, bool {
+    at := macos.lseek(macos.fd(h), offset, cast(s32) from);
+    return at, at >= 0;
+}
+
+// Waits until all bytes written to the file h are on the disk, so that they
+// stay when the power goes off. Gives whether that worked. F_FULLFSYNC is
+// what empties the disk's own memory; some disks have only fsync.
+flush_to_disk :: (h: *u8) -> bool {
+    return macos.fcntl(macos.fd(h), macos.F_FULLFSYNC, 0) >= 0 || macos.fsync(macos.fd(h)) >= 0;
+}
+
+// Closes a handle that one of the procedures above gave.
 close_file :: (h: *u8) {
     macos.close(macos.fd(h));
 }
@@ -146,6 +182,37 @@ delete_file :: (path: string) -> bool {
     r := macos.unlink(p);
     free(p);
     return r >= 0;
+}
+
+// Gives the file or folder at path the path new_path, on the same disk. A
+// file at new_path is replaced. Gives whether that worked.
+rename :: (path: string, new_path: string) -> bool {
+    p := to_zero_ended(path);
+    q := to_zero_ended(new_path);
+    r := macos.rename(p, q);
+    free(p);
+    free(q);
+    return r >= 0;
+}
+
+// Makes the file at new_path a copy of the one at path, with who may read,
+// write and run it. A file at new_path is replaced. Gives whether that
+// worked.
+copy_file :: (path: string, new_path: string) -> bool {
+    stat, ok := stat_of(path);
+    if !ok || (stat.mode & macos.S_IFMT) == macos.S_IFDIR { return false; }
+    old, exists_now := stat_of(new_path);
+    if exists_now && old.dev == stat.dev && old.ino == stat.ino { return false; }     // the same file
+    source: *u8;
+    source, ok = open_file(path);
+    if !ok { return false; }
+    defer close_file(source);
+    target: *u8;
+    target, ok = create_file(new_path);
+    if !ok { return false; }
+    ok = copy_handle(source, target);
+    close_file(target);
+    return ok && set_mode(new_path, stat.mode);
 }
 
 // Makes a directory at path (its parent must exist); gives whether that

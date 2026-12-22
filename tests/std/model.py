@@ -113,7 +113,8 @@ def model_str(out, s=None):
             s.startswith(sub), s.endswith(sub), sub in s, (s > sub) - (s < sub),
             s.find(b","), text(s.strip(spaces)), text(s.lstrip(spaces)),
             text(s.rstrip(spaces)), len(parts))
-        out.append(line + "".join(" [%s]" % text(p) for p in parts))
+        changed = text(s.replace(sub or b",", b"<b>"))
+        out.append(line + "".join(" [%s]" % text(p) for p in parts) + " [%s] [%s]" % (changed, changed.upper()))
 
     r = Rand(3)
     utf8_bytes = bytes([0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC2,
