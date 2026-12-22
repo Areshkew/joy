@@ -10,6 +10,9 @@
 // With --target linux-x64 or macos-arm64 on Windows it only builds each
 // program for that system and runs it in WSL (kit.joy).
 //
+// It also runs tests/std/stop.joy, which asks itself to stop (test_stop),
+// and tests/std/zone.joy, in many time zones (test_zones).
+//
 // Usage: joy run tests/std/run_std.joy [--joyc build/joyc/joyc.exe] [--target <name>] [name ...]
 // Work files go to tests/work/run_std/, run_std-linux/ or run_std-macos/.
 
@@ -284,6 +287,99 @@ run_case :: (joyc: string, test_file: string, test_path: string, work: string, s
     return problem;
 }
 
+// Starts a program on Windows in a console of its own, which has no window:
+// Ctrl+C in it reaches no other program.
+OWN_CONSOLE :: "import subprocess, sys; r = subprocess.run(sys.argv[1:], creationflags=0x08000000, capture_output=True); sys.stdout.write(r.stdout.decode()); sys.stdout.flush(); sys.stderr.write(r.stderr.decode()); sys.exit(r.returncode if r.returncode < 256 else 99)";
+
+// Requests to stop (std/os, stop.joy): as a program and under joy run, one
+// that is caught, a second one, and one that is not caught.
+test_stop :: (joyc: string, work: string, system: kit.System) -> string {
+    source := kit.path(kit.root(), "tests", "std", "stop.joy");
+    exe := os.join(work, kit.exe_name("stop"));
+    built := kit.run(kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe, source));
+    if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
+    how: [3]string;
+    how[0] = "once";
+    how[1] = "twice";
+    how[2] = "plain";
+    ended := kit.target_code(0xC000013A, system);
+    if system == .WINDOWS { ended = 99; }
+    for mode in 0..<2 {
+        if mode == 1 && system != kit.host() { break; }
+        for word, i in how {
+            cmd: [..]string;
+            if system == .WINDOWS { cmd = kit.words(kit.python(), "-c", OWN_CONSOLE); }
+            if mode == 1 {
+                for w in kit.words(joyc, "run", source, "--") { array_add(*cmd, w); }
+            } else {
+                for w in kit.program(exe, system) { array_add(*cmd, w); }
+            }
+            array_add(*cmd, word);
+            r := kit.run(cmd, "", "", 60000);
+            want := concat(word, "\n");
+            if i < 2 { want = concat(want, "stopping\n"); }
+            want_code := ended;
+            if i == 0 { want_code = 7; }
+            if r.exit_code != want_code || !str.equal(kit.unix_lines(r.output), want) {
+                return fmt.sprint("mode % %: exit %, output %, errors %", mode, word, r.exit_code, r.output, chars_head(r.errors, 300));
+            }
+        }
+    }
+    return "";
+}
+
+// The offsets that zone.joy must print, by .NET on Windows and by the C library
+// on the other systems.
+ZONE_WINDOWS :: "$z = [TimeZoneInfo]::Local; for ($t = -2208988800; $t -lt 4102444800; $t += 500009) { $z.GetUtcOffset([DateTimeOffset]::FromUnixTimeSeconds($t)).TotalSeconds }";
+ZONE_UNIX :: "import time; [print(time.localtime(t).tm_gmtoff) for t in range(-2208988800, 4102444800, 500009)]";
+
+// The names of zones and rules that TZ gets on Linux and macOS; the first is
+// for the zone of the system.
+ZONES :: "- UTC Europe/Madrid America/New_York America/Bogota Asia/Kolkata Asia/Gaza Africa/Casablanca Australia/Lord_Howe America/Nuuk Pacific/Apia Europe/Dublin :Asia/Tokyo Nowhere/None EST5 CET-1CEST,M3.5.0,M10.5.0/3 <-03>3<-02>,M3.5.0/-2,M10.5.0/-1 AAA3BBB,J60/0,300/24:30 NZST-12NZDT,M9.5.0,M4.1.0/3 AAA-5:45:10";
+
+// Local time (std/time): the offsets of zone.joy are those of the system.
+test_zones :: (joyc: string, work: string, system: kit.System) -> string {
+    source := kit.path(kit.root(), "tests", "std", "zone.joy");
+    exe := os.join(work, kit.exe_name("zone"));
+    built := kit.run(kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe, source));
+    if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
+    if system == .WINDOWS {
+        want := kit.run(kit.words("powershell", "-NoProfile", "-Command", ZONE_WINDOWS));
+        return zone_differs("the local zone", kit.run(kit.words(exe)), want);
+    }
+    for zone in str.split(ZONES, " ") {
+        cmd := kit.words("env");
+        want_cmd := kit.words("env");
+        if !str.equal(zone, "-") {
+            array_add(*cmd, concat("TZ=", zone));
+            array_add(*want_cmd, concat("TZ=", zone));
+        }
+        for w in kit.loader(system) { array_add(*cmd, w); }
+        array_add(*cmd, kit.linux_path(exe));
+        for w in kit.words("python3", "-c", ZONE_UNIX) { array_add(*want_cmd, w); }
+        problem := zone_differs(zone, kit.run(kit.wsl(cmd)), kit.run(kit.wsl(want_cmd)));
+        if problem.count > 0 { return problem; }
+    }
+    return "";
+}
+
+// What is wrong with the offsets r of a zone, or "".
+zone_differs :: (zone: string, r: os.ProcessResult, want: os.ProcessResult) -> string {
+    if r.exit_code != 0 || want.exit_code != 0 { return fmt.sprint("%: exit % and %: % %", zone, r.exit_code, want.exit_code, r.errors, want.errors); }
+    a := kit.lines(r.output);
+    b := kit.lines(want.output);
+    for x, i in a {
+        // By a rule glibc is wrong before 1970: it takes the wrong day of the week.
+        if i < 4418 && str.contains(zone, ",") { continue; }
+        if i >= b.count || !str.equal(x, b[i]) {
+            at := time.date_text(time.date_utc((-2208988800 + i * 500009) * 1000000000));
+            return fmt.sprint("%: at % the offset is %, not %", zone, at, x, b[i]);
+        }
+    }
+    if a.count != b.count { return fmt.sprint("%: % lines, not %", zone, a.count, b.count); }
+    return "";
+}
+
 name_in :: (name: string, names: []string) -> bool {
     for x in names {
         if str.equal(x, name) { return true; }
@@ -319,6 +415,26 @@ main :: () -> s64 {
             } else {
                 print("PASS %\n", test_file);
             }
+        }
+    }
+    if selected.count == 0 || name_in("stop", selected) {
+        ran += 1;
+        problem := test_stop(joyc, work, system);
+        if problem.count > 0 {
+            print("FAIL stop.joy: %\n", crlf_text(problem));
+            failed += 1;
+        } else {
+            print("PASS stop.joy\n");
+        }
+    }
+    if selected.count == 0 || name_in("zone", selected) {
+        ran += 1;
+        problem := test_zones(joyc, work, system);
+        if problem.count > 0 {
+            print("FAIL zone.joy: %\n", crlf_text(problem));
+            failed += 1;
+        } else {
+            print("PASS zone.joy\n");
         }
     }
     print("% tests, % passed, % failed\n", ran, ran - failed, failed);

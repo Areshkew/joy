@@ -177,6 +177,8 @@ On WASI a program reaches files only through the folders that the host opened fo
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
 | `exit` | Ends the program with an exit code; Linux keeps its low 8 bits, and a WASI host may refuse codes from 126 up. | `os.exit(0)` |
+| `catch_stop` | Makes a request to stop (Ctrl+C, SIGTERM, a closed terminal) not end the program; gives false on WASI. A second request ends it. | `os.catch_stop()` |
+| `stop_requested` | Says whether a request to stop came since `catch_stop`. | `os.stop_requested()` |
 | `args` | Gives the words of the command line. | `os.args()` |
 | `arg_word` | Reads one word from a command line. | `os.arg_word("a b", 0, *wb)` |
 | `command_line` | Joins words into a command line. | `os.command_line(w)` |
@@ -345,8 +347,12 @@ A monotonic clock, the wall clock, and UTC dates.
 | `monotonic_ns` | Gives nanoseconds on a clock that never goes back. | `time.monotonic_ns()` |
 | `now_ns` | Gives nanoseconds since the Unix epoch by the wall clock. | `time.now_ns()` |
 | `sleep_ms` | Waits a number of milliseconds. | `time.sleep_ms(1)` |
-| `Date` | A UTC date and time. | `d: time.Date;` |
+| `Date` | A date and time, and its offset from UTC in seconds. | `d: time.Date;` |
 | `date_utc` | Gives the UTC date of nanoseconds since the epoch. | `time.date_utc(0)` |
+| `date_local` | Gives the date in the time zone of the user; UTC on WASI. | `time.date_local(0)` |
+| `date_ns` | Gives the nanoseconds since the epoch of a date and a bool. | `time.date_ns(d)` |
+| `date_text` | Writes a date as RFC 3339 text. | `time.date_text(d)` |
+| `parse_date` | Reads a date from RFC 3339 text; gives the date and a bool. | `time.parse_date("2026-12-22T09:30:00Z")` |
 | `floor_div` | Divides rounding down, with a positive divisor. | `time.floor_div(-7, 2)` |
 
 ## Runtime

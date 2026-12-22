@@ -1807,7 +1807,7 @@ static const struct shim { const char *name; void *fn; const char *args; } shims
   AS(memcpy, memmove, "p:ppn"), AS(memmove, memmove, "p:ppn"), AS(memset, memset, "p:pxn"), AS(memcmp, memcmp, "i:ppn"), SH(bzero, "v:pn"),
   AS(strlen, strlen, "n:s"), AS(strcmp, strcmp, "i:ss"), AS(__error, sh_error, "p:"),
   SH(clock_gettime, "i:ip"), SH(clock_gettime_nsec_np, "n:i"), SH(mach_absolute_time, "n:"), SH(mach_timebase_info, "i:p"),
-  SH(gettimeofday, "i:pp"), SH(nanosleep, "i:pp"), SH(usleep, "i:i"),
+  SH(gettimeofday, "i:pp"), AS(tzset, tzset, "v:"), AS(localtime_r, localtime_r, "p:pp"), SH(nanosleep, "i:pp"), SH(usleep, "i:i"),
   SH(sigaction, "i:ipp"), SH(sigaltstack, "i:pp"), SH(signal, "p:ip"), SH(sigprocmask, "i:ipp"),
   SH(getrlimit, "i:ip"), SH(setrlimit, "i:ip"), SH(getrusage, "i:ip"), SH(getenv, "p:s"), SH(setenv, "i:ssi"),
   AS(_NSGetArgc, sh_NSGetArgc, "p:"), AS(_NSGetArgv, sh_NSGetArgv, "p:"), AS(_NSGetEnviron, sh_NSGetEnviron, "p:"),

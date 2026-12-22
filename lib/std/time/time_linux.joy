@@ -1,6 +1,7 @@
 // The clocks of Linux.
 
 linux :: #import "std/linux";
+os :: #import "std/os";
 
 // Nanoseconds on a clock that never goes back, from some fixed start:
 // only differences mean something.
@@ -24,4 +25,206 @@ sleep_ms :: (ms: s64) {
     t.ns = ms % 1000 * 1000000;
     // A signal ends the wait early and leaves the rest in t.
     while linux.nanosleep(*t, *t) == linux.EINTR { }
+}
+
+// The seconds that the local time is ahead of UTC, seconds after the Unix
+// epoch: by the variable TZ, which has the name of a zone or a rule, or by
+// /etc/localtime.
+local_offset :: (seconds: s64) -> s64 {
+    value, set := os.get_env("TZ");
+    defer free(value.data);
+    name := value;
+    path := "/etc/localtime";
+    if set {
+        if name.count > 0 && name[0] == #char ":" { name = name[1..<name.count]; }
+        if name.count == 0 { return 0; }
+        path = name;
+    }
+    parts: [2]string;
+    if path[0] != #char "/" { parts[0] = "/usr/share/zoneinfo/"; }
+    parts[1] = path;
+    full := str.join(parts, "");
+    data, ok := os.read_file(full);
+    free(full.data);
+    if !ok {
+        if set { return rule_offset(name, seconds); }
+        return 0;
+    }
+    offset := zone_offset(data, seconds);
+    free(data.data);
+    return offset;
+}
+
+#private
+
+// --- Zone files (RFC 9636, TZif) ---
+
+// The offset at seconds by the zone file data; 0 when it is not a file of
+// version 2 or later. After the header and data of version 1 comes a second header,
+// and data with times of 8 bytes, then a rule for the time after the last change.
+zone_offset :: (data: string, seconds: s64) -> s64 {
+    first := zone_size(data, 0, 4);
+    if first < 0 || data[4] < #char "2" { return 0; }
+    size := zone_size(data, first, 8);
+    if size < 0 { return 0; }
+    changes := zone_number(data, first + 32, 4);
+    types := zone_number(data, first + 36, 4);
+    times := first + 44;
+    // The number of changes at or before seconds.
+    low := 0;
+    high := changes;
+    while low < high {
+        middle := (low + high) / 2;
+        if zone_number(data, times + middle * 8, 8) <= seconds { low = middle + 1; } else { high = middle; }
+    }
+    end := first + size + 1;
+    if low == changes && end < data.count {
+        rule := data[end..<data.count];
+        n := str.find_byte(rule, #char "\n");
+        if n > 0 { return rule_offset(rule[0..<n], seconds); }
+    }
+    kind := 0;
+    if low > 0 { kind = cast(s64) data[times + changes * 8 + low - 1]; }
+    if kind >= types { return 0; }
+    return zone_number(data, times + changes * 9 + kind * 6, 4);
+}
+
+// The bytes of the header at place at and of its data, whose times have
+// width bytes; -1 when they are not all in data.
+zone_size :: (data: string, at: s64, width: s64) -> s64 {
+    if at + 44 > data.count || !str.starts_with(data[at..<data.count], "TZif") { return -1; }
+    counts: [6]s64;
+    for k in 0..<6 {
+        counts[k] = zone_number(data, at + 20 + k * 4, 4);
+        if counts[k] < 0 { return -1; }
+    }
+    // In order: UTC marks, standard marks, leap seconds, changes, types, name bytes.
+    size := 44 + counts[0] + counts[1] + counts[2] * (width + 4) + counts[3] * (width + 1) + counts[4] * 6 + counts[5];
+    if counts[4] == 0 || at + size > data.count { return -1; }
+    return size;
+}
+
+// The signed number in the n bytes at place at, the highest byte first.
+zone_number :: (data: string, at: s64, n: s64) -> s64 {
+    v := cast(s64) cast(s8) data[at];
+    for k in 1..<n { v = v << 8 | cast(s64) data[at + k]; }
+    return v;
+}
+
+// --- Rules (POSIX, the variable TZ), as "CET-1CEST,M3.5.0,M10.5.0/3" ---
+
+RuleText :: struct {
+    s: string;
+    at: s64;
+    bad: bool;
+}
+
+// The offset at seconds by a rule; 0 when it is not one.
+rule_offset :: (rule: string, seconds: s64) -> s64 {
+    r: RuleText;
+    r.s = rule;
+    rule_name(*r);
+    standard := -rule_time(*r);
+    if r.bad { return 0; }
+    if r.at == rule.count { return standard; }
+    rule_name(*r);
+    summer := standard + 3600;
+    if rule_byte(*r) != #char "," && rule_byte(*r) != 0 { summer = -rule_time(*r); }
+    if r.at == rule.count {
+        // No dates: those of the United States.
+        r.s = ",M3.2.0,M11.1.0";
+        r.at = 0;
+    }
+    year := date_at(seconds + standard).year;
+    start := rule_date(*r, year) - standard;
+    end := rule_date(*r, year) - summer;
+    if r.bad || r.at != r.s.count { return 0; }
+    is_summer := seconds >= start && seconds < end;
+    if end < start { is_summer = seconds >= start || seconds < end; }
+    if is_summer { return summer; }
+    return standard;
+}
+
+// The byte at the place of r, or 0 at the end.
+rule_byte :: (r: *RuleText) -> u8 {
+    if r.at >= r.s.count { return 0; }
+    return r.s[r.at];
+}
+
+// Moves past byte c, if it is next.
+rule_take :: (r: *RuleText, c: u8) -> bool {
+    if rule_byte(r) != c { return false; }
+    r.at += 1;
+    return true;
+}
+
+// Moves past the name of a zone: letters, or anything between < and >.
+rule_name :: (r: *RuleText) {
+    start := r.at;
+    if rule_take(r, #char "<") {
+        while rule_byte(r) != 0 && rule_byte(r) != #char ">" { r.at += 1; }
+        if !rule_take(r, #char ">") { r.bad = true; }
+        return;
+    }
+    while (rule_byte(r) | 32) >= #char "a" && (rule_byte(r) | 32) <= #char "z" { r.at += 1; }
+    if r.at - start < 3 { r.bad = true; }
+}
+
+rule_number :: (r: *RuleText) -> s64 {
+    n := 0;
+    start := r.at;
+    while rule_byte(r) >= #char "0" && rule_byte(r) <= #char "9" && r.at < start + 3 {
+        n = n * 10 + cast(s64) (rule_byte(r) - #char "0");
+        r.at += 1;
+    }
+    if r.at == start { r.bad = true; }
+    return n;
+}
+
+// The seconds in "[+-]hh[:mm[:ss]]".
+rule_time :: (r: *RuleText) -> s64 {
+    west := rule_take(r, #char "-");
+    if !west { rule_take(r, #char "+"); }
+    n := rule_number(r) * 3600;
+    if rule_take(r, #char ":") {
+        n += rule_number(r) * 60;
+        if rule_take(r, #char ":") { n += rule_number(r); }
+    }
+    if west { return -n; }
+    return n;
+}
+
+// The seconds from the Unix epoch to the next date of r in year, by the clock
+// of the zone: ",M<month>.<week>.<day>", ",J<day>" (1 to 365, with no
+// 29 February) or ",<day>" (0 to 365), then "/<time>" when it is not 02:00.
+rule_date :: (r: *RuleText, year: s64) -> s64 {
+    if !rule_take(r, #char ",") { r.bad = true; }
+    day := days_from_date(year, 1, 1);
+    if rule_take(r, #char "M") {
+        month := rule_number(r);
+        if !rule_take(r, #char ".") { r.bad = true; }
+        week := rule_number(r);
+        if !rule_take(r, #char ".") { r.bad = true; }
+        week_day := rule_number(r);
+        if month < 1 || month > 12 || week < 1 || week > 5 || week_day > 6 {
+            r.bad = true;
+            return 0;
+        }
+        day = days_from_date(year, month, 1);
+        next := days_from_date(year, month + 1, 1);
+        if month == 12 { next = days_from_date(year + 1, 1, 1); }
+        // 1970-01-01 was a Thursday, day 4 of the week.
+        first := week_day - day - 4;
+        day += first - floor_div(first, 7) * 7 + (week - 1) * 7;
+        if day >= next { day -= 7; }
+    } else if rule_take(r, #char "J") {
+        n := rule_number(r);
+        day += n - 1;
+        if is_leap(year) && n >= 60 { day += 1; }
+    } else {
+        day += rule_number(r);
+    }
+    time := 7200;
+    if rule_take(r, #char "/") { time = rule_time(r); }
+    return day * 86400 + time;
 }

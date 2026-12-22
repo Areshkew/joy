@@ -514,6 +514,20 @@ def model_time(out, s):
         d = datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=seconds)
         out.append("%d %d %d %d %d %d %d %d" % (ns, d.year, d.month, d.day, d.hour, d.minute,
                                                 d.second, nano))
+    for k in range(500):
+        n = to_signed(r.next())
+        ns = abs(n) // 2 * (1 if n >= 0 else -1)
+        seconds, nano = divmod(ns, 10**9)
+        minutes = r.below(2879) - 1439
+        if k % 5 == 0:
+            nano = nano // 10**6 * 10**6
+        zone = datetime.timezone(datetime.timedelta(minutes=minutes))
+        d = datetime.datetime(1970, 1, 1, tzinfo=zone) + datetime.timedelta(seconds=seconds)
+        text = d.isoformat()
+        if nano:
+            text = text[:19] + (".%09d" % nano).rstrip("0") + text[19:]
+        text = text.replace("+00:00", "Z")
+        out.append("%s 1 %d 1" % (text, (seconds - minutes * 60) * 10**9 + nano))
     out.extend(["monotonic 1", "sleep 1", "now 1 1"])
 
 

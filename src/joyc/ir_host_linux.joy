@@ -31,6 +31,7 @@ IR_HOST_SYSCALL :: 2;           // the kinds of ir_host_kind
 IR_HOST_SWAP :: 3;
 IR_HOST_JOY_SYSCALL :: 4;      // these two are for a joyc in the interpreter
 IR_HOST_JOY_CALL :: 5;
+IR_HOST_SIGACTION :: 6;
 
 // The kind of foreign procedure d, fname of dll: 1 for one to find and
 // call, or one that ir_host_call does. For a system call ir_gaddr[d]
@@ -41,6 +42,7 @@ ir_host_kind :: (d: u32, dll: *u8, fname: *u8) -> u8 {
     if same_cstr(fname, "joy_syscall") { return IR_HOST_JOY_SYSCALL; }
     if same_cstr(fname, "joy_call") { return IR_HOST_JOY_CALL; }
     ir_gaddr[d] = cast(u64) sysv64_number(fname);
+    if same_cstr(fname, "rt_sigaction") { return IR_HOST_SIGACTION; }
     return IR_HOST_SYSCALL;
 }
 
@@ -57,6 +59,7 @@ ir_host_call :: (d: u32, v: *u64) -> u64 {
         ir_joy_call(v[0], cast(*IrCallBlock) cast(s64) v[1]);
         return 0;
     }
+    if ir_fkind[d] == IR_HOST_SIGACTION && v[1] != 0 { return ir_host_sigaction(v); }
     block: [7]u64;
     block[0] = ir_gaddr[d];
     // A parameter of less than 64 bits is widened by its type: the kernel
@@ -69,6 +72,37 @@ ir_host_call :: (d: u32, v: *u64) -> u64 {
         f = ty_fields[f].next;
     }
     return ir_trunc_bits(cast(u64) ir_joy_syscall(*block[0]), ir_ret_ty(ck_decls[d].ty));
+}
+
+// rt_sigaction(signal, action, old, mask_size) of the program.
+ir_host_sigaction :: (v: *u64) -> u64 {
+    signal := cast(s64) cast(s32) v[0];
+    a := (cast(*RtSigaction) cast(s64) v[1]).*;
+    value := ir_peek(v[1], .PTR);
+    if ir_host_catches(signal, value) {
+        ir_signal_handler[signal] = value;
+        a.handler = ir_stop_signal;
+        a.restorer = ir_sigreturn;
+    }
+    return cast(u64) ir_sigaction(signal, *a, cast(*u8) cast(s64) v[2], cast(s64) v[3]);
+}
+
+// Is value a handler of the program for a signal that asks it to stop
+// (SIGHUP, SIGINT and SIGTERM)? Those it gets by way of ir_signal_note.
+ir_host_catches :: (signal: s64, value: u64) -> bool {
+    return (signal == 1 || signal == 2 || signal == 15) && value > 1;
+}
+
+// The handler that the system calls for those signals.
+ir_stop_signal :: (signal: s32, info: *u8, registers: *u8) #c_abi { ir_signal_note(cast(s64) signal); }
+
+// Runs the program's handler of signal n.
+ir_host_signal :: (n: s64) {
+    v: [3]u64;
+    v[0] = cast(u64) n;
+    c: IrCode;
+    c.aux = 1;
+    ir_call_value(ir_signal_handler[n], *v[0], *c);
 }
 
 // The address of procedure fname of library name, or null.
