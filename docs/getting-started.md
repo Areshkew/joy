@@ -344,6 +344,55 @@ and write of 8 bytes by thread 1 at
 
 For many small jobs, `std/thread` has a pool of threads. For one number or flag, `std/atomic` needs no lock.
 
+## The network
+
+`std/http` gets pages from the web. An `https` address works too: the system checks the certificate of the server.
+
+```joy
+http :: #import "std/http";
+
+main :: () -> s64 {
+    r, error := http.get("https://example.com/");
+    defer http.free_response(*r);
+    if error != .NONE {
+        print("%\n", http.error_text(error));
+        return 1;
+    }
+    print("status %, % bytes\n", r.status, r.body.count);
+    return 0;
+}
+```
+
+It also answers requests. This program is a web server for your own computer:
+
+```joy
+http :: #import "std/http";
+net :: #import "std/net";
+str :: #import "std/str";
+
+hello :: (q: *http.Request, r: *http.Response, data: *u8) {
+    if !str.equal(q.path, "/") {
+        r.status = 404;
+        return;
+    }
+    http.set_header(*r.headers, "Content-Type", "text/plain");
+    r.body = "Hello from Joy!";
+}
+
+main :: () -> s64 {
+    s: http.Server;
+    s.handler = hello;
+    a, ok := net.parse_ip("127.0.0.1", 8080);      // with 0.0.0.0 other computers can use it
+    error := http.serve(*s, a);                    // works until ask_stop is called
+    print("%\n", http.error_text(error));
+    return 1;
+}
+```
+
+Start it with `joy run server.joy` and open `http://localhost:8080/`. Each request runs in a thread of its own, so values that all of them use need a lock.
+
+`std/net` has TCP, UDP and names, `std/tls` has connections that nobody on the way can read, and `std/websocket` has WebSockets.
+
 ## Tests
 
 A procedure with the note `@test` is a test. Save this as `area.joy`:
