@@ -8,7 +8,7 @@ Syntax coloring for Joy (`.joy` files), and the errors of `joy check` in the Pro
 - Comments with Ctrl+/, matching brackets, auto-closing of brackets and quotes, indentation after `{`.
 - A problem matcher, `$joy`, that turns each error line of `joy check`, `joy build` or `joy run` into an entry of the Problems panel, at its file, line and column; and `$joy-run`, for the `bounds check failed` and `cast check failed` lines of a program that `joy run` runs.
 
-It has no language server: no go to definition, hover or completion yet (phase 4 of Joy's roadmap).
+It has no language server: no go to definition, hover or completion yet.
 
 ## Install
 

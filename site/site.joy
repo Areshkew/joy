@@ -1,0 +1,749 @@
+// site: makes the website of Joy from the documentation in this repository.
+// The pages are plain HTML with one style sheet, and no script.
+//
+//     site/home.md               the home page
+//     docs/, lib/std/README.md,
+//     editors/vscode/README.md   the other pages (PAGES)
+//     docs/errors/               one page per error code, and their list
+//     site/style.css, *.svg      copied as they are
+//
+// It reads the part of Markdown that these files use: headings, paragraphs,
+// lists of one level, tables, code blocks, `code`, **bold**, links and
+// images. A path in backquotes that names a page becomes a link to it, and
+// one of another file in the repository becomes a link to GitHub.
+//
+// Every link inside the site is checked: each bad one is printed, and the
+// exit code is then 1.
+//
+// Usage, in the project folder:
+//     joy run site/site.joy [-- [--out <folder>] [--date <date>]]
+// The default folder is build/site. The date is shown as the last change.
+
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+set :: #import "std/set";
+sort :: #import "std/sort";
+
+GITHUB :: "https://github.com/Areshkew/joy";
+ASSETS :: "style.css joy.svg joy-gold.svg favicon.svg";
+ERRORS :: "docs/errors";                // the folder of the error pages
+RULES :: "docs/language/spec.md";       // the page with numbered clauses
+
+Page :: struct {
+    source: string;     // its file, from the project folder
+    out: string;        // its file in the site, or a URL
+    name: string;       // in the menu, and in links to it
+    group: string;      // its heading in the menu, or ""
+}
+
+// A link in a page, for check_links.
+Link :: struct {
+    from: string;
+    to: string;
+}
+
+pages: [..]Page;
+links: [..]Link;
+anchors: set.Set(string);   // each page, and each "page#id"
+clauses: set.Set(string);   // the numbers of the clauses of RULES
+out_dir: string;
+last_change: string;
+problem_count: s64;
+
+main :: () -> s64 {
+    out_dir = "build/site";
+    words := os.args();
+    at := 1;
+    while at < words.count {
+        if at + 1 == words.count { fail("usage: joy run site/site.joy [-- [--out <folder>] [--date <date>]]"); }
+        if str.equal(words[at], "--out") { out_dir = words[at + 1]; }
+        else if str.equal(words[at], "--date") { last_change = words[at + 1]; }
+        else { fail(fmt.sprint("unknown option %", words[at])); }
+        at += 2;
+    }
+    list_pages();
+    find_clauses(read(RULES));
+    make_dirs(os.join(out_dir, "errors"));
+    count := 0;
+    for p in pages {
+        if str.starts_with(p.out, "https:") { continue; }
+        write_page(p);
+        count += 1;
+    }
+    for name in str.split(ASSETS, " ") { write(name, read(fmt.sprint("site/%", name))); }
+    check_links();
+    if problem_count > 0 {
+        print("site: % problems\n", problem_count);
+        return 1;
+    }
+    print("site: % pages, % links in %\n", count, links.count, out_dir);
+    return 0;
+}
+
+// --- The pages ---
+
+add_page :: (group: string, name: string, out: string, source: string) {
+    p: Page;
+    p.group = group;
+    p.name = name;
+    p.out = out;
+    p.source = source;
+    array_add(*pages, p);
+}
+
+// Fills pages: those of the menu, in its order, then one per error code.
+list_pages :: () {
+    add_page("Joy", "Home", "index.html", "site/home.md");
+    add_page("Joy", "Source code", GITHUB, "");
+    add_page("Joy", "Licences", "licences.html", "docs/licences.md");
+    add_page("Learn", "Getting started", "getting-started.html", "docs/getting-started.md");
+    add_page("Learn", "VS Code extension", "editor.html", "editors/vscode/README.md");
+    add_page("Reference", "Language rules", "language.html", RULES);
+    add_page("Reference", "Standard library", "library.html", "lib/std/README.md");
+    add_page("Reference", "Packages", "packages.html", "docs/packages.md");
+    add_page("Reference", "Error messages", "errors.html", ERRORS);
+    names, ok := os.list_directory(ERRORS);
+    if !ok { fail("run this in the project folder: there is no docs/errors"); }
+    sort.sort(names);
+    for name in names {
+        if !str.ends_with(name, ".md") { continue; }
+        code := name[0..<name.count - 3];
+        add_page("", code, fmt.sprint("errors/%.html", code), fmt.sprint("%/%", ERRORS, name));
+    }
+}
+
+// The index of the page made from source, or -1.
+page_of :: (source: string) -> s64 {
+    for p, i in pages { if source.count > 0 && str.equal(p.source, source) { return i; } }
+    return -1;
+}
+
+// The first line of a page's file, without its "# ".
+title_of :: (text: string) -> string {
+    line := first_line(text);
+    if !str.starts_with(line, "# ") { fail(fmt.sprint("a page starts with '%' and not with a title", line)); }
+    return line[2..<line.count];
+}
+
+write_page :: (p: Page) {
+    b: str.Builder;
+    title: string;
+    if str.equal(p.source, ERRORS) {
+        title = "Error messages";
+        error_list(*b, p);
+    } else {
+        text := unix_lines(read(p.source));
+        title = title_of(text);
+        body(*b, p, text);
+        if str.starts_with(p.source, ERRORS) { error_links(*b, p); }
+    }
+    note_anchor(p.out);
+    write(p.out, layout(p, title, str.to_string(*b)));
+}
+
+// The whole HTML file of p, with content as its text.
+layout :: (p: Page, title: string, content: string) -> string {
+    b: str.Builder;
+    root := root_of(p);
+    str.append(*b, "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    str.append(*b, "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>");
+    escape(*b, title);
+    if !str.equal(p.out, "index.html") { str.append(*b, " - Joy"); }
+    fmt.bprint(*b, "</title>\n<link rel=\"icon\" href=\"%favicon.svg\" type=\"image/svg+xml\">\n", root);
+    fmt.bprint(*b, "<link rel=\"stylesheet\" href=\"%style.css\">\n</head>\n<body>\n\n", root);
+    fmt.bprint(*b, "<div class=\"top\"><img src=\"%joy-gold.svg\" width=\"72\" height=\"72\" alt=\"\">", root);
+    fmt.bprint(*b, "<a href=\"%index.html\">Joy</a><span>a small, fast systems language</span></div>\n\n", root);
+    str.append(*b, "<div class=\"page\">\n\n");
+    menu(*b, p);
+    str.append(*b, "<main class=\"text\">\n<h1>");
+    escape(*b, title);
+    fmt.bprint(*b, "</h1>\n\n%</main>\n</div>\n\n", content);
+    fmt.bprint(*b, "<div class=\"foot\">Joy is free software under the <a href=\"%/blob/main/LICENSE\">MIT licence</a>.", GITHUB);
+    if last_change.count > 0 { fmt.bprint(*b, " Last change: %.", last_change); }
+    str.append(*b, "</div>\n\n</body>\n</html>\n");
+    return str.to_string(*b);
+}
+
+// The menu of page p: its own name there is no link.
+menu :: (b: *str.Builder, p: Page) {
+    str.append(b, "<nav class=\"menu\">\n");
+    group := "";
+    for m in pages {
+        if m.group.count == 0 { continue; }
+        if !str.equal(m.group, group) {
+            if group.count > 0 { str.append(b, "</ul>\n"); }
+            group = m.group;
+            fmt.bprint(b, "<b>%</b>\n<ul>\n", group);
+        }
+        if str.equal(m.out, p.out) { fmt.bprint(b, "<li><strong>%</strong></li>\n", m.name); }
+        else if str.starts_with(m.out, "https:") { fmt.bprint(b, "<li><a href=\"%\">%</a></li>\n", m.out, m.name); }
+        else { fmt.bprint(b, "<li><a href=\"%\">%</a></li>\n", local_link(p, m.out), m.name); }
+    }
+    str.append(b, "</ul>\n</nav>\n\n");
+}
+
+// What leads from page p to the top folder of the site.
+root_of :: (p: Page) -> string {
+    if str.contains(p.out, "/") { return "../"; }
+    return "";
+}
+
+// The link in page p to target, a file of the site with an optional #id.
+local_link :: (p: Page, target: string) -> string {
+    k: Link;
+    k.from = p.source;
+    k.to = target;
+    array_add(*links, k);
+    return fmt.sprint("%%", root_of(p), target);
+}
+
+note_anchor :: (name: string) {
+    if !set.add(*anchors, name) { problem(fmt.sprint("two places have the name %", name)); }
+}
+
+check_links :: () {
+    for k in links {
+        if !set.has(*anchors, k.to) { problem(fmt.sprint("%: nothing at %", k.from, k.to)); }
+    }
+}
+
+// --- The error pages ---
+
+// The title of the errors whose code starts with "E0" and digit.
+error_group :: (digit: u8) -> string {
+    switch digit {
+    case #char "1": return "Text and tokens";
+    case #char "2": return "Syntax";
+    case #char "3": return "Files and modules";
+    case #char "4": return "Names and declarations";
+    case #char "5": return "Types and values";
+    case #char "6": return "Statements";
+    case #char "7": return "Constants";
+    case #char "8": return "Compile-time code";
+    case #char "9": return "Polymorphic code";
+    }
+    fail("an error code of no group: add it to error_group in site/site.joy");
+    return "";
+}
+
+// The page with a link to each error page p stands for.
+error_list :: (b: *str.Builder, p: Page) {
+    str.append(b, "<p>A compile error names the file, the line, the column and a code. Each code has a page, with a wrong and a fixed example.</p>\n\n");
+    last: u8 = 0;
+    for e in pages {
+        if e.group.count > 0 { continue; }
+        if e.name[2] != last {
+            if last != 0 { str.append(b, "</ul>\n\n"); }
+            last = e.name[2];
+            fmt.bprint(b, "<h2>%</h2>\n\n<ul class=\"codes\">\n", error_group(last));
+        }
+        title := title_of(unix_lines(read(e.source)));
+        fmt.bprint(b, "<li><a href=\"%\">%</a> ", local_link(p, e.out), e.name);
+        escape(b, title[e.name.count + 2..<title.count]);
+        str.append(b, "</li>\n");
+    }
+    str.append(b, "</ul>\n");
+}
+
+// The links at the end of error page p: to the list and to its neighbours.
+error_links :: (b: *str.Builder, p: Page) {
+    str.append(b, "<p class=\"next\">");
+    at := page_of(p.source);
+    if pages[at - 1].group.count == 0 {
+        fmt.bprint(b, "<a href=\"%\">&lt; %</a> | ", local_link(p, pages[at - 1].out), pages[at - 1].name);
+    }
+    fmt.bprint(b, "<a href=\"%\">All error messages</a>", local_link(p, "errors.html"));
+    if at + 1 < pages.count {
+        fmt.bprint(b, " | <a href=\"%\">% &gt;</a>", local_link(p, pages[at + 1].out), pages[at + 1].name);
+    }
+    str.append(b, "</p>\n");
+}
+
+// --- Markdown: blocks ---
+
+// Writes the HTML of text, the Markdown of page p, without its title.
+body :: (b: *str.Builder, p: Page, text: string) {
+    lines := str.split(text, "\n");
+    contents_done := str.equal(p.out, "index.html");
+    i := 1;
+    while i < lines.count {
+        line := lines[i];
+        if line.count == 0 {
+            i += 1;
+        } else if str.starts_with(line, "## ") {
+            if !contents_done { contents(b, p, lines); }
+            contents_done = true;
+            heading(b, p, line[3..<line.count]);
+            i += 1;
+        } else if str.starts_with(line, "```") {
+            i = code_block(b, lines, i);
+        } else if str.starts_with(line, "|") {
+            i = table(b, p, lines, i);
+        } else if str.starts_with(line, "- ") {
+            str.append(b, "<ul>\n");
+            while i < lines.count && str.starts_with(lines[i], "- ") {
+                str.append(b, "<li>");
+                inline(b, p, lines[i][2..<lines[i].count]);
+                str.append(b, "</li>\n");
+                i += 1;
+            }
+            str.append(b, "</ul>\n\n");
+        } else {
+            i = paragraph(b, p, lines, i);
+        }
+    }
+}
+
+// The id of the heading text: the number of a section, or its words.
+heading_id :: (text: string) -> string {
+    dot := str.find(text, ". ");
+    if dot > 0 {
+        number, ok := str.to_int(text[0..<dot]);
+        if ok { return text[0..<dot]; }
+    }
+    b: str.Builder;
+    gap := false;
+    for c in text {
+        if !is_word(c) {
+            gap = b.bytes.count > 0;
+            continue;
+        }
+        if gap { str.append_byte(*b, #char "-"); }
+        gap = false;
+        str.append_byte(*b, os.lower(c));
+    }
+    return str.to_string(*b);
+}
+
+heading :: (b: *str.Builder, p: Page, text: string) {
+    id := heading_id(text);
+    note_anchor(fmt.sprint("%#%", p.out, id));
+    fmt.bprint(b, "<h2 id=\"%\">", id);
+    inline(b, p, text);
+    str.append(b, "</h2>\n\n");
+}
+
+// The list of the headings of a page that has five or more.
+contents :: (b: *str.Builder, p: Page, lines: []string) {
+    count := 0;
+    for line in lines { if str.starts_with(line, "## ") { count += 1; } }
+    if count < 5 { return; }
+    str.append(b, "<div class=\"contents\">\n<b>Contents</b>\n<ul>\n");
+    inside := false;
+    for line in lines {
+        if str.starts_with(line, "```") { inside = !inside; }
+        if inside || !str.starts_with(line, "## ") { continue; }
+        text := line[3..<line.count];
+        fmt.bprint(b, "<li><a href=\"%\">", local_link(p, fmt.sprint("%#%", p.out, heading_id(text))));
+        escape(b, text);
+        str.append(b, "</a></li>\n");
+    }
+    str.append(b, "</ul>\n</div>\n\n");
+}
+
+// The paragraph that starts at line i: gives the line after it. One that
+// starts with **5.3** is a clause; its tests go on a line of their own.
+paragraph :: (b: *str.Builder, p: Page, lines: []string, i: s64) -> s64 {
+    text: str.Builder;
+    at := i;
+    while at < lines.count && lines[at].count > 0 && !starts_block(lines[at]) {
+        if at > i { str.append_byte(*text, #char "\n"); }
+        str.append(*text, lines[at]);
+        at += 1;
+    }
+    t := str.to_string(*text);
+    if str.starts_with(t, "![") {
+        inline(b, p, t);
+        str.append(b, "\n\n");
+        return at;
+    }
+    id := clause_of(t);
+    if id.count > 0 && str.equal(p.source, RULES) {
+        note_anchor(fmt.sprint("%#%", p.out, id));
+        fmt.bprint(b, "<p id=\"%\"><a class=\"clause\" href=\"%\">%</a>", id, local_link(p, fmt.sprint("%#%", p.out, id)), id);
+        t = t[id.count + 4..<t.count];
+    } else {
+        str.append(b, "<p>");
+    }
+    tests := str.find_last(t, "Tests: `");
+    if tests >= 0 && str.equal(p.source, RULES) {
+        inline(b, p, t[0..<tests]);
+        str.append(b, "<span class=\"tests\">");
+        inline(b, p, t[tests..<t.count]);
+        str.append(b, "</span>");
+    } else {
+        inline(b, p, t);
+    }
+    str.append(b, "</p>\n\n");
+    return at;
+}
+
+starts_block :: (line: string) -> bool {
+    return str.starts_with(line, "```") || str.starts_with(line, "|") || str.starts_with(line, "- ") || str.starts_with(line, "## ");
+}
+
+// The cells of the table row line. A \| is a bar inside a cell.
+cells :: (line: string) -> [..]string {
+    out: [..]string;
+    t := str.trim(line);
+    b: str.Builder;
+    i := 1;
+    while i < t.count {
+        if t[i] == #char "\\" && i + 1 < t.count && t[i + 1] == #char "|" {
+            str.append_byte(*b, #char "|");
+            i += 2;
+            continue;
+        }
+        if t[i] == #char "|" {
+            array_add(*out, str.trim(str.copy(str.to_string(*b))));
+            str.reset(*b);
+        } else {
+            str.append_byte(*b, t[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// The table that starts at line i: gives the line after it. A column whose
+// rule ends with ":" holds numbers, at the right.
+table :: (b: *str.Builder, p: Page, lines: []string, i: s64) -> s64 {
+    rule := cells(lines[i + 1]);
+    str.append(b, "<div class=\"wide\"><table>\n<tr>");
+    for c in cells(lines[i]) {
+        str.append(b, "<th>");
+        inline(b, p, c);
+        str.append(b, "</th>");
+    }
+    str.append(b, "</tr>\n");
+    at := i + 2;
+    while at < lines.count && str.starts_with(lines[at], "|") {
+        str.append(b, "<tr>");
+        for c, k in cells(lines[at]) {
+            if k < rule.count && str.ends_with(rule[k], ":") { str.append(b, "<td class=\"n\">"); } else { str.append(b, "<td>"); }
+            inline(b, p, c);
+            str.append(b, "</td>");
+        }
+        str.append(b, "</tr>\n");
+        at += 1;
+    }
+    str.append(b, "</table></div>\n\n");
+    return at;
+}
+
+// --- Markdown: text ---
+
+// Writes text of page p with its `code`, **bold**, links and images.
+inline :: (b: *str.Builder, p: Page, text: string) {
+    i := 0;
+    while i < text.count {
+        rest := text[i..<text.count];
+        if text[i] == #char "`" {
+            end := str.find_byte(rest[1..<rest.count], #char "`");
+            if end >= 0 {
+                code_text(b, p, rest[1..<end + 1]);
+                i += end + 2;
+                continue;
+            }
+        }
+        if str.starts_with(rest, "**") {
+            end := str.find_from(rest, "**", 2);
+            if end > 0 {
+                str.append(b, "<b>");
+                inline(b, p, rest[2..<end]);
+                str.append(b, "</b>");
+                i += end + 2;
+                continue;
+            }
+        }
+        size := link(b, p, rest);
+        if size == 0 && (i == 0 || !is_word(text[i - 1]) && text[i - 1] != #char ".") { size = reference(b, p, rest); }
+        if size == 0 {
+            escape(b, rest[0..<1]);
+            if text[i] == #char "/" { str.append(b, "<wbr>"); }
+            size = 1;
+        }
+        i += size;
+    }
+}
+
+// Writes the link [text](target) or image ![text](target) that rest starts
+// with, and gives its length, or 0.
+link :: (b: *str.Builder, p: Page, rest: string) -> s64 {
+    image := str.starts_with(rest, "![");
+    if !image && rest[0] != #char "[" { return 0; }
+    middle := str.find(rest, "](");
+    if middle < 0 { return 0; }
+    end := str.find_from(rest, ")", middle);
+    if end < 0 { return 0; }
+    target := rest[middle + 2..<end];
+    if image {
+        fmt.bprint(b, "<img class=\"icon\" src=\"%\" alt=\"", target);
+        escape(b, rest[2..<middle]);
+        str.append(b, "\">");
+        return end + 1;
+    }
+    href := target;
+    if !str.starts_with(target, "https:") {
+        path := find_path(p, target);
+        if path.count == 0 { problem(fmt.sprint("%: no file %", p.source, target)); }
+        href = link_to(p, path);
+    }
+    fmt.bprint(b, "<a href=\"%\">", href);
+    inline(b, p, rest[1..<middle]);
+    str.append(b, "</a>");
+    return end + 1;
+}
+
+// Writes the code of an error, such as E0101, or the number of a clause
+// in the rules, such as 5.3, that rest starts with, as a link. Gives its
+// length, or 0 when rest starts with neither.
+reference :: (b: *str.Builder, p: Page, rest: string) -> s64 {
+    size := 0;
+    while size < rest.count && is_word(rest[size]) { size += 1; }
+    if size == 5 && rest[0] == #char "E" {
+        at := page_of(fmt.sprint("%/%.md", ERRORS, rest[0..<5]));
+        if at < 0 || str.equal(pages[at].out, p.out) { return 0; }
+        fmt.bprint(b, "<a href=\"%\">%</a>", local_link(p, pages[at].out), pages[at].name);
+        return size;
+    }
+    if !str.equal(p.source, RULES) || size == 0 || size + 1 >= rest.count || rest[size] != #char "." { return 0; }
+    size += 1;
+    while size < rest.count && is_word(rest[size]) { size += 1; }
+    if !set.has(*clauses, rest[0..<size]) { return 0; }
+    fmt.bprint(b, "<a href=\"%\">%</a>", local_link(p, fmt.sprint("%#%", p.out, rest[0..<size])), rest[0..<size]);
+    return size;
+}
+
+// Writes `code`: a link when it is the path of a page or of another file.
+code_text :: (b: *str.Builder, p: Page, code: string) {
+    path := "";
+    in_tests := str.starts_with(code, "tests/") && code.count > 6;
+    if in_tests || str.starts_with(code, "../") || str.ends_with(code, ".md") { path = find_path(p, code); }
+    at := page_of(path);
+    if at >= 0 {
+        fmt.bprint(b, "<a href=\"%\">%</a>", link_to(p, path), pages[at].name);
+        return;
+    }
+    if path.count == 0 {
+        str.append(b, "<code>");
+        escape(b, code);
+        str.append(b, "</code>");
+        return;
+    }
+    fmt.bprint(b, "<a href=\"%\"><code>", link_to(p, path));
+    for name, i in str.split(path, "/") {
+        if i > 0 { str.append(b, "/<wbr>"); }
+        escape(b, name);
+    }
+    str.append(b, "</code></a>");
+}
+
+// The file or folder that page p calls path, from the project folder, or
+// "": path starts at the folder of p's file, at docs/ or at the project's.
+find_path :: (p: Page, path: string) -> string {
+    for start in str.split(fmt.sprint("%,docs,", folder_of(p.source)), ",") {
+        found := clean_path(fmt.sprint("%/%", start, path));
+        if found.count > 0 && os.exists(found) { return found; }
+    }
+    return "";
+}
+
+folder_of :: (path: string) -> string {
+    slash := str.find_last(path, "/");
+    if slash < 0 { return ""; }
+    return path[0..<slash];
+}
+
+// path without "..", "." and empty names, or "" when it leaves the project.
+clean_path :: (path: string) -> string {
+    names: [..]string;
+    for name in str.split(path, "/") {
+        if name.count == 0 || str.equal(name, ".") { continue; }
+        if str.equal(name, "..") {
+            if names.count == 0 { return ""; }
+            names.count -= 1;
+            continue;
+        }
+        array_add(*names, name);
+    }
+    b: str.Builder;
+    for name, i in names {
+        if i > 0 { str.append_byte(*b, #char "/"); }
+        str.append(*b, name);
+    }
+    return str.to_string(*b);
+}
+
+// The link from page p to the file or folder path: its page, or GitHub.
+link_to :: (p: Page, path: string) -> string {
+    at := page_of(path);
+    if at >= 0 { return local_link(p, pages[at].out); }
+    if os.is_directory(path) { return fmt.sprint("%/tree/main/%", GITHUB, path); }
+    return fmt.sprint("%/blob/main/%", GITHUB, path);
+}
+
+// The number of the clause that the paragraph text starts, or "".
+clause_of :: (text: string) -> string {
+    if !str.starts_with(text, "**") { return ""; }
+    end := str.find_from(text, "**", 2);
+    if end < 0 { return ""; }
+    number, ok := str.to_f64(text[2..<end]);
+    if !ok { return ""; }
+    return text[2..<end];
+}
+
+find_clauses :: (text: string) {
+    for line in str.split(unix_lines(text), "\n") {
+        id := clause_of(line);
+        if id.count > 0 { set.add(*clauses, id); }
+    }
+}
+
+// --- Code blocks ---
+
+// The code block that starts at line i: gives the line after it. After its
+// language come "line=N", the line of the error, and "file=NAME".
+code_block :: (b: *str.Builder, lines: []string, i: s64) -> s64 {
+    info := str.split(lines[i][3..<lines[i].count], " ");
+    mark := 0;
+    for word in info {
+        if str.starts_with(word, "line=") {
+            number, ok := str.to_int(word[5..<word.count]);
+            mark = number;
+        }
+        if str.starts_with(word, "file=") { fmt.bprint(b, "<p class=\"file\">%</p>\n", word[5..<word.count]); }
+    }
+    code: str.Builder;
+    at := i + 1;
+    while at < lines.count && !str.starts_with(lines[at], "```") {
+        if at > i + 1 { str.append_byte(*code, #char "\n"); }
+        str.append(*code, lines[at]);
+        at += 1;
+    }
+    str.append(b, "<pre>");
+    if str.equal(info[0], "joy") { joy_code(b, str.to_string(*code), mark); } else { escape(b, str.to_string(*code)); }
+    str.append(b, "</pre>\n\n");
+    return at + 1;
+}
+
+KEYWORDS :: " if else while for in break continue return switch case defer struct enum union enum_flags using with_context cast cast_checked size_of align_of type_of true false null ";
+
+// Writes Joy code with its comments in <i>, its keywords and directives in
+// <b>, and line number mark, if there is one, in <mark>.
+joy_code :: (b: *str.Builder, code: string, mark: s64) {
+    line := 1;
+    if mark == 1 { str.append(b, "<mark>"); }
+    i := 0;
+    while i < code.count {
+        end := token_end(code, i);
+        text := code[i..<end];
+        tag := "";
+        if str.starts_with(text, "//") || str.starts_with(text, "/*") { tag = "i"; }
+        else if text[0] == #char "#" && text.count > 1 { tag = "b"; }
+        else if is_word(text[0]) && str.contains(KEYWORDS, fmt.sprint(" % ", text)) { tag = "b"; }
+        for part, k in str.split(text, "\n") {
+            if k > 0 {
+                if line == mark { str.append(b, "</mark>"); }
+                str.append_byte(b, #char "\n");
+                line += 1;
+                if line == mark { str.append(b, "<mark>"); }
+            }
+            if part.count == 0 { continue; }
+            if tag.count > 0 { fmt.bprint(b, "<%>", tag); }
+            escape(b, part);
+            if tag.count > 0 { fmt.bprint(b, "</%>", tag); }
+        }
+        i = end;
+    }
+    if line == mark { str.append(b, "</mark>"); }
+}
+
+// Where the token of code at i ends: a comment, a string on one line, a
+// name with an optional #, or one byte.
+token_end :: (code: string, i: s64) -> s64 {
+    at := i + 1;
+    if code[i] == #char "/" && at < code.count && code[at] == #char "/" {
+        while at < code.count && code[at] != #char "\n" { at += 1; }
+    } else if code[i] == #char "/" && at < code.count && code[at] == #char "*" {
+        depth := 1;
+        at += 1;
+        while at < code.count && depth > 0 {
+            two := str.starts_with(code[at..<code.count], "/*") || str.starts_with(code[at..<code.count], "*/");
+            if two && code[at] == #char "/" { depth += 1; } else if two { depth -= 1; }
+            at += 1;
+            if two { at += 1; }
+        }
+    } else if code[i] == #char "\"" {
+        while at < code.count && code[at] != #char "\"" && code[at] != #char "\n" {
+            if code[at] == #char "\\" && at + 1 < code.count && code[at + 1] != #char "\n" { at += 1; }
+            at += 1;
+        }
+        if at < code.count && code[at] == #char "\"" { at += 1; }
+    } else if is_word(code[i]) || code[i] == #char "#" {
+        while at < code.count && is_word(code[at]) { at += 1; }
+    }
+    return at;
+}
+
+// --- Files and text ---
+
+is_word :: (c: u8) -> bool {
+    l := os.lower(c);
+    return l >= #char "a" && l <= #char "z" || c >= #char "0" && c <= #char "9" || c == #char "_";
+}
+
+// Adds s with &, <, > and " written as HTML entities.
+escape :: (b: *str.Builder, s: string) {
+    for c in s {
+        if c == #char "&" { str.append(b, "&amp;"); }
+        else if c == #char "<" { str.append(b, "&lt;"); }
+        else if c == #char ">" { str.append(b, "&gt;"); }
+        else if c == #char "\"" { str.append(b, "&quot;"); }
+        else { str.append_byte(b, c); }
+    }
+}
+
+first_line :: (text: string) -> string {
+    end := str.find_byte(text, #char "\n");
+    if end < 0 { return text; }
+    return text[0..<end];
+}
+
+// text without carriage returns.
+unix_lines :: (text: string) -> string {
+    b: str.Builder;
+    for c in text { if c != #char "\r" { str.append_byte(*b, c); } }
+    return str.to_string(*b);
+}
+
+read :: (path: string) -> string {
+    text, ok := os.read_file(path);
+    if !ok { fail(fmt.sprint("cannot read %; run this in the project folder", path)); }
+    return text;
+}
+
+// Writes the file name of the site.
+write :: (name: string, text: string) {
+    path := os.join(out_dir, name);
+    if !os.write_file(path, text) { fail(fmt.sprint("cannot write %", path)); }
+}
+
+// Makes folder p and the folders above it that are not there.
+make_dirs :: (p: string) {
+    if p.count == 0 || os.is_directory(p) { return; }
+    up := os.dir_name(p);
+    if up.count < p.count { make_dirs(up); }
+    os.make_directory(p);
+}
+
+problem :: (text: string) {
+    print("site: %\n", text);
+    problem_count += 1;
+}
+
+fail :: (why: string) {
+    print("site: %\n", why);
+    os.exit(1);
+}
