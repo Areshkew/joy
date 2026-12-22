@@ -36,6 +36,7 @@ The other targets are `windows-x64`, `wasm32-wasi` and `macos-arm64`.
 
 | Path | What it holds |
 |---|---|
+| [getting-started.md](getting-started.md) | From installing Joy to a tested program, with a short tour of the language |
 | [language/spec.md](language/spec.md) | The rules of the language, as numbered clauses, each with the tests that check it |
 | [../lib/std/README.md](../lib/std/README.md) | The standard library: every module and procedure, with examples |
 | [packages.md](packages.md) | How to use packages |

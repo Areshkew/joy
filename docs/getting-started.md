@@ -1,0 +1,361 @@
+# Getting started
+
+This page takes you from an empty folder to a tested Joy program. `language/spec.md` has the exact rules of everything shown here.
+
+## Install
+
+There is no download yet: you build Joy from its source. You need Git and Python 3. On Windows, use Git Bash for these commands.
+
+```text
+git clone https://github.com/Areshkew/joy
+cd joy
+bash .github/setup.sh
+```
+
+This makes the compiler, `build/joyc/joyc.exe` on Windows and `build/joyc/joyc` on Linux. The command is called `joy` on this page, so give the compiler that name and put its folder on the `PATH` of your terminal:
+
+```text
+cp build/joyc/joyc.exe build/joyc/joy.exe          Windows
+cp build/joyc/joyc build/joyc/joy                  Linux
+export PATH="$PWD/build/joyc:$PATH"
+```
+
+Keep `joy` inside the `joy` folder. It looks for its library, `lib/`, from its own folder upwards.
+
+## The first program
+
+Save this as `hello.joy`:
+
+```joy
+main :: () -> s64 {
+    print("Hello, world!\n");
+    return 0;
+}
+```
+
+| Command | What it does |
+|---|---|
+| `joy run hello.joy` | Runs the program at once and writes no file. |
+| `joy build hello.joy` | Writes `hello.exe`, or `hello` on Linux. |
+| `joy check hello.joy` | Only looks for errors. |
+
+The program starts at `main`. The number it returns is the exit code, and 0 means that all went well.
+
+## Errors
+
+A compile error names the file, the line, the column and a code:
+
+```text
+wrong.joy:3:18: error E0401: unknown name 'count'
+```
+
+`errors/E0401.md` explains this error, with a wrong and a fixed example. Every code has such a page.
+
+## Names, values and procedures
+
+`::` declares something that does not change: a constant, a procedure or a type. `:=` declares a variable.
+
+```joy
+LIMIT :: 3;                        // a constant
+
+double :: (x: s64) -> s64 { return x * 2; }
+
+// Two results.
+divide :: (a: s64, b: s64) -> s64, s64 { return a / b, a % b; }
+
+main :: () -> s64 {
+    count := 0;                    // s64, from its first value
+    ratio: f32 = 0.5;              // with its type
+    name := "Joy";
+
+    while count < LIMIT { count += 1; }
+    if count == LIMIT { print("% counted to %\n", name, count); }
+
+    for i in 0..<3 { print("% ", double(i)); }
+    print("\n");
+
+    whole, rest := divide(17, 5);
+    print("17 / 5 is %, rest %, ratio %\n", whole, rest, ratio);
+    return 0;
+}
+```
+
+```text
+Joy counted to 3
+0 2 4 
+17 / 5 is 3, rest 2, ratio 0.5
+```
+
+- `s64` is a signed integer of 64 bits. The others are `s8`, `s16`, `s32`, and `u8` to `u64` without a sign. `f32` and `f64` are floats.
+- Joy does not mix number types by itself. Write `cast(f64) count` to convert.
+- `0..<3` counts 0, 1, 2. `0..3` also counts 3.
+- `print` writes each value in the place of a `%`.
+- A variable with no value starts as zero.
+
+## Structs, enums and pointers
+
+```joy
+Color :: enum u8 { RED; GREEN; BLUE; }
+
+Point :: struct {
+    x: f64;
+    y: f64 = 1.0;                  // a default value
+    color: Color = .GREEN;
+}
+
+// A pointer is *T. Its members are reached with a dot too.
+move_right :: (p: *Point, by: f64) { p.x += by; }
+
+main :: () -> s64 {
+    p := Point{x = 2.0};
+    move_right(*p, 3.0);           // *p is the address of p
+    print("%\n", p);
+
+    switch p.color {
+    case .RED: print("red\n");
+    case .GREEN: print("green\n");
+    case: print("another color\n");
+    }
+    return 0;
+}
+```
+
+```text
+{x = 5.0, y = 1.0, color = GREEN}
+green
+```
+
+`*p` is the address of `p`, and `q.*` is the value that pointer `q` points at. A `case` never runs on into the next one.
+
+## Arrays and slices
+
+```joy
+// []s64 is a slice: a pointer and a count. It takes any of the arrays below.
+sum :: (items: []s64) -> s64 {
+    total := 0;
+    for x in items { total += x; }
+    return total;
+}
+
+main :: () -> s64 {
+    fixed: [4]s64;                 // four items, all 0
+    for *x, i in fixed { x.* = i * 10; }
+
+    list: [..]s64;                 // grows when you add to it
+    defer array_free(*list);       // runs when main ends
+    for i in 1..5 { array_add(*list, i); }
+
+    print("% has the sum %\n", fixed, sum(fixed));
+    print("% has the sum %\n", list, sum(list));
+    print("the middle is %\n", list[1..<4]);
+    return 0;
+}
+```
+
+```text
+[0, 10, 20, 30] has the sum 60
+[1, 2, 3, 4, 5] has the sum 15
+the middle is [2, 3, 4]
+```
+
+`defer` runs a statement at the end of its block, also when a `return` leaves it early. So you can write the clean-up next to what it cleans up.
+
+Joy checks every index. A wrong one stops the program and shows where it happened:
+
+```text
+crash.joy:1:46: bounds check failed
+  crash.joy:1: third
+  crash.joy:6: main
+```
+
+## Memory
+
+You ask for memory and you give it back. There is no garbage collector.
+
+```joy
+Node :: struct {
+    value: s64;
+    next: *Node;
+}
+
+main :: () -> s64 {
+    n := new(Node);                // zeroed, from the allocator of the context
+    defer free(cast(*u8) n);
+    n.value = 7;
+
+    text := temp_alloc(100);       // temporary memory, all given back at once
+    text[0] = #char "J";
+    print("% %\n", n.value, text[0]);
+    reset_temp();
+    return 0;
+}
+```
+
+```text
+7 74
+```
+
+A normal build watches this for you. When the program ends, it lists the memory you did not give back, with the line that asked for it:
+
+```text
+leak: 1 blocks, 8 bytes not freed
+8 bytes, allocated at
+  leak.joy:2: main
+```
+
+`joy build --no-debug` makes a smaller program without this report and without stack traces.
+
+Procedures get their allocator from the `context`, a value that every call passes on. Section 20 of `language/spec.md` shows how to use another allocator for a part of the program.
+
+## Code that runs at compile time
+
+`#run` runs a procedure while the program is compiled, and puts the result in the program. `#if` chooses which code is part of the program.
+
+```joy
+fibonacci :: (n: s64) -> s64 {
+    if n < 2 { return n; }
+    return fibonacci(n - 1) + fibonacci(n - 2);
+}
+
+ANSWER :: #run fibonacci(20);      // the program holds only the number
+
+#if TARGET_OS == .WINDOWS {
+    SYSTEM :: "Windows";
+} else {
+    SYSTEM :: "another system";
+}
+
+main :: () -> s64 {
+    print("% on %\n", ANSWER, SYSTEM);
+    return 0;
+}
+```
+
+On Windows this prints:
+
+```text
+6765 on Windows
+```
+
+Compile-time code cannot write files, start programs or use the network. So other people's code cannot change your files while you build it.
+
+## One procedure for many types
+
+```joy
+// $T is the type of the items: the compiler makes one version for each type.
+largest :: (items: []$T) -> T {
+    best := items[0];
+    for x in items { if x > best { best = x; } }
+    return best;
+}
+
+Pair :: struct (A: Type, B: Type) { first: A; second: B; }
+
+main :: () -> s64 {
+    a: [3]s64;
+    a[0] = 4; a[1] = 9; a[2] = 2;
+    b: [2]f64;
+    b[0] = 1.5; b[1] = 0.5;
+    p: Pair(string, bool);
+    p.first = "yes";
+    print("% % %\n", largest(a), largest(b), p.first);
+    return 0;
+}
+```
+
+```text
+9 1.5 yes
+```
+
+## The standard library
+
+`#import` gives a module a name in your file. `../lib/std/README.md` lists every module.
+
+```joy
+io :: #import "std/io";
+str :: #import "std/str";
+
+main :: () -> s64 {
+    input := io.reader(io.standard_input());
+    defer io.free_reader(*input);
+    count := 0;
+    while true {
+        line, ok := io.read_line(*input);
+        if !ok { break; }
+        words := str.split(line, " ");
+        defer free(cast(*u8) words.data);
+        for w in words { if w.count > 0 { count += 1; } }
+    }
+    print("% words\n", count);
+    return 0;
+}
+```
+
+Give it some text:
+
+```text
+echo "one two three" | joy run words.joy
+3 words
+```
+
+## Tests
+
+A procedure with the note `@test` is a test. Save this as `area.joy`:
+
+```joy
+area :: (width: s64, height: s64) -> s64 { return width * height; }
+
+area_of_a_square :: () @test { assert(area(3, 3) == 9, "3 by 3"); }
+area_of_nothing :: () @test { assert(area(0, 5) == 0, "0 by 5"); }
+```
+
+```text
+> joy test area.joy
+PASS area_of_a_square
+PASS area_of_nothing
+2 tests, 2 passed, 0 failed
+```
+
+A test fails when an `assert` in it is false, when it crashes, or when it does not give its memory back.
+
+## A project with several files
+
+Put the source files in a folder, `src`, and add a `build.joy` next to it. This is Joy code too. `joy build` with no file name runs it:
+
+```joy
+build :: #import "build";
+
+configure :: () {
+    build.add_folder("src");
+    build.set_output("app.exe");
+}
+```
+
+A folder inside `src` is a module. Here `src/geometry/area.joy` has the procedure `area`, and `src/main.joy` uses it:
+
+```joy
+geometry :: #import "geometry";
+
+main :: () -> s64 {
+    print("%\n", geometry.area(3, 4));
+    return 0;
+}
+```
+
+`packages.md` shows how to use code from other repositories.
+
+## Programs for other systems
+
+`--target` builds for another system. You need nothing more for it:
+
+```text
+joy build --target linux-x64 hello.joy         writes hello, for Linux
+joy build --target windows-x64 hello.joy       writes hello.exe, for Windows
+joy build --target wasm32-wasi hello.joy       writes hello.wasm, for WebAssembly
+```
+
+## Next
+
+- `../tests/ports/` has complete small programs to read, such as `../tests/ports/exercism/`.
+- `language/spec.md` has all rules, with links to a test for each.
+- `../editors/vscode/README.md` sets up colors and error marks in VS Code.
