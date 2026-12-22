@@ -6,6 +6,7 @@ atomic :: #import "std/atomic";
 
 secur32 :: #library "secur32";
 crypt32 :: #library "crypt32";
+kernel32 :: #library "kernel32";
 
 SystemConnection :: struct {
     name: [NAME_MOST + 1]u16;
@@ -42,7 +43,7 @@ system_connect :: (c: *Connection, name: string, port: u16, timeout_ms: s64, roo
     a := runtime_context.allocator;
     s.raw = str.allocate(a, RAW_ROOM);
     problem := shake(c, true);
-    if problem == .NONE { problem = check_certificate(c, roots); }
+    if problem == .NONE { problem = check_certificate(c, name, roots); }
     if problem != .NONE { return problem; }
     sizes: StreamSizes;
     if QueryContextAttributesW(*s.context_, SECPKG_ATTR_STREAM_SIZES, cast(*u8) *sizes) != 0 { return .OTHER; }
@@ -443,6 +444,33 @@ Usage :: struct {
     list: UsageList;
 }
 
+Bytes :: struct {
+    count: u32;
+    data: *u8;
+}
+
+Extension :: struct {
+    name: *u8;
+    critical: s32;
+    value: Bytes;
+}
+
+NameList :: struct {        // CERT_ALT_NAME_INFO
+    count: u32;
+    names: *OtherName;
+}
+
+OtherName :: struct {
+    kind: u32;
+    value: Bytes;           // for an address; other kinds have a pointer here
+}
+
+StrongSign :: struct {
+    size: u32;
+    kind: u32;
+    name: *u8;
+}
+
 ChainPara :: struct {
     size: u32;
     usage: Usage;
@@ -496,6 +524,11 @@ CERT_STORE_PROV_MEMORY :: 2;
 X509_ASN_ENCODING :: 1;
 CERT_STORE_ADD_ALWAYS :: 4;
 CERT_CHAIN_POLICY_SSL :: 4;
+CERT_STRONG_SIGN_OID_INFO_CHOICE :: 2;
+X509_ALTERNATE_NAME :: 12;
+CRYPT_DECODE_ALLOC_FLAG :: 0x8000;
+NAME_OF_COMPUTER :: 3;      // kinds of an OtherName
+NAME_OF_ADDRESS :: 8;
 AUTHTYPE_SERVER :: 2;
 URL_TIMEOUT_MS :: 5000;     // to get a certificate that the server left out
 
@@ -504,14 +537,16 @@ CertAddEncodedCertificateToStore :: (store: *u8, encoding: u32, data: *u8, count
 CertCloseStore :: (store: *u8, flags: u32) -> s32 #foreign crypt32;
 CertCreateCertificateChainEngine :: (config: *EngineConfig, engine: **u8) -> s32 #foreign crypt32;
 CertFreeCertificateChainEngine :: (engine: *u8) #foreign crypt32;
-CertFindExtension :: (name: *u8, count: u32, list: *u8) -> *u8 #foreign crypt32;
+CertFindExtension :: (name: *u8, count: u32, list: *u8) -> *Extension #foreign crypt32;
+CryptDecodeObjectEx :: (encoding: u32, kind: s64, data: *u8, count: u32, flags: u32, para: *u8, out: *u8, size: *u32) -> s32 #foreign crypt32;
+LocalFree :: (p: *u8) -> *u8 #foreign kernel32;
 CertGetCertificateChain :: (engine: *u8, certificate: *CertificateContext, time: *u64, store: *u8, para: *ChainPara, flags: u32, reserved: *u8, chain: **u8) -> s32 #foreign crypt32;
 CertFreeCertificateChain :: (chain: *u8) #foreign crypt32;
 CertVerifyCertificateChainPolicy :: (policy: s64, chain: *u8, para: *PolicyPara, status: *PolicyStatus) -> s32 #foreign crypt32;
 CertFreeCertificateContext :: (c: *CertificateContext) -> s32 #foreign crypt32;
 
 // Is the certificate of the server good for its name, and from somebody that is trusted?
-check_certificate :: (c: *Connection, roots: []string) -> Error {
+check_certificate :: (c: *Connection, name: string, roots: []string) -> Error {
     certificate: *CertificateContext;
     if QueryContextAttributesW(*c.system.context_, SECPKG_ATTR_REMOTE_CERT_CONTEXT, cast(*u8) *certificate) != 0 || certificate == null { return .UNTRUSTED; }
     defer CertFreeCertificateContext(certificate);
@@ -528,21 +563,23 @@ check_certificate :: (c: *Connection, roots: []string) -> Error {
             return .UNTRUSTED;
         }
     }
-    error := check_chain(c, certificate, engine);
+    error := check_chain(c, name, certificate, engine);
     if engine != null { CertFreeCertificateChainEngine(engine); }
     if store != null { CertCloseStore(store, 0); }
     return error;
 }
 
-check_chain :: (c: *Connection, certificate: *CertificateContext, engine: *u8) -> Error {
-    // Without a list of names in it, Windows would take the subject for the name.
-    list := "2.5.29.17\0";
-    if CertFindExtension(list.data, certificate.info.extension_count, certificate.info.extensions) == null { return .WRONG_NAME; }
+check_chain :: (c: *Connection, name: string, certificate: *CertificateContext, engine: *u8) -> Error {
+    if !has_name(certificate.info, name) { return .WRONG_NAME; }
+    // At least SHA-256, and keys of 2048 bits for RSA or 256 for ECDSA (szOID_CERT_STRONG_SIGN_OS_1).
+    strong_name := "1.3.6.1.4.1.311.72.1.1\0";
+    strong := StrongSign{size_of(StrongSign), CERT_STRONG_SIGN_OID_INFO_CHOICE, strong_name.data};
     server := "1.3.6.1.5.5.7.3.1\0";
     names: [1]*u8;
     names[0] = server.data;
     para: ChainPara;
     para.size = size_of(ChainPara);
+    para.strong = cast(*u8) *strong;
     para.usage.list.count = 1;
     para.usage.list.names = cast(*u8) *names[0];
     left := net.ms_left(c.socket.time_end);
@@ -565,4 +602,26 @@ check_chain :: (c: *Connection, certificate: *CertificateContext, engine: *u8) -
     if status.error == 0x800B0101 { return .EXPIRED; }
     if status.error == 0x800B010F { return .WRONG_NAME; }
     return .UNTRUSTED;
+}
+
+// Does the certificate have, in its list of names, a name of a computer, or for an address
+// this address? Only then Windows may compare the names: without one it would take the
+// subject for the name, which nobody does any more.
+has_name :: (info: *CertificateInfo, name: string) -> bool {
+    kind := "2.5.29.17\0";
+    x := CertFindExtension(kind.data, info.extension_count, info.extensions);
+    if x == null { return false; }
+    list: *NameList;
+    size: u32;
+    if CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME, x.value.data, x.value.count, CRYPT_DECODE_ALLOC_FLAG, null, cast(*u8) *list, *size) == 0 { return false; }
+    defer LocalFree(cast(*u8) list);
+    ip, is_ip := net.parse_ip(name);
+    bytes := string{*ip.bytes[0], 4};
+    if ip.v6 { bytes.count = 16; }
+    for k in 0..<cast(s64) list.count {
+        n := *list.names[k];
+        if !is_ip && n.kind == NAME_OF_COMPUTER { return true; }
+        if is_ip && n.kind == NAME_OF_ADDRESS && str.equal(bytes, string{n.value.data, cast(s64) n.value.count}) { return true; }
+    }
+    return false;
 }

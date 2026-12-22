@@ -86,13 +86,30 @@ def nothing(c):
 
 
 def echo(c):
-    """Sends all back after the client said that it is the end."""
+    """Sends all back when it is there."""
     data = b""
-    while piece := c.recv(65536):
-        data += piece
+    while len(data) < BYTES:
+        data += c.recv(65536)
     c.sendall(data)
+    return nothing(c)
+
+
+def late(c):
+    """Is slow to take what the client sends before it ends."""
+    time.sleep(0.5)
+    n = 0
+    while piece := c.recv(65536):
+        n += len(piece)
     finish(c)
-    return len(data)
+    return n
+
+
+def stay(c):
+    """Never says that it is the end."""
+    while c.recv(65536):
+        pass
+    time.sleep(1)
+    return "end"
 
 
 def echo_now(c):
@@ -125,8 +142,9 @@ def by_hand(x, change):
         t.write(b"first")
         first = out.read()
         t.write(b"second")
-        c.sendall(change(first, out.read()))
-        time.sleep(0.2)
+        for piece in change(first, out.read()):
+            c.sendall(piece)
+            time.sleep(0.2)
     return Server(None, work)
 
 
@@ -199,6 +217,9 @@ def main():
     if sys.platform == "win32" and sys.getwindowsversion().build < 20348:
         newest = "TLSv1.2"
 
+    # Network.framework does not tell an end that the server did not announce from another.
+    cut = "NONE" if sys.platform == "darwin" else "RESET"
+
     def refused(*chain):
         return Server(context(chain), nothing)
 
@@ -207,7 +228,9 @@ def main():
     plain = Server(None, lambda c: c.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n") or time.sleep(0.2))
     cases = [
         # what, name, server, what the program says, what the server saw (None: anything)
-        ("echo", "localhost", first, "NONE NONE %d NONE" % BYTES, [newest, BYTES]),
+        ("echo", "localhost", first, "NONE %d NONE" % BYTES, [newest, "end"]),
+        ("finish", "localhost", Server(x, late), "NONE NONE", [newest, 3000000]),
+        ("stay", "localhost", Server(x, stay), "NONE TIMED_OUT", None),
         ("both", "localhost", Server(x, echo_now), "NONE 3000000 NONE", [newest, "end"]),
         ("wait", "localhost", Server(x, wait), "NONE false true 1 true 0 NONE", None),
         ("open", "LOCALHOST.", Server(x, nothing), "NONE", [newest, "end"]),
@@ -225,21 +248,24 @@ def main():
         ("open", "localhost", refused(Certificate("x", root, names, days=(1, 9))), "EXPIRED", None),
         ("open", "localhost", refused(Certificate("x", root, ["other.test", "localhost.test", "a.localhost", "*.localhost"])), "WRONG_NAME", None),
         ("open", "localhost", refused(Certificate("localhost", root)), "WRONG_NAME", None),
+        ("open", "localhost", refused(Certificate("localhost", root, ["127.0.0.1"])), "WRONG_NAME", None),
+        ("open", "127.0.0.1", refused(Certificate("127.0.0.1", root, ["127.0.0.1.test"])), "WRONG_NAME", None),
         ("open", "127.0.0.1", refused(Certificate("x", root, ["localhost", "127.0.0.2"])), "WRONG_NAME", None),
         ("open", "localhost", Server(context([good], ssl.TLSVersion.TLSv1, ssl.TLSVersion.TLSv1_1, "ALL:@SECLEVEL=0"), nothing), "BAD_TLS", None),
         ("open", "localhost", plain, "BAD_TLS", None),
         ("open", "localhost", Server(None, lambda c: c.recv(1000)), "RESET", None),
         ("slow", "localhost", Server(None, lambda c: time.sleep(2)), "TIMED_OUT", None),
-        ("read", "localhost", by_hand(x, lambda a, b: a + b), "NONE first second RESET", None),
-        ("read", "localhost", by_hand(x, lambda a, b: a + b[:-1]), "NONE first RESET", None),
-        ("read", "localhost", by_hand(x, lambda a, b: a + flip(b, 9)), "NONE first BAD_TLS", None),
-        ("read", "localhost", by_hand(x, lambda a, b: b + a), "NONE BAD_TLS", None),
-        ("read", "localhost", by_hand(x, lambda a, b: a + a), "NONE first BAD_TLS", None),
-        ("web", "localhost", pages, " NONE size NONE size NONE end NONE end RESET  RESET  NONE size NONE size NONE size", None),
+        ("read", "localhost", by_hand(x, lambda a, b: [a, b]), "NONE first second " + cut, None),
+        ("read", "localhost", by_hand(x, lambda a, b: [a, b[:-1]]), "NONE first " + cut, None),
+        ("read", "localhost", by_hand(x, lambda a, b: [a, flip(b, 9)]), "NONE first BAD_TLS", None),
+        ("read", "localhost", by_hand(x, lambda a, b: [b, a]), "NONE BAD_TLS", None),
+        ("read", "localhost", by_hand(x, lambda a, b: [a, a]), "NONE first BAD_TLS", None),
+        ("web", "localhost", pages, " NONE size NONE size NONE end NONE end RESET  %s NONE size NONE size NONE size" % ("NONE cut" if cut == "NONE" else "RESET "), None),
         ("talk", "localhost", Server(x, talk), " NONE HELLO NONE RESET 1000", [newest, b"hello"]),
         ("web", "localhost", refused(lonely), " UNTRUSTED " * 9, None),
         # Last, as SChannel tries only TLS 1.2 with a name that had nothing better.
-        ("echo", "localhost", Server(older, echo), "NONE NONE %d NONE" % BYTES, ["TLSv1.2", BYTES]),
+        ("echo", "localhost", Server(older, echo), "NONE %d NONE" % BYTES, ["TLSv1.2", "end"]),
+        ("finish", "localhost", Server(older, late), "NONE NONE", ["TLSv1.2", 3000000]),
         ("both", "localhost", Server(older, echo_now), "NONE 3000000 NONE", ["TLSv1.2", "end"]),
     ]
     if socket.has_ipv6:

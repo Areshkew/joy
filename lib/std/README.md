@@ -519,7 +519,7 @@ if error == .NONE {
 }
 ```
 
-The system does the work: SChannel on Windows, Network.framework on macOS, and OpenSSL 3 on Linux. On Linux, a program with a client of `tls`, `http` or `websocket` uses the C library. It looks for `libssl.so.3` at the first connect, and gives the error `NOT_SUPPORTED` when it is not there. On WASI every connect gives this error. A certificate that was revoked before its end is not found out.
+The system does the work: SChannel on Windows, Network.framework on macOS, and OpenSSL 3 on Linux. On Linux, a program with a client of `tls`, `http` or `websocket` uses the C library. It looks for `libssl.so.3` at the first connect, and gives the error `NOT_SUPPORTED` when it is not there. On WASI every connect gives this error, and on macOS with `joy run`: build the program there. A certificate that was revoked before its end is not found out.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
@@ -527,8 +527,8 @@ The system does the work: SChannel on Windows, Network.framework on macOS, and O
 | `receive` | Receives bytes; gives how many and an error. 0 and no error is the end. An end that the server did not announce is `RESET`. | `n, error := tls.receive(c, buffer)` |
 | `send` | Sends all of a string. | `error := tls.send(c, "hello")` |
 | `wait` | Waits until there is something to receive, at most some milliseconds; gives a bool. | `if tls.wait(c, 100) { }` |
-| `end_send` | Tells the server that nothing more is sent. | `tls.end_send(c)` |
-| `close` | Closes a connection and frees it. | `tls.close(c)` |
+| `finish` | Tells the server that nothing more is sent, and waits until it ends too, at most some milliseconds; gives an error. The server has all bytes then. | `error := tls.finish(c, 1000)` |
+| `close` | Closes a connection and frees it. The server can miss the last bytes without a `finish` before. | `tls.close(c)` |
 | `Connection` | A connection. `socket` has its time limits, as in `net`. | `c.socket.timeout_ms = 5000;` |
 | `Error` | Why a call failed: the errors of `net`, and `UNTRUSTED`, `EXPIRED`, `WRONG_NAME` and `BAD_TLS`. | `if error == .EXPIRED { }` |
 | `error_text` | Gives an error as text for people. | `tls.error_text(error)` |
