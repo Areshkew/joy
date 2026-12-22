@@ -1,0 +1,654 @@
+// Bytes to the content of the three formats (DEFLATE, RFC 1951).
+//
+// The data becomes tokens: a byte, or a match, "the same length bytes as distance
+// bytes ago". A block is a number of tokens, written with codes that are made for it.
+// To find matches, the places of data are in chains: head has the last place with
+// some four bytes, by a hash of them, and before the place before each place.
+
+WINDOW :: 32768;                // a match can start this many bytes ago
+LONGEST :: 258;                 // and has at most this many
+HASH_BITS :: 15;
+SHORT_BITS :: 12;               // of the hash of three bytes
+SHORT_WINDOW :: 4096;           // a match of three bytes further back saves nothing
+BLOCK_TOKENS :: 16384;
+
+// How much a level looks for matches.
+Effort :: struct {
+    depth: s64;                 // how many places of a chain it tries
+    good: s64;                  // a match this long is not looked at any further
+    lazy: bool;                 // is there a better match one byte later?
+}
+
+Deflater :: struct {
+    data: string;
+    effort: Effort;
+    out: *u8;
+    count: s64;                 // bytes of out so far
+    room: s64;
+    bits: u64;                  // the next bits of out: the low left ones
+    left: u64;
+    allocator: Allocator;
+
+    base: s64;                  // places in the tables count from here
+    head: [32768]s32;
+    short: [4096]s32;           // the last place with some three bytes
+    before: [WINDOW]s32;
+    distance: s64;              // of the match that find found
+
+    tokens: [BLOCK_TOKENS]u32;  // a byte, or length << 16 | distance
+    used: s64;
+    start: s64;                 // the first byte of data of the block
+    literal_counts: [288]u32;   // how often each symbol is in the block
+    distance_counts: [32]u32;
+
+    literal_sizes: [320]u8;     // the bits of each symbol; those of distances follow in the block
+    distance_sizes: [32]u8;
+    literal_codes: [288]u32;
+    distance_codes: [32]u32;
+    length_codes: [LONGEST + 1]u32;     // the code and the more bits for each length
+    size_symbols: [320]u16;     // the sizes as symbols, with their more bits above bit 8
+    size_used: s64;
+    size_counts: [32]u32;
+    size_sizes: [32]u8;
+    size_codes: [32]u32;
+
+    keys: [288]u32;             // for make_sizes
+    sums: [288]u32;
+    parents: [576]u16;
+    depths: [576]u8;
+}
+
+// The content for data: before free bytes, the content, and after free bytes.
+deflate :: (data: string, level: s64, before: s64, after: s64, allocator: Allocator) -> string {
+    s := cast(*Deflater) str.allocate(allocator, size_of(Deflater));
+    s.data = data;
+    s.allocator = allocator;
+    s.effort = effort_of(level);
+    s.room = before + data.count / 4 + 64;
+    s.out = str.allocate(allocator, s.room);
+    s.count = before;
+    if level == 0 {
+        write_stored(s, 0, data.count, true);
+    } else {
+        if level <= 1 { find_tokens_fast(s); } else { find_tokens(s); }
+        write_block(s, data.count, true);
+    }
+    if s.left > 0 { put(s, 0, 8 - s.left); }
+    make_room(s, after);
+    out := string{s.out, s.count + after};
+    allocator.proc(.FREE, 0, 0, cast(*u8) s, allocator.data);
+    return out;
+}
+
+#private
+
+effort_of :: (level: s64) -> Effort {
+    if level == 2 { return Effort{4, 32, false}; }
+    if level == 3 { return Effort{12, 64, false}; }
+    if level == 4 { return Effort{8, 32, true}; }
+    if level == 5 { return Effort{16, 64, true}; }
+    if level == 6 { return Effort{32, 128, true}; }
+    if level == 7 { return Effort{80, 160, true}; }
+    if level == 8 { return Effort{250, 258, true}; }
+    return Effort{1000, 258, true};
+}
+
+// --- Matches ---
+
+// Makes the tokens of the data, and writes all blocks but the last.
+find_tokens :: (s: *Deflater) {
+    d := s.data;
+    lazy := s.effort.lazy;
+    good := s.effort.good;
+    clear_places(s, 0);
+    at := 0;
+    length := 0;                // of the match at at, when it is known
+    distance := 0;
+    while at < d.count {
+        if s.used >= BLOCK_TOKENS - 1 { write_block(s, at, false); }
+        if at - s.base > 0x7FFF0000 { clear_places(s, at); }
+        if length == 0 {
+            length = find(s, at, 2);
+            distance = s.distance;
+        }
+        if length == 0 {
+            add_byte(s, d[at]);
+            at += 1;
+            continue;
+        }
+        next := 0;
+        if lazy && length < good {
+            next = find(s, at + 1, length);
+            if next != 0 {
+                add_byte(s, d[at]);
+                at += 1;
+                length = next;
+                distance = s.distance;
+                continue;
+            }
+        }
+        add_match(s, length, distance);
+        first := at + 1;
+        if lazy && length < good { first += 1; }
+        at += length;
+        add_places(s, first, at);
+        length = 0;
+    }
+}
+
+// The same for level 1: a match is only looked for at the last place with the same
+// four bytes.
+find_tokens_fast :: (s: *Deflater) {
+    d := s.data.data;
+    head := *s.head[0];
+    tokens := *s.tokens[0];
+    counts := *s.literal_counts[0];
+    clear_places(s, 0);
+    at := 0;
+    while at < s.data.count {
+        if s.used >= BLOCK_TOKENS - 1 { write_block(s, at, false); }
+        if at - s.base > 0x7FFF0000 { clear_places(s, at); }
+        // Bytes until there is a match, the block is full, or few bytes are left.
+        base := s.base;
+        used := s.used;
+        last := math.min(s.data.count - 8, at + (BLOCK_TOKENS - 1 - used));
+        distance := 0;
+        while at < last {
+            four := (cast(*u32) *d[at]).*;
+            h := four * 0x9E3779B1 >> (32 - HASH_BITS);
+            old := cast(s64) head[h];
+            head[h] = cast(s32) (at - base);
+            distance = at - base - old;
+            if distance < WINDOW && (cast(*u32) *d[base + old]).* == four { break; }
+            tokens[used] = four & 0xFF;
+            counts[four & 0xFF] += 1;
+            used += 1;
+            at += 1;
+        }
+        s.used = used;
+        if at < last {
+            length := same_bytes(*d[at], *d[at - distance], math.min(s.data.count - at, LONGEST));
+            add_match(s, length, distance);
+            at += length;
+        } else if at >= s.data.count - 8 {
+            add_byte(s, d[at]);
+            at += 1;
+        }
+    }
+}
+
+// Forgets all places; the next ones, from at on, count from s.base.
+clear_places :: (s: *Deflater, at: s64) {
+    s.base = at & ~(WINDOW - 1);
+    for k in 0..<32768 { s.head[k] = -WINDOW; }
+    for k in 0..<4096 { s.short[k] = -WINDOW; }
+}
+
+// Puts the places from start to end in the tables.
+add_places :: (s: *Deflater, start: s64, end: s64) {
+    d := s.data.data;
+    base := s.base;
+    head := *s.head[0];
+    short := *s.short[0];
+    before := *s.before[0];
+    last := math.min(end, s.data.count - 3);
+    at := start;
+    while at < last {
+        four := (cast(*u32) *d[at]).*;
+        h := four * 0x9E3779B1 >> (32 - HASH_BITS);
+        place := at - base;
+        before[place & WINDOW - 1] = head[h];
+        head[h] = cast(s32) place;
+        short[(four << 8) * 0x9E3779B1 >> (32 - SHORT_BITS)] = cast(s32) place;
+        at += 1;
+    }
+}
+
+// The length of the longest match at the place at that is longer than best, and its
+// distance in s.distance; or 0. Puts at in the tables too.
+find :: (s: *Deflater, at: s64, best: s64) -> s64 {
+    most := math.min(s.data.count - at, LONGEST);
+    if most < 4 { return 0; }
+    d := *s.data.data[s.base];
+    place := at - s.base;
+    here := *d[place];
+    four := (cast(*u32) here).*;
+    h := four * 0x9E3779B1 >> (32 - HASH_BITS);
+    before := *s.before[0];
+    old := cast(s64) s.head[h];
+    s.head[h] = cast(s32) place;
+    before[place & WINDOW - 1] = cast(s32) old;
+    h = (four << 8) * 0x9E3779B1 >> (32 - SHORT_BITS);
+    near := cast(s64) s.short[h];
+    s.short[h] = cast(s32) place;
+    if best >= most { return 0; }
+
+    found := 0;
+    longest := best;
+    if longest < 3 {
+        if place - near < SHORT_WINDOW && (((cast(*u32) *d[near]).* ^ four) & 0xFFFFFF) == 0 {
+            found = same_bytes(here, *d[near], most);
+            s.distance = place - near;
+        }
+        longest = math.max(found, 3);
+    }
+    least := math.max(place - (WINDOW - 1), 0);
+    left := s.effort.depth;
+    if best >= 8 { left = left >> 2; }
+    good := math.min(s.effort.good, most);
+    if longest >= good { return found; }
+    // Only a match that also has the byte after the longest so far is longer.
+    end := (cast(*u32) *here[longest - 3]).*;
+    while old >= least && left > 0 {
+        if (cast(*u32) *d[old + longest - 3]).* == end {
+            n := same_bytes(here, *d[old], most);
+            if n > longest {
+                longest = n;
+                found = n;
+                s.distance = place - old;
+                if n >= good { break; }
+                end = (cast(*u32) *here[longest - 3]).*;
+            }
+        }
+        old = cast(s64) before[old & WINDOW - 1];
+        left -= 1;
+    }
+    return found;
+}
+
+// How many bytes of a and b are the same, up to most.
+same_bytes :: (a: *u8, b: *u8, most: s64) -> s64 {
+    n := 0;
+    while n + 8 <= most {
+        x := (cast(*u64) *a[n]).* ^ (cast(*u64) *b[n]).*;
+        if x != 0 { return n + math.trailing_zeros(x) / 8; }
+        n += 8;
+    }
+    while n < most && a[n] == b[n] { n += 1; }
+    return n;
+}
+
+add_byte :: (s: *Deflater, b: u8) {
+    s.tokens[s.used] = cast(u32) b;
+    s.used += 1;
+    s.literal_counts[b] += 1;
+}
+
+add_match :: (s: *Deflater, length: s64, distance: s64) {
+    s.tokens[s.used] = cast(u32) (length << 16 | distance);
+    s.used += 1;
+    s.literal_counts[LENGTH_SYMBOLS[length]] += 1;
+    n := distance - 1;
+    symbol := 0;
+    if n >= 256 {
+        n = n >> 7;
+        symbol = 14;
+    }
+    symbol += cast(s64) DISTANCE_SYMBOLS[n];
+    s.distance_counts[symbol] += 1;
+}
+
+// --- Blocks ---
+
+// Writes the tokens as a block, up to the place end of data, in the way that takes
+// the fewest bits: with codes made for it, with the fixed codes, or as bytes.
+write_block :: (s: *Deflater, end: s64, last: bool) {
+    s.literal_counts[256] = 1;
+    make_sizes(s, *s.literal_counts[0], 286, 15, *s.literal_sizes[0]);
+    make_sizes(s, *s.distance_counts[0], 30, 15, *s.distance_sizes[0]);
+    more := 0;                  // bits that are the same with any codes
+    own := size_bits(s);
+    fixed := 0;
+    for k in 0..<286 {
+        n := cast(s64) s.literal_counts[k];
+        if k > 256 {
+            least, bits := length_of(k);
+            more += n * bits;
+        }
+        own += n * cast(s64) s.literal_sizes[k];
+        fixed += n * fixed_size(k);
+    }
+    for k in 0..<30 {
+        n := cast(s64) s.distance_counts[k];
+        least, bits := distance_of(k);
+        more += n * bits;
+        own += n * cast(s64) s.distance_sizes[k];
+        fixed += n * 5;
+    }
+    bytes := end - s.start;
+    stored := 8 * bytes + 40 * (bytes / 0xFFFF + 1);
+    bits := math.min(own, fixed) + more;
+    if stored <= bits {
+        write_stored(s, s.start, end, last);
+    } else {
+        make_room(s, bits / 8 + 16);
+        kind: u64 = 2;
+        if fixed <= own {
+            kind = 1;
+            for k in 0..<288 { s.literal_sizes[k] = cast(u8) fixed_size(k); }
+            for k in 0..<32 { s.distance_sizes[k] = 5; }
+        }
+        if last { put(s, 1, 1); } else { put(s, 0, 1); }
+        put(s, kind, 2);
+        if kind == 2 { write_sizes(s); }
+        make_codes(*s.literal_sizes[0], 288, *s.literal_codes[0]);
+        make_codes(*s.distance_sizes[0], 32, *s.distance_codes[0]);
+        write_tokens(s);
+    }
+    s.used = 0;
+    s.start = end;
+    for k in 0..<288 {
+        s.literal_counts[k] = 0;
+        s.literal_sizes[k] = 0;
+    }
+    for k in 0..<32 {
+        s.distance_counts[k] = 0;
+        s.distance_sizes[k] = 0;
+    }
+}
+
+// The bytes of data from start to end as they are, in blocks of at most 65,535.
+write_stored :: (s: *Deflater, start: s64, end: s64, last: bool) {
+    at := start;
+    while true {
+        n := math.min(end - at, 0xFFFF);
+        make_room(s, n + 16);
+        if last && at + n == end { put(s, 1, 3); } else { put(s, 0, 3); }
+        if s.left > 0 { put(s, 0, 8 - s.left); }
+        put(s, cast(u64) (n | (0xFFFF - n) << 16), 32);
+        copy_bytes(*s.out[s.count], *s.data.data[at], n);
+        s.count += n;
+        at += n;
+        if at == end { break; }
+    }
+}
+
+// The tokens and the end of the block, with the codes of s.
+write_tokens :: (s: *Deflater) {
+    for n in 257..285 {
+        code := s.literal_codes[n];
+        size := code & 0xFF;
+        least, more := length_of(n);
+        for k in 0..<1 << more {
+            if least + k > LONGEST { break; }
+            s.length_codes[least + k] = (code >> 8 | cast(u32) k << size) << 8 | size + cast(u32) more;
+        }
+    }
+    s.tokens[s.used] = 256;
+    tokens := *s.tokens[0];
+    literals := *s.literal_codes[0];
+    lengths := *s.length_codes[0];
+    distances := *s.distance_codes[0];
+    symbols := DISTANCE_SYMBOLS.data;
+    out := s.out;
+    count := s.count;
+    bits := s.bits;
+    left := s.left;
+    for k in 0..s.used {
+        token := cast(u64) tokens[k];
+        if token <= 256 {
+            code := cast(u64) literals[token];
+            bits = bits | code >> 8 << left;
+            left += code & 0xFF;
+        } else {
+            code := cast(u64) lengths[token >> 16];
+            bits = bits | code >> 8 << left;
+            left += code & 0xFF;
+            distance := (token & 0xFFFF) - 1;
+            symbol: u64 = 0;
+            if distance < 256 {
+                symbol = cast(u64) symbols[distance];
+            } else {
+                symbol = cast(u64) symbols[distance >> 7] + 14;
+            }
+            code = cast(u64) distances[symbol];
+            bits = bits | code >> 8 << left;
+            left += code & 0xFF;
+            if symbol >= 4 {
+                more := (symbol >> 1) - 1;
+                bits = bits | (distance & (cast(u64) 1 << more) - 1) << left;
+                left += more;
+            }
+        }
+        // At most 7 bits before the token, and 48 of it.
+        (cast(*u64) *out[count]).* = bits;
+        count += cast(s64) (left >> 3);
+        bits = bits >> (left & 0x38);
+        left = left & 7;
+    }
+    s.count = count;
+    s.bits = bits;
+    s.left = left;
+}
+
+// Turns the sizes of the codes of a block into symbols, and gives how many bits
+// they and the codes for them take.
+size_bits :: (s: *Deflater) -> s64 {
+    literals, distances := size_ends(s);
+    for k in 0..<19 { s.size_counts[k] = 0; }
+    s.size_used = 0;
+    last: u8 = 255;
+    at := 0;
+    while at < literals + distances {
+        size := size_at(s, at, literals);
+        run := 1;
+        while at + run < literals + distances && size_at(s, at + run, literals) == size { run += 1; }
+        at += run;
+        while run > 0 {
+            n := 1;
+            if size == 0 && run >= 11 {
+                n = math.min(run, 138);
+                add_size(s, 18, n - 11);
+            } else if size == 0 && run >= 3 {
+                n = run;
+                add_size(s, 17, n - 3);
+            } else if size == last && run >= 3 {
+                n = math.min(run, 6);
+                add_size(s, 16, n - 3);
+            } else {
+                add_size(s, cast(s64) size, 0);
+            }
+            last = size;
+            run -= n;
+        }
+    }
+    make_sizes(s, *s.size_counts[0], 19, 7, *s.size_sizes[0]);
+    bits := 3 + 14 + 3 * size_count(s);
+    for k in 0..<19 { bits += cast(s64) s.size_counts[k] * (cast(s64) s.size_sizes[k] + size_more(k)); }
+    return bits;
+}
+
+// How many symbols for bytes and lengths a block names, and how many for distances.
+size_ends :: (s: *Deflater) -> s64, s64 {
+    literals := 286;
+    while literals > 257 && s.literal_sizes[literals - 1] == 0 { literals -= 1; }
+    distances := 30;
+    while distances > 1 && s.distance_sizes[distances - 1] == 0 { distances -= 1; }
+    return literals, distances;
+}
+
+size_at :: (s: *Deflater, k: s64, literals: s64) -> u8 {
+    if k < literals { return s.literal_sizes[k]; }
+    return s.distance_sizes[k - literals];
+}
+
+add_size :: (s: *Deflater, symbol: s64, more: s64) {
+    s.size_symbols[s.size_used] = cast(u16) (symbol | more << 8);
+    s.size_used += 1;
+    s.size_counts[symbol] += 1;
+}
+
+// How many more bits follow the symbol k for sizes.
+size_more :: (k: s64) -> s64 {
+    if k == 16 { return 2; }
+    if k == 17 { return 3; }
+    if k == 18 { return 7; }
+    return 0;
+}
+
+// How many of the sizes of the symbols for sizes a block has.
+size_count :: (s: *Deflater) -> s64 {
+    n := 19;
+    while n > 4 && s.size_sizes[SIZE_ORDER[n - 1]] == 0 { n -= 1; }
+    return n;
+}
+
+write_sizes :: (s: *Deflater) {
+    literals, distances := size_ends(s);
+    count := size_count(s);
+    put(s, cast(u64) (literals - 257), 5);
+    put(s, cast(u64) (distances - 1), 5);
+    put(s, cast(u64) (count - 4), 4);
+    for k in 0..<count { put(s, cast(u64) s.size_sizes[SIZE_ORDER[k]], 3); }
+    make_codes(*s.size_sizes[0], 19, *s.size_codes[0]);
+    for k in 0..<s.size_used {
+        symbol := cast(s64) s.size_symbols[k] & 0xFF;
+        code := cast(u64) s.size_codes[symbol];
+        put(s, code >> 8, code & 0xFF);
+        put(s, cast(u64) s.size_symbols[k] >> 8, cast(u64) size_more(symbol));
+    }
+}
+
+// The bits of symbol k in the fixed codes for bytes and lengths.
+fixed_size :: (k: s64) -> s64 {
+    if k < 144 { return 8; }
+    if k < 256 { return 9; }
+    if k < 280 { return 7; }
+    return 8;
+}
+
+// --- Codes ---
+
+// Gives each of count symbols, which come counts[k] times, a size of at most limit
+// bits, so that all of them together take the fewest bits (Huffman, 1952). Always
+// gives two symbols a size, as some old programs want a full code.
+make_sizes :: (s: *Deflater, counts: *u32, count: s64, limit: s64, sizes: *u8) {
+    n := 0;
+    for k in 0..<count {
+        sizes[k] = 0;
+        if counts[k] == 0 { continue; }
+        s.keys[n] = counts[k] << 9 | cast(u32) k;
+        n += 1;
+    }
+    unused := 0;
+    while n < 2 {
+        if counts[unused] == 0 {
+            s.keys[n] = cast(u32) unused;
+            n += 1;
+        }
+        unused += 1;
+    }
+    sort_keys(*s.keys[0], n);
+
+    // The two least of the symbols and sums that have no parent get a new sum as their
+    // parent. The sums come out in order, so the least are always at the front.
+    symbol := 0;
+    sum := 0;
+    for made in 0..<n - 1 {
+        total: u32 = 0;
+        for k in 0..<2 {
+            if symbol < n && (sum >= made || s.keys[symbol] >> 9 <= s.sums[sum]) {
+                total += s.keys[symbol] >> 9;
+                s.parents[symbol] = cast(u16) made;
+                symbol += 1;
+            } else {
+                total += s.sums[sum];
+                s.parents[n + sum] = cast(u16) made;
+                sum += 1;
+            }
+        }
+        s.sums[made] = total;
+    }
+    // The size of a symbol is how many parents it has above it.
+    of_size: [16]s64;
+    node := 2 * n - 2;
+    s.depths[node] = 0;
+    codes := 0;                 // how many codes of limit bits the symbols take
+    while node > 0 {
+        node -= 1;
+        depth := s.depths[n + cast(s64) s.parents[node]] + 1;
+        s.depths[node] = depth;
+        if node < n {
+            size := math.min(cast(s64) depth, limit);
+            of_size[size] += 1;
+            codes += 1 << (limit - size);
+        }
+    }
+    // Too many, after some sizes were cut: a shorter code makes room for two of one bit
+    // more, one of which is a symbol that had limit bits.
+    while codes > 1 << limit {
+        of_size[limit] -= 1;
+        size := limit - 1;
+        while of_size[size] == 0 { size -= 1; }
+        of_size[size] -= 1;
+        of_size[size + 1] += 2;
+        codes -= 1;
+    }
+    size := limit;
+    for k in 0..<n {
+        while of_size[size] == 0 { size -= 1; }
+        of_size[size] -= 1;
+        sizes[s.keys[k] & 511] = cast(u8) size;
+    }
+}
+
+// Sorts n numbers, the least first (Shell, 1959).
+sort_keys :: (keys: *u32, n: s64) {
+    gap := 121;
+    while gap > 0 {
+        for i in gap..<n {
+            key := keys[i];
+            k := i;
+            while k >= gap && keys[k - gap] > key {
+                keys[k] = keys[k - gap];
+                k -= gap;
+            }
+            keys[k] = key;
+        }
+        gap = gap / 3;
+    }
+}
+
+// The codes for symbols with these sizes (RFC 1951, 3.2.2), each with its first bit
+// lowest, as code << 8 | size.
+make_codes :: (sizes: *u8, count: s64, codes: *u32) {
+    next: [17]u32;
+    for k in 0..<count {
+        if sizes[k] != 0 { next[sizes[k] + 1] += 1; }
+    }
+    for n in 1..15 { next[n + 1] = (next[n + 1] + next[n]) << 1; }
+    for k in 0..<count {
+        size := cast(u32) sizes[k];
+        code := next[size];
+        next[size] += 1;
+        turned: u32 = 0;
+        for i in 0..<size {
+            turned = turned << 1 | code & 1;
+            code = code >> 1;
+        }
+        codes[k] = turned << 8 | size;
+    }
+}
+
+// --- Bits ---
+
+// Makes room for n more bytes, and 8 after them.
+make_room :: (s: *Deflater, n: s64) {
+    if s.count + n + 8 <= s.room { return; }
+    room := 2 * s.room + n;
+    out := str.allocate(s.allocator, room);
+    copy_bytes(out, s.out, s.count);
+    s.allocator.proc(.FREE, 0, 0, s.out, s.allocator.data);
+    s.out = out;
+    s.room = room;
+}
+
+// Writes the low n bits of value, at most 32; the others are 0.
+put :: (s: *Deflater, value: u64, n: u64) {
+    s.bits = s.bits | value << s.left;
+    s.left += n;
+    (cast(*u64) *s.out[s.count]).* = s.bits;
+    s.count += cast(s64) (s.left >> 3);
+    s.bits = s.bits >> (s.left & 0x38);
+    s.left = s.left & 7;
+}

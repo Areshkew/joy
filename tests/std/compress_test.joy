@@ -1,0 +1,145 @@
+// Tests of std/compress: fixed cases (@test); random data packed and unpacked again
+// at every level; and the file theirs.bin, which tests/std/model.py writes with
+// Python's zlib, some of it damaged: what is right and wrong is the same here.
+
+#load "common/common.joy";
+compress :: #import "std/compress";
+hash :: #import "std/hash";
+os :: #import "std/os";
+
+// Is data, in format, broken?
+broken :: (data: string, format: compress.Format) -> bool {
+    out, error := compress.unpack(data, format);
+    if error == .NONE { free(out.data); }
+    return error == .BROKEN;
+}
+
+test_known :: () @test {
+    // "hello" of gzip -n, of Python's zlib.compress, and without a format.
+    out, error := compress.unpack("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00", .GZIP);
+    assert(error == .NONE && str.equal(out, "hello"), "gzip");
+    free(out.data);
+    out, error = compress.unpack("\x78\x9c\xcb\x48\xcd\xc9\xc9\x07\x00\x06\x2c\x02\x15", .ZLIB);
+    assert(error == .NONE && str.equal(out, "hello"), "zlib");
+    free(out.data);
+    out, error = compress.unpack("\xcb\x48\xcd\xc9\xc9\x07\x00", .DEFLATE);
+    assert(error == .NONE && str.equal(out, "hello"), "deflate");
+    free(out.data);
+    assert(broken("", .GZIP) && broken("", .ZLIB) && broken("", .DEFLATE), "nothing");
+    assert(broken("hello", .GZIP) && broken("hello", .ZLIB), "not of the format");
+    assert(broken("\x78\x9c\xcb\x48\xcd\xc9\xc9\x07\x00\x06\x2c\x02\x16", .ZLIB), "wrong Adler-32");
+    assert(broken("\xcb\x48\xcd\xc9\xc9\x07\x00\x00", .DEFLATE), "a byte after the end");
+    assert(broken("\x07", .DEFLATE), "a block of kind 3");
+}
+
+test_empty :: () @test {
+    for level in 0..9 {
+        for f in 0..2 {
+            format := cast(compress.Format) f;
+            small := compress.pack("", format, level);
+            out, error := compress.unpack(small, format);
+            assert(error == .NONE && out.count == 0, "empty");
+            free(small.data);
+            free(out.data);
+        }
+    }
+}
+
+// Every length of data that is cut off is broken, and gets no byte past its end.
+test_cut :: () @test {
+    text := "one two three, one two three, one two three four";
+    for f in 0..2 {
+        format := cast(compress.Format) f;
+        small := compress.pack(text, format);
+        for n in 0..<small.count {
+            part := str.copy(small[0..<n]);
+            assert(broken(part, format), "cut");
+            free(part.data);
+        }
+        free(small.data);
+    }
+}
+
+test_most :: () @test {
+    zeros := string{alloc(100000), 100000};
+    defer free(zeros.data);
+    for level in 0..9 {
+        small := compress.pack(zeros, .GZIP, level);
+        defer free(small.data);
+        assert(level == 0 || small.count < 600, "zeros are small");
+        out, error := compress.unpack(small, .GZIP, 100000);
+        assert(error == .NONE && str.equal(out, zeros), "as long as allowed");
+        free(out.data);
+        for most in str.split("99999 99998 99742 50000 1 0", " ", context.temp_allocator) {
+            n, ok := str.to_int(most);
+            out, error = compress.unpack(small, .GZIP, n);
+            assert(error == .TOO_LONG && out.count == 0, "too long");
+        }
+    }
+}
+
+glue :: (a: string, b: string) -> string {
+    both: str.Builder;
+    str.append(*both, a);
+    str.append(*both, b);
+    return str.to_string(*both);
+}
+
+// Two files one after the other are one, and zeros may follow.
+test_parts :: () @test {
+    a := compress.pack("one, ", .GZIP);
+    b := compress.pack("one, two", .GZIP);
+    both := glue(a, b);
+    more := glue(both, "\x00\x00\x00");
+    bad := glue(both, "\x00x");
+    out, error := compress.unpack(both, .GZIP);
+    assert(error == .NONE && str.equal(out, "one, one, two"), "two parts");
+    free(out.data);
+    out, error = compress.unpack(more, .GZIP);
+    assert(error == .NONE && str.equal(out, "one, one, two"), "zeros");
+    free(out.data);
+    assert(broken(bad, .GZIP), "other bytes");
+    free(a.data);
+    free(b.data);
+    free(both.data);
+    free(more.data);
+    free(bad.data);
+}
+
+main :: () -> s64 {
+    rand_seed(19);
+    for k in 0..<400 {
+        // Few different bytes, many, and pieces that come again.
+        data := rand_text("abcdefghijklmnopqrstuvwxyz"[0..<1 + rand_below(26)], 1 << rand_below(16));
+        for i in 0..<data.count {
+            if k % 3 == 1 { data[i] = cast(u8) (rand_next() & 0xFF); }
+            if k % 3 == 2 && i > 40 && rand_below(9) > 0 { data[i] = data[i - 1 - k % 40]; }
+        }
+        format := cast(compress.Format) (k % 3);
+        small := compress.pack(data, format, k % 10);
+        assert(small.count <= data.count + 5 * (data.count / 16000 + 1) + 18, "never much longer");
+        out, error := compress.unpack(small, format);
+        assert(error == .NONE && str.equal(out, data), "round trip");
+        free(data.data);
+        free(small.data);
+        free(out.data);
+    }
+
+    file, ok := os.read_file("theirs.bin");
+    at := 0;
+    while at < file.count {
+        format := cast(compress.Format) file[at];
+        n := 0;
+        for k in 1..4 { n = n * 256 + cast(s64) file[at + k]; }
+        at += 5;
+        // In a block of its own, for the check of reads past its end.
+        data := str.copy(file[at..<at + n]);
+        out, error := compress.unpack(data, format, 100000);
+        print("% % %\n", error, out.count, hash.crc32(out));
+        if error == .NONE { free(out.data); }
+        free(data.data);
+        at += n;
+    }
+    free(file.data);
+    return 0;
+}

@@ -20,6 +20,17 @@ Values that several threads use with no lock. Each operation is one step for eve
 | `add` | Adds to an integer and gives the old value. | `atomic.add(*n, 1)` |
 | `compare_swap` | Puts a value at an address if another is there. | `atomic.compare_swap(*n, 0, 1)` |
 
+## compress
+
+Makes bytes smaller, and gives them back, in the formats DEFLATE, zlib and gzip. All of the data is in memory at once.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `pack` | Gives bytes in a format, at a level from 0 (not smaller) over 1 (fastest) to 9 (smallest); 6 if left out. | `compress.pack("abc", .GZIP, 9)` |
+| `unpack` | Gives the bytes back, and an error. It stops at a number of bytes, 1 GB if left out: a small file can hold a very long result. | `text, error := compress.unpack(data, .GZIP, 1000000)` |
+| `Format` | `DEFLATE`, `ZLIB` or `GZIP`. | `compress.Format.GZIP` |
+| `Error` | Why `unpack` failed: `BROKEN` or `TOO_LONG`. | `if error == .BROKEN { }` |
+
 ## fmt
 
 Formats values as text, into a builder, a new string, or standard error.
@@ -42,7 +53,7 @@ Formats values as text, into a builder, a new string, or standard error.
 
 ## hash
 
-Utilities for hashing with FNV-1a, CRC-32, SHA-256 and SHA-1.
+Utilities for hashing with FNV-1a, CRC-32, Adler-32, SHA-256 and SHA-1.
 
 Constants: `FNV64_OFFSET`, `FNV64_PRIME`, `FNV32_OFFSET`, `FNV32_PRIME`, `CRC32_TABLE`, `SHA256_K`.
 
@@ -54,6 +65,7 @@ Constants: `FNV64_OFFSET`, `FNV64_PRIME`, `FNV32_OFFSET`, `FNV32_PRIME`, `CRC32_
 | `crc32_make_table` | Makes the CRC-32 table. | `hash.crc32_make_table()` |
 | `crc32` | Gives the CRC-32 of bytes. | `hash.crc32("abc")` |
 | `crc32_update` | Continues a CRC-32 with more bytes. | `hash.crc32_update(hash.crc32("ab"), "c")` |
+| `adler32` | Gives the Adler-32 of bytes, as zlib has it. | `hash.adler32("abc")` |
 | `Digest` | A SHA-256 hash, 32 bytes. | `dg: hash.Digest;` |
 | `Sha256` | The state of a SHA-256 hash given in parts. | `h: hash.Sha256;` |
 | `Sha256Constants` | Holds the SHA-256 round constants. | `sc: hash.Sha256Constants;` |

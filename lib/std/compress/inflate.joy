@@ -1,0 +1,431 @@
+// The content of the three formats back to bytes (DEFLATE, RFC 1951).
+//
+// The bits of the data come through a u64, bits, of which the low left are good.
+// A symbol is looked up by its next bits in a table: an entry says how many bits the
+// symbol has and what it is. The few symbols with more bits than the table is for
+// have an entry that names a second table, for the bits after those.
+
+LITERAL_BITS :: 11;             // of the first table for bytes and lengths
+DISTANCE_BITS :: 8;             // and of the one for distances
+LITERAL_ROOM :: 2400;           // entries, with all second tables (2,342 at most)
+DISTANCE_ROOM :: 512;           // (402 at most)
+
+// An entry has in bits 0 to 7 how many bits to take, in 8 to 11 how many more bits
+// follow that belong to a length or a distance, and in 16 to 31 a byte, or the least
+// length or distance. These say that it is something else than a length or distance:
+IS_LITERAL :: 0x8000;           // a byte
+IS_TABLE :: 0x4000;             // the start of a second table, which is for bits 8 to 11
+IS_END :: 0x2000;               // the end of the block
+IS_BAD :: 0x1000;               // no symbol has these bits
+
+OUTPUT_SLACK :: 280;            // room after the output: 3 bytes, a match, and 8 at a time
+
+Inflater :: struct {
+    data: string;
+    at: s64;                    // the next byte of data
+    bits: u64;
+    left: u64;
+    past: s64;                  // how many bytes after the end of data were taken, as zeros
+    out: *u8;
+    count: s64;                 // bytes of out so far
+    room: s64;                  // and how many fit, without OUTPUT_SLACK
+    start: s64;                 // a match reaches back to here
+    most: s64;
+    allocator: Allocator;
+    fixed: bool;                // the tables are those of a block with fixed codes
+    literals: [LITERAL_ROOM]u32;
+    distances: [DISTANCE_ROOM]u32;
+    sizes: [320]u8;             // the bits of each symbol, while the tables are made
+}
+
+// Gets ready to unpack data, to at most most bytes.
+inflater :: (data: string, most: s64, allocator: Allocator) -> *Inflater {
+    s := cast(*Inflater) str.allocate(allocator, size_of(Inflater));
+    s.data = data;
+    s.most = most;
+    s.allocator = allocator;
+    s.room = math.min(4 * data.count + 256, most);
+    s.out = str.allocate(allocator, s.room + OUTPUT_SLACK);
+    return s;
+}
+
+// Unpacks the content that starts at s.at, and leaves s.at after it.
+inflate :: (s: *Inflater) -> Error {
+    s.bits = 0;
+    s.left = 0;
+    s.past = 0;
+    last := false;
+    while !last {
+        fill(s);
+        last = (s.bits & 1) != 0;
+        kind := s.bits >> 1 & 3;
+        take(s, 3);
+        error := Error.BROKEN;
+        if kind == 0 { error = copy_block(s); }
+        if kind == 1 {
+            fixed_tables(s);
+            error = read_block(s);
+        }
+        if kind == 2 && read_tables(s) { error = read_block(s); }
+        if error != .NONE { return error; }
+        if 8 * s.past > cast(s64) s.left { return .BROKEN; }
+    }
+    s.at -= cast(s64) (s.left >> 3) - s.past;
+    return .NONE;
+}
+
+// Copies n bytes; the two places are apart.
+copy_bytes :: (to: *u8, from: *u8, n: s64) {
+    k := 0;
+    while k + 8 <= n {
+        (cast(*u64) *to[k]).* = (cast(*u64) *from[k]).*;
+        k += 8;
+    }
+    while k < n {
+        to[k] = from[k];
+        k += 1;
+    }
+}
+
+#private
+
+// Makes left at least 56, with zeros when the data has ended.
+fill :: (s: *Inflater) {
+    while s.left < 56 {
+        if s.at < s.data.count {
+            s.bits = s.bits | cast(u64) s.data[s.at] << s.left;
+            s.at += 1;
+        } else {
+            s.past += 1;
+        }
+        s.left += 8;
+    }
+}
+
+take :: (s: *Inflater, n: u64) {
+    s.bits = s.bits >> n;
+    s.left -= n;
+}
+
+// Makes room for at least want bytes of output, which is not more than most.
+grow :: (s: *Inflater, want: s64) {
+    room := math.min(math.max(2 * s.room, want), s.most);
+    out := str.allocate(s.allocator, room + OUTPUT_SLACK);
+    copy_bytes(out, s.out, s.count);
+    s.allocator.proc(.FREE, 0, 0, s.out, s.allocator.data);
+    s.out = out;
+    s.room = room;
+}
+
+// A block of bytes as they are.
+copy_block :: (s: *Inflater) -> Error {
+    s.at -= cast(s64) (s.left >> 3) - s.past;       // back to the first whole byte not used
+    s.bits = 0;
+    s.left = 0;
+    s.past = 0;
+    d := s.data;
+    if s.at + 4 > d.count { return .BROKEN; }
+    n := cast(s64) d[s.at] + 256 * cast(s64) d[s.at + 1];
+    not_n := cast(s64) d[s.at + 2] + 256 * cast(s64) d[s.at + 3];
+    s.at += 4;
+    if n + not_n != 0xFFFF || s.at + n > d.count { return .BROKEN; }
+    if s.count + n > s.most { return .TOO_LONG; }
+    if s.count + n > s.room { grow(s, s.count + n); }
+    copy_bytes(*s.out[s.count], *d.data[s.at], n);
+    s.count += n;
+    s.at += n;
+    return .NONE;
+}
+
+// The tables of a block with the codes that RFC 1951, 3.2.6, has.
+fixed_tables :: (s: *Inflater) {
+    if s.fixed { return; }
+    for k in 0..<144 { s.sizes[k] = 8; }
+    for k in 144..<256 { s.sizes[k] = 9; }
+    for k in 256..<280 { s.sizes[k] = 7; }
+    for k in 280..<288 { s.sizes[k] = 8; }
+    make_table(*s.literals[0], LITERAL_BITS, *s.sizes[0], 288, literal_entry);
+    for k in 0..<32 { s.sizes[k] = 5; }
+    make_table(*s.distances[0], DISTANCE_BITS, *s.sizes[0], 32, distance_entry);
+    s.fixed = true;
+}
+
+// The tables of a block that starts with its own codes. False for wrong ones.
+read_tables :: (s: *Inflater) -> bool {
+    s.fixed = false;
+    fill(s);
+    literals := cast(s64) (s.bits & 31) + 257;
+    distances := cast(s64) (s.bits >> 5 & 31) + 1;
+    count := cast(s64) (s.bits >> 10 & 15) + 4;
+    take(s, 14);
+    if literals > 286 || distances > 30 { return false; }
+    // The sizes of the codes are symbols too, and the sizes of those have 3 bits each.
+    for k in 0..<19 { s.sizes[k] = 0; }
+    for k in 0..<count {
+        fill(s);
+        s.sizes[SIZE_ORDER[k]] = cast(u8) (s.bits & 7);
+        take(s, 3);
+    }
+    if !make_table(*s.literals[0], 7, *s.sizes[0], 19, size_entry) { return false; }
+    k := 0;
+    while k < literals + distances {
+        fill(s);
+        e := s.literals[s.bits & 127];
+        if (e & IS_BAD) != 0 { return false; }
+        take(s, cast(u64) (e & 0xFF));
+        size := cast(u8) (e >> 16);
+        times := 1;
+        if size == 16 {
+            if k == 0 { return false; }
+            size = s.sizes[k - 1];
+            times = 3 + cast(s64) (s.bits & 3);
+            take(s, 2);
+        } else if size == 17 {
+            size = 0;
+            times = 3 + cast(s64) (s.bits & 7);
+            take(s, 3);
+        } else if size == 18 {
+            size = 0;
+            times = 11 + cast(s64) (s.bits & 127);
+            take(s, 7);
+        }
+        if k + times > literals + distances { return false; }
+        for i in 0..<times { s.sizes[k + i] = size; }
+        k += times;
+    }
+    if s.sizes[256] == 0 { return false; }          // the block could not end
+    return make_table(*s.literals[0], LITERAL_BITS, *s.sizes[0], literals, literal_entry)
+        && make_table(*s.distances[0], DISTANCE_BITS, *s.sizes[literals], distances, distance_entry);
+}
+
+// The entries of symbol n, without how many bits to take, in the three tables: for
+// the sizes of codes, for bytes and lengths, and for distances (RFC 1951, 3.2.5).
+size_entry :: (n: s64) -> u32 {
+    return cast(u32) n << 16;
+}
+
+literal_entry :: (n: s64) -> u32 {
+    if n < 256 { return cast(u32) n << 16 | IS_LITERAL; }
+    if n == 256 { return IS_END; }
+    if n > 285 { return IS_BAD; }
+    least, more := length_of(n);
+    return cast(u32) least << 16 | cast(u32) more << 8;
+}
+
+distance_entry :: (n: s64) -> u32 {
+    if n > 29 { return IS_BAD; }
+    least, more := distance_of(n);
+    return cast(u32) least << 16 | cast(u32) more << 8;
+}
+
+// Makes at table the entries for the next first bits, and after them the second
+// tables. Symbol k of count has sizes[k] bits; the codes follow from that (RFC 1951,
+// 3.2.2). False when the sizes give no code: too many short symbols, or bits left
+// that are no symbol. One symbol with one bit, or none at all, is allowed.
+make_table :: (table: *u32, first: s64, sizes: *u8, count: s64, entry_of: (s64) -> u32) -> bool {
+    counts: [16]s64;
+    for k in 0..<count { counts[sizes[k]] += 1; }
+    unused := 1;                // of the codes with n bits
+    longest := 0;
+    places: [17]s64;            // where the symbols of each size start, in the order of their codes
+    for n in 1..15 {
+        unused = 2 * unused - counts[n];
+        if unused < 0 { return false; }
+        if counts[n] > 0 { longest = n; }
+        places[n + 1] = places[n] + counts[n];
+    }
+    if unused > 0 && (longest > 1 || (count == 19 && longest == 1)) { return false; }
+    for k in 0..<1 << first { table[k] = IS_BAD | 1; }
+    symbols: [320]u16;
+    used := places[16];
+    for k in 0..<count {
+        if sizes[k] == 0 { continue; }
+        symbols[places[sizes[k]]] = cast(u16) k;
+        places[sizes[k]] += 1;
+    }
+    code := 0;                  // with its first bit lowest, as it is in the data
+    next := 1 << first;         // where the next second table goes
+    second := -1;               // the first bits of the codes in the current second table
+    second_at := 0;
+    second_bits := 0;
+    n := 1;
+    for i in 0..<used {
+        while counts[n] == 0 { n += 1; }
+        entry := entry_of(cast(s64) symbols[i]);
+        if n <= first {
+            k := code;
+            while k < 1 << first {
+                table[k] = entry | cast(u32) n;
+                k += 1 << n;
+            }
+        } else {
+            low := code & (1 << first) - 1;
+            if low != second {
+                // For as many bits as the longest code that starts with low has after them.
+                second = low;
+                second_at = next;
+                second_bits = n - first;
+                open := (1 << second_bits) - counts[n];
+                while open > 0 && second_bits + first < longest {
+                    second_bits += 1;
+                    open = 2 * open - counts[second_bits + first];
+                }
+                next += 1 << second_bits;
+                table[low] = cast(u32) second_at << 16 | IS_TABLE | cast(u32) second_bits << 8 | cast(u32) first;
+            }
+            k := code >> first;
+            while k < 1 << second_bits {
+                table[second_at + k] = entry | cast(u32) (n - first);
+                k += 1 << (n - first);
+            }
+        }
+        counts[n] -= 1;
+        // One more, counted from the highest bit down.
+        bit := 1 << (n - 1);
+        while (code & bit) != 0 { bit = bit >> 1; }
+        if bit != 0 { code = code & (bit - 1) | bit; }
+    }
+    return true;
+}
+
+// Unpacks the symbols of a block, by the two tables.
+read_block :: (s: *Inflater) -> Error {
+    data := s.data.data;
+    data_end := s.data.count - 8;
+    literals := *s.literals[0];
+    distances := *s.distances[0];
+    out := s.out;
+    at := s.at;
+    bits := s.bits;
+    left := s.left;
+    count := s.count;
+    room := s.room;
+    one: u64 = 1;
+    while true {
+        if at <= data_end {
+            // 8 bytes, of which those that fit are new.
+            bits = bits | (cast(*u64) *data[at]).* << left;
+            at += cast(s64) (63 - left >> 3);
+            left = left | 56;
+        } else {
+            s.at = at;
+            s.bits = bits;
+            s.left = left;
+            fill(s);
+            at = s.at;
+            bits = s.bits;
+            left = s.left;
+            if s.past > 8 { return .BROKEN; }
+        }
+        if count >= room {
+            if count > s.most { return .TOO_LONG; }
+            if room < s.most {
+                s.count = count;
+                grow(s, count);
+                out = s.out;
+                room = s.room;
+            }
+        }
+        // Up to three bytes for each time that bits is filled: those have at most 33 bits.
+        e := cast(u64) literals[bits & (1 << LITERAL_BITS) - 1];
+        if (e & IS_LITERAL) != 0 {
+            bits = bits >> (e & 0xFF);
+            left -= e & 0xFF;
+            out[count] = cast(u8) (e >> 16);
+            count += 1;
+            e = cast(u64) literals[bits & (1 << LITERAL_BITS) - 1];
+            if (e & IS_LITERAL) != 0 {
+                bits = bits >> (e & 0xFF);
+                left -= e & 0xFF;
+                out[count] = cast(u8) (e >> 16);
+                count += 1;
+                e = cast(u64) literals[bits & (1 << LITERAL_BITS) - 1];
+                if (e & IS_LITERAL) != 0 {
+                    bits = bits >> (e & 0xFF);
+                    left -= e & 0xFF;
+                    out[count] = cast(u8) (e >> 16);
+                    count += 1;
+                    continue;
+                }
+            }
+        }
+        if (e & IS_TABLE) != 0 {
+            bits = bits >> LITERAL_BITS;
+            left -= LITERAL_BITS;
+            e = cast(u64) literals[(e >> 16) + (bits & (one << (e >> 8 & 15)) - 1)];
+            if (e & IS_LITERAL) != 0 {
+                bits = bits >> (e & 0xFF);
+                left -= e & 0xFF;
+                out[count] = cast(u8) (e >> 16);
+                count += 1;
+                continue;
+            }
+        }
+        bits = bits >> (e & 0xFF);
+        left -= e & 0xFF;
+        if (e & (IS_END | IS_BAD)) != 0 {
+            if (e & IS_BAD) != 0 { return .BROKEN; }
+            break;
+        }
+        more := e >> 8 & 15;
+        length := cast(s64) ((e >> 16) + (bits & (one << more) - 1));
+        bits = bits >> more;
+        left -= more;
+
+        if at <= data_end {
+            bits = bits | (cast(*u64) *data[at]).* << left;
+            at += cast(s64) (63 - left >> 3);
+            left = left | 56;
+        } else {
+            s.at = at;
+            s.bits = bits;
+            s.left = left;
+            fill(s);
+            at = s.at;
+            bits = s.bits;
+            left = s.left;
+        }
+        e = cast(u64) distances[bits & (1 << DISTANCE_BITS) - 1];
+        if (e & IS_TABLE) != 0 {
+            bits = bits >> DISTANCE_BITS;
+            left -= DISTANCE_BITS;
+            e = cast(u64) distances[(e >> 16) + (bits & (one << (e >> 8 & 15)) - 1)];
+        }
+        if (e & IS_BAD) != 0 { return .BROKEN; }
+        bits = bits >> (e & 0xFF);
+        left -= e & 0xFF;
+        more = e >> 8 & 15;
+        distance := cast(s64) ((e >> 16) + (bits & (one << more) - 1));
+        bits = bits >> more;
+        left -= more;
+        if distance > count - s.start { return .BROKEN; }
+
+        to := *out[count];
+        from := *out[count - distance];
+        count += length;
+        k := 0;
+        if distance >= 8 {
+            while k < length {
+                (cast(*u64) *to[k]).* = (cast(*u64) *from[k]).*;
+                k += 8;
+            }
+        } else if distance == 1 {
+            all := cast(u64) from[0] * 0x0101010101010101;
+            while k < length {
+                (cast(*u64) *to[k]).* = all;
+                k += 8;
+            }
+        } else {
+            while k < length {
+                to[k] = from[k];
+                k += 1;
+            }
+        }
+    }
+    s.at = at;
+    s.bits = bits;
+    s.left = left;
+    s.count = count;
+    if count > s.most { return .TOO_LONG; }
+    return .NONE;
+}

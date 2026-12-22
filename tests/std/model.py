@@ -60,8 +60,8 @@ def model_hash(out, s=None):
         n = r.below(201)
         data = bytes(r.below(256) for _ in range(n))
         r.below(n + 1)      # the cut, which does not change the hash
-        out.append("%d %d %d %d %s %s" % (
-            n, zlib.crc32(data),
+        out.append("%d %d %d %d %d %s %s" % (
+            n, zlib.crc32(data), zlib.adler32(data),
             fnv1a(data, 0x811C9DC5, 0x01000193, 0xFFFFFFFF),
             fnv1a(data, 0xCBF29CE484222325, 0x100000001B3, M64),
             hashlib.sha256(data).hexdigest(), hashlib.sha1(data).hexdigest()))
@@ -768,6 +768,64 @@ def path_for(path, mode):
     return "/mnt/" + path[0].lower() + path[2:].replace("\\", "/")
 
 
+def compress_items():
+    """What theirs.bin has: a format (0 DEFLATE, 1 zlib, 2 gzip) and data in it,
+    right or damaged."""
+    r = random.Random(21)
+    items = []
+    for k in range(240):
+        n = r.choice([0, 1, 5, r.randrange(300), r.randrange(3000)])
+        data = bytes(r.choice(b"abcdefgh"[:r.randrange(1, 9)]) for _ in range(n)) if k % 2 else r.randbytes(n // 9) * 9
+        c = zlib.compressobj(r.randrange(10), zlib.DEFLATED, WINDOW_BITS[k % 3], 9, r.randrange(5))
+        packed = c.compress(data) + c.flush()
+        items.append((k % 3, packed))
+        for how in range(6):
+            bad = bytearray(packed)
+            at = r.randrange(len(bad) if how < 3 else min(len(bad), 40))
+            if how == 0:
+                del bad[at:]
+            elif how == 1:
+                bad += r.choice([b"\0", b"x", packed])
+            elif how == 2:
+                bad[at] = r.randrange(256)
+            else:
+                bad[at] ^= 1 << r.randrange(8)
+            items.append((k % 3, bytes(bad)))
+    return items
+
+
+WINDOW_BITS = [-15, 15, 31]
+
+
+def setup_compress(mode):
+    return {"files": {"theirs.bin": b"".join(
+        bytes([f]) + struct.pack(">I", len(data)) + data for f, data in compress_items())}}
+
+
+def zlib_unpack(f, data):
+    """The bytes that data in format f is for, or None."""
+    out = b""
+    try:
+        while True:
+            d = zlib.decompressobj(WINDOW_BITS[f])
+            out += d.decompress(data)
+            if not d.eof:
+                return None
+            data = d.unused_data.lstrip(b"\0") if f == 2 else d.unused_data
+            if not data:
+                return out
+            if f != 2:
+                return None
+    except zlib.error:
+        return None
+
+
+def model_compress(out, s):
+    for f, data in compress_items():
+        back = zlib_unpack(f, data)
+        out.append("BROKEN 0 0" if back is None else "NONE %d %d" % (len(back), zlib.crc32(back)))
+
+
 def setup_jsonsuite(mode):
     if mode == "wasm":
         return {"args": ["JSONTestSuite"],
@@ -887,6 +945,7 @@ def model_net(out, s=None):
 
 MODELS = {
     "atomic": model_atomic,
+    "compress": model_compress,
     "fmt": model_fmt,
     "hash": model_hash,
     "json": model_json,
@@ -910,6 +969,7 @@ MODELS = {
 }
 
 SETUPS = {
+    "compress": setup_compress,
     "fmt": setup_fmt,
     "json": setup_json,
     "jsonsuite": setup_jsonsuite,

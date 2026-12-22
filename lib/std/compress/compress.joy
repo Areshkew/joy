@@ -1,0 +1,159 @@
+// std/compress: makes bytes smaller, and gives them back, in three formats that
+// other programs know.
+//
+//     small := compress.pack(text, .GZIP);
+//     back, error := compress.unpack(small, .GZIP);
+//
+// All of the data is in memory at once. The three formats have the same content,
+// DEFLATE (inflate.joy and deflate.joy), and differ in what is around it.
+
+hash :: #import "std/hash";
+math :: #import "std/math";
+str :: #import "std/str";
+
+Format :: enum u8 {
+    DEFLATE;        // only the content (RFC 1951), with no check of the bytes
+    ZLIB;           // RFC 1950: with an Adler-32, as in PNG and in "deflate" of HTTP
+    GZIP;           // RFC 1952: with a CRC-32, as in .gz files and in "gzip" of HTTP
+}
+
+// Why unpack failed.
+Error :: enum u8 {
+    NONE;           // it did not
+    BROKEN;         // the data is not of this format, damaged, or not all there
+    TOO_LONG;       // the result is longer than the caller allows
+}
+
+// The bytes of data in format, in new memory from allocator. level is from 0, which
+// only puts the format around data, over 1, the fastest, to 9, the smallest.
+pack :: (data: string, format: Format, level: s64 = 6, allocator: Allocator = context.allocator) -> string {
+    before := 0;
+    after := 0;
+    if format == .ZLIB {
+        before = 2;
+        after = 4;
+    }
+    if format == .GZIP {
+        before = 10;
+        after = 8;
+    }
+    out := deflate(data, level, before, after, allocator);
+    end := out.count - after;
+    if format == .ZLIB {
+        // How it was made: 0x78, and a number that makes both a multiple of 31.
+        out[0] = 0x78;
+        speed := 0;
+        if level >= 2 { speed = 1; }
+        if level >= 6 { speed = 2; }
+        if level >= 7 { speed = 3; }
+        out[1] = cast(u8) (speed << 6);
+        out[1] += cast(u8) (31 - (0x7800 + cast(s64) out[1]) % 31);
+        sum := hash.adler32(data);
+        for k in 0..<4 { out[end + k] = cast(u8) (sum >> cast(u32) (24 - 8 * k) & 0xFF); }
+    }
+    if format == .GZIP {
+        for k in 0..<10 { out[k] = 0; }
+        out[0] = 0x1F;
+        out[1] = 0x8B;
+        out[2] = 8;
+        if level >= 9 { out[8] = 2; }
+        if level <= 1 { out[8] = 4; }
+        out[9] = 255;       // made on no system in particular
+        put_u32(*out[end], hash.crc32(data));
+        put_u32(*out[end + 4], cast(u32) (data.count & 0xFFFFFFFF));
+    }
+    return out;
+}
+
+// The bytes that data, which is in format, was made from, in new memory from
+// allocator; at most most bytes. Data from others needs a small limit: 1 MB can
+// become 1 GB. A .gz file may have several parts, one after the other.
+unpack :: (data: string, format: Format, most: s64 = 0x40000000, allocator: Allocator = context.allocator) -> string, Error {
+    s := inflater(data, most, allocator);
+    error := Error.NONE;
+    if format == .DEFLATE { error = inflate(s); }
+    if format == .ZLIB { error = unpack_zlib(s); }
+    if format == .GZIP { error = unpack_gzip(s); }
+    if error == .NONE && s.at != data.count { error = .BROKEN; }
+    out := string{s.out, s.count};
+    allocator.proc(.FREE, 0, 0, cast(*u8) s, allocator.data);
+    if error != .NONE {
+        allocator.proc(.FREE, 0, 0, out.data, allocator.data);
+        out = "";
+    }
+    return out, error;
+}
+
+#private
+
+put_u32 :: (p: *u8, n: u32) {
+    for k in 0..<4 { p[k] = cast(u8) (n >> cast(u32) (8 * k) & 0xFF); }
+}
+
+get_u32 :: (s: string, at: s64) -> u32 {
+    n: u32;
+    for k in 0..<4 { n = n | cast(u32) s[at + k] << cast(u32) (8 * k); }
+    return n;
+}
+
+unpack_zlib :: (s: *Inflater) -> Error {
+    d := s.data;
+    if d.count < 6 || (d[0] & 15) != 8 || (d[0] >> 4) > 7 { return .BROKEN; }
+    // Bit 5: the two sides know some bytes before it starts. No format here has that.
+    if (cast(s64) d[0] * 256 + cast(s64) d[1]) % 31 != 0 || (d[1] & 0x20) != 0 { return .BROKEN; }
+    s.at = 2;
+    error := inflate(s);
+    if error != .NONE { return error; }
+    if s.at + 4 > d.count { return .BROKEN; }
+    sum: u32;
+    for k in 0..<4 { sum = sum << 8 | cast(u32) d[s.at + k]; }
+    if sum != hash.adler32(string{s.out, s.count}) { return .BROKEN; }
+    s.at += 4;
+    return .NONE;
+}
+
+unpack_gzip :: (s: *Inflater) -> Error {
+    d := s.data;
+    if d.count == 0 { return .BROKEN; }
+    while s.at < d.count {
+        before := s.count;
+        if !gzip_header(s) { return .BROKEN; }
+        s.start = before;
+        error := inflate(s);
+        if error != .NONE { return error; }
+        if s.at + 8 > d.count { return .BROKEN; }
+        part := string{*s.out[before], s.count - before};
+        if get_u32(d, s.at) != hash.crc32(part) || cast(s64) get_u32(d, s.at + 4) != (part.count & 0xFFFFFFFF) { return .BROKEN; }
+        s.at += 8;
+        // Tapes and some programs fill up a file with zeros.
+        while s.at < d.count && d[s.at] == 0 { s.at += 1; }
+    }
+    return .NONE;
+}
+
+// Goes over the header of a part of a gzip file.
+gzip_header :: (s: *Inflater) -> bool {
+    d := s.data;
+    start := s.at;
+    at := start + 10;
+    if at > d.count || d[start] != 0x1F || d[start + 1] != 0x8B || d[start + 2] != 8 { return false; }
+    flags := d[start + 3];
+    if (flags & 0xE0) != 0 { return false; }
+    if (flags & 4) != 0 {           // more fields, which start with their size
+        if at + 2 > d.count { return false; }
+        at += 2 + cast(s64) d[at] + 256 * cast(s64) d[at + 1];
+    }
+    for bit in 3..4 {               // the name of the file, and a comment
+        if (flags >> cast(u8) bit & 1) == 0 { continue; }
+        while at < d.count && d[at] != 0 { at += 1; }
+        at += 1;
+    }
+    if (flags & 2) != 0 {           // a check of the header
+        if at + 2 > d.count { return false; }
+        sum := hash.crc32(d[start..<at]) & 0xFFFF;
+        if sum != (cast(u32) d[at] | cast(u32) d[at + 1] << 8) { return false; }
+        at += 2;
+    }
+    s.at = at;
+    return at <= d.count;
+}
