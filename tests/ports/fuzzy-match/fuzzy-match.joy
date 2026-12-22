@@ -1,0 +1,438 @@
+// fuzzy-match: fuzzy string matching with bonuses and penalties. A port of
+// philj56/fuzzy-match (C, MIT), with the test values and data set of
+// isomorphic-tech/fuzzy-match-jai (MIT); see spec.md.
+
+os :: #import "std/os";
+
+NO_MATCH :: -2147483648;      // the C reference's INT32_MIN: no match
+NEG :: -1000000000;           // internal sentinel, far below any real score
+
+// Scratch memory for fuzzy_match, reused between calls (overwritten whole).
+dp_buf: [..]s64;
+cand_lower: [..]u8;
+cand_bonus: [..]s64;
+
+// Gives back the memory of the scratch arrays above.
+free_scratch :: () {
+    array_free(*dp_buf);
+    array_free(*cand_lower);
+    array_free(*cand_bonus);
+}
+
+// Score pattern against candidate as fuzzy_match.c does. The result is 100
+// for an empty pattern, NO_MATCH if candidate is shorter than pattern or
+// the characters cannot be matched in order, otherwise 100 minus one for
+// each unused candidate letter, plus the best sum of per-letter bonuses and
+// penalties:
+//   adjacency +15 (after the previous match, no skipped letter)
+//   separator +30 (alphanumeric after non-alphanumeric, not at position 0)
+//   camel +30 (uppercase after lowercase, not at position 0)
+//   first letter +15 (first match at position 0)
+//   leading penalty -5 per letter before the first match, at most -15
+// Matching is case-insensitive for ASCII A-Z and a-z. The dynamic program
+// over positions computes the same maximum as the C recursion.
+fuzzy_match :: (pattern: string, candidate: string) -> s64 {
+    if pattern.count == 0 { return 100; }
+    slen := candidate.count;
+    plen := pattern.count;
+    if slen < plen { return NO_MATCH; }
+
+    array_reserve(*cand_lower, slen);
+    cand_lower.count = slen;
+    array_reserve(*cand_bonus, slen);
+    cand_bonus.count = slen;
+    for pos in 0..<slen {
+        c := candidate[pos];
+        if c >= #char "A" && c <= #char "Z" { c = cast(u8) (c + 32); }
+        cand_lower[pos] = c;
+        bonus := 0;
+        if pos > 0 {
+            cur := candidate[pos];
+            prev := candidate[pos - 1];
+            cur_upper := cur >= #char "A" && cur <= #char "Z";
+            prev_lower := prev >= #char "a" && prev <= #char "z";
+            cur_alnum := (cur >= #char "0" && cur <= #char "9") || cur >= #char "A" && cur <= #char "Z" || cur >= #char "a" && cur <= #char "z";
+            prev_alnum := (prev >= #char "0" && prev <= #char "9") || prev >= #char "A" && prev <= #char "Z" || prev >= #char "a" && prev <= #char "z";
+            if cur_upper && prev_lower { bonus += 30; }
+            if cur_alnum && !prev_alnum { bonus += 30; }
+        }
+        cand_bonus[pos] = bonus;
+    }
+
+    array_reserve(*dp_buf, 2 * slen);
+    dp_buf.count = 2 * slen;
+
+    first := pattern[0];
+    if first >= #char "A" && first <= #char "Z" { first = cast(u8) (first + 32); }
+    found_first := false;
+    for pos in 0..<slen {
+        if cand_lower[pos] == first {
+            entry := cand_bonus[pos];
+            if pos == 0 {
+                entry += 15;
+            } else {
+                penalty := -5 * pos;
+                if penalty < -15 { penalty = -15; }
+                entry += penalty;
+            }
+            dp_buf[pos] = entry;
+            found_first = true;
+        } else {
+            dp_buf[pos] = NEG;
+        }
+    }
+    if !found_first { return NO_MATCH; }
+
+    prev_base := 0;
+    cur_base := slen;
+    for pi in 1..<plen {
+        want := pattern[pi];
+        if want >= #char "A" && want <= #char "Z" { want = cast(u8) (want + 32); }
+        best_prev := NEG;
+        row_found := false;
+        for pos in 0..<slen {
+            value := NEG;
+            if cand_lower[pos] == want {
+                prior := best_prev;
+                if pos > 0 {
+                    adj := dp_buf[prev_base + pos - 1];
+                    if adj != NEG && adj + 15 > prior { prior = adj + 15; }
+                }
+                if prior != NEG {
+                    value = prior + cand_bonus[pos];
+                    row_found = true;
+                }
+            }
+            dp_buf[cur_base + pos] = value;
+            prev_value := dp_buf[prev_base + pos];
+            if prev_value > best_prev { best_prev = prev_value; }
+        }
+        if !row_found { return NO_MATCH; }
+        swapped := prev_base;
+        prev_base = cur_base;
+        cur_base = swapped;
+    }
+
+    best_total := NEG;
+    for pos in 0..<slen {
+        if dp_buf[prev_base + pos] > best_total { best_total = dp_buf[prev_base + pos]; }
+    }
+    return 100 - (slen - plen) + best_total;
+}
+
+
+// cases.txt, entries 1 to 10 (pattern LLL).
+cases_00_09 :: () @test {
+    expected: [10]s64;
+    names: [10]string;
+    expected[0] = 80; names[0] = "AllDesktopTargetPlatform.Build.cs";
+    expected[1] = 85; names[1] = "AllDesktopTargetPlatform.cpp";
+    expected[2] = 87; names[2] = "AllDesktopTargetPlatform.h";
+    expected[3] = 79; names[3] = "AllDesktopTargetPlatformModule.cpp";
+    expected[4] = 77; names[4] = "AllDesktopTargetPlatformPrivatePCH.h";
+    expected[5] = 52; names[5] = "Android_MultiTargetPlatform.Build.cs";
+    expected[6] = 51; names[6] = "Android_MultiTargetPlatformModule.cpp";
+    expected[7] = 52; names[7] = "IAndroid_MultiTargetPlatformModule.h";
+    expected[8] = 57; names[8] = "AssetTypeActions_MaterialParameterCollection.h";
+    expected[9] = 74; names[9] = "AutomationController.Build.cs";
+    for k in 0..<10 {
+        got := fuzzy_match("LLL", names[k]);
+        assert(got == expected[k], names[k]);
+    }
+    free_scratch();
+}
+
+// cases.txt, entries 11 to 20 (pattern LLL).
+cases_10_19 :: () @test {
+    expected: [10]s64;
+    names: [10]string;
+    expected[0] = 73; names[0] = "AutomationControllerModule.cpp";
+    expected[1] = 75; names[1] = "AutomationControllerModule.h";
+    expected[2] = 74; names[2] = "IAutomationControllerModule.h";
+    expected[3] = 78; names[3] = "BlankModule.Build.cs";
+    expected[4] = 62; names[4] = "BlueprintCompilerCppBackend.Build.cs";
+    expected[5] = 61; names[5] = "BlueprintCompilerCppBackendModule.cpp";
+    expected[6] = 53; names[6] = "BlueprintCompilerCppBackendModulePrivatePCH.h";
+    expected[7] = 62; names[7] = "BlueprintCompilerCppBackendUtils.cpp";
+    expected[8] = 64; names[8] = "BlueprintCompilerCppBackendUtils.h";
+    expected[9] = 56; names[9] = "BlueprintCompilerCppBackendValueHelper.cpp";
+    for k in 0..<10 {
+        got := fuzzy_match("LLL", names[k]);
+        assert(got == expected[k], names[k]);
+    }
+    free_scratch();
+}
+
+// cases.txt, entries 21 to 30 (pattern LLL).
+cases_20_29 :: () @test {
+    expected: [10]s64;
+    names: [10]string;
+    expected[0] = 57; names[0] = "IBlueprintCompilerCppBackendModule.h";
+    expected[1] = 72; names[1] = "BlueprintProfiler.Build.cs";
+    expected[2] = 73; names[2] = "BlueprintProfilerModule.h";
+    expected[3] = 82; names[3] = "CollectionManager.Build.cs";
+    expected[4] = 74; names[4] = "CollectionManagerConsoleCommands.h";
+    expected[5] = 81; names[5] = "CollectionManagerModule.cpp";
+    expected[6] = 83; names[6] = "CollectionManagerModule.h";
+    expected[7] = 82; names[7] = "CollisionAnalyzer.Build.cs";
+    expected[8] = 87; names[8] = "CollisionAnalyzer.cpp";
+    expected[9] = 89; names[9] = "CollisionAnalyzer.h";
+    for k in 0..<10 {
+        got := fuzzy_match("LLL", names[k]);
+        assert(got == expected[k], names[k]);
+    }
+    free_scratch();
+}
+
+// cases.txt, entries 31 to 40 (pattern LLL).
+cases_30_39 :: () @test {
+    expected: [10]s64;
+    names: [10]string;
+    expected[0] = 81; names[0] = "CollisionAnalyzerModule.cpp";
+    expected[1] = 86; names[1] = "CollisionAnalyzerPCH.h";
+    expected[2] = 82; names[2] = "CollisionAnalyzerStyle.cpp";
+    expected[3] = 84; names[3] = "CollisionAnalyzerStyle.h";
+    expected[4] = 81; names[4] = "SCollisionAnalyzer.cpp";
+    expected[5] = 83; names[5] = "SCollisionAnalyzer.h";
+    expected[6] = 83; names[6] = "CollisionAnalyzerModule.h";
+    expected[7] = 83; names[7] = "ICollisionAnalyzer.h";
+    expected[8] = 65; names[8] = "GameplayDebuggingControllerComponent.h";
+    expected[9] = 63; names[9] = "GameplayDebuggingControllerComponent.cpp";
+    for k in 0..<10 {
+        got := fuzzy_match("LLL", names[k]);
+        assert(got == expected[k], names[k]);
+    }
+    free_scratch();
+}
+
+// cases.txt, entries 41 to 50 (pattern LLL).
+cases_40_49 :: () @test {
+    expected: [10]s64;
+    names: [10]string;
+    expected[0] = 100; names[0] = "HierarchicalLODUtilities.Build.cs";
+    expected[1] = 105; names[1] = "HierarchicalLODUtilities.cpp";
+    expected[2] = 91; names[2] = "HierarchicalLODUtilitiesModulePrivatePCH.h";
+    expected[3] = 107; names[3] = "HierarchicalLODUtilities.h";
+    expected[4] = 60; names[4] = "HTML5PlatformEditor.Build.cs";
+    expected[5] = 58; names[5] = "HTML5PlatformEditorClasses.cpp";
+    expected[6] = 59; names[6] = "HTML5PlatformEditorModule.cpp";
+    expected[7] = 60; names[7] = "HTML5TargetPlatform.Build.cs";
+    expected[8] = 59; names[8] = "HTML5TargetPlatformModule.cpp";
+    expected[9] = 60; names[9] = "IHTML5TargetPlatformModule.h";
+    for k in 0..<10 {
+        got := fuzzy_match("LLL", names[k]);
+        assert(got == expected[k], names[k]);
+    }
+    free_scratch();
+}
+
+// cases.txt, entries 51 to 60 (pattern LLL).
+cases_50_59 :: () @test {
+    expected: [10]s64;
+    names: [10]string;
+    expected[0] = 44; names[0] = "InternationalizationSettingsModelDetails.cpp";
+    expected[1] = 46; names[1] = "InternationalizationSettingsModelDetails.h";
+    expected[2] = 121; names[2] = "LauncherProfileLaunchRole.h";
+    expected[3] = 100; names[3] = "ILauncherProfileLaunchRole.h";
+    expected[4] = 82; names[4] = "LinuxNoEditorTargetPlatform.Build.cs";
+    expected[5] = 81; names[5] = "LinuxNoEditorTargetPlatformModule.cpp";
+    expected[6] = 84; names[6] = "LinuxServerTargetPlatform.Build.cs";
+    expected[7] = 83; names[7] = "LinuxServerTargetPlatformModule.cpp";
+    expected[8] = 90; names[8] = "LinuxTargetPlatform.Build.cs";
+    expected[9] = 88; names[9] = "LinuxTargetPlatformClasses.cpp";
+    for k in 0..<10 {
+        got := fuzzy_match("LLL", names[k]);
+        assert(got == expected[k], names[k]);
+    }
+    free_scratch();
+}
+
+// cases.txt, entries 61 to 70 (pattern LLL).
+cases_60_69 :: () @test {
+    expected: [10]s64;
+    names: [10]string;
+    expected[0] = 89; names[0] = "LinuxTargetPlatformModule.cpp";
+    expected[1] = 90; names[1] = "LocalizationService.Build.cs";
+    expected[2] = 80; names[2] = "DefaultLocalizationServiceProvider.cpp";
+    expected[3] = 82; names[3] = "DefaultLocalizationServiceProvider.h";
+    expected[4] = 88; names[4] = "LocalizationServiceHelpers.cpp";
+    expected[5] = 89; names[5] = "LocalizationServiceModule.cpp";
+    expected[6] = 91; names[6] = "LocalizationServiceModule.h";
+    expected[7] = 70; names[7] = "ILocalizationServiceModule.h";
+    expected[8] = 90; names[8] = "LocalizationServiceHelpers.h";
+    expected[9] = 96; names[9] = "LogVisualizer.Build.cs";
+    for k in 0..<10 {
+        got := fuzzy_match("LLL", names[k]);
+        assert(got == expected[k], names[k]);
+    }
+    free_scratch();
+}
+
+// cases.txt, entries 71 to 80 (pattern LLL).
+cases_70_79 :: () @test {
+    expected: [10]s64;
+    names: [10]string;
+    expected[0] = 95; names[0] = "LogVisualizerModule.cpp";
+    expected[1] = 96; names[1] = "LogVisualizerStyle.cpp";
+    expected[2] = 98; names[2] = "LogVisualizerStyle.h";
+    expected[3] = 109; names[3] = "SVisualLoggerFilters.cpp";
+    expected[4] = 111; names[4] = "SVisualLoggerFilters.h";
+    expected[5] = 153; names[5] = "SVisualLoggerLogsList.cpp";
+    expected[6] = 155; names[6] = "SVisualLoggerLogsList.h";
+    expected[7] = 109; names[7] = "SVisualLoggerToolbar.cpp";
+    expected[8] = 111; names[8] = "SVisualLoggerToolbar.h";
+    expected[9] = 79; names[9] = "TimeSliderController.cpp";
+    for k in 0..<10 {
+        got := fuzzy_match("LLL", names[k]);
+        assert(got == expected[k], names[k]);
+    }
+    free_scratch();
+}
+
+// cases.txt, entries 81 to 90 (pattern LLL).
+cases_80_89 :: () @test {
+    expected: [10]s64;
+    names: [10]string;
+    expected[0] = 81; names[0] = "TimeSliderController.h";
+    expected[1] = 101; names[1] = "VisualLoggerCameraController.cpp";
+    expected[2] = 103; names[2] = "VisualLoggerCameraController.h";
+    expected[3] = 56; names[3] = "MacClientTargetPlatform.Build.cs";
+    expected[4] = 55; names[4] = "MacClientTargetPlatformModule.cpp";
+    expected[5] = 62; names[5] = "MaterialUtilities.Build.cs";
+    expected[6] = 130; names[6] = "UnrolledLinkList.h";
+    expected[7] = 67; names[7] = "SkeletalMeshTools.cpp";
+    expected[8] = 69; names[8] = "SkeletalMeshTools.h";
+    expected[9] = 122; names[9] = "MessageLogListingModel.cpp";
+    for k in 0..<10 {
+        got := fuzzy_match("LLL", names[k]);
+        assert(got == expected[k], names[k]);
+    }
+    free_scratch();
+}
+
+// cases.txt, entries 91 to 100 (pattern LLL).
+cases_90_99 :: () @test {
+    expected: [10]s64;
+    names: [10]string;
+    expected[0] = 124; names[0] = "MessageLogListingModel.h";
+    expected[1] = 118; names[1] = "MessageLogListingViewModel.cpp";
+    expected[2] = 120; names[2] = "MessageLogListingViewModel.h";
+    expected[3] = 65; names[3] = "ProfilerClient.Build.cs";
+    expected[4] = 64; names[4] = "ProfilerClientModule.cpp";
+    expected[5] = 65; names[5] = "IProfilerClientModule.h";
+    expected[6] = 116; names[6] = "SProjectLauncherCultureListRow.h";
+    expected[7] = 115; names[7] = "SProjectLauncherPlatformListRow.h";
+    expected[8] = 74; names[8] = "SProjectLauncherDeployFileServerSettings.cpp";
+    expected[9] = 76; names[9] = "SProjectLauncherDeployFileServerSettings.h";
+    for k in 0..<10 {
+        got := fuzzy_match("LLL", names[k]);
+        assert(got == expected[k], names[k]);
+    }
+    free_scratch();
+}
+
+// Small cases with scores from the C reference.
+small_cases :: () @test {
+    assert(fuzzy_match("", "") == 100, "empty pattern, empty candidate");
+    assert(fuzzy_match("", "anything") == 100, "empty pattern");
+    assert(fuzzy_match("a", "") == NO_MATCH, "pattern longer than candidate");
+    assert(fuzzy_match("xyz", "abc") == NO_MATCH, "no match");
+    assert(fuzzy_match("abc", "ABC") == 145, "lowercase pattern, uppercase candidate");
+    assert(fuzzy_match("ABC", "abc") == 145, "uppercase pattern, lowercase candidate");
+    assert(fuzzy_match("he", "Hello") == 127, "first letter and adjacency");
+    assert(fuzzy_match("abc", "a_b_c") == 173, "separator bonuses");
+    assert(fuzzy_match("fb", "fooBar") == 141, "camel bonus");
+    assert(fuzzy_match("a", "xxxxxa") == 80, "leading penalty capped");
+    assert(fuzzy_match("ll", "llamas") == 126, "llamas");
+    assert(fuzzy_match("ll", "LogList") == 140, "LogList");
+    free_scratch();
+}
+
+// Runs every test case; a failed one stops the program at its assert.
+run_all :: () {
+    cases_00_09();
+    cases_10_19();
+    cases_20_29();
+    cases_30_39();
+    cases_40_49();
+    cases_50_59();
+    cases_60_69();
+    cases_70_79();
+    cases_80_89();
+    cases_90_99();
+    small_cases();
+}
+
+#run run_all();     // the same cases at compile time
+
+main :: () -> s64 {
+    defer free_scratch();
+    run_all();
+    content, ok := os.read_file("ue4_filenames.txt");
+    if !ok {
+        print("fuzzy-match: cannot read ue4_filenames.txt\n");
+        return 1;
+    }
+    defer free(content.data);
+    lines: [..]string;
+    start := 0;
+    scan := 0;
+    while scan < content.count {
+        if content[scan] == #char "\n" {
+            line_end := scan;
+            if line_end > start && content[line_end - 1] == #char "\r" { line_end -= 1; }
+            array_add(*lines, content[start..<line_end]);
+            start = scan + 1;
+        }
+        scan += 1;
+    }
+    if start < content.count {
+        last_end := content.count;
+        if last_end > start && content[last_end - 1] == #char "\r" { last_end -= 1; }
+        array_add(*lines, content[start..<last_end]);
+    }
+
+    patterns: [7]string;
+    patterns[0] = "LLL";
+    patterns[1] = "ll";
+    patterns[2] = "build";
+    patterns[3] = "cpp";
+    patterns[4] = "AnimBP";
+    patterns[5] = "xyz";
+    patterns[6] = "Editor/Module";
+
+    for ploop in 0..<7 {
+        pat := patterns[ploop];
+        match_count := 0;
+        score_sum := 0;
+        top_count := 0;
+        top_score: [5]s64;
+        top_line: [5]s64;
+        for lloop in 0..<lines.count {
+            score := fuzzy_match(pat, lines[lloop]);
+            if score == NO_MATCH { continue; }
+            match_count += 1;
+            score_sum += score;
+            insert_at := top_count;
+            while insert_at > 0 && top_score[insert_at - 1] < score { insert_at -= 1; }
+            if insert_at < 5 {
+                if top_count < 5 { top_count += 1; }
+                shift := top_count - 1;
+                while shift > insert_at {
+                    top_score[shift] = top_score[shift - 1];
+                    top_line[shift] = top_line[shift - 1];
+                    shift -= 1;
+                }
+                top_score[insert_at] = score;
+                top_line[insert_at] = lloop;
+            }
+        }
+        print("pattern %: % matches, sum %\n", pat, match_count, score_sum);
+        for rank in 0..<top_count {
+            print("  %|%\n", top_score[rank], lines[top_line[rank]]);
+        }
+    }
+    print("fuzzy-match: 11 tests passed\n");
+    array_free(*lines);
+    return 0;
+}

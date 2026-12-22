@@ -1,0 +1,313 @@
+// check_stmt.joy: procedure bodies and statements.
+//
+// Frame layout: each local gets its own bytes below rbp, at the next
+// offset that is a multiple of its alignment; space is never shared
+// between blocks. Only locals count toward the 4096-byte limit
+// (joy0.md section 6). Decl.offset of a local is the distance from rbp
+// to its first byte.
+
+// Does a procedure of type pt return its value through a hidden pointer?
+// Several values, or a struct or slice that is not 1, 2, 4 or 8 bytes.
+hidden_return :: (pt: *Type) -> bool {
+    r := pt.ret;
+    if r == null { return false; }
+    return r.kind == TY_TUPLE || !in_register(r);
+}
+
+check_body :: (d: *Decl) {
+    ck_proc = d;
+    ck_module = d.module;
+    ck_locals = null;
+    ck_locals_end = 0;
+    ck_loops = 0;
+    ck_defer = 0;
+    ck_defer_loops = 0;
+    n := d.node;
+    slot: s64 = 0;
+    if hidden_return(d.ty) { slot = 1; }
+    p := n.list;
+    while p != null {
+        pd := p.decl;
+        if lookup(p.name) != null {
+            fail_name(p.pos, "'", p.name, "' is already declared; Joy-1 has no shadowing");
+        }
+        pd.offset = slot;
+        pd.indirect = !in_register(pd.ty);
+        pd.next = ck_locals;
+        ck_locals = pd;
+        slot = slot + 1;
+        p = p.next;
+    }
+    check_block(n.a);
+    if d.ty.ret != null {
+        s := n.a.list;
+        while s != null && s.next != null { s = s.next; }
+        if s == null || s.kind != S_RETURN {
+            fail_name(n.a.end_pos, "'", d.name, "' must end with a return statement");
+        }
+    }
+    d.frame = ck_locals_end;
+}
+
+// Adds a local variable to the current scope and gives it frame space.
+declare_local :: (name: *Name, pos: s64, t: *Type) -> *Decl {
+    check_not_reserved(name, pos);
+    if lookup(name) != null {
+        fail_name(pos, "'", name, "' is already declared; Joy-1 has no shadowing");
+    }
+    complete_type(t, pos);
+    end := round_up(ck_locals_end, t.align) + t.size;
+    if end > MAX_FRAME {
+        fail_name(pos, "the locals of '", ck_proc.name, "' use more than 4096 bytes");
+    }
+    ck_locals_end = end;
+    d := new_decl(DK_LOCAL, name, null, ck_module);
+    d.ty = t;
+    d.offset = end;
+    d.next = ck_locals;
+    ck_locals = d;
+    return d;
+}
+
+check_block :: (b: *Node) {
+    saved := ck_locals;
+    s := b.list;
+    while s != null {
+        check_statement(s);
+        s = s.next;
+    }
+    ck_locals = saved;
+}
+
+check_statement :: (s: *Node) {
+    k := s.kind;
+    if k == S_VAR {
+        t: *Type;
+        if s.b != null {
+            t = resolve_type(s.b);
+            complete_type(t, s.pos);
+            if s.a != null { expect(s.a, t); }
+        } else {
+            t = check_value(s.a, null);
+        }
+        s.decl = declare_local(s.name, s.pos, t);
+    } else if k == S_ASSIGN {
+        check_assign(s);
+    } else if k == S_MULTI {
+        check_multi(s);
+    } else if k == S_EXPR {
+        if s.a.kind != N_CALL { fail(s.pos, "an expression statement must be a call"); }
+        check_expr(s.a, null);
+    } else if k == S_IF {
+        expect(s.a, ty_bool);
+        check_block(s.b);
+        if s.c != null {
+            if s.c.kind == S_BLOCK { check_block(s.c); } else { check_statement(s.c); }
+        }
+    } else if k == S_WHILE {
+        expect(s.a, ty_bool);
+        ck_loops = ck_loops + 1;
+        check_block(s.b);
+        ck_loops = ck_loops - 1;
+    } else if k == S_FOR {
+        check_for(s);
+    } else if k == S_BREAK || k == S_CONTINUE {
+        word: *u8 = "'break'";
+        if k == S_CONTINUE { word = "'continue'"; }
+        if ck_loops == 0 {
+            err_start(s.pos);
+            err_text(word);
+            err_text(" is not inside a loop");
+            err_end();
+        }
+        if ck_defer > 0 && ck_loops == ck_defer_loops {
+            err_start(s.pos);
+            err_text("a deferred statement may not contain ");
+            err_text(word);
+            err_end();
+        }
+    } else if k == S_RETURN {
+        check_return(s);
+    } else if k == S_BLOCK {
+        check_block(s);
+    } else if k == S_DEFER {
+        a := s.a;
+        if a.kind == S_VAR || (a.kind == S_MULTI && a.op == P_DEFINE) {
+            fail(a.pos, "defer cannot declare a variable");
+        }
+        saved := ck_defer_loops;
+        ck_defer = ck_defer + 1;
+        ck_defer_loops = ck_loops;
+        check_statement(a);
+        ck_defer = ck_defer - 1;
+        ck_defer_loops = saved;
+    } else if k == S_SWITCH {
+        check_switch(s);
+    }
+}
+
+check_assign :: (s: *Node) {
+    target := s.a;
+    if const_decl_of(target) != null {
+        fail_name(target.pos, "'", target.name, "' is a constant; it cannot be assigned");
+    }
+    t := check_value(target, null);
+    if !is_place(target) {
+        fail(target.pos, "the left side of '=' must be a variable, field, array element or dereference");
+    }
+    if s.op != 0 && !is_int(t) && !is_float(t) {
+        err_start(s.pos);
+        err_text("'");
+        buf_byte(*err_buf, cast(u8) s.op);
+        err_text("=' needs integers or floats, got ");
+        err_type(t);
+        err_end();
+    }
+    expect(s.b, t);
+}
+
+// a, b := f(); or a, b = f(); (joy1.md section 8)
+check_multi :: (s: *Node) {
+    call := s.a;
+    if call.kind != N_CALL { fail(call.pos, "several values can only come from a call"); }
+    t := check_expr(call, null);
+    wanted: s64 = 0;
+    v := s.list;
+    while v != null {
+        wanted = wanted + 1;
+        v = v.next;
+    }
+    got: s64 = 0;
+    if t != null {
+        got = 1;
+        if t.kind == TY_TUPLE { got = t.count; }
+    }
+    if got != wanted || got < 2 {
+        err_start(call.pos);
+        err_text("the call returns ");
+        err_dec(got);
+        err_text(" values, not ");
+        err_dec(wanted);
+        err_end();
+    }
+    f := t.fields;
+    v = s.list;
+    while v != null {
+        if s.op == P_DEFINE {
+            v.decl = declare_local(v.name, v.pos, f.ty);
+            v.ty = f.ty;
+        } else {
+            tv := check_value(v, null);
+            if !is_place(v) {
+                fail(v.pos, "the left side of '=' must be a variable, field, array element or dereference");
+            }
+            if tv != f.ty { fail_expected_type(v.pos, tv, f.ty); }
+        }
+        f = f.next;
+        v = v.next;
+    }
+}
+
+check_return :: (s: *Node) {
+    if ck_defer > 0 { fail(s.pos, "a deferred statement may not contain 'return'"); }
+    ret := ck_proc.ty.ret;
+    if ret == null {
+        if s.list != null {
+            fail_name(s.pos, "'", ck_proc.name, "' has no return type, so return takes no value");
+        }
+        return;
+    }
+    if s.list == null { fail_type(s.pos, "return needs a value of type ", ret, ""); }
+    if ret.kind != TY_TUPLE {
+        if s.list.next != null { fail_type(s.pos, "return needs one value of type ", ret, ""); }
+        expect(s.list, ret);
+        return;
+    }
+    f := ret.fields;
+    v := s.list;
+    while v != null && f != null {
+        expect(v, f.ty);
+        v = v.next;
+        f = f.next;
+    }
+    if v != null || f != null {
+        err_start(s.pos);
+        err_text("return needs ");
+        err_dec(ret.count);
+        err_text(" values");
+        err_end();
+    }
+}
+
+// for i in a..<b, for i in a..b, for x in s, for x, i in s
+// (joy1.md section 11). The loop variables are new locals of the loop.
+check_for :: (s: *Node) {
+    saved := ck_locals;
+    if s.op != 0 {
+        if s.c != null { fail(s.c.pos, "a range loop has only one variable"); }
+        t := check_pair(s.a, s.b, null);
+        if !is_int(t) { fail_type(s.a.pos, "a range needs integers, got ", t, ""); }
+        s.decl = declare_local(s.name, s.end_pos, t);
+    } else {
+        t := check_value(s.a, null);
+        if t.kind == TY_ARRAY {
+            if !is_place(s.a) { fail(s.a.pos, "a for loop over an array needs a variable, field or element"); }
+        } else if t.kind != TY_SLICE {
+            fail_type(s.a.pos, "for needs a slice, an array or a range, got ", t, "");
+        }
+        s.decl = declare_local(s.name, s.end_pos, t.elem);
+        if s.c != null { s.c.decl = declare_local(s.c.name, s.c.pos, ty_s64); }
+    }
+    ck_loops = ck_loops + 1;
+    check_block(s.list);
+    ck_loops = ck_loops - 1;
+    ck_locals = saved;
+}
+
+// Has some case before stop a value equal to (neg, mag)?
+case_used :: (cases: *Node, stop: *Node, neg: bool, mag: s64) -> bool {
+    c := cases;
+    while c != null {
+        v := c.list;
+        while v != null && v != stop {
+            if v.neg == neg && v.ival == mag { return true; }
+            v = v.next;
+        }
+        if v == stop && stop != null { return false; }
+        c = c.next;
+    }
+    return false;
+}
+
+// switch (joy1.md section 7).
+check_switch :: (s: *Node) {
+    t := check_value(s.a, null);
+    if !is_int(t) && !is_enum(t) {
+        fail_type(s.a.pos, "switch needs an integer or an enum, got ", t, "");
+    }
+    c := s.list;
+    while c != null {
+        if c.list == null && c.next != null {
+            fail(c.pos, "'case:' with no values must be the last case");
+        }
+        v := c.list;
+        while v != null {
+            expect(v, t);
+            if v.kind != N_CONST { fail(v.pos, "a case value must be a constant"); }
+            if case_used(s.list, v, v.neg, v.ival) { fail(v.pos, "this value already has a case"); }
+            v = v.next;
+        }
+        check_block(c.b);
+        c = c.next;
+    }
+    if s.op == 1 {
+        if !is_enum(t) { fail(s.pos, "#all_cases needs a switch on an enum"); }
+        e := t.values;
+        while e != null {
+            if !case_used(s.list, null, e.neg, e.mag) {
+                fail_name(s.pos, "the switch has no case for '", e.name, "'");
+            }
+            e = e.next;
+        }
+    }
+}

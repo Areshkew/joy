@@ -1,0 +1,210 @@
+// ct_syscall.joy: the system calls of compile-time code in a build for Linux
+// (ct.joy, ir_ct_foreign), and in one for macOS the C procedures that take
+// their place. A #run runs on the machine of joyc, so a system
+// call that it may make is done as the kernel32 calls of the host-call
+// table are, by the same rules and limits; the others are denied
+// (docs/language/spec.md, 22.8 and 22.9).
+
+CT_LINUX :: 36;         // the host-call kind of these calls
+
+LX_ENOENT :: -2;
+LX_ENOMEM :: -12;
+LX_AT_FDCWD :: 0xFFFFFF9C;      // -100 in 32 bits
+LX_O_CLOEXEC :: 0x80000;
+LX_PRIVATE_ANONYMOUS :: 0x22;
+LX_FREE :: 2;                   // AllocatorMode.FREE of lib/runtime
+
+MC_O_CLOEXEC :: 0x1000000;      // macOS has other numbers
+MC_PRIVATE_ANONYMOUS :: 0x1002;
+
+lx_start: *u64;         // what joy_start gives
+lx_last_error: s64;     // on macOS, of the last call that failed
+
+// Call d of compile-time code, with the n arguments v.
+lx_call :: (d: u32, v: *u64, n: s64) -> u64 {
+    dll, name := ir_foreign_names(d);
+    macos := target_os == TARGET_MACOS;
+    want := lx_arity(name, macos);
+    if want < 0 { ir_ct_deny_kind(d, lx_deny_kind(name)); }
+    if n != want && !(n == 3 && same_cstr(name, "open")) {
+        if macos { ir_ct_deny_here(d, ": it is not declared with the parameters macOS gives it, so compile-time code may not call it"); }
+        ir_ct_deny_here(d, ": it is not declared with the parameters Linux gives it, so compile-time code may not call it");
+    }
+    if same_cstr(name, "write") { return lx_write(d, v); }
+    if same_cstr(name, "read") { return lx_read(d, v); }
+    if same_cstr(name, "openat") {
+        if (v[2] & ~cast(u64) LX_O_CLOEXEC) == 0 && (v[0] & 0xFFFFFFFF) != LX_AT_FDCWD { ir_ct_deny_kind(d, CT_DENY_OTHER); }
+        return lx_open(d, v[1], v[2] & ~cast(u64) LX_O_CLOEXEC);
+    }
+    if same_cstr(name, "open") { return lx_open(d, v[0], v[1] & ~cast(u64) MC_O_CLOEXEC); }
+    if same_cstr(name, "__error") { return lx_error_place(); }
+    if same_cstr(name, "mmap") { return lx_map(d, v); }
+    if same_cstr(name, "fstat") { return lx_size(d, v); }
+    if same_cstr(name, "joy_heap") { return lx_heap(d, v); }
+    if same_cstr(name, "joy_start") { return lx_start_block(); }
+    if same_cstr(name, "close") {
+        ir_ct_drop_file(d, v[0]);
+        CloseHandle(cast(*u8) cast(s64) v[0]);
+        return 0;
+    }
+    if same_cstr(name, "munmap") {
+        w: [3]u64;
+        w[0] = v[0];
+        w[2] = CT_MEM_RELEASE;
+        ir_ct_virtual_free(d, *w[0]);
+        return 0;
+    }
+    ir_ct_exited(d, v[0]);
+    return 0;
+}
+
+// The number of parameters of call name, if compile-time code may make it;
+// otherwise -1.
+lx_arity :: (name: *u8, macos: bool) -> s64 {
+    if macos {
+        if same_cstr(name, "__error") { return 0; }
+        if same_cstr(name, "_exit") { return 1; }
+        if same_cstr(name, "open") { return 2; }        // and the mode
+        if same_cstr(name, "openat") { return -1; }
+    }
+    if same_cstr(name, "joy_start") { return 0; }
+    if same_cstr(name, "exit") || same_cstr(name, "exit_group") || same_cstr(name, "close") { return 1; }
+    if same_cstr(name, "munmap") || same_cstr(name, "fstat") { return 2; }
+    if same_cstr(name, "write") || same_cstr(name, "read") || same_cstr(name, "joy_heap") { return 3; }
+    if same_cstr(name, "openat") { return 4; }
+    if same_cstr(name, "mmap") { return 6; }
+    return -1;
+}
+
+// The reason why compile-time code may not make call name.
+lx_deny_kind :: (name: *u8) -> s64 {
+    if same_cstr(name, "mkdir") || same_cstr(name, "rmdir") || same_cstr(name, "unlink") || same_cstr(name, "rename") || same_cstr(name, "ftruncate") { return CT_DENY_WRITE; }
+    if same_cstr(name, "fork") || same_cstr(name, "execve") || same_cstr(name, "wait4") || same_cstr(name, "kill") { return CT_DENY_PROCESS; }
+    if same_cstr(name, "clock_gettime") || same_cstr(name, "nanosleep") { return CT_DENY_CLOCK; }
+    return CT_DENY_OTHER;
+}
+
+// write(fd, bytes, n): standard output and standard error only, which both
+// go to the compile log.
+lx_write :: (d: u32, v: *u64) -> u64 {
+    if v[0] != 1 && v[0] != 2 { ir_ct_deny_here(d, ": compile-time code may write only to standard output and standard error, not to files"); }
+    ir_ct_host_access(d, v[1], cast(s64) v[2], false);
+    done: u32;
+    WriteFile(ir_ct_stdout, cast(*u8) cast(s64) v[1], cast(u32) v[2], *done, null);
+    return cast(u64) done;
+}
+
+// read(fd, bytes, n): standard input is at its end at once.
+lx_read :: (d: u32, v: *u64) -> u64 {
+    if v[0] == 0 { return 0; }
+    ir_ct_own_file(d, v[0]);
+    ir_ct_host_access(d, v[1], cast(s64) v[2], true);
+    done: u32;
+    ReadFile(cast(*u8) cast(s64) v[0], cast(*u8) cast(s64) v[1], cast(u32) v[2], *done, null);
+    return cast(u64) done;
+}
+
+// openat(folder, path, flags, mode) or open(path, flags, mode): to read a
+// file, as CreateFileA. The file number is its handle.
+lx_open :: (d: u32, path: u64, flags: u64) -> u64 {
+    if flags != 0 { ir_ct_deny_kind(d, CT_DENY_WRITE); }
+    w: [7]u64;
+    w[0] = path;
+    w[1] = CT_GENERIC_READ;
+    w[2] = 1;
+    w[4] = CT_OPEN_EXISTING;
+    h := ir_ct_create_file(d, *w[0]);
+    if h == ~cast(u64) 0 { return lx_failed(LX_ENOENT); }
+    return h;
+}
+
+// What a call that failed gives: its error, or on macOS -1, with the error
+// at the address that __error gives.
+lx_failed :: (error: s64) -> u64 {
+    if target_os != TARGET_MACOS { return cast(u64) error; }
+    lx_last_error = -error;
+    return ~cast(u64) 0;
+}
+
+// __error(): with the strings, so compile-time code may read it.
+lx_error_place :: () -> u64 {
+    str_bytes.used = round_up(str_bytes.used, 8);
+    place := cast(*s64) arena_alloc(*str_bytes, 8);
+    place.* = lx_last_error;
+    return cast(u64) cast(s64) place;
+}
+
+// fstat(fd, stat): only st_size, at 48 of the 144 bytes (at 96 on macOS),
+// for a file that the #run opened; the rest is 0.
+lx_size :: (d: u32, v: *u64) -> u64 {
+    ir_ct_own_file(d, v[0]);
+    ir_ct_host_access(d, v[1], 144, true);
+    stat := cast(*u8) cast(s64) v[1];
+    ir_zero_bytes(v[1], 144);
+    off := 48;
+    if target_os == TARGET_MACOS { off = 96; }
+    GetFileSizeEx(cast(*u8) cast(s64) v[0], cast(*s64) *stat[off]);
+    return 0;
+}
+
+// joy_heap(mode, size, old_memory): the heap of runtime_linux.joy, which at
+// compile time is the process heap of joyc, as in a build for Windows: so a
+// #run may use the bytes of its blocks only, and costs as many steps.
+lx_heap :: (d: u32, v: *u64) -> u64 {
+    w: [4]u64;
+    w[0] = cast(u64) cast(s64) ir_ct_proc_heap;
+    w[1] = 8;
+    if v[2] == 0 {
+        w[2] = v[1];
+        return ir_ct_heap_call(d, *w[0], CT_HEAP_ALLOC);
+    }
+    w[2] = v[2];
+    if v[0] == LX_FREE {
+        w[1] = 0;
+        ir_ct_heap_call(d, *w[0], CT_HEAP_FREE);
+        return 0;
+    }
+    w[3] = v[1];
+    return ir_ct_heap_call(d, *w[0], CT_HEAP_REALLOC);
+}
+
+// joy_start(): one argument, the main source file, and no environment, in
+// the form that runtime_start gives a program. With the strings, so
+// compile-time code may read it.
+lx_start_block :: () -> u64 {
+    if lx_start == null {
+        str_bytes.used = round_up(str_bytes.used, 8);
+        lx_start = cast(*u64) arena_alloc(*str_bytes, 40);
+        path := src_files[0].path;
+        n := cstr_len(path);
+        copy := arena_alloc(*str_bytes, n + 1);
+        for i in 0..<n { copy[i] = path[i]; }
+        copy[n] = 0;
+        lx_start[0] = 1;
+        lx_start[1] = cast(u64) cast(s64) copy;
+        lx_start[2] = 0;
+        lx_start[3] = 0;
+        if target_os == TARGET_MACOS {
+            // The addresses of the two lists.
+            lx_start[3] = lx_start[1];
+            lx_start[4] = 0;
+            lx_start[1] = cast(u64) cast(s64) *lx_start[3];
+            lx_start[2] = cast(u64) cast(s64) *lx_start[4];
+        }
+    }
+    return cast(u64) cast(s64) lx_start;
+}
+
+// mmap(null, size, read and write, private and anonymous, -1, 0): new pages.
+lx_map :: (d: u32, v: *u64) -> u64 {
+    private: u64 = LX_PRIVATE_ANONYMOUS;
+    if target_os == TARGET_MACOS { private = MC_PRIVATE_ANONYMOUS; }
+    if v[0] != 0 || v[2] != 3 || v[3] != private { ir_ct_deny_here(d, ": compile-time code may map only new memory to read and write"); }
+    w: [4]u64;
+    w[1] = v[1];
+    w[2] = CT_MEM_COMMIT + CT_MEM_RESERVE;
+    w[3] = CT_PAGE_READWRITE;
+    p := ir_ct_virtual_alloc(d, *w[0]);
+    if p == 0 { return lx_failed(LX_ENOMEM); }
+    return p;
+}

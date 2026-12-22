@@ -1,0 +1,896 @@
+// lexer.joy: turns the bytes of a source file into tokens, in one pass
+// (docs/plan/architecture.md, step 1). Rules: docs/language/joy0.md
+// sections 1 and 2 and docs/language/joy1.md section 2. Messages and
+// their positions are the same as joy1's (src/joy1/lexer.joy).
+//
+// After an error the lexer goes on (decision G): a bad byte or character
+// is skipped, a bad number or string still gives its token, and an
+// unclosed block comment ends the file. The place of each error is kept
+// in lx_err_tokens, so the parser can stay quiet about the statement that
+// holds it (one mistake, one error): 2 * i + 1 for an error in token i,
+// and 2 * i for an error that gives no token and lies just before token i.
+
+tok_arena: Arena;
+kind_arena: Arena;
+tokens: *Token;
+tk_kinds: *Tk;
+tk_count: s64;
+tk_room: s64;           // tokens that fit in the committed memory
+
+name_arena: Arena;
+names: *Name;
+name_count: s64;        // name 0 is not used
+name_slots: *u32;       // open addressing: name indexes, 0 for empty
+name_mask: s64;
+
+int_arena: Arena;
+int_values: *s64;
+int_count: s64;
+
+Str :: struct {
+    data: *u8;
+    len: s64;
+}
+str_arena: Arena;
+str_bytes: Arena;       // the bytes of the strings, and nothing else: compile-time code may read them (ct.joy)
+strings: *Str;
+str_count: s64;
+
+// Byte classes: 1 a letter or '_', 2 a digit.
+char_class: [256]u8;
+
+// Sets up the lexer: the arenas of tokens, names, numbers, strings and
+// lexer errors, the name table, the byte classes and the keywords.
+lexer_init :: () {
+    arena_init(*tok_arena);
+    arena_init(*kind_arena);
+    tokens = cast(*Token) tok_arena.base;
+    tk_kinds = cast(*Tk) kind_arena.base;
+    arena_init(*name_arena);
+    names = cast(*Name) name_arena.base;
+    arena_alloc(*name_arena, size_of(Name));
+    name_count = 1;
+    name_mask = 4095;
+    name_slots = cast(*u32) arena_alloc(*misc, (name_mask + 1) * 4);
+    arena_init(*int_arena);
+    int_values = cast(*s64) int_arena.base;
+    arena_init(*str_arena);
+    arena_init_low(*str_bytes, 0x20000000);
+    strings = cast(*Str) str_arena.base;
+    arena_init(*lexerr_arena);
+    lx_err_tokens = cast(*u32) lexerr_arena.base;
+    for c in 0..255 {
+        if (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z") || c == #char "_" {
+            char_class[c] = 1;
+        } else if c >= #char "0" && c <= #char "9" {
+            char_class[c] = 2;
+        }
+    }
+    add_keyword("if", .IF);
+    add_keyword("else", .ELSE);
+    add_keyword("while", .WHILE);
+    add_keyword("break", .BREAK);
+    add_keyword("continue", .CONTINUE);
+    add_keyword("return", .RETURN);
+    add_keyword("struct", .STRUCT);
+    add_keyword("cast", .CAST);
+    add_keyword("size_of", .SIZE_OF);
+    add_keyword("type_of", .TYPE_OF);
+    add_keyword("align_of", .ALIGN_OF);
+    add_keyword("true", .TRUE);
+    add_keyword("false", .FALSE);
+    add_keyword("null", .NULL);
+    add_keyword("enum", .ENUM);
+    add_keyword("switch", .SWITCH);
+    add_keyword("case", .CASE);
+    add_keyword("defer", .DEFER);
+    add_keyword("for", .FOR);
+    add_keyword("in", .IN);
+    add_keyword("with_context", .WITH_CONTEXT);
+    add_keyword("union", .UNION);
+    add_keyword("enum_flags", .ENUM_FLAGS);
+    add_keyword("using", .USING);
+    add_keyword("cast_checked", .CAST_CHECKED);
+}
+
+// Makes the name s a keyword of token kind kind.
+add_keyword :: (s: string, kind: Tk) {
+    names[intern(s.data, s.count)].keyword = kind;
+}
+
+// --- Names ---
+
+// The 32-bit FNV-1a hash of the n bytes at p.
+hash_bytes :: (p: *u8, n: s64) -> u32 {
+    h: u32 = 2166136261;
+    for i in 0..<n {
+        h = (h ^ cast(u32) p[i]) * 16777619;
+    }
+    return h;
+}
+
+// The index of the name of the n bytes at p, made on first use. The name
+// keeps pointing at p: source text lives as long as the compile.
+intern :: (p: *u8, n: s64) -> u32 {
+    h := hash_bytes(p, n);
+    i := cast(s64) h & name_mask;
+    while true {
+        k := name_slots[i];
+        if k == 0 { break; }
+        nm := *names[k];
+        if nm.hash == h && cast(s64) nm.len == n && same_bytes(nm.text, p, n) { return k; }
+        i = (i + 1) & name_mask;
+    }
+    k := cast(u32) name_count;
+    nm := cast(*Name) arena_alloc(*name_arena, size_of(Name));
+    nm.text = p;
+    nm.len = cast(u32) n;
+    nm.hash = h;
+    nm.keyword = .NAME;
+    name_slots[i] = k;
+    name_count += 1;
+    if name_count * 2 > name_mask { grow_names(); }
+    return k;
+}
+
+// Are the n bytes at a and at b equal?
+same_bytes :: (a: *u8, b: *u8, n: s64) -> bool {
+    for i in 0..<n {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+// Doubles the name table and puts all names in it again.
+grow_names :: () {
+    mask := name_mask * 2 + 1;
+    slots := cast(*u32) arena_alloc(*misc, (mask + 1) * 4);
+    for k in 1..<name_count {
+        i := cast(s64) names[k].hash & mask;
+        while slots[i] != 0 { i = (i + 1) & mask; }
+        slots[i] = cast(u32) k;
+    }
+    name_slots = slots;
+    name_mask = mask;
+}
+
+// --- The lexer ---
+
+lx_text: *u8;
+lx_len: s64;
+lx_i: s64;
+lx_file: s64;
+
+lexerr_arena: Arena;
+lx_err_tokens: *u32;    // in increasing order; see the top of the file
+lx_err_count: s64;
+
+// Starts a lexer error at byte offset of the current file. gap: the error
+// gives no token (it lies before the next token).
+lx_begin :: (offset: s64, code: s64, gap: bool) {
+    if lx_err_count * 4 >= lexerr_arena.committed { arena_commit(*lexerr_arena, (lx_err_count + 1) * 4); }
+    place := 2 * tk_count + 1;
+    if gap { place -= 1; }
+    lx_err_tokens[lx_err_count] = cast(u32) place;
+    lx_err_count += 1;
+    err_begin_offset(lx_file, offset, code);
+}
+
+// A lexer error with code and message at byte offset of the file.
+lx_error :: (offset: s64, code: s64, message: *u8) {
+    lx_begin(offset, code, false);
+    err_text(message);
+    err_finish();
+}
+
+// Like lx_error, for an error that lies before the next token (gap).
+lx_gap_error :: (offset: s64, code: s64, message: *u8) {
+    lx_begin(offset, code, true);
+    err_text(message);
+    err_finish();
+}
+
+// Is byte c allowed in source outside strings and comments: tab, line
+// feed, carriage return or a printable ASCII byte?
+is_allowed :: (c: u8) -> bool {
+    return c == 9 || c == 10 || c == 13 || (c >= 32 && c <= 126);
+}
+
+// Error E0101 for the byte at offset i that is not allowed. gap is as
+// in lx_begin.
+lx_bad_byte :: (i: s64, gap: bool) {
+    lx_begin(i, 101, gap);
+    err_text("byte ");
+    err_dec(cast(s64) lx_text[i]);
+    if lx_text[i] >= 128 {
+        err_text(" is not allowed outside strings and comments");
+    } else {
+        err_text(" is not allowed in Joy-1 source");
+    }
+    err_finish();
+}
+
+// E0101 for byte i of a comment or a string, a byte 128 or more that does
+// not start a valid UTF-8 character (lx_utf8_len).
+lx_bad_utf8 :: (i: s64, gap: bool) {
+    lx_begin(i, 101, gap);
+    err_text("byte ");
+    err_dec(cast(s64) lx_text[i]);
+    err_text(" does not start a valid UTF-8 character");
+    err_finish();
+}
+
+// The number of bytes of the UTF-8 character that starts at byte i of the
+// file, a byte 128 or more; 0 if they are not valid UTF-8: a continuation
+// byte with no start, an overlong form, a surrogate (U+D800 to U+DFFF), a
+// value over U+10FFFF, or too few continuation bytes (Joy-2, STR-1). The
+// 4 zero bytes after the text end any sequence.
+lx_utf8_len :: (i: s64) -> s64 {
+    t := lx_text;
+    c := t[i];
+    n := 0;
+    lo: u8 = 128;
+    hi: u8 = 191;
+    if c >= 0xC2 && c <= 0xDF { n = 2; }
+    else if c == 0xE0 { n = 3; lo = 0xA0; }
+    else if c >= 0xE1 && c <= 0xEC { n = 3; }
+    else if c == 0xED { n = 3; hi = 0x9F; }
+    else if c == 0xEE || c == 0xEF { n = 3; }
+    else if c == 0xF0 { n = 4; lo = 0x90; }
+    else if c >= 0xF1 && c <= 0xF3 { n = 4; }
+    else if c == 0xF4 { n = 4; hi = 0x8F; }
+    else { return 0; }
+    if i + n > lx_len { return 0; }
+    if t[i + 1] < lo || t[i + 1] > hi { return 0; }
+    for k in 2..<n {
+        if t[i + k] < 128 || t[i + k] > 191 { return 0; }
+    }
+    return n;
+}
+
+// Checks the byte at i inside a comment or a string: a UTF-8 character is
+// allowed there (Joy-2). Returns the number of bytes to step over.
+lx_text_byte :: (i: s64, gap: bool) -> s64 {
+    c := lx_text[i];
+    if c >= 128 {
+        n := lx_utf8_len(i);
+        if n != 0 { return n; }
+        lx_bad_utf8(i, gap);
+        return 1;
+    }
+    if !is_allowed(c) { lx_bad_byte(i, gap); }
+    return 1;
+}
+
+// Commits memory for more tokens.
+grow_tokens :: () {
+    arena_commit(*tok_arena, (tk_count + 1) * size_of(Token));
+    arena_commit(*kind_arena, tk_count + 1);
+    tk_room = tok_arena.committed / size_of(Token);
+    if kind_arena.committed < tk_room { tk_room = kind_arena.committed; }
+}
+
+// Adds a token of kind kind that starts at byte start, with value val.
+lx_add :: (kind: Tk, start: s64, val: s64) {
+    if tk_count == tk_room { grow_tokens(); }
+    t := *tokens[tk_count];
+    t.start = cast(u32) start;
+    t.val = cast(u32) val;
+    tk_kinds[tk_count] = kind;
+    tk_count += 1;
+}
+
+// Reads all tokens of file number index. The last token is EOF, and 3
+// more EOF tokens follow it, so the parser may look ahead without checks.
+lex_file :: (index: s64) {
+    f := src_files[index];
+    lx_text = f.text;
+    lx_len = f.len;
+    lx_i = 0;
+    lx_file = index;
+    f.first_token = tk_count;
+    text := lx_text;
+    while true {
+        // Skip spaces, line ends and comments; check every byte passed.
+        c := text[lx_i];
+        while lx_i < lx_len {
+            c = text[lx_i];
+            if c == #char " " || c == 10 || c == 9 || c == 13 {
+                lx_i += 1;
+            } else if c == #char "/" && text[lx_i + 1] == #char "/" {
+                while lx_i < lx_len && text[lx_i] != 10 {
+                    lx_i += lx_text_byte(lx_i, true);
+                }
+            } else if c == #char "/" && text[lx_i + 1] == #char "*" {
+                lx_block_comment();
+            } else if !is_allowed(c) {
+                lx_bad_byte(lx_i, true);
+                lx_i += 1;
+            } else {
+                break;
+            }
+        }
+        if lx_i >= lx_len { break; }
+        start := lx_i;
+        cls := char_class[c];
+        if cls == 1 {
+            i := start + 1;
+            while char_class[text[i]] != 0 { i += 1; }
+            lx_i = i;
+            k := intern(*text[start], i - start);
+            lx_add(names[k].keyword, start, cast(s64) k);
+        } else if cls == 2 {
+            lex_number();
+        } else if c == #char "\"" {
+            lex_string();
+        } else if c == #char "#" {
+            lex_directive();
+        } else {
+            lex_punct(c);
+        }
+    }
+    for i in 0..<4 { lx_add(.EOF, lx_len, 0); }
+    f.token_count = tk_count - 3 - f.first_token;
+}
+
+// A /* */ comment, which may hold other /* */ comments.
+lx_block_comment :: () {
+    start := lx_i;
+    depth := 0;
+    while true {
+        if lx_i >= lx_len {
+            lx_gap_error(start, 102, "the comment is not closed before the end of the file");
+            return;
+        }
+        c := lx_text[lx_i];
+        if c == #char "/" && lx_text[lx_i + 1] == #char "*" {
+            depth += 1;
+            lx_i += 2;
+        } else if c == #char "*" && lx_text[lx_i + 1] == #char "/" {
+            depth -= 1;
+            lx_i += 2;
+            if depth == 0 { return; }
+        } else {
+            lx_i += lx_text_byte(lx_i, true);
+        }
+    }
+}
+
+// Is c a hexadecimal digit?
+is_hex :: (c: u8) -> bool {
+    return char_class[c] == 2 || (c >= #char "a" && c <= #char "f") || (c >= #char "A" && c <= #char "F");
+}
+
+// The value, 0 to 15, of the hexadecimal digit c.
+hex_value :: (c: u8) -> s64 {
+    if c <= #char "9" { return cast(s64) (c - #char "0"); }
+    if c >= #char "a" { return cast(s64) (c - #char "a") + 10; }
+    return cast(s64) (c - #char "A") + 10;
+}
+
+U64_TENTH :: 1844674407370955161;   // (2^64 - 1) / 10
+
+// INT: decimal digits, or 0x and hex digits. FLOAT: digits, '.', digits,
+// then an optional exponent.
+lex_number :: () {
+    start := lx_i;
+    t := lx_text;
+    value: u64 = 0;
+    kind := Tk.INT;
+    too_big := false;
+    if t[start] == #char "0" && t[start + 1] == #char "x" {
+        lx_i = start + 2;
+        while is_hex(t[lx_i]) {
+            if (value >> 60) != 0 { too_big = true; }
+            value = value << 4 | cast(u64) hex_value(t[lx_i]);
+            lx_i += 1;
+        }
+        if lx_i == start + 2 { lx_number_error(start, 103, "0x must be followed by hex digits"); return; }
+    } else {
+        while char_class[t[lx_i]] == 2 {
+            d := cast(u64) (t[lx_i] - #char "0");
+            if value > U64_TENTH || (value == U64_TENTH && d > 5) { too_big = true; }
+            value = value * 10 + d;
+            lx_i += 1;
+        }
+        if lx_i - start > 1 && t[start] == #char "0" {
+            lx_number_error(start, 104, "a decimal number may not start with 0");
+            return;
+        }
+        if t[lx_i] == #char "." && char_class[t[lx_i + 1]] == 2 {
+            kind = .FLOAT;
+            lx_i += 1;
+            while char_class[t[lx_i]] == 2 { lx_i += 1; }
+            if t[lx_i] == #char "e" || t[lx_i] == #char "E" {
+                lx_i += 1;
+                if t[lx_i] == #char "+" || t[lx_i] == #char "-" { lx_i += 1; }
+                if char_class[t[lx_i]] != 2 { lx_number_error(start, 105, "the exponent of a float needs digits"); return; }
+                while char_class[t[lx_i]] == 2 { lx_i += 1; }
+            }
+            too_big = false;
+        }
+    }
+    if char_class[t[lx_i]] != 0 {
+        lx_number_error(start, 106, "a number must not be followed directly by a letter, digit or _");
+        return;
+    }
+    if too_big { lx_number_error(start, 107, "the number does not fit in 64 bits"); return; }
+    if kind == .FLOAT {
+        lx_add(.FLOAT, start, lx_i - start);
+        return;
+    }
+    lx_add_int(value, start);
+}
+
+// After an error in a number: reports it, skips the rest of the number
+// (letters, digits, '_' and '.' followed by a digit) and adds INT 0.
+lx_number_error :: (start: s64, code: s64, message: *u8) {
+    lx_error(start, code, message);
+    t := lx_text;
+    while char_class[t[lx_i]] != 0 || (t[lx_i] == #char "." && char_class[t[lx_i + 1]] == 2) ||
+            ((t[lx_i] == #char "+" || t[lx_i] == #char "-") && (t[lx_i - 1] == #char "e" || t[lx_i - 1] == #char "E")) {
+        lx_i += 1;
+    }
+    lx_add_int(0, start);
+}
+
+// Adds an INT token at start for value, which is kept in int_values.
+lx_add_int :: (value: u64, start: s64) {
+    if int_count * 8 >= int_arena.committed { arena_commit(*int_arena, (int_count + 1) * 8); }
+    int_values[int_count] = cast(s64) value;
+    lx_add(.INT, start, int_count);
+    int_count += 1;
+}
+
+// STRING: the bytes between the quotes, after escapes. The first pass
+// checks the string and counts its bytes, with joy1's messages in joy1's
+// order; the second copies them. Both step through the string with
+// lx_string_byte, so they agree even after an error. A string that is not
+// closed ends at the line end.
+lex_string :: () {
+    start := lx_i;
+    t := lx_text;
+    n := 0;
+    j := start + 1;
+    closed := false;
+    bad_escape := false;
+    utf8_left := 0;     // continuation bytes of a UTF-8 character still to come
+    while true {
+        if j >= lx_len || t[j] == 10 || t[j] == 13 {
+            if !bad_escape { lx_error(start, 108, "the string is not closed before the line end"); }
+            break;
+        }
+        c := t[j];
+        if utf8_left > 0 {
+            utf8_left -= 1;
+        } else if c >= 128 {
+            utf8_left = lx_text_byte(j, false) - 1;
+        } else if !is_allowed(c) {
+            lx_bad_byte(j, false);
+        }
+        if c == #char "\"" {
+            closed = true;
+            break;
+        }
+        if c == #char "\\" {
+            e := t[j + 1];
+            if e == #char "x" {
+                if !is_hex(t[j + 2]) || !is_hex(t[j + 3]) {
+                    lx_error(j, 109, "\\x must be followed by exactly two hex digits");
+                    bad_escape = true;
+                }
+            } else if e != #char "n" && e != #char "t" && e != #char "r" && e != #char "0"
+                    && e != #char "\\" && e != #char "\"" {
+                lx_error(j, 110, "unknown escape in string");
+                bad_escape = true;
+            }
+        }
+        b, next := lx_string_byte(j);
+        j = next;
+        n += 1;
+    }
+    end := j;
+    bytes := arena_alloc(*str_bytes, n + 1);
+    k := 0;
+    j = start + 1;
+    while j < end {
+        b, next := lx_string_byte(j);
+        bytes[k] = b;
+        k += 1;
+        j = next;
+    }
+    lx_i = end;
+    if closed { lx_i = end + 1; }
+    if str_count * size_of(Str) >= str_arena.committed { arena_commit(*str_arena, (str_count + 1) * size_of(Str)); }
+    strings[str_count] = Str{bytes, n};
+    lx_add(.STRING, start, str_count);
+    str_count += 1;
+}
+
+// The byte that the string text at offset j stands for, and the offset
+// after it. A bad escape stands for its second byte; a '\' before the
+// line end stands for itself.
+lx_string_byte :: (j: s64) -> u8, s64 {
+    t := lx_text;
+    c := t[j];
+    if c != #char "\\" { return c, j + 1; }
+    e := t[j + 1];
+    if j + 1 >= lx_len || e == 10 || e == 13 { return c, j + 1; }
+    if e == #char "x" {
+        if is_hex(t[j + 2]) && is_hex(t[j + 3]) {
+            return cast(u8) (hex_value(t[j + 2]) * 16 + hex_value(t[j + 3])), j + 4;
+        }
+        return e, j + 2;
+    }
+    if e == #char "n" { return 10, j + 2; }
+    if e == #char "t" { return 9, j + 2; }
+    if e == #char "r" { return 13, j + 2; }
+    if e == #char "0" { return 0, j + 2; }
+    return e, j + 2;
+}
+
+// A directive that starts with '#' at lx_i, such as #load or #char. It
+// adds its token, or reads a #string, or reports E0111 for an unknown
+// word.
+lex_directive :: () {
+    start := lx_i;
+    lx_i += 1;
+    while char_class[lx_text[lx_i]] != 0 { lx_i += 1; }
+    word := []u8{*lx_text[start + 1], lx_i - start - 1};
+    kind := Tk.EOF;
+    if same_text(word, "foreign") { kind = .FOREIGN; }
+    else if same_text(word, "library") { kind = .LIBRARY; }
+    else if same_text(word, "char") { kind = .CHAR; }
+    else if same_text(word, "load") { kind = .LOAD; }
+    else if same_text(word, "import") { kind = .IMPORT; }
+    else if same_text(word, "all_cases") { kind = .ALL_CASES; }
+    else if same_text(word, "c_abi") { kind = .C_ABI; }
+    else if same_text(word, "export") { kind = .EXPORT; }
+    else if same_text(word, "run") { kind = .RUN; }
+    else if same_text(word, "is_compile_time") { kind = .IS_COMPILE_TIME; }
+    else if same_text(word, "if") { kind = .STATIC_IF; }
+    else if same_text(word, "insert") { kind = .INSERT; }
+    else if same_text(word, "must_use") { kind = .MUST_USE; }
+    else if same_text(word, "caller_location") { kind = .CALLER_LOCATION; }
+    else if same_text(word, "no_bounds_check") { kind = .NO_BOUNDS_CHECK; }
+    else if same_text(word, "private") { kind = .PRIVATE; }
+    else if same_text(word, "string") {
+        lex_here_string(start);
+        return;
+    }
+    else {
+        lx_gap_error(start, 111, "unknown directive; expected #foreign, #library, #char, #load, #import or #all_cases");
+        return;
+    }
+    lx_add(kind, start, 0);
+}
+
+// #string NAME, then the lines up to a line that starts with NAME (after
+// spaces and tabs) and then has no letter, digit or '_' (Joy-2). The
+// string is the bytes between the line end after NAME and the line end
+// before the closing NAME; a carriage return before a line feed is left
+// out, so the string does not depend on the file's line ends. The bytes
+// are not escaped. After it the lexer goes on right after the closing NAME.
+lex_here_string :: (start: s64) {
+    t := lx_text;
+    i := lx_i;
+    while t[i] == #char " " || t[i] == 9 { i += 1; }
+    word := i;
+    while char_class[t[i]] != 0 { i += 1; }
+    wlen := i - word;
+    while t[i] == #char " " || t[i] == 9 || t[i] == 13 { i += 1; }
+    if wlen == 0 || char_class[t[word]] != 1 || (i < lx_len && t[i] != 10) {
+        lx_i = i;
+        lx_gap_error(start, 113, "#string must be followed by a name for its end, and then the line end");
+        return;
+    }
+    // The first line of the text, and each line after: is it the end?
+    body := i + 1;
+    line := body;
+    stop := -1;
+    while line < lx_len {
+        k := line;
+        while t[k] == #char " " || t[k] == 9 { k += 1; }
+        if k + wlen <= lx_len && same_bytes(*t[k], *t[word], wlen) && char_class[t[k + wlen]] == 0 {
+            stop = line;
+            lx_i = k + wlen;
+            break;
+        }
+        while line < lx_len && t[line] != 10 { line += 1; }
+        line += 1;
+    }
+    if stop < 0 {
+        lx_i = lx_len;
+        lx_gap_error(start, 114, "the #string is not closed: no line starts with its end name");
+        return;
+    }
+    // The text ends before the line end before the closing name.
+    end := stop - 1;
+    if end < body { end = body; }
+    n := lex_here_count(body, end);
+    bytes := arena_alloc(*str_bytes, n + 1);
+    k := 0;
+    j := body;
+    while j < end {
+        if !(t[j] == 13 && (j + 1 == end || t[j + 1] == 10)) {
+            bytes[k] = t[j];
+            k += 1;
+        }
+        j += 1;
+    }
+    if str_count * size_of(Str) >= str_arena.committed { arena_commit(*str_arena, (str_count + 1) * size_of(Str)); }
+    strings[str_count] = Str{bytes, k};
+    lx_add(.STRING, start, str_count);
+    str_count += 1;
+}
+
+// The number of bytes of the text of a #string from body to end, with a
+// carriage return before a line feed left out. Reports bytes that are
+// not allowed.
+lex_here_count :: (body: s64, end: s64) -> s64 {
+    t := lx_text;
+    n := 0;
+    j := body;
+    while j < end {
+        c := t[j];
+        if c == 13 && (j + 1 == end || t[j + 1] == 10) {
+            j += 1;
+        } else if c >= 128 {
+            m := lx_text_byte(j, true);
+            n += m;
+            j += m;
+        } else {
+            if c == 13 || (c != 9 && c != 10 && !is_allowed(c)) { lx_bad_byte(j, true); }
+            n += 1;
+            j += 1;
+        }
+    }
+    return n;
+}
+
+// Are the strings a and b equal?
+same_text :: (a: string, b: string) -> bool {
+    return a.count == b.count && same_bytes(a.data, b.data, a.count);
+}
+
+// Punctuation that starts with byte c at lx_i, or an error for a byte
+// that starts no token.
+lex_punct :: (c: u8) {
+    start := lx_i;
+    // The bytes of lex_punct_one start no longer token; they are the most
+    // common, so they go first.
+    kind := lex_punct_one(c);
+    size := 1;
+    if kind == .EOF {
+        pk, ps := lex_punct_pair(c, start);
+        kind = pk;
+        size = ps;
+    }
+    if kind == .EOF {
+        lx_begin(start, 112, true);
+        err_text("unexpected character '");
+        err_byte(c);
+        err_text("'");
+        err_finish();
+        lx_i = start + 1;
+        return;
+    }
+    lx_i = start + size;
+    lx_add(kind, start, 0);
+}
+
+// Punctuation that may have two or three bytes and starts with byte c
+// at start: its kind and size, or .EOF.
+lex_punct_pair :: (c: u8, start: s64) -> Tk, s64 {
+    next := lx_text[start + 1];
+    kind := Tk.EOF;
+    size := 1;
+    switch c {
+    case #char ":":
+        kind = .COLON;
+        if next == #char ":" { kind = .COLON2; size = 2; }
+        else if next == #char "=" { kind = .DEFINE; size = 2; }
+    case #char "-":
+        kind = .MINUS;
+        if next == #char ">" { kind = .ARROW; size = 2; }
+        else if next == #char "=" { kind = .SUB_EQ; size = 2; }
+    case #char "=":
+        kind = .ASSIGN;
+        if next == #char "=" { kind = .EQ; size = 2; }
+    case #char "!":
+        kind = .BANG;
+        if next == #char "=" { kind = .NE; size = 2; }
+    case #char "<":
+        kind = .LT;
+        if next == #char "=" { kind = .LE; size = 2; }
+        else if next == #char "<" { kind = .SHL; size = 2; }
+    case #char ">":
+        kind = .GT;
+        if next == #char "=" { kind = .GE; size = 2; }
+        else if next == #char ">" { kind = .SHR; size = 2; }
+    case #char "&":
+        kind = .AMP;
+        if next == #char "&" { kind = .ANDAND; size = 2; }
+    case #char "|":
+        kind = .PIPE;
+        if next == #char "|" { kind = .OROR; size = 2; }
+    case #char ".":
+        kind = .DOT;
+        if next == #char "*" { kind = .DEREF; size = 2; }
+        else if next == #char "." {
+            kind = .RANGE;
+            size = 2;
+            if lx_text[start + 2] == #char "<" { kind = .RANGE_EX; size = 3; }
+        }
+    case #char "+":
+        kind = .PLUS;
+        if next == #char "=" { kind = .ADD_EQ; size = 2; }
+    case #char "*":
+        kind = .STAR;
+        if next == #char "=" { kind = .MUL_EQ; size = 2; }
+    case #char "/":
+        kind = .SLASH;
+        if next == #char "=" { kind = .DIV_EQ; size = 2; }
+    }
+    return kind, size;
+}
+
+// Punctuation of the one byte c, or .EOF.
+lex_punct_one :: (c: u8) -> Tk {
+    kind := Tk.EOF;
+    switch c {
+    case #char ";": kind = .SEMI;
+    case #char ",": kind = .COMMA;
+    case #char "(": kind = .LPAREN;
+    case #char ")": kind = .RPAREN;
+    case #char "{": kind = .LBRACE;
+    case #char "}": kind = .RBRACE;
+    case #char "[": kind = .LBRACKET;
+    case #char "]": kind = .RBRACKET;
+    case #char "%": kind = .PERCENT;
+    case #char "^": kind = .CARET;
+    case #char "~": kind = .TILDE;
+    case #char "$": kind = .DOLLAR;
+    case #char "@": kind = .AT;
+    }
+    return kind;
+}
+
+// --- Token text, for messages ---
+
+// The spelling of keywords, directives and punctuation.
+tk_spelling :: (k: Tk) -> string {
+    switch k {
+    case .IF: return "if";
+    case .ELSE: return "else";
+    case .WHILE: return "while";
+    case .BREAK: return "break";
+    case .CONTINUE: return "continue";
+    case .RETURN: return "return";
+    case .STRUCT: return "struct";
+    case .CAST: return "cast";
+    case .SIZE_OF: return "size_of";
+    case .TYPE_OF: return "type_of";
+    case .ALIGN_OF: return "align_of";
+    case .TRUE: return "true";
+    case .FALSE: return "false";
+    case .NULL: return "null";
+    case .ENUM: return "enum";
+    case .SWITCH: return "switch";
+    case .CASE: return "case";
+    case .DEFER: return "defer";
+    case .FOR: return "for";
+    case .IN: return "in";
+    case .WITH_CONTEXT: return "with_context";
+    case .UNION: return "union";
+    case .ENUM_FLAGS: return "enum_flags";
+    case .USING: return "using";
+    case .CAST_CHECKED: return "cast_checked";
+    case .NO_BOUNDS_CHECK: return "#no_bounds_check";
+    case .PRIVATE: return "#private";
+    case .C_ABI: return "#c_abi";
+    case .EXPORT: return "#export";
+    case .RUN: return "#run";
+    case .IS_COMPILE_TIME: return "#is_compile_time";
+    case .STATIC_IF: return "#if";
+    case .INSERT: return "#insert";
+    case .MUST_USE: return "#must_use";
+    case .CALLER_LOCATION: return "#caller_location";
+    case .FOREIGN: return "#foreign";
+    case .LIBRARY: return "#library";
+    case .CHAR: return "#char";
+    case .LOAD: return "#load";
+    case .IMPORT: return "#import";
+    case .ALL_CASES: return "#all_cases";
+    }
+    return tk_punct_spelling(k);
+}
+
+// The spelling of punctuation, or "" for another kind of token.
+tk_punct_spelling :: (k: Tk) -> string {
+    switch k {
+    case .COLON2: return "::";
+    case .DEFINE: return ":=";
+    case .ARROW: return "->";
+    case .EQ: return "==";
+    case .NE: return "!=";
+    case .LE: return "<=";
+    case .GE: return ">=";
+    case .SHL: return "<<";
+    case .SHR: return ">>";
+    case .ANDAND: return "&&";
+    case .OROR: return "||";
+    case .DEREF: return ".*";
+    case .RANGE: return "..";
+    case .RANGE_EX: return "..<";
+    case .ADD_EQ: return "+=";
+    case .SUB_EQ: return "-=";
+    case .MUL_EQ: return "*=";
+    case .DIV_EQ: return "/=";
+    case .COLON: return ":";
+    case .SEMI: return ";";
+    case .COMMA: return ",";
+    case .DOT: return ".";
+    case .LPAREN: return "(";
+    case .RPAREN: return ")";
+    case .LBRACE: return "{";
+    case .RBRACE: return "}";
+    case .LBRACKET: return "[";
+    case .RBRACKET: return "]";
+    case .ASSIGN: return "=";
+    case .LT: return "<";
+    case .GT: return ">";
+    case .PLUS: return "+";
+    case .MINUS: return "-";
+    case .STAR: return "*";
+    case .SLASH: return "/";
+    case .PERCENT: return "%";
+    case .AMP: return "&";
+    case .PIPE: return "|";
+    case .CARET: return "^";
+    case .TILDE: return "~";
+    case .BANG: return "!";
+    case .DOLLAR: return "$";
+    case .AT: return "@";
+    }
+    return "";
+}
+
+// The source text of token t, found again from its start.
+token_text :: (t: s64) -> string {
+    f := src_files[token_file(t)];
+    p := f.text;
+    s := cast(s64) tokens[t].start;
+    k := tk_kinds[t];
+    n := 0;
+    if k == .NAME || k == .INT {
+        n = 1;
+        while char_class[p[s + n]] != 0 { n += 1; }
+    } else if k == .FLOAT {
+        n = cast(s64) tokens[t].val;
+    } else if k == .STRING && p[s] == #char "#" {
+        // A here string (Joy-2): "#string" and its end name.
+        n = 7;
+        while p[s + n] == #char " " || p[s + n] == 9 { n += 1; }
+        while char_class[p[s + n]] != 0 { n += 1; }
+    } else if k == .STRING {
+        // Up to the closing quote, or the line end if the string is not
+        // closed (lex_string).
+        n = 1;
+        while s + n < f.len && p[s + n] != #char "\"" && p[s + n] != 10 && p[s + n] != 13 {
+            if p[s + n] == #char "\\" && s + n + 1 < f.len && p[s + n + 1] != 10 && p[s + n + 1] != 13 { n += 1; }
+            n += 1;
+        }
+        if s + n < f.len && p[s + n] == #char "\"" { n += 1; }
+    } else {
+        return tk_spelling(k);
+    }
+    return []u8{*p[s], n};
+}
+
+// The file of token t.
+token_file :: (t: s64) -> s64 {
+    i := src_count - 1;
+    while i > 0 && src_files[i].first_token > t { i -= 1; }
+    return i;
+}

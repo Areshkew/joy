@@ -1,0 +1,228 @@
+// Tests of the ports (docs/plan/joyc-std.md, step 2.6.6).
+//
+// A port is a folder under tests/ports/ with spec.md (its behavior, and a line
+// "Tests: N") and <folder>.joy, its program. For each port:
+//
+//   - "joyc test" must run N @test procedures and pass them all (when N > 0);
+//   - "joyc run" and the .exe of "joyc build", run in the port's folder,
+//     must exit with 0 and write the same output;
+//   - when the folder has expected.txt, that output must be its bytes.
+//
+// With --target linux-x64 or macos-arm64 the program is built for that system
+// and run in WSL (kit.joy), and must write what "joyc run" writes on Windows;
+// "joyc test" is left out.
+//
+// Usage: joy run tests/ports/run_ports.joy [--joyc build/joyc/joyc.exe] [--target linux-x64] [--show] [name ...]
+// A name picks the ports whose folder path contains it. --show prints each
+// program's output. Work files go to tests/work/ports/, or
+// tests/work/ports-linux/ or -macos/.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+sort :: #import "std/sort";
+
+sort_base: string = "";
+
+concat :: (a: string, b: string) -> string {
+    sb: str.Builder;
+    str.append(*sb, a);
+    str.append(*sb, b);
+    return str.to_string(*sb);
+}
+
+utf8_replace :: (s: string) -> string {
+    if str.valid(s) { return s; }
+    b: str.Builder;
+    i := 0;
+    while i < s.count {
+        r, n := str.decode(s, i);
+        str.append_rune(*b, r);
+        i += n;
+    }
+    return str.to_string(*b);
+}
+
+bytes_head :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[0..<n];
+}
+
+bytes_tail :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[s.count - n..<s.count];
+}
+
+decode_head :: (s: string, n: s64) -> string {
+    return utf8_replace(bytes_head(s, n));
+}
+
+decode_tail :: (s: string, n: s64) -> string {
+    return utf8_replace(bytes_tail(s, n));
+}
+
+python_space :: (c: u8) -> bool {
+    return c == #char " " || (c >= 9 && c <= 13) || (c >= 0x1C && c <= 0x1F);
+}
+
+py_rstrip :: (s: string) -> string {
+    n := s.count;
+    while n > 0 && python_space(s[n - 1]) { n -= 1; }
+    return s[0..<n];
+}
+
+relative_win :: (folder: string, base: string) -> string {
+    prefix := concat(base, "\\");
+    if str.starts_with(folder, prefix) { return folder[prefix.count..<folder.count]; }
+    prefix = concat(base, "/");
+    if str.starts_with(folder, prefix) { return folder[prefix.count..<folder.count]; }
+    return folder;
+}
+
+relative_posix :: (folder: string, base: string) -> string {
+    return kit.replace(relative_win(folder, base), "\\", "/");
+}
+
+folder_before :: (a: string, b: string) -> bool {
+    ap := str.split(relative_posix(a, sort_base), "/");
+    bp := str.split(relative_posix(b, sort_base), "/");
+    n := ap.count;
+    if bp.count < n { n = bp.count; }
+    for i in 0..<n {
+        c := str.compare(kit.lower(ap[i]), kit.lower(bp[i]));
+        if c < 0 { return true; }
+        if c > 0 { return false; }
+    }
+    return ap.count < bp.count;
+}
+
+run_cmd :: (w: []string, cwd: string) -> s64, string, string {
+    p := kit.run(w, cwd, "", 600000);
+    return p.exit_code, p.output, p.errors;
+}
+
+tests_wanted :: (folder: string) -> s64 {
+    spec_path := os.join(folder, "spec.md");
+    text := kit.read(spec_path);
+    re := kit.regex("^Tests: (\\d+)$", kit.MULTILINE);
+    m := kit.search(re, text);
+    if !m.ok {
+        fmt.eprint("run_ports: % has no 'Tests: N' line\n", spec_path);
+        os.exit(1);
+    }
+    n, ok := str.to_int(kit.group(m, text, 1));
+    return n;
+}
+
+crlf_text :: (s: string) -> string {
+    return kit.replace(s, "\n", "\r\n");
+}
+
+check :: (joyc: string, folder: string, ports: string, work_root: string, system: kit.System) -> string, string {
+    name := os.base_name(folder);
+    program := os.join(folder, concat(name, ".joy"));
+    work := os.join(work_root, relative_win(folder, ports));
+    kit.remove_tree(work);
+    kit.make_dirs(work);
+    n := tests_wanted(folder);
+    if n > 0 && system == kit.host() {
+        code, out, err := run_cmd(kit.words(joyc, "test", program), work);
+        total_re := kit.regex("(\\d+) tests, (\\d+) passed, (\\d+) failed");
+        m := kit.search(total_re, out);
+        good := false;
+        if m.ok {
+            count, ok1 := str.to_int(kit.group(m, out, 1));
+            passed_n, ok2 := str.to_int(kit.group(m, out, 2));
+            if ok1 && ok2 && count == n && passed_n == n { good = true; }
+        }
+        if code != 0 || !good {
+            msg := fmt.sprint("joyc test: exit %, want % tests passed: %", code, n, decode_tail(concat(out, err), 400));
+            return msg, "";
+        }
+    }
+    exe := os.join(work, concat(name, ".exe"));
+    code, out, err := run_cmd(kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe, program), work);
+    if code != 0 {
+        msg := fmt.sprint("joyc build: exit %: %", code, decode_head(concat(out, err), 400));
+        return msg, "";
+    }
+    built_code, built, built_err := run_cmd(kit.program(exe, system), folder);
+    code = built_code;
+    err = built_err;
+    if code != 0 {
+        msg := fmt.sprint("%: exit %: %", concat(name, ".exe"), code, decode_head(err, 400));
+        return msg, built;
+    }
+    leak := kit.leak_report(err);
+    if leak.count > 0 {
+        msg := fmt.sprint("%: leaks: %", concat(name, ".exe"), decode_head(leak, 400));
+        return msg, built;
+    }
+    ran_code, ran, ran_err := run_cmd(kit.words(joyc, "run", program), folder);
+    code = ran_code;
+    err = ran_err;
+    if code != 0 {
+        msg := fmt.sprint("joyc run: exit %: %", code, decode_head(err, 400));
+        return msg, built;
+    }
+    if !str.equal(ran, built) {
+        return "joyc run and the .exe wrote different output", built;
+    }
+    expected := os.join(folder, "expected.txt");
+    if os.exists(expected) {
+        want, ok := os.read_file(expected);
+        if !ok || !str.equal(built, want) {
+            return "the output differs from expected.txt", built;
+        }
+    }
+    return "", built;
+}
+
+matches_names :: (rel: string, names: []string) -> bool {
+    for n in names {
+        if str.contains(rel, n) { return true; }
+    }
+    return false;
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    def_joyc := kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"));
+    joyc := kit.absolute(kit.option(*o, "--joyc", def_joyc));
+    show := kit.flag(*o, "--show");
+    system := kit.target_option(*o);
+    names := kit.rest(*o);
+    ports := kit.path(kit.root(), "tests", "ports");
+    work_root := kit.path(kit.root(), "tests", "work", concat("ports", kit.target_suffix(system)));
+    specs := kit.files_under(ports, "spec.md");
+    sort_base = ports;
+    folders: [..]string;
+    for s in specs {
+        folder := os.dir_name(s);
+        if names.count == 0 || matches_names(relative_posix(folder, ports), names) {
+            array_add(*folders, folder);
+        }
+    }
+    sort.sort(folders, folder_before);
+    failed := 0;
+    for folder in folders {
+        problem, out := check(joyc, folder, ports, work_root, system);
+        label := relative_posix(folder, ports);
+        if problem.count > 0 {
+            print("FAIL %: %\n", label, crlf_text(problem));
+            failed += 1;
+        } else {
+            print("PASS %\n", label);
+        }
+        if show && out.count > 0 {
+            decoded := utf8_replace(out);
+            text := concat("    ", kit.replace(decoded, "\n", "\n    "));
+            text = concat(py_rstrip(text), "\n");
+            print("%", text);
+        }
+    }
+    print("% ports, % passed, % failed\n", folders.count, folders.count - failed, failed);
+    if failed > 0 { return 1; }
+    return 0;
+}

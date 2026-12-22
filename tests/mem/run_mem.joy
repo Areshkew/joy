@@ -1,0 +1,92 @@
+// Runs the tests of the memory checks of debug builds (milestone 2.9,
+// docs/plan/memory-checks.md). Each tests/mem/*.joy is copied to the work
+// folder and built there, so its stack traces name its file without a
+// folder. Its first line says how it runs:
+//     // exit: N        joyc build (a debug build, which tracks the
+//                      allocations), then the .exe must exit with N and
+//                      write nothing on standard output; a second line
+//                      "// build: <options>" adds options to the build
+//     // joy test: N    joyc test must exit with N and write name.out
+// Both must write name.err on standard error. A second or third line
+// "// target: windows-x64" leaves the test out for another target. With
+// --target linux-x64 or macos-arm64 the programs are built for that system
+// and run in WSL (kit.joy), and the "joy test" ones are left out.
+//
+// Usage: joy run tests/mem/run_mem.joy [-- --joyc <exe>] [--target linux-x64]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+
+main :: () -> s64 {
+    root := kit.root();
+    o := kit.options();
+    joyc := kit.option(*o, "--joyc", kit.path(root, "build", "joyc", kit.exe_name("joyc")));
+    system := kit.target_option(*o);
+    here := kit.path(root, "tests", "mem");
+    work := kit.path(root, "tests", "work", fmt.sprint("mem%", kit.target_suffix(system)));
+    kit.make_dirs(work);
+    total := 0;
+    failed := 0;
+    for name in kit.names(here, ".joy") {
+        text := kit.read(kit.path(here, name));
+        lines := kit.lines(text);
+        test := str.starts_with(text, "// joy test: ");
+        if !test && !str.starts_with(text, "// exit: ") { continue; }
+        if test && system != kit.host() || system != .WINDOWS && str.contains(text, "\n// target: windows-x64") { continue; }
+        total += 1;
+        head := lines[0];
+        want_exit, exit_ok := str.to_int(str.trim(head[str.find(head, ":") + 1..<head.count]));
+        stem := name[0..<name.count - 4];
+        kit.write(kit.path(work, name), text);
+        problem := "";
+        r: os.ProcessResult;
+        want_out := "";
+        guard := lines.count > 1 && str.starts_with(lines[1], "// build: ") && str.contains(lines[1], "--guard");
+        if test {
+            r = kit.run(kit.words(joyc, "test", name), work);
+            want_out = kit.read(kit.path(here, fmt.sprint("%.out", stem)));
+        } else {
+            exe := fmt.sprint("%.exe", stem);
+            w := kit.words(joyc, "build", "-o", exe);
+            array_add(*w, "--target");
+            array_add(*w, kit.target_name(system));
+            if lines.count > 1 && str.starts_with(lines[1], "// build: ") {
+                for x in str.split(str.trim(lines[1][10..<lines[1].count]), " ") { array_add(*w, x); }
+            }
+            array_add(*w, name);
+            b := kit.run(w, work);
+            if b.exit_code != 0 { problem = fmt.sprint("joyc build exit %: %", b.exit_code, str.trim(b.errors)); }
+            r = kit.run(kit.program(kit.path(work, exe), system), work);
+        }
+        if problem.count == 0 {
+            errors := kit.replace(r.errors, "\r\n", "\n");
+            output := kit.replace(r.output, "\r\n", "\n");
+            want := kit.replace(kit.read(kit.path(here, fmt.sprint("%.err", stem))), "\r\n", "\n");
+            want_out = kit.replace(want_out, "\r\n", "\n");
+            if system == .MACOS && guard && want_exit == 0xC0000005 {
+                // A guard page is mapped with no access: SIGBUS, 7 in WSL.
+                want = kit.replace(want, "(exception 0xC0000005)", "(signal 10)");
+                want_exit = 138;
+                if kit.on_windows() { want_exit = 7; }
+            }
+            want = kit.target_text(want, system);
+            want_exit = kit.target_code(want_exit, system);
+            if r.exit_code != want_exit {
+                problem = fmt.sprint("exit %, want %; stdout: %; stderr: %", r.exit_code, want_exit, output, errors);
+            } else if !str.equal(output, want_out) {
+                problem = fmt.sprint("stdout:\n%want:\n%", output, want_out);
+            } else if !str.equal(errors, want) {
+                problem = fmt.sprint("stderr:\n%want:\n%", errors, want);
+            }
+        }
+        if problem.count > 0 {
+            failed += 1;
+            print("FAIL %: %\n", name, problem);
+        }
+    }
+    print("run_mem: % tests, % failed\n", total, failed);
+    if failed > 0 || total == 0 { return 1; }
+    return 0;
+}

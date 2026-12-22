@@ -1,0 +1,147 @@
+// ir_host_macos.joy: how joyc run (ir_run.joy) calls foreign procedures on
+// macOS, in place of ir_host_windows.joy: a C procedure is found with dlopen
+// and dlsym and called by Apple's rules (apple64.joy).
+
+ir_dlopen :: (name: *u8, flags: s32) -> *u8 #foreign apple_c "dlopen";
+ir_dlsym :: (library: *u8, name: *u8) -> *u8 #foreign apple_c "dlsym";
+ir_sigaction :: (signal: s32, action: *RtSigaction, old: *u8) -> s32 #foreign apple_c "sigaction";
+ir_raise :: (signal: s32) -> s32 #foreign apple_c "raise";
+
+// joyc's own (apple_joy_call): calls the C procedure at address with the
+// arguments of block, and puts x0, x1 and v0 to v3 in ints and floats.
+apple_own :: #library "macos";
+ir_joy_call :: (address: u64, block: *IrCallBlock) #foreign apple_own "joy_call";
+
+IrCallBlock :: struct {
+    ints: [8]u64;               // for x0 to x7
+    floats: [8]u64;             // for v0 to v7
+    result: u64;                // for x8: where a large result goes
+    stack: *u8;                 // the stack arguments
+    size: s64;                  // their size, a multiple of 16
+}
+
+IR_CRASH_ACCESS :: 11;          // the signals of faults (ir_crash)
+IR_CRASH_DIVIDE :: 5;
+IR_HOST_THREAD :: 2;            // the kinds of ir_host_kind
+IR_HOST_JOIN :: 3;
+IR_HOST_STACK :: 4;
+IR_HOST_SWAP :: 5;
+IR_HOST_JOY_CALL :: 6;          // for a joyc in the interpreter
+
+// The kind of foreign procedure d, fname of dll: 1 for one to find and
+// call, or one that ir_host_call does.
+ir_host_kind :: (d: u32, dll: *u8, fname: *u8) -> u8 {
+    if same_cstr(fname, "pthread_create") { return IR_HOST_THREAD; }
+    if same_cstr(fname, "pthread_join") { return IR_HOST_JOIN; }
+    if !tg_is_syscall(cast(s64) d) { return 1; }
+    if same_cstr(fname, "joy_swap") { return IR_HOST_SWAP; }
+    if same_cstr(fname, "joy_call") { return IR_HOST_JOY_CALL; }
+    return IR_HOST_STACK;
+}
+
+// Does the call of foreign procedure d, whose kind is not 1. pthread_create
+// runs its start procedure at once, on this thread, and pthread_join has
+// nothing to wait for. An interpreted procedure has no frame.
+ir_host_call :: (d: u32, v: *u64) -> u64 {
+    if ir_fkind[d] == IR_HOST_THREAD {
+        // pthread_create(thread, attributes, start, argument).
+        c: IrCode;
+        c.aux = 1;
+        ir_call_value(v[2], *v[3], *c);
+    }
+    if ir_fkind[d] == IR_HOST_SWAP {
+        old := ir_peek(v[0], .I64);
+        ir_poke(v[0], v[1], .I64);
+        return old;
+    }
+    if ir_fkind[d] == IR_HOST_JOY_CALL { ir_joy_call(v[0], cast(*IrCallBlock) cast(s64) v[1]); }
+    return 0;
+}
+
+// The address of procedure fname of library name, or null.
+ir_host_symbol :: (name: *u8, fname: *u8) -> *u8 {
+    h := ir_dlopen(apple_library(name), 10);            // RTLD_NOW and RTLD_GLOBAL
+    if h == null { return null; }
+    return ir_dlsym(h, fname);
+}
+
+// Gets ready to run the program: what its start code would keep
+// (runtime_start), with its first file and the words of joyc's after number
+// stop as arguments, and its faults.
+ir_host_start :: (stop: s64) {
+    count := 1;
+    if stop < arg_count { count += arg_count - stop - 1; }
+    words := cast(**u8) arena_alloc(*misc, (count + 1) * 8);
+    words[0] = arg_words[2];
+    for i in 1..<count { words[i] = arg_words[stop + i]; }
+    values := ir_gaddr[ck_rt_decl("runtime_start_values", .GLOBAL)];
+    ir_poke(values, cast(u64) count, .I64);
+    ir_poke(values + 8, cast(u64) cast(s64) words, .PTR);
+    ir_poke(values + 16, cast(u64) cast(s64) environment(), .PTR);
+    a: RtSigaction;
+    a.handler = ir_crash_signal;
+    a.flags = RT_SA_FLAGS | 4;                          // and SA_RESETHAND
+    ir_sigaction(IR_CRASH_ACCESS, *a, null);
+    ir_sigaction(10, *a, null);                         // SIGBUS
+}
+
+// A fault of the program. When it returns, the instruction runs again and
+// the signal, which has its default action again, ends joyc.
+ir_crash_signal :: (signal: s32, info: *u8, registers: *u8) #c_abi {
+    ir_crash_print("access violation", "signal", cast(u32) signal);
+}
+
+// Ends the program as signal does: its name and the stack trace, then the
+// signal with its default action.
+ir_crash :: (signal: u32) {
+    what: *u8 = "access violation";
+    if signal == IR_CRASH_DIVIDE { what = "integer division by zero"; }
+    ir_crash_print(what, "signal", signal);
+    a: RtSigaction;
+    ir_sigaction(cast(s32) signal, *a, null);
+    ir_raise(cast(s32) signal);
+}
+
+// Does call c of the machine procedure at addr with the arguments v, by
+// Apple's rules. apple_args made the list: values for the registers, and
+// the address of all stack arguments.
+ir_ffi :: (addr: u64, v: *u64, c: *IrCode) -> u64 {
+    n := cast(s64) (c.aux & IR_CALL_COUNT);
+    how := *ir_rargs[cast(s64) c.b + n];
+    aux := cast(s64) c.aux >> IR_CALL_PAIR;
+    if (aux & IR_PAIR) != 0 { n -= 1; }
+    b: IrCallBlock;
+    first := 0;
+    if (aux & IR_AUX_RESULT) != 0 {
+        b.result = v[0];
+        first = 1;
+    }
+    ints := 0;
+    floats := 0;
+    for k in first..<n {
+        if how[k] == 1 {
+            b.floats[floats] = v[k];
+            floats += 1;
+        } else if how[k] == 0 {
+            b.ints[ints] = v[k];
+            ints += 1;
+        } else {
+            b.stack = cast(*u8) cast(s64) v[k];
+            b.size = round_up(cast(s64) how[k], 16);
+        }
+    }
+    ir_joy_call(addr, *b);
+    if (aux & IR_PAIR) == 0 {
+        if c.ty == .F32 || c.ty == .F64 { return b.floats[0]; }
+        return b.ints[0];
+    }
+    place := cast(*u8) cast(s64) v[n];
+    size := apple_pair_size(aux);
+    if (aux & ~cast(s64) IR_PAIR) == 0 {
+        RtlMoveMemory(place, cast(*u8) *b.ints[0], size);
+        return v[n];
+    }
+    part := size / (((aux >> 1) & 3) + 1);
+    for k in 0..<size / part { RtlMoveMemory(*place[k * part], cast(*u8) *b.floats[k], part); }
+    return v[n];
+}

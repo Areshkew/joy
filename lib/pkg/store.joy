@@ -1,0 +1,378 @@
+// The store, Git, and version selection.
+//
+// The store is one folder per machine (JOY_STORE, or
+// %LOCALAPPDATA%\joy\store, or ~/.local/share/joy/store on Linux):
+// <sha256>/ holds the files of one package version, read-only, and
+// <sha256>.ok says it is complete; git/<key>/ holds a bare copy of each
+// package's Git repository. The SHA-256 of a
+// package's content: the SHA-256 of the lines "<SHA-256 of the file>  <path>"
+// of its files, by path, with "/" between folders.
+
+// One chosen package version.
+Choice :: struct {
+    name: string;
+    version: string;
+    url: string;
+    commit: string;
+    sha: string;
+}
+
+store_dir :: () -> string {
+    s, ok := os.get_env("JOY_STORE");
+    if ok && s.count > 0 { return s; }
+    if TARGET_OS == .LINUX || TARGET_OS == .MACOS {
+        home, home_ok := os.get_env("HOME");
+        if !home_ok || home.count == 0 { fail("neither JOY_STORE nor HOME is set"); }
+        return os.join(home, ".local/share/joy/store");
+    }
+    local, local_ok := os.get_env("LOCALAPPDATA");
+    if !local_ok { fail("neither JOY_STORE nor LOCALAPPDATA is set"); }
+    return os.join(os.join(local, "joy"), "store");
+}
+
+// --- Git ---
+
+// Runs git in repository repo (none when it is ""); gives its output, and
+// stops when it fails.
+git :: (repo: string, args: ..string) -> string {
+    out, ok := git_try(repo, ..args);
+    if !ok { fail("git % failed: %", args[0], out); }
+    return out;
+}
+
+// Runs git; gives its output (or its errors) and whether it worked. Line
+// ends are not changed and no credential prompt can wait for a user.
+git_try :: (repo: string, args: ..string) -> string, bool {
+    w: [..]string;
+    array_add(*w, "git");
+    array_add(*w, "-c");
+    array_add(*w, "core.autocrlf=false");
+    if repo.count > 0 {
+        array_add(*w, "-C");
+        array_add(*w, repo);
+    }
+    for a in args { array_add(*w, a); }
+    os.set_env("GIT_TERMINAL_PROMPT", "0");
+    r, started := os.run_process(w);
+    if !started { fail("cannot start git; is it installed?"); }
+    if r.exit_code != 0 { return str.trim(r.errors), false; }
+    return r.output, true;
+}
+
+// Runs git with input as its standard input; gives its output, and stops
+// when it fails.
+git_input :: (repo: string, input: string, args: ..string) -> string {
+    w: [..]string;
+    array_add(*w, "git");
+    array_add(*w, "-c");
+    array_add(*w, "core.autocrlf=false");
+    array_add(*w, "-C");
+    array_add(*w, repo);
+    for a in args { array_add(*w, a); }
+    r, started := os.run_process(w, input);
+    if !started || r.exit_code != 0 { fail("git % failed: %", args[0], str.trim(r.errors)); }
+    return r.output;
+}
+
+fetched: [..]string;    // the URLs fetched by this run
+
+// The bare copy of the repository at url in the store, fetched once per
+// run: cloned the first time, updated after.
+fetch :: (url: string) -> string {
+    repo := os.join(os.join(store_dir(), "git"), hash.digest_hex(hash.sha256(url))[0..<16]);
+    for u in fetched { if str.equal(u, url) { return repo; } }
+    if os.is_directory(repo) {
+        git(repo, "fetch", "--quiet", "--force", "--prune", "--", url, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*");
+    } else {
+        make_dirs(os.dir_name(repo));
+        git("", "clone", "--quiet", "--bare", "--", url, repo);
+    }
+    array_add(*fetched, url);
+    return repo;
+}
+
+// The version tags of repo, newest first.
+versions :: (repo: string) -> [..]string {
+    out: [..]string;
+    for t in str.split(git(repo, "tag", "--list"), "\n") {
+        v := str.trim(t);
+        if is_version(v) { array_add(*out, v); }
+    }
+    sort.sort(out, newer);
+    return out;
+}
+
+newer :: (a: string, b: string) -> bool { return version_less(b, a); }
+
+// The commit of version tag v in repo; stops when there is no such tag.
+commit_of :: (repo: string, v: string) -> string {
+    out, ok := git_try(repo, "rev-parse", "--verify", "--quiet", fmt.sprint("refs/tags/%^{commit}", v));
+    if !ok { fail("no version % in %", v, repo); }
+    return str.trim(out);
+}
+
+// When commit was made, in seconds since 1970.
+commit_time :: (repo: string, commit: string) -> s64 {
+    n, ok := str.to_int(str.trim(git(repo, "log", "-1", "--format=%ct", commit)));
+    return n;
+}
+
+// The joy.pkg of commit; an empty one when it has none.
+manifest_at :: (repo: string, commit: string) -> Manifest {
+    text, ok := git_try(repo, "show", fmt.sprint("%:joy.pkg", commit));
+    if !ok {
+        none: Manifest;
+        return none;
+    }
+    return parse_manifest(text, fmt.sprint("joy.pkg of %", commit[0..<12]), false);
+}
+
+// Whether version v of the package at url is retracted, by the joy.pkg of
+// its newest version, and why.
+retracted :: (url: string, v: string) -> string, bool {
+    repo := fetch(url);
+    all := versions(repo);
+    if all.count == 0 { return "", false; }
+    m := manifest_at(repo, commit_of(repo, all[0]));
+    for r in m.retracts {
+        if !version_less(r.version, v) && !version_less(v, r.version) { return r.url, true; }
+    }
+    return "", false;
+}
+
+// --- Version selection ---
+
+// One version of each package by minimal version selection: the highest
+// version that the project, any reached package version, or minimums
+// requires; for a package the project still reaches, its version in
+// joy.lock too, so a version never goes down by itself (a package it no
+// longer reaches leaves joy.lock). A replacement of joy.pkg wins over all
+// of them. A package required from two URLs, or from another URL than
+// joy.lock has, stops it.
+resolve :: (project: Manifest, lock: Lock, minimums: []Require) -> [..]Choice {
+    work: [..]Require;
+    for r in project.requires { array_add(*work, r); }
+    for r in minimums { array_add(*work, r); }
+    seen: [..]string;
+    best: [..]Require;
+    while work.count > 0 {
+        r := work[work.count - 1];
+        work.count -= 1;
+        for x in project.replaces {
+            if str.equal(x.name, r.name) {
+                r.version = x.version;
+                if x.url.count > 0 { r.url = x.url; }
+            }
+        }
+        found := false;
+        for *b in best {
+            if !str.equal(b.name, r.name) { continue; }
+            found = true;
+            if !str.equal(b.url, r.url) { fail("package % comes from two places: % and %", r.name, b.url, r.url); }
+            if version_less(b.version, r.version) { b.version = r.version; }
+        }
+        if !found {
+            array_add(*best, r);
+            old, was := locked(lock, r.name);
+            if was && !replaced(project, r.name) {
+                if !str.equal(old.url, r.url) {
+                    fail("joy.lock has package % from %, but it is required from %; remove its line from joy.lock to change it", r.name, old.url, r.url);
+                }
+                array_add(*work, make_require(old.name, old.version, old.url));
+            }
+        }
+        key := fmt.sprint("% %", r.name, r.version);
+        if contains(seen, key) { continue; }
+        array_add(*seen, key);
+        repo := fetch(r.url);
+        for dep in manifest_at(repo, commit_of(repo, r.version)).requires { array_add(*work, dep); }
+    }
+    sort.sort(best, by_name);
+    chosen: [..]Choice;
+    for b in best {
+        c: Choice;
+        c.name = b.name;
+        c.version = b.version;
+        c.url = b.url;
+        c.commit = commit_of(fetch(b.url), b.version);
+        array_add(*chosen, c);
+    }
+    return chosen;
+}
+
+by_name :: (a: Require, b: Require) -> bool { return str.compare(a.name, b.name) < 0; }
+
+// Puts every chosen version into the store and gives the lock for them.
+// A version that joy.lock has must still be the same commit (a moved tag
+// stops it), with the content joy.lock says.
+store_all :: (project: Manifest, chosen: []Choice, lock: Lock) -> Lock {
+    out: Lock;
+    for *c in chosen {
+        c.sha = store_version(c.url, c.commit);
+        old, was := locked(lock, c.name);
+        if was && str.equal(old.version, c.version) && !str.equal(old.commit, c.commit) {
+            fail("% %: the tag now names commit %, but joy.lock has %; the package changed under the same version", c.name, c.version,
+                 c.commit[0..<12], old.commit[0..<12]);
+        }
+        if was && str.equal(old.commit, c.commit) && !str.equal(old.sha, c.sha) {
+            fail("the content of % % changed: % in joy.lock, % now", c.name, c.version, old.sha[0..<16], c.sha[0..<16]);
+        }
+        p: Locked;
+        p.name = c.name;
+        p.version = c.version;
+        p.commit = c.commit;
+        p.sha = c.sha;
+        p.url = c.url;
+        array_add(*out.packages, p);
+    }
+    return out;
+}
+
+// --- The store ---
+
+// One file of a package: its path, with "/" between folders, and bytes.
+Entry :: struct {
+    path: string;
+    data: string;
+}
+
+// Puts the files of commit of the package at url into the store, unless
+// they are there; gives the SHA-256 of the content.
+store_version :: (url: string, commit: string) -> string {
+    repo := fetch(url);
+    entries := files_at(repo, commit);
+    sha := content_hash(entries);
+    dir := os.join(store_dir(), sha);
+    done := fmt.sprint("%.ok", dir);
+    if os.exists(done) { return sha; }
+    remove_tree(dir);
+    for e in entries {
+        p := os.join(dir, e.path);
+        make_dirs(os.dir_name(p));
+        if !os.write_file(p, e.data) { fail("cannot write %", p); }
+        os.make_read_only(p);
+    }
+    if !os.write_file(done, fmt.sprint("% %\n", commit, url)) { fail("cannot write %", done); }
+    return sha;
+}
+
+// The files of commit, as Git stores them: listed by ls-tree and read by
+// cat-file, which apply no .gitattributes and start no filter, so the
+// bytes and their hash depend on the commit alone. A link, a submodule,
+// or a path that leaves the folder stops it.
+files_at :: (repo: string, commit: string) -> [..]Entry {
+    out: [..]Entry;
+    ids: str.Builder;
+    for item in str.split(git(repo, "ls-tree", "-r", "-z", "--full-tree", commit), "\0") {
+        if item.count == 0 { continue; }
+        tab := str.find(item, "\t");
+        if tab < 0 { fail("cannot read git ls-tree: %", item); }
+        head := str.split(item[0..<tab], " ");
+        name := item[tab + 1..<item.count];
+        if head.count != 3 || !str.equal(head[1], "blob") || !(str.equal(head[0], "100644") || str.equal(head[0], "100755")) {
+            fail("the package holds a link, a submodule or a special file: %", name);
+        }
+        if !safe_path(name) { fail("the package holds a path outside its folder: %", name); }
+        e: Entry;
+        e.path = name;
+        array_add(*out, e);
+        fmt.bprint(*ids, "%\n", head[2]);
+    }
+    blobs := git_input(repo, str.to_string(*ids), "cat-file", "--batch");
+    at := 0;
+    for *e in out {
+        line_end := str.find_from(blobs, "\n", at);
+        if line_end < 0 { fail("cannot read git cat-file"); }
+        words := str.split(blobs[at..<line_end], " ");
+        size, ok := str.to_int(words[words.count - 1]);
+        if !ok || line_end + 1 + size > blobs.count { fail("cannot read git cat-file"); }
+        e.data = blobs[line_end + 1..<line_end + 1 + size];
+        at = line_end + 1 + size + 1;
+    }
+    return out;
+}
+
+safe_path :: (p: string) -> bool {
+    if p.count == 0 || p[0] == #char "/" || p[0] == #char "\\" || str.contains(p, ":") || str.contains(p, "\\") { return false; }
+    for part in str.split(p, "/") {
+        if part.count == 0 || str.equal(part, "..") || str.equal(part, ".") { return false; }
+    }
+    return true;
+}
+
+// The SHA-256 of a package's content (see the top of this file).
+content_hash :: (entries: []Entry) -> string {
+    lines: [..]string;
+    for e in entries { array_add(*lines, fmt.sprint("%  %\n", hash.digest_hex(hash.sha256(e.data)), e.path)); }
+    sort.sort(lines, by_path);
+    b: str.Builder;
+    for l in lines { str.append(*b, l); }
+    return hash.digest_hex(hash.sha256(str.to_string(*b)));
+}
+
+// Lines "<64 hex digits>  <path>" by their path.
+by_path :: (a: string, b: string) -> bool { return str.compare(a[66..<a.count], b[66..<b.count]) < 0; }
+
+// The SHA-256 of the files of folder dir, as content_hash.
+folder_hash :: (dir: string) -> string {
+    entries: [..]Entry;
+    collect(dir, "", *entries);
+    return content_hash(entries);
+}
+
+collect :: (dir: string, prefix: string, out: *[..]Entry) {
+    names, ok := os.list_directory(dir);
+    for n in names {
+        p := os.join(dir, n);
+        rel := n;
+        if prefix.count > 0 { rel = fmt.sprint("%/%", prefix, n); }
+        if os.is_directory(p) {
+            collect(p, rel, out);
+        } else {
+            data, read_ok := os.read_file(p);
+            e: Entry;
+            e.path = rel;
+            e.data = data;
+            array_add(out, e);
+        }
+    }
+}
+
+// --- Folders ---
+
+make_dirs :: (p: string) {
+    if p.count == 0 || os.is_directory(p) { return; }
+    up := os.dir_name(p);
+    if up.count < p.count { make_dirs(up); }
+    os.make_directory(p);
+}
+
+remove_tree :: (p: string) {
+    if !os.exists(p) { return; }
+    if (os.attributes(p) & 0x400) != 0 {    // a link or junction: remove it, not what it points to
+        if !os.remove_directory(p) { os.delete_file(p); }
+        return;
+    }
+    if !os.is_directory(p) {
+        if !os.delete_file(p) && os.make_writable(p) { os.delete_file(p); }
+        return;
+    }
+    names, ok := os.list_directory(p);
+    for n in names { remove_tree(os.join(p, n)); }
+    os.remove_directory(p);
+}
+
+copy_tree :: (from: string, to: string) {
+    make_dirs(to);
+    names, ok := os.list_directory(from);
+    for n in names {
+        a := os.join(from, n);
+        b := os.join(to, n);
+        if os.is_directory(a) {
+            copy_tree(a, b);
+        } else {
+            data, read_ok := os.read_file(a);
+            if !read_ok || !os.write_file(b, data) { fail("cannot copy % to %", a, b); }
+        }
+    }
+}

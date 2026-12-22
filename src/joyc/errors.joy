@@ -1,0 +1,220 @@
+// errors.joy: compile errors, their codes and positions
+// (docs/plan/joyc-front-end.md, "Errors"; docs/plan/architecture.md,
+// decision G).
+//
+// Every error has a code: E and four digits, given here as a number (412
+// means E0412). One line per error on standard error,
+//     <file>:<line>:<column>: error E0412: <message>
+// or with --json one object per line,
+//     {"code":"E0412","file":"a.joy","line":3,"column":5,"message":"..."}
+// Errors do not stop the compile: the lexer and the parser go on after
+// them, and joyc exits with code 1 at the end if any error was reported.
+// After MAX_ERRORS errors joyc stops at once. Each code has a page in
+// docs/errors/ (CLI-2); tests/check_error_pages.joy checks that.
+//
+// A message is written in pieces between err_begin and err_finish. It is
+// collected first, so the JSON form can escape it. Line and column are
+// computed from the byte offset only here.
+
+MAX_ERRORS :: 100;
+MSG_SIZE :: 0x4000;
+
+error_count: s64;
+err_json: bool;         // --json
+err_quiet: bool;        // the error being written is not reported
+
+err_out: Out;
+err_ready: bool;
+err_file: s64;
+err_line: s64;
+err_column: s64;
+err_code: s64;
+err_msg: *u8;
+err_msg_len: s64;
+
+// The line and column (1-based, in bytes) of a byte offset of file f.
+line_column :: (f: *SrcFile, offset: s64) -> s64, s64 {
+    line := 1;
+    line_start := 0;
+    for i in 0..<offset {
+        if f.text[i] == 10 {
+            line += 1;
+            line_start = i + 1;
+        }
+    }
+    return line, offset - line_start + 1;
+}
+
+// Starts an error at byte offset of file number file.
+err_begin_offset :: (file: s64, offset: s64, code: s64) {
+    if !err_ready {
+        out_init(*err_out, STD_ERROR);
+        err_msg = arena_alloc(*misc, MSG_SIZE);
+        err_ready = true;
+    }
+    err_file = file;
+    err_line, err_column = line_column(src_files[file], offset);
+    err_code = code;
+    err_msg_len = 0;
+}
+
+// Starts an error at token t; code 412 means E0412.
+err_begin :: (t: s64, code: s64) {
+    err_begin_offset(token_file(t), cast(s64) tokens[t].start, code);
+}
+
+// Adds byte c to the error message. Does nothing when err_quiet is set
+// or the message is full.
+err_byte :: (c: u8) {
+    if err_quiet || err_msg_len == MSG_SIZE { return; }
+    err_msg[err_msg_len] = c;
+    err_msg_len += 1;
+}
+
+// Adds the zero-ended text s to the error message.
+err_text :: (s: *u8) {
+    i := 0;
+    while s[i] != 0 {
+        err_byte(s[i]);
+        i += 1;
+    }
+}
+
+// Adds the bytes of string s to the error message.
+err_bytes :: (s: string) {
+    for c in s { err_byte(c); }
+}
+
+// Adds the decimal text of s64 v to the error message.
+err_dec :: (v: s64) {
+    if v < 0 {
+        err_byte(#char "-");
+        err_u64(0 - cast(u64) v);
+        return;
+    }
+    err_u64(cast(u64) v);
+}
+
+// Adds the decimal text of u64 v to the error message.
+err_u64 :: (v: u64) {
+    digits: [24]u8;
+    i := 24;
+    x := v;
+    while true {
+        i -= 1;
+        digits[i] = cast(u8) (x % 10) + #char "0";
+        x /= 10;
+        if x == 0 { break; }
+    }
+    err_bytes(digits[i..<24]);
+}
+
+// "E0412" for code 412.
+err_code_text :: (o: *Out, code: s64) {
+    out_byte(o, #char "E");
+    out_byte(o, cast(u8) (code / 1000 % 10) + #char "0");
+    out_byte(o, cast(u8) (code / 100 % 10) + #char "0");
+    out_byte(o, cast(u8) (code / 10 % 10) + #char "0");
+    out_byte(o, cast(u8) (code % 10) + #char "0");
+}
+
+// Bytes in a JSON string: '"' and '\' escaped, control bytes as \u00XX.
+json_bytes :: (o: *Out, s: string) {
+    for c in s {
+        if c == #char "\"" || c == #char "\\" {
+            out_byte(o, #char "\\");
+            out_byte(o, c);
+        } else if c == 10 {
+            out_cstr(o, "\\n");
+        } else if c == 9 {
+            out_cstr(o, "\\t");
+        } else if c < 32 || c > 126 {
+            out_cstr(o, "\\u00");
+            out_byte(o, hex_digit(cast(s64) c >> 4));
+            out_byte(o, hex_digit(cast(s64) c & 15));
+        } else {
+            out_byte(o, c);
+        }
+    }
+}
+
+// The lower case hex digit character for d (0 to 15).
+hex_digit :: (d: s64) -> u8 {
+    if d < 10 { return cast(u8) d + #char "0"; }
+    return cast(u8) d - 10 + #char "a";
+}
+
+// A string over the zero-ended text s (no copy), without the zero.
+cstr_slice :: (s: *u8) -> string {
+    n := 0;
+    while s[n] != 0 { n += 1; }
+    return []u8{s, n};
+}
+
+// Ends the error and reports it, unless it is quiet.
+err_finish :: () {
+    if err_quiet {
+        err_quiet = false;
+        return;
+    }
+    // Inside an instance of a polymorph: which one, and the call that
+    // made it (check_poly.joy).
+    if ck_inst_cur != 0 { ck_inst_note(); }
+    o := *err_out;
+    path := src_files[err_file].path;
+    msg := []u8{err_msg, err_msg_len};
+    if err_json {
+        out_cstr(o, "{\"code\":\"");
+        err_code_text(o, err_code);
+        out_cstr(o, "\",\"file\":\"");
+        json_bytes(o, cstr_slice(path));
+        out_cstr(o, "\",\"line\":");
+        out_dec(o, err_line);
+        out_cstr(o, ",\"column\":");
+        out_dec(o, err_column);
+        out_cstr(o, ",\"message\":\"");
+        json_bytes(o, msg);
+        out_cstr(o, "\"}\n");
+    } else {
+        out_cstr(o, path);
+        out_byte(o, #char ":");
+        out_dec(o, err_line);
+        out_byte(o, #char ":");
+        out_dec(o, err_column);
+        out_cstr(o, ": error ");
+        err_code_text(o, err_code);
+        out_cstr(o, ": ");
+        out_bytes(o, msg);
+        out_byte(o, 10);
+    }
+    out_flush(o);
+    error_count += 1;
+    if error_count >= MAX_ERRORS { exit(EXIT_COMPILE_ERROR); }
+}
+
+// Reports error code at token t with a fixed message.
+error_at :: (t: s64, code: s64, message: *u8) {
+    err_begin(t, code);
+    err_text(message);
+    err_finish();
+}
+
+// Stops with exit code 2: a file named on the command line could not be
+// read. This is not a compile error: the text form has no code. The --json
+// form has code E0301, line 0 and column 0.
+fail_read :: (path: *u8) {
+    e: Out;
+    out_init(*e, STD_ERROR);
+    if err_json {
+        out_cstr(*e, "{\"code\":\"");
+        err_code_text(*e, 301);
+        out_cstr(*e, "\",\"file\":\"");
+        json_bytes(*e, cstr_slice(path));
+        out_cstr(*e, "\",\"line\":0,\"column\":0,\"message\":\"cannot read file\"}\n");
+    } else {
+        out_cstr(*e, path);
+        out_cstr(*e, ": error: cannot read file\n");
+    }
+    out_flush(*e);
+    exit(EXIT_FILE_ERROR);
+}

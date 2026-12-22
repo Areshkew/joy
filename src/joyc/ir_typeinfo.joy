@@ -1,0 +1,764 @@
+// ir_typeinfo.joy: the type info table (docs/plan/joyc-language.md,
+// "Type info and Any"; spec.md, section 26).
+//
+// The runtime's type_info(t) returns *runtime_type_infos[t]: the table has
+// one TypeInfo per type of the type table, indexed by the type's number,
+// in the layout of the runtime's own TypeInfo, TypeField and
+// EnumValueInfo (found by member name, so the runtime may reorder them).
+// Names, members, enum values, return types and notes are records of
+// their own that the entries point at.
+//
+// The same code fills the table two ways:
+//   - in the program (ti_write_program): read-only data, written after
+//     every procedure, only if some procedure uses type_info, with entries
+//     only for the types the program can hold as a value (ti_mark) and the
+//     types their entries name; the globals runtime_type_infos and
+//     runtime_type_index hold the addresses of the table and of its index,
+//     the entry of each type number (cg_prog.joy);
+//   - at compile time (ti_ct_sync): in two arenas that compile-time code
+//     may read (ct.joy, ir_ct_mem_ok), an entry for each type that exists,
+//     filled again when a struct's layout or an enum's values are done
+//     later. The program's own structs and enums are laid out first, so
+//     their entries are the ones the program gets (META-3). Every #run
+//     sets runtime_type_infos to it.
+// A record is built in ti_rec with a list of pointer slots, then put in
+// place (ti_flush): at compile time a pointer is an address, in the
+// program a label of .rdata. A ref of -1 is null.
+
+TiLayout :: struct {
+    size: s64;          // TypeInfo
+    o_kind: s64;
+    o_signed: s64;
+    o_size: s64;
+    o_align: s64;
+    o_name: s64;
+    o_elem: s64;
+    o_count: s64;
+    o_fields: s64;
+    o_values: s64;
+    o_returns: s64;
+    o_notes: s64;
+    f_size: s64;        // TypeField
+    f_name: s64;
+    f_type: s64;
+    f_offset: s64;
+    f_notes: s64;
+    v_size: s64;        // EnumValueInfo
+    v_name: s64;
+    v_value: s64;
+    k_int: s64;         // TypeKind values
+    k_float: s64;
+    k_bool: s64;
+    k_pointer: s64;
+    k_slice: s64;
+    k_array: s64;
+    k_struct: s64;
+    k_enum: s64;
+    k_proc: s64;
+    k_type: s64;
+    k_any: s64;
+    k_resizable: s64;
+    k_union: s64;
+}
+
+// The records an entry points at.
+TiRefs :: struct {
+    name: s64;
+    name_len: s64;
+    fields: s64;
+    nfields: s64;
+    values: s64;
+    nvalues: s64;
+    rets: s64;
+    nrets: s64;
+}
+
+ti_ready: bool;
+ti_lay: TiLayout;
+ti_ct: bool;            // records go to compile-time memory, else to .rdata
+ti_rec_arena: Arena;    // the record being built
+ti_rec_len: s64;
+ti_slot_arena: Arena;   // its pointer slots: (offset, ref) pairs of s64
+ti_nslots: s64;
+ti_tmp: Arena;          // refs of the parts of one record
+ti_name_buf: *u8;
+
+// --- The runtime's layout ---
+
+// Is name nm the same as the 0-terminated text?
+ti_name_is :: (nm: u32, text: *u8) -> bool {
+    tn := *names[nm];
+    n := cstr_len(text);
+    if cast(s64) tn.len != n { return false; }
+    for i in 0..<n {
+        if tn.text[i] != text[i] { return false; }
+    }
+    return true;
+}
+
+// The member called text of struct type st.
+ti_member :: (st: u32, text: *u8) -> u32 {
+    f := ty_table[st].fields;
+    while f != 0 {
+        if ti_name_is(ty_fields[f].name, text) { return f; }
+        f = ty_fields[f].next;
+    }
+    write_error("joy: error: the runtime module (lib/runtime) has no member ");
+    write_error(text);
+    write_error(" in its type info\n");
+    exit(EXIT_FILE_ERROR);
+    return 0;
+}
+
+// The byte offset of member text in struct type st.
+ti_off :: (st: u32, text: *u8) -> s64 { return ty_fields[ti_member(st, text)].offset; }
+
+// The layout of runtime type ty, done now if it is not yet.
+ti_laid_out :: (ty: u32) -> u32 {
+    if !ck_complete(ty, cast(s64) nodes[ck_decls[ck_rt_typeinfo].node].tok) {
+        write_error("joy: error: the type info of the runtime module (lib/runtime) has an error\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    return ty;
+}
+
+// The value of the TypeKind value called text.
+ti_kind_value :: (kt: u32, text: *u8) -> s64 {
+    v := ty_table[kt].fields;
+    while v != 0 {
+        if ti_name_is(ty_values[v].name, text) { return cast(s64) ty_values[v].mag; }
+        v = ty_values[v].next;
+    }
+    write_error("joy: error: the runtime module (lib/runtime) has no TypeKind.");
+    write_error(text);
+    write_error("\n");
+    exit(EXIT_FILE_ERROR);
+    return 0;
+}
+
+// Once: makes the arenas, then reads the offsets and sizes of the
+// runtime's TypeInfo, TypeField and EnumValueInfo and the TypeKind
+// values into ti_lay.
+ti_init :: () {
+    if ti_ready { return; }
+    ti_ready = true;
+    arena_init(*ti_rec_arena);
+    arena_init(*ti_slot_arena);
+    arena_init(*ti_tmp);
+    ti_name_buf = arena_alloc(*misc, MSG_SIZE);
+    st := ti_laid_out(ck_decl_type(ck_rt_typeinfo));
+    l := *ti_lay;
+    l.size = ty_table[st].size;
+    l.o_kind = ti_off(st, "kind");
+    l.o_signed = ti_off(st, "signed");
+    l.o_size = ti_off(st, "size");
+    l.o_align = ti_off(st, "align");
+    l.o_name = ti_off(st, "name");
+    l.o_elem = ti_off(st, "elem");
+    l.o_count = ti_off(st, "count");
+    l.o_fields = ti_off(st, "fields");
+    l.o_values = ti_off(st, "values");
+    l.o_returns = ti_off(st, "returns");
+    l.o_notes = ti_off(st, "notes");
+    ft := ti_laid_out(ty_table[ty_fields[ti_member(st, "fields")].ty].elem);
+    l.f_size = ty_table[ft].size;
+    l.f_name = ti_off(ft, "name");
+    l.f_type = ti_off(ft, "type");
+    l.f_offset = ti_off(ft, "offset");
+    l.f_notes = ti_off(ft, "notes");
+    vt := ti_laid_out(ty_table[ty_fields[ti_member(st, "values")].ty].elem);
+    l.v_size = ty_table[vt].size;
+    l.v_name = ti_off(vt, "name");
+    l.v_value = ti_off(vt, "value");
+    kt := ti_laid_out(ty_fields[ti_member(st, "kind")].ty);
+    l.k_int = ti_kind_value(kt, "INT");
+    l.k_float = ti_kind_value(kt, "FLOAT");
+    l.k_bool = ti_kind_value(kt, "BOOL");
+    l.k_pointer = ti_kind_value(kt, "POINTER");
+    l.k_slice = ti_kind_value(kt, "SLICE");
+    l.k_array = ti_kind_value(kt, "ARRAY");
+    l.k_struct = ti_kind_value(kt, "STRUCT");
+    l.k_enum = ti_kind_value(kt, "ENUM");
+    l.k_proc = ti_kind_value(kt, "PROCEDURE");
+    l.k_type = ti_kind_value(kt, "TYPE");
+    l.k_any = ti_kind_value(kt, "ANY");
+    l.k_resizable = ti_kind_value(kt, "RESIZABLE");
+    l.k_union = ti_kind_value(kt, "UNION");
+}
+
+// --- Records ---
+
+// Starts a new record of n zero bytes in ti_rec_arena, with no
+// pointer slots.
+ti_begin :: (n: s64) {
+    arena_commit(*ti_rec_arena, n + 8);
+    for i in 0..<n { ti_rec_arena.base[i] = 0; }
+    ti_rec_len = n;
+    ti_nslots = 0;
+}
+
+// Writes the low n bytes of v at offset off of the record, least
+// significant byte first.
+ti_put :: (off: s64, v: s64, n: s64) {
+    for i in 0..<n { ti_rec_arena.base[off + i] = cast(u8) (v >> (8 * i)); }
+}
+
+// Records that the pointer at offset off of the record points to
+// ref. Does nothing for a ref of -1 (null).
+ti_ptr :: (off: s64, ref: s64) {
+    if ref < 0 { return; }
+    arena_commit(*ti_slot_arena, (ti_nslots + 1) * 16);
+    slots := cast(*s64) ti_slot_arena.base;
+    slots[2 * ti_nslots] = off;
+    slots[2 * ti_nslots + 1] = ref;
+    ti_nslots += 1;
+}
+
+// A slice or string: its data and its count.
+ti_slice :: (off: s64, ref: s64, n: s64) {
+    ti_ptr(off, ref);
+    ti_put(off + 8, n, 8);
+}
+
+// Puts the record in place; returns its ref.
+ti_flush :: () -> s64 {
+    n := (ti_rec_len + 7) & ~7;
+    slots := cast(*s64) ti_slot_arena.base;
+    if ti_ct {
+        p := arena_alloc(*ir_ct_ti_data, n);
+        ti_copy_to(p);
+        return cast(s64) p;
+    }
+    obj_align(SECT_RDATA, 8);
+    l := obj_data_label(SECT_RDATA);
+    w := 0;
+    while w < n {
+        ref := -1;
+        for k in 0..<ti_nslots {
+            if slots[2 * k] == w { ref = slots[2 * k + 1]; }
+        }
+        if ref >= 0 {
+            obj_addr(SECT_RDATA, ref);
+        } else {
+            word := 0;
+            for i in 0..<8 { word = word | (cast(s64) ti_rec_arena.base[w + i] << (8 * i)); }
+            obj_int(SECT_RDATA, word, 8);
+        }
+        w += 8;
+    }
+    return l;
+}
+
+// The record at compile-time address p, with its pointers.
+ti_copy_to :: (p: *u8) {
+    for i in 0..<ti_rec_len { p[i] = ti_rec_arena.base[i]; }
+    slots := cast(*s64) ti_slot_arena.base;
+    for k in 0..<ti_nslots {
+        (cast(*s64) *p[slots[2 * k]]).* = slots[2 * k + 1];
+    }
+}
+
+// The bytes of s as a record (-1 for none).
+ti_bytes :: (s: string) -> s64 {
+    if s.count == 0 { return -1; }
+    if ti_ct {
+        p := arena_alloc(*ir_ct_ti_data, s.count);
+        for i in 0..<s.count { p[i] = s[i]; }
+        return cast(s64) p;
+    }
+    l := obj_data_label(SECT_RDATA);
+    obj_bytes(SECT_RDATA, s);
+    return l;
+}
+
+// The text of name nm as a string.
+ti_name_bytes :: (nm: u32) -> string { return []u8{names[nm].text, cast(s64) names[nm].len}; }
+
+// --- What an entry says ---
+
+// The name of type t as Joy writes it, in ti_name_buf. []u8 is "string",
+// also inside other types.
+ti_type_name :: (t: u32) -> string {
+    saved_msg := err_msg;
+    saved_len := err_msg_len;
+    saved_quiet := err_quiet;
+    err_msg = ti_name_buf;
+    err_msg_len = 0;
+    err_quiet = false;
+    ty_string_names = true;
+    ck_type(t);
+    ty_string_names = false;
+    n := err_msg_len;
+    err_msg = saved_msg;
+    err_msg_len = saved_len;
+    err_quiet = saved_quiet;
+    return []u8{ti_name_buf, n};
+}
+
+// The kind of t as a TypeKind value, or -1 for no entry (no type, the
+// error type).
+ti_kind :: (t: u32) -> s64 {
+    l := *ti_lay;
+    k := ty_table[t].kind;
+    if k == .INT { return l.k_int; }
+    if k == .FLOAT { return l.k_float; }
+    if k == .BOOL { return l.k_bool; }
+    if k == .POINTER { return l.k_pointer; }
+    if k == .SLICE { return l.k_slice; }
+    if k == .ARRAY { return l.k_array; }
+    if k == .RESIZABLE { return l.k_resizable; }
+    if k == .STRUCT {
+        if ty_table[t].decl == ck_rt_any { return l.k_any; }
+        if ty_table[t].is_union { return l.k_union; }
+        return l.k_struct;
+    }
+    if k == .TUPLE { return l.k_struct; }
+    if k == .ENUM { return l.k_enum; }
+    if k == .PROC { return l.k_proc; }
+    if k == .TYPE { return l.k_type; }
+    return -1;
+}
+
+// Is the entry of t final: not a struct whose layout is not done yet, or
+// an enum whose values are not?
+ti_final :: (t: u32) -> bool {
+    k := ty_table[t].kind;
+    if k != .STRUCT && k != .ENUM { return true; }
+    return ck_decls[ty_table[t].decl].state == 2;
+}
+
+// The member node of struct type t that field f comes from, or 0.
+ti_member_node :: (t: u32, f: u32) -> u32 {
+    sn := ck_decls[ty_table[t].decl].node;
+    if nodes[sn].kind != .D_STRUCT { return 0; }
+    m := nodes[sn].a;
+    while m != 0 {
+        if nodes[m].tok == ty_fields[f].tok { return m; }
+        m = nodes[m].next;
+    }
+    return 0;
+}
+
+// The notes of member node m: a record of strings; its count.
+ti_notes :: (m: u32) -> s64, s64 {
+    if m == 0 { return -1, 0; }
+    n := 0;
+    x := nodes[m].c;
+    while x != 0 {
+        n += 1;
+        x = nodes[x].next;
+    }
+    if n == 0 { return -1, 0; }
+    refs := cast(*s64) arena_alloc(*ti_tmp, n * 16);
+    x = nodes[m].c;
+    i := 0;
+    while x != 0 {
+        s := ti_name_bytes(tokens[nodes[x].tok].val);
+        refs[2 * i] = ti_bytes(s);
+        refs[2 * i + 1] = s.count;
+        i += 1;
+        x = nodes[x].next;
+    }
+    ti_begin(n * 16);
+    for k in 0..<n { ti_slice(k * 16, refs[2 * k], refs[2 * k + 1]); }
+    return ti_flush(), n;
+}
+
+// The fields of t: struct members, or a procedure's parameters, or a
+// tuple's values. Returns their record and count.
+ti_fields :: (t: u32) -> s64, s64 {
+    k := ty_table[t].kind;
+    if k == .STRUCT && !ti_final(t) { return -1, 0; }
+    if k != .STRUCT && k != .PROC && k != .TUPLE { return -1, 0; }
+    n := ty_field_list_count(ty_table[t].fields);
+    if n == 0 { return -1, 0; }
+    l := *ti_lay;
+    mark := ti_tmp.used;
+    // Per field: name ref, name length, notes ref, notes count.
+    refs := cast(*s64) arena_alloc(*ti_tmp, n * 32);
+    f := ty_table[t].fields;
+    i := 0;
+    while f != 0 {
+        refs[4 * i] = -1;
+        refs[4 * i + 1] = 0;
+        refs[4 * i + 2] = -1;
+        refs[4 * i + 3] = 0;
+        if k == .STRUCT {
+            s := ti_name_bytes(ty_fields[f].name);
+            refs[4 * i] = ti_bytes(s);
+            refs[4 * i + 1] = s.count;
+            nref, ncount := ti_notes(ti_member_node(t, f));
+            refs[4 * i + 2] = nref;
+            refs[4 * i + 3] = ncount;
+        }
+        i += 1;
+        f = ty_fields[f].next;
+    }
+    ti_begin(n * l.f_size);
+    f = ty_table[t].fields;
+    i = 0;
+    while f != 0 {
+        fat := i * l.f_size;
+        ti_slice(fat + l.f_name, refs[4 * i], refs[4 * i + 1]);
+        ti_put(fat + l.f_type, cast(s64) ty_fields[f].ty, 4);
+        if k != .PROC { ti_put(fat + l.f_offset, ty_fields[f].offset, 8); }
+        ti_slice(fat + l.f_notes, refs[4 * i + 2], refs[4 * i + 3]);
+        i += 1;
+        f = ty_fields[f].next;
+    }
+    r := ti_flush();
+    ti_tmp.used = mark;
+    return r, n;
+}
+
+// The values of enum t.
+ti_values :: (t: u32) -> s64, s64 {
+    n := 0;
+    v := ty_table[t].fields;
+    while v != 0 {
+        n += 1;
+        v = ty_values[v].next;
+    }
+    if n == 0 { return -1, 0; }
+    l := *ti_lay;
+    mark := ti_tmp.used;
+    refs := cast(*s64) arena_alloc(*ti_tmp, n * 16);
+    v = ty_table[t].fields;
+    i := 0;
+    while v != 0 {
+        s := ti_name_bytes(ty_values[v].name);
+        refs[2 * i] = ti_bytes(s);
+        refs[2 * i + 1] = s.count;
+        i += 1;
+        v = ty_values[v].next;
+    }
+    ti_begin(n * l.v_size);
+    v = ty_table[t].fields;
+    i = 0;
+    while v != 0 {
+        vat := i * l.v_size;
+        ti_slice(vat + l.v_name, refs[2 * i], refs[2 * i + 1]);
+        value := cast(s64) ty_values[v].mag;
+        if ty_values[v].neg { value = 0 - value; }
+        ti_put(vat + l.v_value, value, 8);
+        i += 1;
+        v = ty_values[v].next;
+    }
+    r := ti_flush();
+    ti_tmp.used = mark;
+    return r, n;
+}
+
+// The return types of procedure type t.
+ti_returns :: (t: u32) -> s64, s64 {
+    rt := ty_table[t].ret;
+    if rt == 0 { return -1, 0; }
+    if ty_table[rt].kind != .TUPLE {
+        ti_begin(4);
+        ti_put(0, cast(s64) rt, 4);
+        return ti_flush(), 1;
+    }
+    n := ty_field_list_count(ty_table[rt].fields);
+    ti_begin(n * 4);
+    f := ty_table[rt].fields;
+    i := 0;
+    while f != 0 {
+        ti_put(i * 4, cast(s64) ty_fields[f].ty, 4);
+        i += 1;
+        f = ty_fields[f].next;
+    }
+    return ti_flush(), n;
+}
+
+// The records entry t points at.
+ti_parts :: (t: u32, r: *TiRefs) {
+    r.name = -1;
+    r.name_len = 0;
+    r.fields = -1;
+    r.nfields = 0;
+    r.values = -1;
+    r.nvalues = 0;
+    r.rets = -1;
+    r.nrets = 0;
+    if ti_kind(t) < 0 { return; }
+    s := ti_type_name(t);
+    r.name = ti_bytes(s);
+    r.name_len = s.count;
+    r.fields, r.nfields = ti_fields(t);
+    k := ty_table[t].kind;
+    if k == .ENUM { r.values, r.nvalues = ti_values(t); }
+    if k == .PROC { r.rets, r.nrets = ti_returns(t); }
+}
+
+// Entry t, with the parts in r, into ti_rec.
+ti_entry :: (t: u32, r: *TiRefs) {
+    l := *ti_lay;
+    ti_begin(l.size);
+    kind := ti_kind(t);
+    if kind < 0 { return; }
+    tt := *ty_table[t];
+    k := tt.kind;
+    ti_put(l.o_kind, kind, 1);
+    if tt.signed { ti_put(l.o_signed, 1, 1); }
+    ti_put(l.o_size, tt.size, 8);
+    ti_put(l.o_align, tt.align, 8);
+    ti_slice(l.o_name, r.name, r.name_len);
+    if k == .POINTER || k == .SLICE || k == .ARRAY || k == .ENUM || k == .RESIZABLE { ti_put(l.o_elem, cast(s64) tt.elem, 4); }
+    if k == .ARRAY { ti_put(l.o_count, cast(s64) tt.count, 8); }
+    ti_slice(l.o_fields, r.fields, r.nfields);
+    ti_slice(l.o_values, r.values, r.nvalues);
+    ti_slice(l.o_returns, r.rets, r.nrets);
+}
+
+// --- In the program ---
+
+// The types the program can hold as a value: those of the type constants
+// and Any values of the procedures built, and the Type values in the
+// bytes of their constants and of the globals (cg_prog.joy). One byte per
+// type number, 1 for marked.
+ti_marks: Arena;
+ti_marking: bool;
+
+// Starts the marking of types: empties ti_marks and turns marking on.
+ti_mark_start :: () {
+    arena_init(*ti_marks);
+    ti_marking = true;
+}
+
+// Marks type t as one the program can hold as a value. Does nothing
+// when marking is off or t is not a type.
+ti_mark :: (t: u32) {
+    if !ti_marking || t == 0 || cast(s64) t >= ty_count { return; }
+    arena_commit(*ti_marks, ty_count);
+    ti_marks.base[cast(s64) t] = 1;
+}
+
+// Marks the types of the Type values in the bytes at p, a value of type t.
+ti_mark_bytes :: (t: u32, p: *u8) {
+    k := ty_table[t].kind;
+    if k == .TYPE {
+        ti_mark((cast(*u32) p).*);
+    } else if k == .STRUCT || k == .TUPLE {
+        f := ty_table[t].fields;
+        while f != 0 {
+            ti_mark_bytes(ty_fields[f].ty, *p[ty_fields[f].offset]);
+            f = ty_fields[f].next;
+        }
+    } else if k == .ARRAY {
+        ti_mark_elems(ty_table[t].elem, []u8{p, ty_table[t].size});
+    }
+}
+
+// The same for the values of type t in s, one after another.
+ti_mark_elems :: (t: u32, s: string) {
+    size := ty_table[t].size;
+    if size == 0 || !ti_holds_type(t) { return; }
+    for i in 0..<s.count / size { ti_mark_bytes(t, *s[i * size]); }
+}
+
+// Can a value of type t hold a Type value in its bytes?
+ti_holds_type :: (t: u32) -> bool {
+    k := ty_table[t].kind;
+    if k == .TYPE { return true; }
+    if k == .ARRAY { return ti_holds_type(ty_table[t].elem); }
+    if k == .STRUCT || k == .TUPLE {
+        f := ty_table[t].fields;
+        while f != 0 {
+            if ti_holds_type(ty_fields[f].ty) { return true; }
+            f = ty_fields[f].next;
+        }
+    }
+    return false;
+}
+
+// Marks t, and puts it on the list at ti_tmp, if it is not marked yet.
+ti_mark_more :: (t: u32, n: s64) {
+    if t == 0 || cast(s64) t >= n || ti_marks.base[cast(s64) t] != 0 { return; }
+    ti_marks.base[cast(s64) t] = 1;
+    (cast(*s64) arena_alloc(*ti_tmp, 8)).* = cast(s64) t;
+}
+
+// The table, after every procedure, with an entry for type 0 (no type)
+// and for each marked type and each type their entries name: the parts of
+// all entries first, then the entries in one piece at label, then at
+// index_label the entry of each type number up to the last marked one (0
+// for an unmarked type).
+ti_write_program :: (label: s64, index_label: s64) {
+    ti_init();
+    ti_ct = false;
+    ti_marking = false;
+    n := ty_count;
+    arena_commit(*ti_marks, n);
+    ti_mark_named(n);
+    // Entry 0 is type 0; entry e + 1 is the type at index e of the marks.
+    count := 1;
+    last := 0;
+    index := cast(*u32) arena_alloc(*misc, n * 4 + 8);
+    index[0] = 0;
+    for t in 1..<n {
+        index[t] = 0;
+        if ti_marks.base[t] != 0 {
+            index[t] = cast(u32) count;
+            count += 1;
+            last = t;
+        }
+    }
+    types := cast(*u32) arena_alloc(*misc, count * 4 + 8);
+    types[0] = 0;
+    for t in 1..<n {
+        if index[t] != 0 { types[cast(s64) index[t]] = cast(u32) t; }
+    }
+    parts := cast(*TiRefs) arena_alloc(*misc, count * size_of(TiRefs));
+    for e in 0..<count { ti_parts(types[e], *parts[e]); }
+    obj_align(SECT_RDATA, 16);
+    ti_place(label);
+    for e in 0..<count {
+        ti_entry(types[e], *parts[e]);
+        ti_flush();
+    }
+    ti_place(index_label);
+    for t in 0..<last + 1 { obj_int(SECT_RDATA, cast(s64) index[t], 4); }
+}
+
+// Marks what the entries of the marked types name, of the n types: the
+// marked types, then what their entries name, as a list of s64 in
+// ti_tmp.
+ti_mark_named :: (n: s64) {
+    // The marked types, then what their entries name, as a list of s64.
+    k := ti_tmp.used;
+    for t in 1..<n {
+        if ti_marks.base[t] != 0 { (cast(*s64) arena_alloc(*ti_tmp, 8)).* = t; }
+    }
+    while k < ti_tmp.used {
+        t := cast(u32) (cast(*s64) *ti_tmp.base[k]).*;
+        k += 8;
+        tt := *ty_table[t];
+        if tt.kind == .POINTER || tt.kind == .SLICE || tt.kind == .ARRAY || tt.kind == .ENUM || tt.kind == .RESIZABLE { ti_mark_more(tt.elem, n); }
+        if tt.kind == .STRUCT || tt.kind == .PROC || tt.kind == .TUPLE {
+            f := tt.fields;
+            while f != 0 {
+                ti_mark_more(ty_fields[f].ty, n);
+                f = ty_fields[f].next;
+            }
+        }
+        if tt.kind == .PROC && tt.ret != 0 {
+            if ty_table[tt.ret].kind == .TUPLE {
+                r := ty_table[tt.ret].fields;
+                while r != 0 {
+                    ti_mark_more(ty_fields[r].ty, n);
+                    r = ty_fields[r].next;
+                }
+            } else {
+                ti_mark_more(tt.ret, n);
+            }
+        }
+    }
+}
+
+// Places data label label at the end of .rdata.
+ti_place :: (label: s64) {
+    lb := *obj_labels()[label];
+    lb.sect = SECT_RDATA;
+    lb.pos = obj_rdata.used;
+}
+
+// --- At compile time ---
+
+ir_ct_ti: Arena;            // the entries, indexed by type
+ir_ct_ti_data: Arena;       // what they point at
+ti_ct_count: s64;           // types with an entry
+ti_ct_wait: Arena;          // u32: struct and enum types whose entry waits for them
+ti_ct_nwait: s64;
+ti_ct_started: bool;
+ti_ct_busy: bool;           // in ti_ct_sync: a #run it starts sees the table as it is
+
+// Entries for every type there is now, and for structs and enums done
+// since.
+ti_ct_sync :: () {
+    if ti_ct_busy { return; }
+    ti_ct_busy = true;
+    if !ti_ct_started {
+        ti_init();
+        arena_init_low(*ir_ct_ti, 0x8000000);
+        arena_init_low(*ir_ct_ti_data, 0x8000000);
+        arena_init(*ti_ct_wait);
+        ti_ct_started = true;
+    }
+    saved_ct := ti_ct;
+    ti_ct = true;
+    size := ti_lay.size;
+    more := true;
+    while more {
+        while ti_ct_count < ty_count {
+            t := cast(u32) ti_ct_count;
+            ti_ct_count += 1;
+            arena_commit(*ir_ct_ti, (ty_count + 1) * size);
+            ti_ct_fill(t);
+            if !ti_final(t) {
+                arena_commit(*ti_ct_wait, (ti_ct_nwait + 1) * 4);
+                (cast(*u32) ti_ct_wait.base)[ti_ct_nwait] = t;
+                ti_ct_nwait += 1;
+            }
+        }
+        // Laying out may make new types.
+        more = ti_ct_lay_out();
+    }
+    arena_commit(*ir_ct_ti, (ty_count + 1) * size);
+    wait := cast(*u32) ti_ct_wait.base;
+    i := 0;
+    while i < ti_ct_nwait {
+        t := wait[i];
+        if ti_final(t) {
+            ti_ct_fill(t);
+            ti_ct_nwait -= 1;
+            wait[i] = wait[ti_ct_nwait];
+        } else {
+            i += 1;
+        }
+    }
+    ir_ct_ti.used = ti_ct_count * size;
+    ti_ct = saved_ct;
+    ti_ct_busy = false;
+}
+
+// Lays out the waiting structs and works out the waiting enums that the
+// program declares, as the program will: their entries are then the ones
+// the program gets. Instances of polymorphic structs too: the checker
+// lays out every instance at its end (ck_lay_out_instances), so doing it
+// now gives the same layout. True if it did any.
+ti_ct_lay_out :: () -> bool {
+    did := false;
+    for i in 0..<ti_ct_nwait {
+        t := (cast(*u32) ti_ct_wait.base)[i];
+        d := ty_table[t].decl;
+        if ck_decls[d].state == 0 && ti_may_lay_out(d) {
+            ck_complete(t, ck_tok(ck_decls[d].node));
+            did = true;
+        }
+    }
+    return did;
+}
+
+// A struct or enum declaration d that may be laid out now: not an
+// instance whose where condition is false, failed or being worked out.
+ti_may_lay_out :: (d: u32) -> bool {
+    i := ck_decls[d].offset;
+    if i == 0 || ck_decls[d].kind != .TYPE { return true; }
+    rec := *ck_insts[i];
+    return !rec.where_false && !rec.where_failed && !rec.in_where;
+}
+
+// Builds the entry of type t and copies it to its place in the
+// compile-time table ir_ct_ti.
+ti_ct_fill :: (t: u32) {
+    parts: TiRefs;
+    ti_parts(t, *parts);
+    ti_entry(t, *parts);
+    ti_copy_to(*ir_ct_ti.base[cast(s64) t * ti_lay.size]);
+}
+
+// The value of runtime_type_infos at compile time.
+ti_ct_table :: () -> u64 {
+    ti_ct_sync();
+    return cast(u64) cast(s64) ir_ct_ti.base;
+}

@@ -1,0 +1,145 @@
+// main.joy: the IR prototype's command line (milestone 1.5).
+//
+//     irrun <input.joy> [build | dump <out.bin>]
+//
+// Reads, lexes, parses and checks the program with joy1's front end and
+// checker, builds the IR of every procedure, and runs main in the
+// interpreter (not with "build"). A call to a procedure named print_u64
+// is done by the interpreter itself: it writes the number and a line end.
+// Writes what the program prints, then one line:
+//
+//     lines <n> procs <n> unsupported <n> ins <n> code <n> freq <n>
+//     front <ticks> build <ticks> lower <ticks> run <ticks> steps <n> result <n>
+//
+// Ticks are QueryPerformanceCounter units; freq is ticks per second.
+// steps is the number of flat-code instructions run. Unsupported
+// procedures are listed on standard error.
+//
+// "dump" writes the flat code to a file for interp_c.c, the same
+// interpreter in C (ir-interp-1.5.md), then runs main: five s64 numbers
+// (procedures, code entries, argument entries, the number of main,
+// constants), then per procedure seven s64 (code, nslots, nparams, frame,
+// builtin, first constant, constants; nslots is -1 for an unsupported
+// one), the code (16 bytes each), the arguments (s32 each), the slots of
+// the constants and their values (s64 each).
+
+QueryPerformanceCounter :: (count: *s64) -> s32 #foreign kernel32;
+QueryPerformanceFrequency :: (freq: *s64) -> s32 #foreign kernel32;
+
+ir_field :: (label: *u8, v: s64) {
+    buf_cstr(*ir_out, label);
+    buf_dec(*ir_out, v);
+}
+
+main :: () -> s64 {
+    args_split();
+    usage_ok := arg_count == 2 || (arg_count == 3 && cstr_eq(arg_words[2], "build")) ||
+                (arg_count == 4 && cstr_eq(arg_words[2], "dump"));
+    if !usage_ok {
+        sys_write_error("usage: irrun <input.joy> [build | dump <out.bin>]\n");
+        return EXIT_FILE_ERROR;
+    }
+    buf_init(*ir_out, 1 << 16, GetStdHandle(STD_OUTPUT));
+    freq: s64;
+    t0: s64;
+    t1: s64;
+    t2: s64;
+    t3: s64;
+    QueryPerformanceFrequency(*freq);
+    QueryPerformanceCounter(*t0);
+    lexer_init();
+    types_init();
+    check_init();
+    load_program(*arg_words[1], 1);
+    check_program();
+    QueryPerformanceCounter(*t1);
+    ir_build_program();
+    QueryPerformanceCounter(*t2);
+
+    unsupported: s64 = 0;
+    i: s64 = 0;
+    while i < ir_nfuncs {
+        f := *ir_funcs[i];
+        if f.bad != null {
+            unsupported += 1;
+            sys_write_error("unsupported: ");
+            sys_write_error(f.decl.name.text);
+            sys_write_error(" (");
+            sys_write_error(f.bad);
+            sys_write_error(")\n");
+        }
+        i += 1;
+    }
+
+    result: s64 = 0;
+    main_decl := lookup_in(cast(*Module) modules.items[0], intern_cstr("main"));
+    if arg_count == 4 { ir_dump(arg_words[3], main_decl.mag - 1); }
+    if arg_count != 3 {
+        ir_stack = cast(*s64) mem_alloc(IR_STACK_WORDS * 8);
+        ir_sp = 0;
+        result = ir_call_func(main_decl.mag - 1, ir_stack, 0);
+    }
+    QueryPerformanceCounter(*t3);
+
+    lines: s64 = 0;
+    i = 0;
+    while i < src_files.count {
+        sf := cast(*SrcFile) src_files.items[i];
+        j: s64 = 0;
+        while j < sf.len {
+            if sf.text[j] == 10 { lines += 1; }
+            j += 1;
+        }
+        i += 1;
+    }
+    ir_field("lines ", lines);
+    ir_field(" procs ", ir_nfuncs);
+    ir_field(" unsupported ", unsupported);
+    ir_field(" ins ", ir_total_ins);
+    ir_field(" code ", ir_ncode);
+    ir_field(" freq ", freq);
+    ir_field(" front ", t1 - t0);
+    ir_field(" build ", t2 - t1);
+    ir_field(" lower ", ir_lower_ticks);
+    ir_field(" run ", t3 - t2);
+    ir_field(" steps ", ir_steps);
+    ir_field(" result ", result);
+    buf_byte(*ir_out, 10);
+    buf_flush(*ir_out);
+    return 0;
+}
+
+ir_dump_word :: (b: *Buf, v: s64) {
+    x := v;
+    buf_bytes(b, cast(*u8) *x, 8);
+}
+
+ir_dump :: (path: *u8, main_index: s64) {
+    file := file_create(path);
+    if file == null { fail_read(path); }
+    b: Buf;
+    buf_init(*b, 1 << 16, file);
+    ir_dump_word(*b, ir_nfuncs);
+    ir_dump_word(*b, ir_ncode);
+    ir_dump_word(*b, ir_nargs);
+    ir_dump_word(*b, main_index);
+    ir_dump_word(*b, ir_kslot.count);
+    i: s64 = 0;
+    while i < ir_nfuncs {
+        f := *ir_funcs[i];
+        ir_dump_word(*b, f.code);
+        if f.bad != null { ir_dump_word(*b, -1); } else { ir_dump_word(*b, f.nslots); }
+        ir_dump_word(*b, f.nparams);
+        ir_dump_word(*b, f.frame);
+        ir_dump_word(*b, f.builtin);
+        ir_dump_word(*b, f.kfirst);
+        ir_dump_word(*b, f.kcount);
+        i += 1;
+    }
+    buf_bytes(*b, cast(*u8) ir_code, ir_ncode * size_of(IrCode));
+    buf_bytes(*b, cast(*u8) ir_args, ir_nargs * 4);
+    buf_bytes(*b, cast(*u8) ir_kslot.items, ir_kslot.count * 8);
+    buf_bytes(*b, cast(*u8) ir_kval.items, ir_kval.count * 8);
+    buf_flush(*b);
+    CloseHandle(file);
+}

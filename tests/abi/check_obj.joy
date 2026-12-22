@@ -1,0 +1,435 @@
+// The .obj output of joyc (milestone 2.4.6, docs/plan/joyc-abi-debug.md).
+//
+// Builds tests/abi/joylib/joylib.joy with "joyc build --obj", with and
+// without --no-debug; compiles tests/abi/joylib/host.c with cl /c; links the
+// two objects with link.exe and with lld-link; and checks that
+//
+// - dumpbin /symbols shows the sections, "__imp_<name>" undefined for each
+//   foreign procedure, and the #export procedures as the only external
+//   symbols defined;
+// - dumpbin /relocations shows REL32 only in .text, ADDR64 only in .rdata
+//   and .data, and ADDR32NB only in .pdata;
+// - each host.exe calls the exports (the first call starts the Joy runtime;
+//   one calls back into C) and prints host.out;
+// - "host.exe fail" makes a bounds check in the Joy code fail: exit code 124
+//   and fail.err on standard error (only its first line with --no-debug).
+//
+// Usage: joy run tests/abi/check_obj.joy [--joyc build/joyc/joyc.exe]
+// Work files go to tests/work/check_obj/. Needs the Visual Studio C++ build
+// tools (vcvars64.bat) and LLVM (lld-link).
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+sort :: #import "std/sort";
+map :: #import "std/map";
+
+kernel32 :: #library "kernel32";
+GetFullPathNameW :: (name: *u16, size: u32, buffer: *u16, part: **u16) -> u32 #foreign kernel32;
+
+LLD_LINK :: "C:\\Program Files\\LLVM\\bin\\lld-link.exe";
+VSWHERE :: "C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe";
+
+Env :: struct {
+    keys: [..]string;
+    vals: [..]string;
+}
+
+concat :: (a: string, b: string) -> string {
+    sb: str.Builder;
+    str.append(*sb, a);
+    str.append(*sb, b);
+    return str.to_string(*sb);
+}
+
+utf8_replace :: (s: string) -> string {
+    if str.valid(s) { return s; }
+    b: str.Builder;
+    i := 0;
+    while i < s.count {
+        r, n := str.decode(s, i);
+        str.append_rune(*b, r);
+        i += n;
+    }
+    return str.to_string(*b);
+}
+
+text_of :: (s: string) -> string {
+    return kit.unix_lines(utf8_replace(s));
+}
+
+chars_head :: (s: string, n: s64) -> string {
+    decoded := utf8_replace(s);
+    count := 0;
+    i := 0;
+    while i < decoded.count && count < n {
+        r, size := str.decode(decoded, i);
+        i += size;
+        count += 1;
+    }
+    return decoded[0..<i];
+}
+
+text_head :: (s: string, n: s64) -> string {
+    return chars_head(kit.unix_lines(utf8_replace(s)), n);
+}
+
+first_line_keepends :: (s: string) -> string {
+    at := str.find_byte(s, #char "\n");
+    if at < 0 { return s; }
+    return s[0..<at + 1];
+}
+
+split_ws :: (line: string) -> [..]string {
+    out: [..]string;
+    i := 0;
+    while i < line.count {
+        while i < line.count && str.is_space(line[i]) { i += 1; }
+        if i >= line.count { break; }
+        start := i;
+        while i < line.count && !str.is_space(line[i]) { i += 1; }
+        array_add(*out, line[start..<i]);
+    }
+    return out;
+}
+
+py_repr_str :: (s: string) -> string {
+    quote: u8 = #char "'";
+    has_single := false;
+    has_double := false;
+    for c in s {
+        if c == #char "'" { has_single = true; }
+        if c == #char "\"" { has_double = true; }
+    }
+    if has_single && !has_double { quote = #char "\""; }
+    b: str.Builder;
+    str.append_byte(*b, quote);
+    digits := "0123456789abcdef";
+    for c in s {
+        if c == quote || c == #char "\\" {
+            str.append_byte(*b, #char "\\");
+            str.append_byte(*b, c);
+        } else if c == #char "\n" {
+            str.append(*b, "\\n");
+        } else if c == #char "\r" {
+            str.append(*b, "\\r");
+        } else if c == #char "\t" {
+            str.append(*b, "\\t");
+        } else if c < 0x20 || c == 0x7F {
+            str.append(*b, "\\x");
+            str.append_byte(*b, digits[c >> 4]);
+            str.append_byte(*b, digits[c & 15]);
+        } else {
+            str.append_byte(*b, c);
+        }
+    }
+    str.append_byte(*b, quote);
+    return str.to_string(*b);
+}
+
+py_repr_list :: (items: []string) -> string {
+    b: str.Builder;
+    str.append_byte(*b, #char "[");
+    for x, i in items {
+        if i > 0 { str.append(*b, ", "); }
+        str.append(*b, py_repr_str(x));
+    }
+    str.append_byte(*b, #char "]");
+    return str.to_string(*b);
+}
+
+array_equal :: (a: []string, b: []string) -> bool {
+    if a.count != b.count { return false; }
+    for i in 0..<a.count {
+        if !str.equal(a[i], b[i]) { return false; }
+    }
+    return true;
+}
+
+append_all :: (dst: *[..]string, src: []string) {
+    for x in src { array_add(dst, x); }
+}
+
+resolve_path :: (p: string) -> string {
+    w := os.to_wide(p);
+    n := GetFullPathNameW(w, 0, null, null);
+    buffer := cast(*u16) alloc((cast(s64) n + 1) * 2);
+    got := GetFullPathNameW(w, cast(u32) (n + 1), buffer, null);
+    res := os.from_wide(buffer, cast(s64) got);
+    free(cast(*u8) w);
+    free(cast(*u8) buffer);
+    return res;
+}
+
+case_dir :: () -> string {
+    return kit.path(kit.root(), "tests", "abi", "joylib");
+}
+
+work_dir :: () -> string {
+    return kit.path(kit.root(), "tests", "work", "check_obj");
+}
+
+exports_names :: () -> [..]string {
+    out: [..]string;
+    array_add(*out, "add");
+    array_add(*out, "apply_twice");
+    array_add(*out, "call_count");
+    array_add(*out, "fail");
+    array_add(*out, "hello");
+    array_add(*out, "scale");
+    return out;
+}
+
+env_get :: (env: Env, name: string) -> string {
+    wanted := kit.lower(name);
+    for i in 0..<env.keys.count {
+        if str.equal(kit.lower(env.keys[i]), wanted) { return env.vals[i]; }
+    }
+    return "";
+}
+
+msvc_env :: () -> Env {
+    r := kit.run(kit.words(VSWHERE, "-latest", "-products", "*", "-property", "installationPath"));
+    dir_vs := str.trim(text_of(r.output));
+    bat_dir := os.join(os.join(os.join(dir_vs, "VC"), "Auxiliary"), "Build");
+    cmd_text := "call .\\vcvars64.bat >nul 2>&1 && set";
+    r2 := kit.run(kit.words("cmd.exe", "/c", cmd_text), bat_dir);
+    env: Env;
+    for line in kit.lines(r2.output) {
+        eq := str.find_byte(line, #char "=");
+        if eq >= 0 {
+            array_add(*env.keys, line[0..<eq]);
+            array_add(*env.vals, line[eq + 1..<line.count]);
+        }
+    }
+    return env;
+}
+
+apply_env :: (env: Env) {
+    for i in 0..<env.keys.count {
+        if env.keys[i].count > 0 {
+            os.set_env(env.keys[i], env.vals[i]);
+        }
+    }
+}
+
+strip_quotes :: (s: string) -> string {
+    if s.count >= 2 && s[0] == #char "\"" && s[s.count - 1] == #char "\"" {
+        return s[1..<s.count - 1];
+    }
+    return s;
+}
+
+tool :: (env: Env, name: string) -> string {
+    path_value := env_get(env, "PATH");
+    dirs := str.split(path_value, ";");
+    for d in dirs {
+        dir := strip_quotes(d);
+        if dir.count == 0 { continue; }
+        candidate := os.join(dir, name);
+        if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+        if str.find_byte(name, #char ".") < 0 {
+            candidate = os.join(dir, concat(name, ".exe"));
+            if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+            candidate = os.join(dir, concat(name, ".com"));
+            if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+            candidate = os.join(dir, concat(name, ".bat"));
+            if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+            candidate = os.join(dir, concat(name, ".cmd"));
+            if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+        }
+    }
+    return "";
+}
+
+check_symbols :: (dump: string) -> [..]string {
+    problems: [..]string;
+    defined: [..]string;
+    for line in kit.lines(dump) {
+        if !str.contains(line, "External") || !str.contains(line, "|") { continue; }
+        parts := str.split(line, "|");
+        if parts.count < 2 { continue; }
+        name := str.trim(parts[1]);
+        if str.contains(line, "UNDEF") {
+            if !str.starts_with(name, "__imp_") {
+                array_add(*problems, concat("undefined symbol ", name));
+            }
+        } else if str.contains(line, "SECT1") {
+            array_add(*defined, name);
+        } else {
+            array_add(*problems, fmt.sprint("external symbol % outside .text", name));
+        }
+    }
+    sort.sort(defined);
+    if !array_equal(defined, exports_names()) {
+        array_add(*problems, fmt.sprint("external symbols %, want %", py_repr_list(defined), py_repr_list(exports_names())));
+    }
+    return problems;
+}
+
+section_want :: (section: string) -> string {
+    if str.equal(section, ".text") { return "REL32"; }
+    if str.equal(section, ".rdata") { return "ADDR64"; }
+    if str.equal(section, ".data") { return "ADDR64"; }
+    if str.equal(section, ".pdata") { return "ADDR32NB"; }
+    return "";
+}
+
+lstrip_hash :: (s: string) -> string {
+    i := 0;
+    while i < s.count && s[i] == #char "#" { i += 1; }
+    return s[i..<s.count];
+}
+
+is_upper_hex :: (s: string) -> bool {
+    for c in s {
+        if !((c >= #char "0" && c <= #char "9") || (c >= #char "A" && c <= #char "F")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+check_relocations :: (dump: string, symbols: string) -> [..]string {
+    problems: [..]string;
+    names_map: map.Map(string, string);
+    for line in kit.lines(symbols) {
+        words := split_ws(line);
+        if words.count > 2 && str.starts_with(words[2], "SECT") && str.contains(line, "Static") {
+            parts := str.split(line, "|");
+            if parts.count > 1 {
+                map.put(*names_map, words[2][4..<words[2].count], str.trim(parts[1]));
+            }
+        }
+    }
+    has_section := false;
+    section_name := "";
+    count := 0;
+    for line in kit.lines(dump) {
+        words := split_ws(line);
+        if words.count > 0 && str.equal(words[0], "RELOCATIONS") {
+            if words.count > 1 {
+                val, ok := map.get(*names_map, lstrip_hash(words[1]));
+                if ok {
+                    section_name = val;
+                    has_section = true;
+                } else {
+                    section_name = "";
+                    has_section = false;
+                }
+            }
+        } else if has_section && words.count >= 5 && is_upper_hex(words[0]) {
+            count += 1;
+            if !str.equal(section_want(section_name), words[1]) {
+                array_add(*problems, fmt.sprint("% relocation in %", words[1], section_name));
+            }
+        }
+    }
+    if count == 0 {
+        array_add(*problems, "no relocations listed");
+    }
+    return problems;
+}
+
+run_host :: (exe: string, debug: bool) -> [..]string {
+    problems: [..]string;
+    parent := os.dir_name(exe);
+    exe_name := os.base_name(exe);
+    r := kit.run(kit.words(exe), parent, "", 60000);
+    want_host := text_of(kit.read(os.join(case_dir(), "host.out")));
+    if r.exit_code != 0 || !str.equal(text_of(r.output), want_host) {
+        array_add(*problems, fmt.sprint("% exit %, printed % %", exe_name, r.exit_code, py_repr_str(text_of(r.output)), py_repr_str(text_of(r.errors))));
+    }
+    r = kit.run(kit.words(exe, "fail"), parent, "", 60000);
+    want_fail := text_of(kit.read(os.join(case_dir(), "fail.err")));
+    if !debug { want_fail = first_line_keepends(want_fail); }
+    if r.exit_code != 124 || !str.equal(text_of(r.errors), want_fail) {
+        array_add(*problems, fmt.sprint("% fail: exit %, standard error %", exe_name, r.exit_code, py_repr_str(text_of(r.errors))));
+    }
+    return problems;
+}
+
+check :: (joyc: string, env: Env, work: string, debug: bool) -> [..]string {
+    kit.make_dirs(work);
+    cases := case_dir();
+    build_words: [..]string;
+    array_add(*build_words, joyc);
+    array_add(*build_words, "build");
+    if !debug { array_add(*build_words, "--no-debug"); }
+    array_add(*build_words, "--obj");
+    array_add(*build_words, "-o");
+    array_add(*build_words, os.join(work, "joylib.obj"));
+    array_add(*build_words, "joylib.joy");
+    p := kit.run(build_words, cases);
+    if p.exit_code != 0 {
+        return kit.words(fmt.sprint("joyc exit %: %", p.exit_code, text_head(p.errors, 300)));
+    }
+    host_c := os.join(cases, "host.c");
+    p = kit.run(kit.words(tool(env, "cl"), "/nologo", "/W3", "/c", host_c), work);
+    if p.exit_code != 0 {
+        return kit.words(fmt.sprint("cl exit %: %", p.exit_code, text_head(p.output, 300)));
+    }
+    problems: [..]string;
+    dumpbin := tool(env, "dumpbin");
+    symbols := kit.run(kit.words(dumpbin, "/nologo", "/symbols", "joylib.obj"), work);
+    relocations := kit.run(kit.words(dumpbin, "/nologo", "/relocations", "joylib.obj"), work);
+    if symbols.exit_code != 0 || relocations.exit_code != 0 {
+        array_add(*problems, "dumpbin cannot read joylib.obj");
+    }
+    append_all(*problems, check_symbols(text_of(symbols.output)));
+    append_all(*problems, check_relocations(text_of(relocations.output), text_of(symbols.output)));
+    for k in 0..<2 {
+        linker_name := "link";
+        linker := tool(env, "link");
+        with_nologo := true;
+        if k == 1 {
+            linker_name = "lld";
+            linker = LLD_LINK;
+            with_nologo = false;
+        }
+        exe := os.join(work, fmt.sprint("host_%.exe", linker_name));
+        args: [..]string;
+        array_add(*args, linker);
+        if with_nologo { array_add(*args, "/nologo"); }
+        array_add(*args, "host.obj");
+        array_add(*args, "joylib.obj");
+        array_add(*args, fmt.sprint("/out:%", os.base_name(exe)));
+        p = kit.run(args, work);
+        combined := text_of(concat(p.output, p.errors));
+        if p.exit_code != 0 || str.trim(combined).count > 0 {
+            array_add(*problems, fmt.sprint("% exit %: %", linker_name, p.exit_code, text_head(concat(p.output, p.errors), 300)));
+            continue;
+        }
+        append_all(*problems, run_host(exe, debug));
+    }
+    return problems;
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    def_joyc := kit.path(kit.root(), "build", "joyc", "joyc.exe");
+    joyc_arg := kit.option(*o, "--joyc", def_joyc);
+    kit.rest(*o);
+    joyc := resolve_path(joyc_arg);
+    env := msvc_env();
+    apply_env(env);
+    work_root := work_dir();
+    kit.remove_tree(work_root);
+    failed := 0;
+    for k in 0..<2 {
+        debug := k == 0;
+        name := "debug";
+        if !debug { name = "no-debug"; }
+        problems := check(joyc, env, os.join(work_root, name), debug);
+        if problems.count > 0 {
+            for p in problems { print("FAIL %: %\n", name, p); }
+            failed += 1;
+        } else {
+            print("PASS %\n", name);
+        }
+    }
+    print("check_obj: 2 builds, % failed\n", failed);
+    if failed > 0 { return 1; }
+    return 0;
+}

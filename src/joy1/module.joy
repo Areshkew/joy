@@ -1,0 +1,159 @@
+// module.joy: source files, #load and #import (docs/language/joy1.md
+// section 4).
+//
+// The program's own module holds the files given on the command line.
+// "#load" adds a file to the current module; each file is loaded once.
+// "name :: #import "dir";" makes the folder dir, next to the current
+// file, a module: all its .joy files, in name order. The modules are
+// loaded depth first; meeting a module that is still loading is an
+// import cycle.
+
+modules: List;          // *Module; the index is Module.id
+loaded_files: Table;    // full path -> *SrcFile
+module_dirs: Table;     // full folder path -> *Module
+
+new_module :: (dir: *u8) -> *Module {
+    m := cast(*Module) mem_alloc(size_of(Module));
+    m.id = modules.count;
+    m.dir = dir;
+    table_init(*m.scope, 256);
+    list_push(*modules, cast(s64) m);
+    return m;
+}
+
+// Adds the file at path to module m and reads its tokens. Returns false
+// if the file cannot be read. A file loaded before is skipped.
+load_file :: (m: *Module, path: *u8) -> bool {
+    full := path_full(path);
+    if full == null { return false; }
+    if table_get(*loaded_files, full, cstr_len(full)) != 0 { return true; }
+    f := cast(*SrcFile) mem_alloc(size_of(SrcFile));
+    f.path = path;
+    f.full = full;
+    f.text = file_read(path, *f.len);
+    if f.text == null { return false; }
+    f.module = m;
+    table_put(*loaded_files, full, cstr_len(full), cast(s64) f);
+    list_push(*src_files, cast(s64) f);
+    index := src_files.count - 1;
+    lex_file(index);
+    list_push(*m.files, index);
+    return true;
+}
+
+// Parses every file of m, including the ones its #load lines add.
+parse_module :: (m: *Module) {
+    i: s64 = 0;
+    while i < m.files.count {
+        f := cast(*SrcFile) src_files.items[m.files.items[i]];
+        parse_file(f.tokens, m, f);
+        i = i + 1;
+    }
+}
+
+new_decl :: (kind: s64, name: *Name, node: *Node, m: *Module) -> *Decl {
+    d := cast(*Decl) mem_alloc(size_of(Decl));
+    d.kind = kind;
+    d.name = name;
+    d.node = node;
+    d.module = m;
+    return d;
+}
+
+// A declaration may not use a built-in type name.
+check_not_reserved :: (name: *Name, pos: s64) {
+    if name.builtin != null { fail_name(pos, "'", name, "' is a reserved type name"); }
+}
+
+// Called by the parser for each top-level declaration of a file.
+add_top_decl :: (m: *Module, file: *SrcFile, n: *Node) {
+    if n.kind == D_LOAD {
+        path := path_join(file.path, n.str);
+        if !load_file(m, path) { fail_name(n.pos, "cannot read file '", intern(path, cstr_len(path)), "'"); }
+        return;
+    }
+    kind: s64 = 0;
+    k := n.kind;
+    if k == D_PROC {
+        kind = DK_PROC;
+        if n.a == null { kind = DK_FOREIGN; }
+    } else if k == D_STRUCT || k == D_ENUM {
+        kind = DK_TYPE;
+    } else if k == D_CONST {
+        kind = DK_CONST;
+    } else if k == D_GLOBAL {
+        kind = DK_GLOBAL;
+    } else if k == D_LIBRARY {
+        kind = DK_LIBRARY;
+    } else {
+        kind = DK_MODULE;
+    }
+    check_not_reserved(n.name, n.pos);
+    old := cast(*Decl) table_get(*m.scope, n.name.text, n.name.len);
+    if old != null {
+        err_start(n.pos);
+        err_text("'");
+        err_name(n.name);
+        err_text("' is already declared at ");
+        err_pos(old.node.pos);
+        err_end();
+    }
+    d := new_decl(kind, n.name, n, m);
+    n.decl = d;
+    table_put(*m.scope, n.name.text, n.name.len, cast(s64) d);
+    list_push(*m.decls, cast(s64) d);
+}
+
+// Loads the modules that m imports, and theirs, depth first.
+load_imports :: (m: *Module) {
+    m.state = 1;
+    i: s64 = 0;
+    while i < m.decls.count {
+        d := cast(*Decl) m.decls.items[i];
+        if d.kind == DK_MODULE {
+            n := d.node;
+            dir := path_join(pos_file(n.pos).path, n.str);
+            full := path_full(dir);
+            target: *Module;
+            if full != null {
+                target = cast(*Module) table_get(*module_dirs, full, cstr_len(full));
+            }
+            if target == null {
+                files: List;
+                if full == null || !dir_list_joy(dir, *files) {
+                    fail_name(n.pos, "cannot read folder '", intern(dir, cstr_len(dir)), "'");
+                }
+                target = new_module(full);
+                table_put(*module_dirs, full, cstr_len(full), cast(s64) target);
+                j: s64 = 0;
+                while j < files.count {
+                    path := cast(*u8) files.items[j];
+                    if !load_file(target, path) { fail_read(path); }
+                    j = j + 1;
+                }
+                parse_module(target);
+                load_imports(target);
+            } else if target.state == 1 {
+                fail(n.pos, "import cycle: this module is already being imported");
+            }
+            d.target = target;
+        }
+        i = i + 1;
+    }
+    m.state = 2;
+}
+
+// Reads the files given on the command line and everything they load
+// and import.
+load_program :: (paths: **u8, count: s64) {
+    table_init(*loaded_files, 256);
+    table_init(*module_dirs, 64);
+    m := new_module(null);
+    i: s64 = 0;
+    while i < count {
+        if !load_file(m, paths[i]) { fail_read(paths[i]); }
+        i = i + 1;
+    }
+    parse_module(m);
+    load_imports(m);
+}

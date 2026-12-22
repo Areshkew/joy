@@ -1,0 +1,143 @@
+// ir_host_windows.joy: how joyc run (ir_run.joy) calls foreign procedures on
+// Windows, and how a program ends that has a fault. ir_host_linux.joy does
+// the same on Linux.
+
+ir_LoadLibraryA :: (name: *u8) -> *u8 #foreign kernel32 "LoadLibraryA";
+ir_GetProcAddress :: (module: *u8, name: *u8) -> *u8 #foreign kernel32 "GetProcAddress";
+VirtualProtect :: (addr: *u8, size: s64, protect: u32, old: *u32) -> s32 #foreign kernel32;
+RtlAddFunctionTable :: (table: *u8, count: u32, base: *u8) -> u8 #foreign kernel32;
+SetUnhandledExceptionFilter :: (filter: (*u8) -> s32) -> *u8 #foreign kernel32;
+
+PAGE_EXECUTE_READ :: 0x20;
+IR_CRASH_ACCESS :: 0xC0000005;  // the exception codes of faults (ir_crash)
+IR_CRASH_DIVIDE :: 0xC0000094;
+IR_THREAD :: 0x4A4F59;          // the handle CreateThread gives
+IR_HOST_THREAD :: 2;            // the kinds of ir_host_kind
+IR_HOST_WAIT :: 3;
+IR_HOST_COMMAND_LINE :: 4;
+IR_HOST_COMMAND_LINE_W :: 5;
+
+// The kind of foreign procedure d, fname of dll: 1 for one to find and
+// call, or one that ir_host_call does.
+ir_host_kind :: (d: u32, dll: *u8, fname: *u8) -> u8 {
+    if same_cstr(fname, "CreateThread") { return IR_HOST_THREAD; }
+    if same_cstr(fname, "WaitForSingleObject") { return IR_HOST_WAIT; }
+    if same_cstr(fname, "GetCommandLineA") { return IR_HOST_COMMAND_LINE; }
+    if same_cstr(fname, "GetCommandLineW") { return IR_HOST_COMMAND_LINE_W; }
+    return 1;
+}
+
+// Does the call of foreign procedure d, whose kind is not 1. CreateThread
+// runs its start procedure at once, on this thread; WaitForSingleObject on
+// that thread returns 0.
+ir_host_call :: (d: u32, v: *u64) -> u64 {
+    if ir_fkind[d] == IR_HOST_THREAD {
+        // CreateThread(sec, stack, start, param, flags, id).
+        c: IrCode;
+        c.aux = 1;
+        ir_call_value(v[2], *v[3], *c);
+        return IR_THREAD;
+    }
+    if ir_fkind[d] == IR_HOST_COMMAND_LINE { return cast(u64) cast(s64) ir_cmdline; }
+    if ir_fkind[d] == IR_HOST_COMMAND_LINE_W { return cast(u64) cast(s64) to_wide(ir_cmdline); }
+    if v[0] == IR_THREAD { return 0; }
+    return cast(u64) WaitForSingleObject(cast(*u8) cast(s64) v[0], cast(u32) v[1]);
+}
+
+// The address of procedure fname of dll, or null.
+ir_host_symbol :: (dll: *u8, fname: *u8) -> *u8 {
+    h := ir_LoadLibraryA(dll);
+    if h == null { return null; }
+    return ir_GetProcAddress(h, fname);
+}
+
+// Gets ready to run the program: its command line, with the words of
+// joyc's after number stop, and its faults.
+ir_host_start :: (stop: s64) {
+    ir_make_cmdline(stop);
+    SetUnhandledExceptionFilter(ir_crash_filter);
+}
+
+// The command line the program sees: its first file, then the words
+// after "--", quoted when they have a space or are empty.
+ir_make_cmdline :: (stop: s64) {
+    n := 0;
+    for i in 0..<arg_count { n += cstr_len(arg_words[i]) + 3; }
+    ir_cmdline = arena_alloc(*misc, n + 1);
+    k := ir_cmd_word(0, arg_words[2]);
+    for i in stop + 1..<arg_count {
+        ir_cmdline[k] = 32;
+        k = ir_cmd_word(k + 1, arg_words[i]);
+    }
+    ir_cmdline[k] = 0;
+}
+
+// A fault of the program: info has the exception record.
+ir_crash_filter :: (info: *u8) -> s32 {
+    record := (cast(**u8) info).*;
+    ir_crash((cast(*u32) record).*);
+    return 0;
+}
+
+// Ends the program as Windows exception code does: its name and the stack
+// trace, and the code as the exit code.
+ir_crash :: (code: u32) {
+    what: *u8 = "exception";
+    if code == 0xC0000005 { what = "access violation"; }
+    else if code == 0xC0000094 { what = "integer division by zero"; }
+    else if code == 0xC0000095 { what = "integer overflow"; }
+    else if code == 0xC00000FD { what = "stack overflow"; }
+    else if code == 0xC000001D { what = "illegal instruction"; }
+    ir_crash_print(what, "exception", code);
+    ExitProcess(code);
+}
+
+// Machine code that calls the procedure at rcx with the r8 bytes of
+// arguments at rdx, and stores xmm0 at r9 (ir_machine_init). The first four
+// arguments go in the integer and the float registers, whatever they are.
+//
+//   push rbp; push rbx; mov rbp, rsp; mov r10, rcx; mov rbx, r9; sub rsp, r8
+//   next: sub r8, 8; mov rax, [rdx + r8]; mov [rsp + r8], rax; jnz next
+//   mov rcx, [rsp]; mov rdx, [rsp + 8]; mov r8, [rsp + 16]; mov r9, [rsp + 24]
+//   movsd xmm0, [rsp]; movsd xmm1, [rsp + 8]; movsd xmm2, [rsp + 16]
+//   movsd xmm3, [rsp + 24]; call r10; movsd [rbx], xmm0
+//   lea rsp, [rbp]; pop rbx; pop rbp; ret
+//
+// Its unwind data (UNWIND_INFO, then RUNTIME_FUNCTION) follows it, so that
+// Windows finds its way from a fault in the procedure to ir_crash_filter.
+IR_MACHINE_SIZE :: 108;
+IR_MACHINE_FUNCTION :: 96;      // where the RUNTIME_FUNCTION is
+ir_machine_code: *u8;           // the code in memory that can run, or null
+
+// The type of that code. A procedure type of a #foreign declaration
+// is #c_abi, so a call through a variable of that type follows the C rules,
+// also when joyc builds joyc, where other procedure values take the context
+// first. ir_ffi puts the code's address in such a variable; GetTickCount64
+// stands for any procedure of kernel32 and is not called.
+ir_call_machine :: (address: u64, v: *u64, size: s64, float: *u64) -> u64 #foreign kernel32 "GetTickCount64";
+
+// Puts the machine code in memory that can run.
+ir_machine_init :: () {
+    text: *u8 = "\x55\x53\x48\x89\xE5\x49\x89\xCA\x4C\x89\xCB\x4C\x29\xC4\x49\x83\xE8\x08\x4A\x8B\x04\x02\x4A\x89\x04\x04\x75\xF2\x48\x8B\x0C\x24\x48\x8B\x54\x24\x08\x4C\x8B\x44\x24\x10\x4C\x8B\x4C\x24\x18\xF2\x0F\x10\x04\x24\xF2\x0F\x10\x4C\x24\x08\xF2\x0F\x10\x54\x24\x10\xF2\x0F\x10\x5C\x24\x18\x41\xFF\xD2\xF2\x0F\x11\x03\x48\x8D\x65\x00\x5B\x5D\xC3\x01\x05\x03\x05\x05\x03\x02\x30\x01\x50\x00\x00\x00\x00\x00\x00\x54\x00\x00\x00\x54\x00\x00\x00";
+    ir_machine_code = VirtualAlloc(null, IR_MACHINE_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if ir_machine_code == null { out_of_memory(); }
+    for i in 0..<IR_MACHINE_SIZE { ir_machine_code[i] = text[i]; }
+    old: u32 = 0;
+    VirtualProtect(ir_machine_code, IR_MACHINE_SIZE, PAGE_EXECUTE_READ, *old);
+    RtlAddFunctionTable(*ir_machine_code[IR_MACHINE_FUNCTION], 1, ir_machine_code);
+}
+
+// Does call c of the machine procedure at addr with the arguments v: each
+// has a stack slot of 8 bytes, the first four in registers too. The number
+// of slots is at least 4, and odd, which keeps rsp a multiple of 16.
+ir_ffi :: (addr: u64, v: *u64, c: *IrCode) -> u64 {
+    if ir_machine_code == null { ir_machine_init(); }
+    slots := cast(s64) (c.aux & IR_CALL_COUNT) | 1;
+    if slots < 5 { slots = 5; }
+    call := ir_call_machine;
+    (cast(*u64) *call).* = cast(u64) cast(s64) ir_machine_code;
+    float: u64 = 0;
+    r := call(addr, v, slots * 8, *float);
+    if c.ty == .F32 || c.ty == .F64 { return float; }
+    return r;
+}

@@ -1,0 +1,169 @@
+// The whole chain with no Python (META-2, D31): bootstrap/chain.joy.
+//
+// Runs the start of docs/plan/bootstrap.md, "Running the chain":
+//
+//     fasm src/seed/joy0.asm <work>/joy0-start.exe
+//     <work>/joy0-start.exe <work>/chain.asm bootstrap/chain.joy
+//     fasm <work>/chain.asm <work>/chain.exe
+//     <work>/chain.exe --out <work>/chain
+//
+// and checks that chain.exe exits with 0 (joyc-b.exe and joyc-c.exe are
+// the same), that the SHA-256 it prints for each file is right, and that
+// its joy0.exe, joy1.exe and joyc-a.exe are the same bytes as the files of
+// the Python scripts of bootstrap/, kept as the second way to the same
+// files: bootstrap/build_seed.py, bootstrap/build_joy1.py, and joy1 plus
+// fasm on src/joyc with the time stamp set to 0 (as selfhost does, with
+// the files named relative to the root, in name order).
+//
+// Usage: joy run tests/joyc/check_chain.joy [-- --work DIR]
+// Work files go to build/check_chain unless --work names another folder.
+// build_seed.py writes build/joy0.exe, as it always does.
+//
+// On Linux the files have no ".exe" and no time stamp, the start uses
+// src/seed/linux.asm, and the check also runs the Joy-0 tests with the
+// joy0 and joy1 of the chain, and the Joy-1 tests with its joy1 (BOOT-7):
+// their programs run on the procedures of linux.asm.
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+hash :: #import "std/hash";
+
+ROOT: string;
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    o := kit.options();
+    work := kit.option(*o, "--work", kit.path(ROOT, "build", "check_chain"));
+    kit.rest(*o);
+    work = kit.absolute(work);
+    kit.make_dirs(work);
+    chain := kit.path(work, "chain");
+    if os.is_directory(chain) {
+        for n in kit.names(chain) { kit.remove_tree(kit.path(chain, n)); }
+    }
+
+    kit.check_fasm(kit.fasm_path());
+
+    // The chain, with no Python.
+    joy0_start := kit.path(work, kit.exe_name("joy0-start"));
+    chain_start := kit.path(work, kit.exe_name("chain-start"));
+    step("fasm (start)", kit.fasm_command(kit.path(ROOT, "src", "seed", "joy0.asm"), joy0_start));
+    step("joy0 (start)", kit.words(joy0_start, rel(kit.path(work, "chain.asm")), "bootstrap/chain.joy"));
+    step("fasm (start)", kit.fasm_command(kit.path(work, "chain.asm"), chain_start));
+    out := step("chain", kit.words(chain_start, "--out", rel(chain)));
+    print("%", out);
+
+    problems := 0;
+    // Every SHA-256 that chain.exe prints is the file's.
+    shown := kit.find_all(kit.regex("^(\\S+)  (\\d+) bytes  sha256 ([0-9a-f]{64})$", kit.MULTILINE), out);
+    if shown.count != 5 {
+        print("check_chain: the chain printed % files, want 5\n", shown.count);
+        problems += 1;
+    }
+    for m in shown {
+        p := kit.group(m, out, 1);
+        size, size_ok := str.to_int(kit.group(m, out, 2));
+        data := kit.read(kit.path(ROOT, p));
+        if data.count != size || !str.equal(hash.digest_hex(hash.sha256(data)), kit.group(m, out, 3)) {
+            print("check_chain: wrong size or SHA-256 printed for %\n", p);
+            problems += 1;
+        }
+    }
+
+    // The same files from the Python scripts.
+    ref := kit.path(work, "ref");
+    kit.make_dirs(ref);
+    python := "py";
+    if kit.on_linux() { python = "python3"; }
+    step("build_seed.py", kit.words(python, kit.path(ROOT, "bootstrap", "build_seed.py")));
+    step("build_joy1.py", kit.words(python, kit.path(ROOT, "bootstrap", "build_joy1.py"), "--out", rel(kit.path(ref, "joy1"))));
+    first := kit.words(kit.path(ref, kit.exe_name("joy1")), rel(kit.path(ref, "joyc-a.asm")));
+    if kit.on_linux() { array_add(*first, "bootstrap/joyc_linux.joy"); }
+    for n in kit.joyc_files(kit.path(ROOT, "src", "joyc"), kit.host()) {
+        if str.equal(n, "ir_host_linux.joy") { continue; }
+        array_add(*first, kit.join(kit.words("src", "joyc", n), "/"));
+    }
+    step("joy1 (joyc-a)", first);
+    joyc_a := kit.path(ref, kit.exe_name("joyc-a"));
+    step("fasm (joyc-a)", kit.fasm_command(kit.path(ref, "joyc-a.asm"), joyc_a));
+    if !kit.on_linux() && zero_pe_stamp(joyc_a) != 0 { problems += 1; }
+    pairs: [3][2]string;
+    pairs[0][0] = kit.exe_name("joy0");
+    pairs[0][1] = kit.path(ROOT, "build", kit.exe_name("joy0"));
+    pairs[1][0] = kit.exe_name("joy1");
+    pairs[1][1] = kit.path(ref, kit.exe_name("joy1"));
+    pairs[2][0] = kit.exe_name("joyc-a");
+    pairs[2][1] = joyc_a;
+    for pair in pairs {
+        same := str.equal(kit.read(kit.path(chain, pair[0])), kit.read(pair[1]));
+        verdict := "same as";
+        if !same { verdict = "DIFFERS from"; }
+        print("check_chain: % % %\n", pair[0], verdict, rel(pair[1]));
+        if !same { problems += 1; }
+    }
+    if !str.equal(kit.read(kit.path(chain, "b", kit.exe_name("joyc"))), kit.read(kit.path(chain, "c", kit.exe_name("joyc")))) { problems += 1; }
+    if kit.on_linux() {
+        run_tests("Joy-0 tests, joy0", kit.path(chain, "joy0"), kit.words());
+        run_tests("Joy-0 tests, joy1", kit.path(chain, "joy1"), kit.words("--joy1"));
+        run_tests("Joy-1 tests, joy1", kit.path(chain, "joy1"), kit.words("--tests", "tests/joy1"));
+    }
+    if problems == 0 { print("check_chain: passed\n"); } else { print("check_chain: % problems\n", problems); }
+    if problems > 0 { return 1; }
+    return 0;
+}
+
+// Runs the tests that arguments name with this compiler, joy0 or joy1.
+run_tests :: (name: string, compiler: string, arguments: []string) {
+    w := kit.words("python3", "tests/run_joy0_tests.py", "--interp", fmt.sprint("python3 tests/joy0_build_run.py --compiler %", compiler));
+    for x in arguments { array_add(*w, x); }
+    out := kit.lines(str.trim(step(name, w)));
+    print("check_chain: %: %\n", name, out[out.count - 1]);
+}
+
+// Runs a step in the project folder and gives its standard output; a step
+// that fails shows the end of its output and stops the check.
+step :: (name: string, w: []string) -> string {
+    r := kit.run(w, ROOT);
+    if r.exit_code != 0 {
+        print("%", tail(r.output, 3000));
+        print("%", tail(r.errors, 3000));
+        print("check_chain: % failed with exit code %\n", name, r.exit_code);
+        os.exit(1);
+    }
+    return kit.unix_lines(r.output);
+}
+
+tail :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[s.count - n..<s.count];
+}
+
+// p relative to the project folder.
+rel :: (p: string) -> string {
+    return p[ROOT.count + 1..<p.count];
+}
+
+// Sets the PE time stamp and checksum of the file at p to 0, as
+// bootstrap/build_seed.py's zero_pe_stamp does, and prints its size and
+// SHA-256; gives 1 when it is not a PE file.
+zero_pe_stamp :: (p: string) -> s64 {
+    data := kit.read(p);
+    pe := u32_at(data, 0x3C);
+    if pe + 4 > data.count || !str.equal(data[pe..<pe + 4], "PE\0\0") {
+        print("%: the output is not a PE file\n", p);
+        return 1;
+    }
+    for i in 0..<4 {
+        data[pe + 8 + i] = 0;
+        data[pe + 88 + i] = 0;
+    }
+    kit.write(p, data);
+    print("%  % bytes  sha256 %\n", p, data.count, hash.digest_hex(hash.sha256(data)));
+    return 0;
+}
+
+u32_at :: (b: string, at: s64) -> s64 {
+    return cast(s64) b[at] | (cast(s64) b[at + 1] << 8) | (cast(s64) b[at + 2] << 16) | (cast(s64) b[at + 3] << 24);
+}

@@ -1,0 +1,173 @@
+// Run Joy-2 tests (docs/plan/joyc-language.md, "Tests") with joyc, two ways.
+//
+// Usage:
+//     joy run tests/joyc/run_joy2.joy [--joyc <exe>] [--joy1] [--target <name>] [<folder or file> ...]
+//
+// With no folder it runs every test under tests/joy2/. A folder is searched
+// recursively for .joy files whose first line is a test header; files in a
+// folder without such a line (a module of a test) are not tests.
+//
+// Header (first line), as docs/language/joy0.md section 10, plus a code:
+//     // exit: N            the program must exit with N; name.out holds stdout
+//     // error: L [E0501]   joyc must report an error on line L (with that code)
+// A Joy-2 test has a second line "// spec: 4.2.1, 4.2.3" (tests/check_spec.joy
+// checks it). name.in, if present, is the standard input. name.err, if
+// present, holds the standard error, with the paths of files in the test's
+// folder written from that folder (stack traces, tests/joy2/trace/). A
+// third line "// target: windows-x64" says that the test is for that
+// target only, and "// target: x64" that it is for the two x64 targets.
+//
+// A run test passes when both give the expected exit code and output bytes:
+//   1. joyc build, then the .exe runs;
+//   2. joyc run (the IR interpreter) runs the whole program.
+// An error test passes when "joyc check --json" exits with 1 and its first
+// error is on line L, with the code if the header has one.
+//
+// --joy1 skips tests whose second line starts with "// Joy-0 only:".
+// --target linux-x64 or macos-arm64 builds and checks for that system and
+// runs the programs in WSL (kit.joy); joyc run runs programs of its own system
+// only, so that part is left out when joyc runs on Windows. A test whose target line
+// ends with ", build only" leaves it out everywhere.
+// Work files go to tests/work/joy2/<test>/, joy2-linux/ or joy2-macos/.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+json :: #import "std/json";
+fmt :: #import "std/fmt";
+
+// The headers of the tests and the checks of their results.
+#load "../kit/joy2/tests.joy";
+
+main :: () -> s64 {
+    opts := kit.options();
+    jc_raw := kit.option(*opts, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc")));
+    joy1_flag := kit.flag(*opts, "--joy1");
+    system := kit.target_option(*opts);
+    target := kit.target_name(system);
+    work_folder := fmt.sprint("joy2%", kit.target_suffix(system));
+    timeout := kit.int_option(*opts, "--timeout", 60);
+    jobs := kit.int_option(*opts, "--jobs", kit.cpu_count());
+    input_paths := kit.rest(*opts);
+    if input_paths.count == 0 {
+        defs: [..]string;
+        array_add(*defs, kit.path(kit.root(), "tests", "joy2"));
+        input_paths = defs;
+    }
+    jc := kit.absolute(jc_raw);
+    if jobs < 1 { jobs = 1; }
+    timeout_ms := timeout * 1000;
+    if timeout_ms <= 0 { timeout_ms = 1; }
+
+    all_tests := j2_find_tests(input_paths);
+    active: [..]string;
+    skipped := 0;
+    for tp in all_tests {
+        hd := j2_header(tp);
+        if joy1_flag && hd.joy0_only || !j2_for_target(hd, target) {
+            skipped += 1;
+            continue;
+        }
+        array_add(*active, tp);
+    }
+
+    states: [..]J2Test;
+    cmds1: [..]os.Command;
+    for tp in active {
+        work := kit.path(kit.root(), "tests", "work", work_folder, j2_work_name(tp));
+        st := j2_load(tp, work, ".exe");
+        kit.remove_tree(st.work);
+        kit.make_dirs(st.work);
+        cmd1: os.Command;
+        cw1: [..]string;
+        array_add(*cw1, jc);
+        if str.equal(st.kind, "error") {
+            array_add(*cw1, "check");
+            array_add(*cw1, "--json");
+        } else {
+            array_add(*cw1, "build");
+            array_add(*cw1, "-o");
+            array_add(*cw1, st.exe);
+        }
+        if system != .WINDOWS {
+            array_add(*cw1, "--target");
+            array_add(*cw1, target);
+        }
+        array_add(*cw1, tp);
+        cmd1.words = cw1;
+        cmd1.directory = st.work;
+        cmd1.timeout_ms = timeout_ms;
+        array_add(*states, st);
+        array_add(*cmds1, cmd1);
+    }
+
+    res1 := os.run_processes(cmds1, jobs);
+    for i in 0..<states.count {
+        if str.equal(states[i].kind, "error") {
+            states[i].fail = j2_error_check(*states[i], res1[i], timeout);
+        } else {
+            if res1[i].timed_out {
+                states[i].fail = fmt.sprint("timed out after % s", timeout);
+            } else if res1[i].exit_code != 0 {
+                states[i].fail = fmt.sprint("build exit %: %", res1[i].exit_code,
+                    j2_bytes_repr_prefix(res1[i].errors, 200));
+            }
+        }
+    }
+
+    s2_states: [..]s64;
+    cmds2: [..]os.Command;
+    for i in 0..<states.count {
+        if !str.equal(states[i].kind, "error") && states[i].fail.count == 0 {
+            array_add(*s2_states, i);
+            cmd2: os.Command;
+            cmd2.words = kit.program(states[i].exe, system);
+            cmd2.input = states[i].stdin_s;
+            cmd2.directory = states[i].work;
+            cmd2.timeout_ms = timeout_ms;
+            array_add(*cmds2, cmd2);
+        }
+    }
+    res2 := os.run_processes(cmds2, jobs);
+    for j in 0..<s2_states.count {
+        idx := s2_states[j];
+        states[idx].fail = j2_run_check(*states[idx], res2[j], "exe", timeout, system);
+    }
+
+    s3_states: [..]s64;
+    cmds3: [..]os.Command;
+    for i in 0..<states.count {
+        if system == kit.host() && !states[i].build_only && !str.equal(states[i].kind, "error") && states[i].fail.count == 0 {
+            array_add(*s3_states, i);
+            cmd3: os.Command;
+            cw3: [..]string;
+            array_add(*cw3, jc);
+            array_add(*cw3, "run");
+            array_add(*cw3, states[i].path);
+            cmd3.words = cw3;
+            cmd3.input = states[i].stdin_s;
+            cmd3.directory = states[i].work;
+            cmd3.timeout_ms = timeout_ms;
+            array_add(*cmds3, cmd3);
+        }
+    }
+    res3 := os.run_processes(cmds3, jobs);
+    for j in 0..<s3_states.count {
+        idx := s3_states[j];
+        states[idx].fail = j2_run_check(*states[idx], res3[j], "joyc run", timeout, system);
+    }
+
+    failed := 0;
+    for st in states {
+        if st.fail.count > 0 {
+            failed += 1;
+            print("FAIL %: %\n", st.name, st.fail);
+        } else {
+            print("PASS %\n", st.name);
+        }
+    }
+    print("% passed, % failed, % skipped, % total\n",
+        states.count - failed, failed, skipped, states.count + skipped);
+    if failed == 0 && states.count > 0 { return 0; }
+    return 1;
+}

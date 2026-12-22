@@ -1,0 +1,307 @@
+// cg_check: checks joyc's code generator against the interpreter and joy1.
+//
+// 1. "joyc build -o" on the corpus of ir_check.joy (the tests that pass
+//    "joyc check", joy1, joyc, big100k when it is there): every program
+//    must build.
+// 2. Differential programs: the .exe from joyc, "joyc run" and joy1's
+//    build (with fasm) must give the same standard output, standard error
+//    and exit code (joy1's programs print no stack trace: the trace lines,
+//    which start with two spaces, are not compared with joy1's):
+//    tests/joyc/ir_semantics.joy, tests/joyc/cg_semantics.joy and the
+//    bounds-check tests of tests/joy1. tests/joyc/cg_frames.joy (frames
+//    over 4 KB) is compared with the interpreter only: joy1's code has no
+//    stack probe.
+// 3. joy1 built by joyc compiles a test to the same .asm as joy1 itself,
+//    and big100k built by joyc prints its checksum.
+//
+// Usage: joy run tests/joyc/cg_check.joy [-- --joyc <exe>] [--joy1 <exe>] [--work DIR]
+// Work files go to tests/work/cg_check unless --work names another folder.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+json :: #import "std/json";
+
+Program :: struct {
+    name: string;
+    files: [..]string;
+}
+
+absolute_path :: (p: string) -> string {
+    if kit.is_absolute(p) { return p; }
+    return os.join(os.current_directory(), p);
+}
+
+normalize_dir :: (p: string) -> string {
+    q := p;
+    while q.count > 3 && os.is_separator(q[q.count - 1]) { q = q[0..<q.count - 1]; }
+    return q;
+}
+
+head :: (s: string, n: s64) -> string {
+    if n < s.count { return s[0..<n]; }
+    return s;
+}
+
+py_bool :: (v: bool) -> string {
+    if v { return "True"; }
+    return "False";
+}
+
+py_str_repr :: (s: string) -> string {
+    has_single := false;
+    has_double := false;
+    for c in s {
+        if c == #char "'" { has_single = true; }
+        if c == #char "\"" { has_double = true; }
+    }
+    use_double := has_single && !has_double;
+    quote: u8 = #char "'";
+    if use_double { quote = #char "\""; }
+    out: str.Builder;
+    str.append_byte(*out, quote);
+    digits := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" {
+            str.append(*out, "\\\\");
+        } else if c == quote {
+            str.append_byte(*out, #char "\\");
+            str.append_byte(*out, quote);
+        } else if c == 9 {
+            str.append(*out, "\\t");
+        } else if c == 10 {
+            str.append(*out, "\\n");
+        } else if c == 13 {
+            str.append(*out, "\\r");
+        } else if c < 32 || c == 127 {
+            str.append(*out, "\\x");
+            str.append_byte(*out, digits[c >> 4]);
+            str.append_byte(*out, digits[c & 15]);
+        } else {
+            str.append_byte(*out, c);
+        }
+    }
+    str.append_byte(*out, quote);
+    return str.to_string(*out);
+}
+
+command_join :: (first: []string, rest: []string) -> [..]string {
+    out: [..]string;
+    for w in first { array_add(*out, w); }
+    for w in rest { array_add(*out, w); }
+    return out;
+}
+
+joyc_files :: (root_dir: string) -> [..]string {
+    folder := kit.path(root_dir, "src", "joyc");
+    out: [..]string;
+    for file_name in kit.joyc_files(folder, kit.host()) {
+        array_add(*out, kit.path(folder, file_name));
+    }
+    return out;
+}
+
+boot_joy1_files :: (root_dir: string) -> [..]string {
+    out: [..]string;
+    boot_dir := kit.path(root_dir, "src", "boot0");
+    for file_name in kit.names(boot_dir, ".joy") {
+        array_add(*out, kit.path(boot_dir, file_name));
+    }
+    j1_dir := kit.path(root_dir, "src", "joy1");
+    for file_name in kit.names(j1_dir, ".joy") {
+        array_add(*out, kit.path(j1_dir, file_name));
+    }
+    return out;
+}
+
+corpus :: (joyc_exe: string, root_dir: string) -> [..]Program {
+    programs: [..]Program;
+    for folder_name in kit.words("joy0", "joy1") {
+        folder := kit.path(root_dir, "tests", folder_name);
+        for file_name in kit.names(folder, ".joy") {
+            file_path := kit.path(folder, file_name);
+            check_res := kit.run(kit.words(joyc_exe, "check", file_path));
+            if check_res.exit_code == 0 {
+                prog: Program;
+                prog.name = fmt.sprint("tests/%/%", folder_name, file_name);
+                array_add(*prog.files, file_path);
+                array_add(*programs, prog);
+            }
+        }
+    }
+    j1_prog: Program;
+    j1_prog.name = "joy1";
+    for f in boot_joy1_files(root_dir) { array_add(*j1_prog.files, f); }
+    array_add(*programs, j1_prog);
+    joyc_prog: Program;
+    joyc_prog.name = "joyc";
+    for f in joyc_files(root_dir) { array_add(*joyc_prog.files, f); }
+    array_add(*programs, joyc_prog);
+    big_path := kit.path(os.dir_name(root_dir), "joy-tools", "bench-src", "big100k", "big100k.joy");
+    if os.exists(big_path) {
+        big_prog: Program;
+        big_prog.name = "big100k";
+        array_add(*big_prog.files, big_path);
+        array_add(*programs, big_prog);
+    }
+    return programs;
+}
+
+run_fasm :: (fasm_words: []string) {
+    fasm_res := kit.run(fasm_words);
+    if fasm_res.exit_code != 0 { os.exit(1); }
+}
+
+same_bytes :: (path_a: string, path_b: string) -> bool {
+    if !os.exists(path_a) || !os.exists(path_b) { return false; }
+    a_data, ok_a := os.read_file(path_a);
+    b_data, ok_b := os.read_file(path_b);
+    if !ok_a || !ok_b { return false; }
+    return str.equal(a_data, b_data);
+}
+
+filter_trace_lines :: (s: string) -> string {
+    out: str.Builder;
+    start := 0;
+    i := 0;
+    while i < s.count {
+        if s[i] == 10 {
+            line := s[start..<i + 1];
+            if !str.starts_with(line, "  ") { str.append(*out, line); }
+            i += 1;
+            start = i;
+        } else if s[i] == 13 {
+            end_idx := i + 1;
+            if end_idx < s.count && s[end_idx] == 10 { end_idx += 1; }
+            line := s[start..<end_idx];
+            if !str.starts_with(line, "  ") { str.append(*out, line); }
+            i = end_idx;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < s.count {
+        line := s[start..<s.count];
+        if !str.starts_with(line, "  ") { str.append(*out, line); }
+    }
+    return str.to_string(*out);
+}
+
+main :: () -> s64 {
+    root_dir := kit.root();
+    opts := kit.options();
+    joyc_arg := kit.option(*opts, "--joyc", kit.path(root_dir, "build", "joyc", kit.exe_name("joyc")));
+    joy1_arg := kit.option(*opts, "--joy1", kit.path(root_dir, "build", "joy1.exe"));
+    work_arg := kit.option(*opts, "--work", kit.path(root_dir, "tests", "work", "cg_check"));
+    kit.rest(*opts);
+    joyc := absolute_path(joyc_arg);
+    joy1 := absolute_path(joy1_arg);
+    work := normalize_dir(absolute_path(work_arg));
+    kit.make_dirs(work);
+    fasm := kit.path(os.dir_name(root_dir), "joy-tools", "fasm", "FASM.EXE");
+    failures: [..]string;
+
+    programs := corpus(joyc, root_dir);
+    for prog, prog_idx in programs {
+        out_exe := kit.path(work, fmt.sprint("corpus%.exe", prog_idx));
+        cmd_words := command_join(kit.words(joyc, "build", "-o", out_exe), prog.files);
+        r := kit.run(cmd_words);
+        if r.exit_code != 0 {
+            array_add(*failures, fmt.sprint("build %: exit %: %", prog.name, r.exit_code, head(r.errors, 400)));
+        }
+    }
+    print("build: % programs\n", programs.count);
+
+    three: [..]string;
+    array_add(*three, kit.path(root_dir, "tests", "joyc", "ir_semantics.joy"));
+    array_add(*three, kit.path(root_dir, "tests", "joyc", "cg_semantics.joy"));
+    array_add(*three, kit.path(root_dir, "tests", "joy1", "006_bounds_index.joy"));
+    array_add(*three, kit.path(root_dir, "tests", "joy1", "007_bounds_array.joy"));
+    array_add(*three, kit.path(root_dir, "tests", "joy1", "008_bounds_slicing.joy"));
+    two: [..]string;
+    array_add(*two, kit.path(root_dir, "tests", "joyc", "cg_frames.joy"));
+    all_src: [..]string;
+    for s in three { array_add(*all_src, s); }
+    for s in two { array_add(*all_src, s); }
+    for src_path, src_idx in all_src {
+        src_name := os.base_name(src_path);
+        stem := src_name[0..<src_name.count - 4];
+        rel := src_path[root_dir.count + 1..<src_path.count];
+        exe_path := kit.path(work, fmt.sprint("%_c.exe", stem));
+        r := kit.run(kit.words(joyc, "build", "-o", exe_path, rel), root_dir);
+        if r.exit_code != 0 {
+            array_add(*failures, fmt.sprint("joyc cannot build %: %", src_name, head(r.errors, 400)));
+            continue;
+        }
+        native := kit.run(kit.words(exe_path));
+        interp := kit.run(kit.words(joyc, "run", rel), root_dir);
+        if native.exit_code != interp.exit_code || !str.equal(native.output, interp.output) || !str.equal(native.errors, interp.errors) {
+            array_add(*failures, fmt.sprint("%: joyc's exe exit %, interpreted exit %; output equal: %; errors equal: %",
+                src_name, native.exit_code, interp.exit_code,
+                py_bool(str.equal(native.output, interp.output)),
+                py_bool(str.equal(native.errors, interp.errors))));
+        }
+        if src_idx < three.count {
+            asm_path := kit.path(work, fmt.sprint("%_1.asm", stem));
+            exe1 := kit.path(work, fmt.sprint("%_1.exe", stem));
+            r = kit.run(kit.words(joy1, asm_path, rel), root_dir);
+            if r.exit_code != 0 {
+                array_add(*failures, fmt.sprint("joy1 cannot build %", src_name));
+                continue;
+            }
+            run_fasm(kit.words(fasm, asm_path, exe1));
+            j := kit.run(kit.words(exe1));
+            errors := filter_trace_lines(native.errors);
+            if native.exit_code != j.exit_code || !str.equal(native.output, j.output) || !str.equal(errors, j.errors) {
+                array_add(*failures, fmt.sprint("%: joyc's exe exit %, joy1's exe exit %; output equal: %; errors equal: %",
+                    src_name, native.exit_code, j.exit_code,
+                    py_bool(str.equal(native.output, j.output)),
+                    py_bool(str.equal(errors, j.errors))));
+            }
+        }
+    }
+    print("differential: % programs three ways, % two ways\n", three.count, two.count);
+
+    joy1_files := boot_joy1_files(root_dir);
+    hello := kit.path(root_dir, "tests", "joy1", "001_hello.joy");
+    joy1c := kit.path(work, "joy1_c.exe");
+    hello_c := kit.path(work, "hello_c.asm");
+    hello_n := kit.path(work, "hello_n.asm");
+    stage_res := kit.run(command_join(kit.words(joyc, "build", "-o", joy1c), joy1_files));
+    i_res := stage_res;
+    if stage_res.exit_code == 0 { i_res = kit.run(kit.words(joy1c, hello_c, hello)); }
+    n_res := kit.run(kit.words(joy1, hello_n, hello));
+    if i_res.exit_code != 0 || n_res.exit_code != 0 || !same_bytes(hello_c, hello_n) {
+        array_add(*failures, fmt.sprint("joy1 built by joyc: exit %, or a different .asm", i_res.exit_code));
+    }
+    checks := 1;
+    big_path := kit.path(os.dir_name(root_dir), "joy-tools", "bench-src", "big100k", "big100k.joy");
+    if os.exists(big_path) {
+        expected_text := kit.read(kit.path(os.dir_name(big_path), "expected.json"));
+        expected_val, parsed := json.parse(expected_text);
+        want_text := "";
+        if parsed { want_text = json.get(expected_val, "checksum").text; }
+        big_exe := kit.path(work, "big100k_c.exe");
+        big_build := kit.run(kit.words(joyc, "build", "-o", big_exe, big_path));
+        out_text := "";
+        if big_build.exit_code == 0 {
+            big_res := kit.run(kit.words(big_exe));
+            out_text = str.trim(big_res.output);
+        }
+        if !str.equal(out_text, want_text) {
+            array_add(*failures, fmt.sprint("big100k built by joyc printed %, want %", py_str_repr(out_text), py_str_repr(want_text)));
+        }
+        checks += 1;
+    }
+    print("bigger programs: %\n", checks);
+
+    for f in failures { print("FAIL %\n", f); }
+    if failures.count == 0 {
+        print("cg_check: all passed\n");
+        return 0;
+    }
+    print("cg_check: % failed\n", failures.count);
+    return 1;
+}

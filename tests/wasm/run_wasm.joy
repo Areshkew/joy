@@ -1,0 +1,582 @@
+// The tests of the target wasm32-wasi (milestone 3.6): WASM-1 to WASM-4 and
+// CROSS-1 of docs/plan/requirements.md.
+//
+// Each program is built once with "joyc build --target wasm32-wasi" and
+// checked with wasm-validate. It then runs in wasmtime and in Node, and in
+// a headless browser when it imports no call for files (WASI has no
+// processes). An engine passes a program that gives the expected exit code
+// and output. wasmtime and Node must also give the same (WASM-2).
+//
+// The programs:
+//   - tests/joy2: the run tests, and the error tests with "joyc check", by
+//     the rules of tests/joyc/run_joy2.joy (without "joyc run");
+//   - tests/std: the programs of run_std.joy; model.py gives the output in
+//     its mode "wasm" (without "joyc test");
+//   - tests/ports: the output is expected.txt, or that of "joyc run";
+//   - tests/mem: as run_mem.joy, without threads, --guard and "joy test".
+//
+// A crash on x64 is a trap on wasm: the exit code of the header gives the
+// kind of trap, and the standard error of a crash is not compared. wasmtime
+// cannot exit with 126 or more: there such a program passes when Node
+// gives its code.
+//
+// Usage: joy run tests/wasm/run_wasm.joy [-- [--joyc <exe>] [--jobs n] [--no-debug] [name part ...]]
+// A name part picks the tests whose path holds it. --no-debug builds the
+// programs without debug information; the error tests and tests/mem are left
+// out then, and standard error is not compared, as it has no stack traces. It needs Node, and wabt,
+// wasmtime and chrome-headless-shell in the folder joy-tools next to the
+// project (tools.sha256). Work files go to tests/work/wasm/.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+json :: #import "std/json";
+time :: #import "std/time";
+
+// The headers and checks of the Joy-2 tests, and the setup of model.py.
+#load "../kit/joy2/tests.joy";
+#load "../kit/std_model/setup.joy";
+
+TARGET_NAME :: "wasm32-wasi";
+TIMEOUT_MS :: 60000;
+
+Part :: enum u8 { JOY2; STD; PORTS; MEM; }
+
+// One program (or error test): how it is built, what it gets and what it
+// must give.
+Case :: struct {
+    part: Part;
+    name: string;               // the path under the project, with "/"
+    work: string;               // the folder where it is built
+    wasm: string;
+    is_error: bool;             // a Joy-2 error test: joyc check only
+    test: J2Test;               // of a Joy-2 test
+    setup: ModelSetup;          // what the program gets
+    port: string;               // the port's folder, copied for each run
+    want_code: s64;
+    want_out: string;
+    want_err: string;
+    has_want_err: bool;
+    build_command: s64;         // its number in the commands, or -1
+    setup_command: s64;
+    out_command: s64;
+    validate_command: s64;
+    built: bool;
+    browser: bool;              // does it run in the browser?
+}
+
+// What one engine gave for one program.
+Run :: struct {
+    ran: bool;
+    code: s64;
+    trap: string;
+    timed_out: bool;
+    out: string;
+    err: string;
+}
+
+Engine :: struct {
+    name: string;
+    script: string;
+    cases: [..]s64;             // the cases it runs
+    runs: [..]Run;              // by the number of the case
+    passed: s64;
+    failed: s64;
+    ns: s64;
+}
+
+cases: [..]Case;
+commands: [..]os.Command;
+filters: []string;
+no_debug: bool;                 // --no-debug
+failures: s64;
+
+main :: () -> s64 {
+    start := time.monotonic_ns();
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
+    jobs := kit.int_option(*o, "--jobs", kit.cpu_count());
+    if jobs < 1 { jobs = 1; }
+    no_debug = kit.flag(*o, "--no-debug");
+    filters = kit.rest(*o);
+    folder := "wasm";
+    if no_debug { folder = "wasm_no_debug"; }
+    work := kit.path(kit.root(), "tests", "work", folder);
+    kit.remove_tree(work);
+    kit.make_dirs(work);
+
+    add_joy2(joyc, work);
+    add_std(joyc, work);
+    add_ports(joyc, work);
+    if !no_debug { add_mem(joyc, work); }
+    if cases.count == 0 {
+        print("run_wasm: no test matches\n");
+        return 1;
+    }
+
+    // Build everything, and run what gives the expected output.
+    t := time.monotonic_ns();
+    results := os.run_processes(commands, jobs);
+    for i in 0..<cases.count { built(i, results); }
+    print("run_wasm: built % programs and checked % error tests in %\n", programs(), cases.count - programs(), since(t));
+
+    t = time.monotonic_ns();
+    validate(jobs);
+    print("run_wasm: wasm-validate and the imports in %\n", since(t));
+
+    engines: [3]Engine;
+    engines[0] = Engine{name = "wasmtime", script = "wasmtime_run.mjs"};
+    engines[1] = Engine{name = "node", script = "node_run.mjs"};
+    engines[2] = Engine{name = "browser", script = "browser_run.mjs"};
+    run_engines(engines, work, jobs);
+
+    for e in 0..<3 {
+        for i in engines[e].cases {
+            problem := judge(*cases[i], engines[e].name, *engines[e].runs[i], *engines[1].runs[i]);
+            if problem.count > 0 {
+                engines[e].failed += 1;
+                fail(engines[e].name, cases[i].name, problem);
+            } else {
+                engines[e].passed += 1;
+            }
+        }
+    }
+    differ := compare(*engines[0], *engines[1]);
+
+    print("\n");
+    for e in engines {
+        print("run_wasm: %: % passed, % failed, in %\n", e.name, e.passed, e.failed, seconds(e.ns));
+    }
+    print("run_wasm: wasmtime and node differ on % programs\n", differ);
+    counts();
+    print("run_wasm: % failures; % in all\n", failures, since(start));
+    if failures > 0 { return 1; }
+    return 0;
+}
+
+// --- The programs ---
+
+// Whether the filters pick the test at name; all when there is none.
+wanted :: (name: string) -> bool {
+    if filters.count == 0 { return true; }
+    for f in filters {
+        if str.contains(name, f) { return true; }
+    }
+    return false;
+}
+
+// The path p as the report names it.
+test_name :: (p: string) -> string {
+    return kit.replace(j2_display_name(p), "\\", "/");
+}
+
+// A case for the file at path, with its work folder.
+new_case :: (part: Part, path: string, work: string) -> Case {
+    c: Case;
+    c.part = part;
+    c.name = test_name(path);
+    c.work = kit.path(work, "build", j2_work_name(path));
+    c.wasm = os.join(c.work, "x.wasm");
+    c.build_command = -1;
+    c.setup_command = -1;
+    c.out_command = -1;
+    c.validate_command = -1;
+    kit.make_dirs(c.work);
+    return c;
+}
+
+// Adds a command and gives its number.
+command :: (words: [..]string, directory: string, input: string = "") -> s64 {
+    c: os.Command;
+    c.words = words;
+    c.directory = directory;
+    c.input = input;
+    c.timeout_ms = TIMEOUT_MS;
+    array_add(*commands, c);
+    return commands.count - 1;
+}
+
+// The command that builds source for wasm into wasm.
+build_words :: (joyc: string, source: string, wasm: string) -> [..]string {
+    words := kit.words(joyc, "build", "--target", TARGET_NAME, "-o", wasm);
+    if no_debug { array_add(*words, "--no-debug"); }
+    array_add(*words, source);
+    return words;
+}
+
+add_joy2 :: (joyc: string, work: string) {
+    paths: [..]string;
+    array_add(*paths, kit.path(kit.root(), "tests", "joy2"));
+    for tp in j2_find_tests(paths) {
+        if !wanted(test_name(tp)) || !j2_for_target(j2_header(tp), TARGET_NAME) { continue; }
+        c := new_case(.JOY2, tp, work);
+        c.test = j2_load(tp, c.work, ".wasm");
+        c.is_error = str.equal(c.test.kind, "error");
+        if c.is_error {
+            if no_debug { continue; }
+            c.build_command = command(kit.words(joyc, "check", "--json", "--target", TARGET_NAME, tp), c.work);
+        } else {
+            c.wasm = c.test.exe;
+            c.build_command = command(build_words(joyc, tp, c.wasm), c.work);
+            c.setup.stdin_data = c.test.stdin_s;
+            c.want_code = c.test.value;
+            c.want_out = c.test.want;
+        }
+        array_add(*cases, c);
+    }
+}
+
+add_std :: (joyc: string, work: string) {
+    folder := kit.path(kit.root(), "tests", "std");
+    model := os.join(folder, "model.py");
+    for file in kit.names(folder, "_test.joy") {
+        path := os.join(folder, file);
+        if !wanted(test_name(path)) { continue; }
+        name := file[0..<file.count - "_test.joy".count];
+        c := new_case(.STD, path, work);
+        c.build_command = command(build_words(joyc, path, c.wasm), c.work);
+        c.setup_command = command(kit.words(kit.python(), model, "setup", name, "wasm"), c.work);
+        c.out_command = command(kit.words(kit.python(), model, name, "wasm"), c.work);
+        array_add(*cases, c);
+    }
+}
+
+add_ports :: (joyc: string, work: string) {
+    ports := kit.path(kit.root(), "tests", "ports");
+    for spec in kit.files_under(ports, "spec.md") {
+        folder := os.dir_name(spec);
+        program := os.join(folder, fmt.sprint("%.joy", os.base_name(folder)));
+        if !wanted(test_name(folder)) { continue; }
+        c := new_case(.PORTS, program, work);
+        c.name = test_name(folder);
+        c.port = folder;
+        // A port may ask for the home folder; WASI has no HOME of its own.
+        array_add(*c.setup.env_names, "HOME");
+        array_add(*c.setup.env_values, ".");
+        array_add(*c.setup.env_have, true);
+        c.build_command = command(build_words(joyc, program, c.wasm), c.work);
+        expected := os.join(folder, "expected.txt");
+        if os.exists(expected) {
+            c.want_out = kit.read(expected);
+        } else {
+            c.out_command = command(kit.words(joyc, "run", program), folder);
+        }
+        array_add(*cases, c);
+    }
+}
+
+// Each test is copied to its work folder and built there by its own name,
+// so that its stack traces name the file without a folder.
+add_mem :: (joyc: string, work: string) {
+    here := kit.path(kit.root(), "tests", "mem");
+    for name in kit.names(here, ".joy") {
+        path := os.join(here, name);
+        text := kit.read(path);
+        if !str.starts_with(text, "// exit: ") || !wanted(test_name(path)) { continue; }
+        if str.contains(text, "\n// target: ") { continue; }    // threads
+        lines := kit.lines(text);
+        options := "";
+        if lines.count > 1 && str.starts_with(lines[1], "// build: ") { options = str.trim(lines[1][10..<lines[1].count]); }
+        if str.contains(options, "--guard") { continue; }
+        c := new_case(.MEM, path, work);
+        kit.write(os.join(c.work, name), text);
+        words := kit.words(joyc, "build", "--target", TARGET_NAME, "-o", "x.wasm");
+        if options.count > 0 {
+            for x in str.split(options, " ") { array_add(*words, x); }
+        }
+        array_add(*words, name);
+        c.build_command = command(words, c.work);
+        want, ok := str.to_int(str.trim(lines[0][9..<lines[0].count]));
+        c.want_code = want;
+        stem := path[0..<path.count - 4];
+        c.want_err = kit.target_text(kit.unix_lines(kit.read(fmt.sprint("%.err", stem))), .LINUX);
+        c.has_want_err = true;
+        array_add(*cases, c);
+    }
+}
+
+// --- Building ---
+
+programs :: () -> s64 {
+    n := 0;
+    for c in cases {
+        if !c.is_error { n += 1; }
+    }
+    return n;
+}
+
+// What case i got from the commands: the build or check, and what it must
+// give. Failures are printed here.
+built :: (i: s64, results: []os.ProcessResult) {
+    c := *cases[i];
+    r := results[c.build_command];
+    if c.is_error {
+        problem := j2_error_check(*c.test, r, TIMEOUT_MS / 1000);
+        if problem.count > 0 { fail("check", c.name, problem); }
+        return;
+    }
+    for n in kit.words("build", "model.py setup", "output") {
+        number := c.build_command;
+        if str.equal(n, "model.py setup") { number = c.setup_command; }
+        if str.equal(n, "output") { number = c.out_command; }
+        if number < 0 { continue; }
+        x := results[number];
+        if x.exit_code != 0 || x.timed_out {
+            fail("build", c.name, fmt.sprint("% exit %: %", n, x.exit_code, head(str.trim(x.errors), 300)));
+            return;
+        }
+    }
+    if c.setup_command >= 0 {
+        c.setup = parse_setup(results[c.setup_command].output);
+        c.want_code = c.setup.want_exit;
+        c.want_err = c.setup.want_stderr;
+        c.has_want_err = c.setup.has_stderr;
+    }
+    if c.out_command >= 0 { c.want_out = results[c.out_command].output; }
+    c.built = true;
+}
+
+// wasm-validate on every program (WASM-1), and which of them use files.
+validate :: (jobs: s64) {
+    wabt := kit.path(os.dir_name(kit.root()), "joy-tools", "wabt", "wabt-1.0.42", "bin");
+    commands.count = 0;
+    for i in 0..<cases.count {
+        if !cases[i].built { continue; }
+        cases[i].validate_command = command(kit.words(os.join(wabt, kit.exe_name("wasm-validate")), cases[i].wasm), cases[i].work);
+        command(kit.words(os.join(wabt, kit.exe_name("wasm-objdump")), "-j", "Import", "-x", cases[i].wasm), cases[i].work);
+    }
+    results := os.run_processes(commands, jobs);
+    for i in 0..<cases.count {
+        c := *cases[i];
+        if !c.built { continue; }
+        v := results[c.validate_command];
+        if v.exit_code != 0 { fail("wasm-validate", c.name, head(str.trim(v.errors), 300)); }
+        imports := results[c.validate_command + 1].output;
+        c.browser = !str.contains(imports, "wasi_snapshot_preview1.path_")
+            && !str.contains(imports, "wasi_snapshot_preview1.fd_readdir");
+    }
+}
+
+// --- Running ---
+
+// Runs the three engines, at the same time.
+run_engines :: (engines: []Engine, work: string, jobs: s64) {
+    batches: [..]os.Command;
+    for e in 0..<engines.count {
+        x := *engines[e];
+        x.runs.count = 0;
+        list := json.new_array();
+        for i in 0..<cases.count {
+            r: Run;
+            array_add(*x.runs, r);
+            c := *cases[i];
+            if !c.built || str.equal(x.name, "browser") && !c.browser { continue; }
+            array_add(*x.cases, i);
+            json.add(*list, job(c, kit.path(work, x.name, os.base_name(c.work))));
+        }
+        jobs_file := kit.path(work, fmt.sprint("%.json", x.name));
+        kit.write(jobs_file, json.write(list));
+        b: os.Command;
+        b.words = kit.words("node", kit.path(kit.root(), "tests", "wasm", x.script), jobs_file,
+            kit.path(work, fmt.sprint("%-results", x.name)), "--jobs", str.from_int(jobs));
+        array_add(*batches, b);
+    }
+    done := os.run_processes(batches, batches.count);
+    for e in 0..<engines.count {
+        x := *engines[e];
+        x.ns = done[e].wall_ns;
+        if done[e].exit_code != 0 {
+            fail(x.name, "the runner", fmt.sprint("exit %: %", done[e].exit_code, head(str.trim(done[e].errors), 600)));
+            x.cases.count = 0;
+            continue;
+        }
+        read_results(x, kit.path(work, fmt.sprint("%-results", x.name)));
+    }
+}
+
+// The job of case c for a runner, in the fresh folder directory: its
+// files, its input, its arguments and environment.
+job :: (c: *Case, directory: string) -> json.Value {
+    kit.make_dirs(directory);
+    if c.port.count > 0 { kit.copy_tree(c.port, directory); }
+    for i in 0..<c.setup.file_names.count {
+        kit.write(os.join(directory, c.setup.file_names[i]), c.setup.file_data[i]);
+    }
+    for i in 0..<c.setup.copy_names.count {
+        from := c.setup.copy_from[i];
+        to := os.join(directory, c.setup.copy_names[i]);
+        if os.is_directory(from) { kit.copy_tree(from, to); } else { kit.copy_file(from, to); }
+    }
+    v := json.new_object();
+    json.set(*v, "wasm", json.from_string(c.wasm));
+    args := json.new_array();
+    json.add(*args, json.from_string(c.wasm));
+    for a in c.setup.words { json.add(*args, json.from_string(a)); }
+    json.set(*v, "args", args);
+    if c.setup.stdin_data.count > 0 {
+        input := os.join(c.work, "stdin");
+        kit.write(input, c.setup.stdin_data);
+        json.set(*v, "stdin", json.from_string(input));
+    }
+    json.set(*v, "directory", json.from_string(directory));
+    env := json.new_object();
+    for i in 0..<c.setup.env_names.count {
+        if c.setup.env_have[i] { json.set(*env, c.setup.env_names[i], json.from_string(c.setup.env_values[i])); }
+    }
+    if c.setup.has_now { json.set(*env, "JOY_TEST_NOW", json.from_string(str.from_int(time.now_ns()))); }
+    json.set(*v, "env", env);
+    json.set(*v, "timeout_ms", json.from_int(TIMEOUT_MS));
+    return v;
+}
+
+// Reads what a runner wrote in folder for the cases of engine x.
+read_results :: (x: *Engine, folder: string) {
+    all, ok := json.parse(kit.read(os.join(folder, "results.json")));
+    for i, n in x.cases {
+        v := all.items[n];
+        r := *x.runs[i];
+        r.ran = true;
+        code, is_int := json.as_int(json.get(v, "code"));
+        r.code = code;
+        r.trap = json.get(v, "trap").text;
+        r.timed_out = json.get(v, "timed_out").b;
+        r.out = kit.read(os.join(folder, fmt.sprint("%.out", n)));
+        r.err = kit.read(os.join(folder, fmt.sprint("%.err", n)));
+    }
+}
+
+// --- Judging ---
+
+// Is code the exit code of a crash on x64?
+is_crash :: (code: s64) -> bool {
+    return code == 0xC0000005 || code == 0xC00000FD || code == 0xC0000094;
+}
+
+// Is trap what the crash with code is on wasm?
+crash_trap :: (code: s64, trap: string) -> bool {
+    if code == 0xC0000094 { return str.equal(trap, "divide by zero"); }
+    if code == 0xC0000005 { return str.equal(trap, "out of bounds") || str.equal(trap, "indirect call"); }
+    return str.equal(trap, "stack overflow") || str.equal(trap, "out of bounds");
+}
+
+// Did wasmtime refuse the exit code of a program?
+refused_code :: (r: *Run) -> bool {
+    return str.starts_with(r.trap, "exit with invalid exit status");
+}
+
+// What is wrong with the run r of case c in engine, or "". node is Node's
+// run of the same case.
+judge :: (c: *Case, engine: string, r: *Run, node: *Run) -> string {
+    if r.timed_out { return fmt.sprint("timed out after % s", TIMEOUT_MS / 1000); }
+    want := c.want_code;
+    if is_crash(want) {
+        if !crash_trap(want, r.trap) {
+            return fmt.sprint("exit %, trap \"%\"; want the trap of %; stderr: %", r.code, r.trap, want, head(r.err, 200));
+        }
+    } else if want >= 126 && str.equal(engine, "wasmtime") && refused_code(r) {
+        if node.code != want { return fmt.sprint("want exit %; wasmtime cannot give it and node gave %", want, node.code); }
+    } else if r.trap.count > 0 {
+        return fmt.sprint("trap \"%\", want exit %; stderr: %", r.trap, want, head(r.err, 200));
+    } else if r.code != want {
+        return fmt.sprint("exit %, want %; stderr: %", r.code, want, head(r.err, 200));
+    }
+
+    if c.part == .JOY2 {
+        return j2_output_check(*c.test, r.out, r.err, engine, .LINUX, !is_crash(want) && !no_debug);
+    }
+    out := r.out;
+    want_out := c.want_out;
+    if c.part == .MEM {
+        out = kit.unix_lines(out);
+        want_out = kit.unix_lines(want_out);
+    } else {
+        leak := kit.leak_report(r.err);
+        if leak.count > 0 { return fmt.sprint("leaks: %", head(leak, 300)); }
+    }
+    if !str.equal(out, want_out) { return difference(out, want_out); }
+    if c.has_want_err && !is_crash(want) && !no_debug {
+        errors := r.err;
+        if c.part == .MEM { errors = kit.unix_lines(errors); }
+        if !str.equal(errors, c.want_err) {
+            return fmt.sprint("stderr %, want %", head(errors, 300), head(c.want_err, 300));
+        }
+    }
+    return "";
+}
+
+// Where the output out first differs from want.
+difference :: (out: string, want: string) -> string {
+    at := 0;
+    line := 1;
+    while at < out.count && at < want.count && out[at] == want[at] {
+        if out[at] == #char "\n" { line += 1; }
+        at += 1;
+    }
+    from := at - 40;
+    if from < 0 { from = 0; }
+    return fmt.sprint("stdout differs on line % (% bytes, want %): %, want %", line, out.count, want.count,
+        j2_repr_str(head(out[from..<out.count], 80)), j2_repr_str(head(want[from..<want.count], 80)));
+}
+
+// The programs for which wasmtime and Node give another exit code or
+// standard output (WASM-2).
+compare :: (a: *Engine, b: *Engine) -> s64 {
+    n := 0;
+    for i in a.cases {
+        x := *a.runs[i];
+        y := *b.runs[i];
+        if !y.ran { continue; }
+        same := x.timed_out == y.timed_out && str.equal(x.out, y.out);
+        if !refused_code(x) && (x.code != y.code || (x.trap.count > 0) != (y.trap.count > 0)) { same = false; }
+        if !same {
+            n += 1;
+            fail("WASM-2", cases[i].name, fmt.sprint("wasmtime exit % \"%\", % bytes; node exit % \"%\", % bytes",
+                x.code, x.trap, x.out.count, y.code, y.trap, y.out.count));
+        }
+    }
+    return n;
+}
+
+// --- The report ---
+
+// Prints one line for a failure.
+fail :: (where: string, name: string, problem: string) {
+    failures += 1;
+    one := kit.replace(kit.replace(problem, "\r", ""), "\n", "\\n");
+    print("FAIL % %: %\n", where, name, one);
+}
+
+// How many tests each part has.
+counts :: () {
+    run_tests: [4]s64;
+    errors := 0;
+    in_browser := 0;
+    for c in cases {
+        if c.is_error {
+            errors += 1;
+        } else {
+            run_tests[cast(s64) c.part] += 1;
+            if c.browser { in_browser += 1; }
+        }
+    }
+    print("run_wasm: joy2: % run tests and % error tests; std: %; ports: %; mem: %; % programs run in the browser\n",
+        run_tests[0], errors, run_tests[1], run_tests[2], run_tests[3], in_browser);
+}
+
+// The first n bytes of s.
+head :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[0..<n];
+}
+
+// ns as seconds with one decimal, such as "4.2 s".
+seconds :: (ns: s64) -> string {
+    tenths := ns / 100000000;
+    return fmt.sprint("%.% s", tenths / 10, tenths % 10);
+}
+
+// The time since start.
+since :: (start: s64) -> string {
+    return seconds(time.monotonic_ns() - start);
+}

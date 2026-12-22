@@ -1,0 +1,587 @@
+// pe.joy: the PE writer of joyc (docs/plan/joyc-backend.md, "PE writer";
+// docs/specs/pe-coff.md). It writes a PE32+ console .exe for x64 from the
+// code buffer of x64.joy, the .rdata and .data bytes built here and a list
+// of imports.
+//
+// The image: base 0x140000000, section alignment 4096, file alignment
+// 512, ASLR on. Sections .text (the code), .rdata (constants, then the
+// import tables, then the UNWIND_INFO records), .data (initialized
+// globals, then a zero tail), .pdata (the RUNTIME_FUNCTION table) and
+// .reloc (a DIR64 entry for every address in .rdata and
+// .data). Time stamp and checksum are 0: the same input gives the same
+// bytes.
+//
+// The unwind data (docs/specs/windows-x64-abi.md, "Unwind data") is made
+// from the records of x64_unwind.joy.
+//
+// Labels are those of x64.joy. obj_data_label gives a label at the current end
+// of .rdata or .data, obj_bss one in the zero tail, obj_import one for the
+// import address table slot of a procedure (call it with
+// x64_call_m(x64_mem_rip(label, 0))). pe_write lays out the sections,
+// fills in every rip-relative field and every address in data, and writes
+// the file.
+//
+// In a debug build (dbg_on) the image gets a CodeView debug entry in
+// .rdata, and pdb.joy writes the PDB next to it, with the image's name
+// ending in .pdb.
+//
+// With out_kind OUT_DLL it writes a .dll instead: base 0x180000000, the DLL
+// flag, and an export table in .rdata after the import tables, with one
+// entry per obj_export (docs/specs/pe-coff.md, "Export table").
+
+PE_IMAGE_BASE :: 0x140000000;
+PE_DLL_IMAGE_BASE :: 0x180000000;
+PE_SECTION_ALIGN :: 0x1000;
+PE_FILE_ALIGN :: 0x200;
+PE_HEADERS_SIZE :: 0x200;         // room for 4 section headers
+PE_OPTIONAL :: 0x58;              // the optional header, after the COFF file header
+PE_TEXT_RVA :: 0x1000;
+
+PE_GENERIC_WRITE :: 0x40000000;
+PE_CREATE_ALWAYS :: 2;
+
+// --- Unwind data ---
+
+// The UNWIND_INFO of every procedure at the end of .rdata, at rva
+// rdata_rva, and the RUNTIME_FUNCTION table in out, for .text at rva
+// text_rva.
+pe_write_unwind :: (text_rva: s64, rdata_rva: s64, out: *Arena) {
+    units := cast(*X64_Unwind) x64_unwind_arena.base;
+    ops := cast(*X64_UnwindOp) x64_unwind_op_arena.base;
+    infos := cast(*s64) arena_alloc(*misc, (x64_unwind_count + 1) * 8);
+    for i in 0..<x64_unwind_count {
+        u := *units[i];
+        if i > 0 && u.begin < units[i - 1].end { x64_bad("pe: unwind data out of order"); }
+        obj_align(SECT_RDATA, 4);
+        infos[i] = obj_rdata.used;
+        // Slots: the steps from the last to the first.
+        slots := 0;
+        for k in 0..<u.count {
+            op := *ops[u.first + k];
+            slots += 1;
+            if op.kind == X64_UW_ALLOC && op.value > 128 {
+                slots += 1;
+                if op.value > 512 * 1024 - 8 { slots += 1; }
+            }
+        }
+        obj_int(SECT_RDATA, 1, 1);                   // version 1, no flags
+        obj_int(SECT_RDATA, u.prolog, 1);
+        obj_int(SECT_RDATA, slots, 1);
+        obj_int(SECT_RDATA, u.frame_reg, 1);         // frame register, offset 0
+        j := u.count - 1;
+        while j >= 0 {
+            op := *ops[u.first + j];
+            obj_int(SECT_RDATA, op.end, 1);
+            if op.kind == X64_UW_PUSH {
+                obj_int(SECT_RDATA, op.kind + op.value * 16, 1);
+            } else if op.kind == X64_UW_FRAME {
+                obj_int(SECT_RDATA, op.kind, 1);
+            } else if op.value <= 128 {
+                obj_int(SECT_RDATA, 2 + (op.value / 8 - 1) * 16, 1);
+            } else if op.value <= 512 * 1024 - 8 {
+                obj_int(SECT_RDATA, 1, 1);
+                obj_int(SECT_RDATA, op.value / 8, 2);
+            } else {
+                obj_int(SECT_RDATA, 1 + 16, 1);
+                obj_int(SECT_RDATA, op.value, 4);
+            }
+            j -= 1;
+        }
+        if slots % 2 != 0 { obj_int(SECT_RDATA, 0, 2); }
+    }
+    for i in 0..<x64_unwind_count {
+        obj_append(out, text_rva + units[i].begin, 4);
+        obj_append(out, text_rva + units[i].end, 4);
+        obj_append(out, rdata_rva + infos[i], 4);
+    }
+}
+
+// --- Base relocations ---
+
+// The .reloc bytes for the addresses in .rdata and .data: per 4 KB page
+// with an address, a block of the page's rva, the block's size and a
+// 2-byte entry per address (type DIR64, 10, and the offset in the page),
+// padded to 4 bytes.
+pe_write_relocs :: (out: *Arena, rvas: *s64) {
+    relocs := obj_relocs();
+    page := -1;
+    block := 0;
+    // .data comes before .rdata, and the addresses of each section are in
+    // the order they were added, so the rvas go up.
+    for pass in 0..<2 {
+        sect := SECT_DATA;
+        if pass == 1 { sect = SECT_RDATA; }
+        for i in 0..<obj_reloc_count {
+            if relocs[i].kind == RELOC_ABS64 && relocs[i].sect == sect {
+                rva := rvas[sect] + relocs[i].pos;
+                if (rva & ~0xFFF) != page {
+                    pe_reloc_close(out, block);
+                    page = rva & ~0xFFF;
+                    block = out.used;
+                    obj_append(out, page, 4);
+                    obj_append(out, 0, 4);
+                }
+                obj_append(out, 0xA000 + (rva & 0xFFF), 2);
+            }
+        }
+    }
+    pe_reloc_close(out, block);
+}
+
+// Pads the block that starts at out[block] to 4 bytes and stores its size.
+pe_reloc_close :: (out: *Arena, block: s64) {
+    if out.used == block { return; }
+    if (out.used - block) % 4 != 0 { obj_append(out, 0, 2); }
+    obj_set(out.base, block + 4, out.used - block, 4);
+}
+
+// --- Imports ---
+
+// The import tables, at the end of .rdata, at rva rdata_rva. Returns the
+// offsets and sizes of the import directory and the import address table.
+//   directory: one 20-byte entry per DLL, then a zero entry
+//   lookup tables: per DLL, one 8-byte slot per procedure, then a zero slot
+//   address tables: the same, filled in by the loader
+//   hint/name entries, then the DLL names
+pe_write_imports :: (rdata_rva: s64) -> s64, s64, s64, s64 {
+    obj_align(SECT_RDATA, 8);
+    libs := cast(*ObjLib) obj_lib_arena.base;
+    imports := cast(*ObjImport) obj_import_arena.base;
+    first := cast(*s64) arena_alloc(*misc, (obj_lib_count + 1) * 8);
+    name_pos := cast(*s64) arena_alloc(*misc, (obj_lib_count + 1) * 8);
+    hint_pos := cast(*s64) arena_alloc(*misc, (obj_import_count + 1) * 8);
+    slots := obj_import_count + obj_lib_count;
+    dir_pos := obj_rdata.used;
+    lookup_pos := dir_pos + (obj_lib_count + 1) * 20;
+    iat_pos := lookup_pos + slots * 8;
+    names_pos := iat_pos + slots * 8;
+    pe_place_imports(iat_pos, names_pos, first, name_pos, hint_pos);
+
+    for d in 0..<obj_lib_count {
+        obj_int(SECT_RDATA, rdata_rva + lookup_pos + first[d] * 8, 4);
+        obj_int(SECT_RDATA, 0, 8);
+        obj_int(SECT_RDATA, rdata_rva + name_pos[d], 4);
+        obj_int(SECT_RDATA, rdata_rva + iat_pos + first[d] * 8, 4);
+    }
+    obj_int(SECT_RDATA, 0, 20);
+    for table in 0..<2 {
+        for d in 0..<obj_lib_count {
+            for i in 0..<obj_import_count {
+                if imports[i].lib == d { obj_int(SECT_RDATA, rdata_rva + hint_pos[i], 8); }
+            }
+            obj_int(SECT_RDATA, 0, 8);
+        }
+    }
+    for d in 0..<obj_lib_count {
+        for i in 0..<obj_import_count {
+            if imports[i].lib == d {
+                obj_int(SECT_RDATA, 0, 2);
+                obj_bytes(SECT_RDATA, imports[i].name);
+                entry_end := hint_pos[i] + obj_align_up(2 + imports[i].name.count + 1, 2);
+                obj_int(SECT_RDATA, 0, entry_end - obj_rdata.used);
+            }
+        }
+    }
+    for d in 0..<obj_lib_count {
+        obj_bytes(SECT_RDATA, libs[d].name);
+        obj_int(SECT_RDATA, 0, 1);
+    }
+    return dir_pos, (obj_lib_count + 1) * 20, iat_pos, slots * 8;
+}
+
+// Where everything goes: the hint/name entry of each import from
+// names_pos (into hint_pos), then the DLL names (into name_pos), and its
+// slot in the address tables at iat_pos; first gets each DLL's first slot.
+pe_place_imports :: (iat_pos: s64, names_pos: s64, first: *s64, name_pos: *s64, hint_pos: *s64) {
+    libs := cast(*ObjLib) obj_lib_arena.base;
+    imports := cast(*ObjImport) obj_import_arena.base;
+    slot := 0;
+    pos := names_pos;
+    for d in 0..<obj_lib_count {
+        first[d] = slot;
+        for i in 0..<obj_import_count {
+            if imports[i].lib == d {
+                hint_pos[i] = pos;
+                pos += obj_align_up(2 + imports[i].name.count + 1, 2);
+                l := *obj_labels()[imports[i].label];
+                l.sect = SECT_RDATA;
+                l.pos = iat_pos + slot * 8;
+                slot += 1;
+            }
+        }
+        slot += 1;
+    }
+    for d in 0..<obj_lib_count {
+        name_pos[d] = pos;
+        pos += libs[d].name.count + 1;
+    }
+}
+
+// --- Exports ---
+
+// Does a come before b in byte order (the order the loader searches)?
+pe_name_before :: (a: string, b: string) -> bool {
+    i := 0;
+    while i < a.count && i < b.count {
+        if a[i] != b[i] { return a[i] < b[i]; }
+        i += 1;
+    }
+    return a.count < b.count;
+}
+
+// The export table, at the end of .rdata, at rva rdata_rva, for the DLL
+// named by the last part of path. Returns its offset and size.
+//   directory: 40 bytes
+//   address table: the code rva of each export, in name order
+//   name pointer table: the rva of each name; ordinal table: 0, 1, ...
+//   the DLL's name, then the export names
+pe_write_exports :: (rdata_rva: s64, path: *u8) -> s64, s64 {
+    exports := cast(*ObjExport) obj_export_arena.base;
+    n := obj_export_count;
+    for i in 1..<n {
+        j := i;
+        while j > 0 && pe_name_before(exports[j].name, exports[j - 1].name) {
+            t := exports[j];
+            exports[j] = exports[j - 1];
+            exports[j - 1] = t;
+            j -= 1;
+        }
+    }
+    start := 0;
+    k := 0;
+    while path[k] != 0 {
+        if path[k] == #char "/" || path[k] == #char "\\" || path[k] == #char ":" { start = k + 1; }
+        k += 1;
+    }
+    dll_name := []u8{*path[start], k - start};
+    obj_align(SECT_RDATA, 4);
+    dir_pos := obj_rdata.used;
+    eat_pos := dir_pos + 40;
+    names_pos := eat_pos + n * 4;
+    ords_pos := names_pos + n * 4;
+    dll_pos := ords_pos + n * 2;
+    labels := obj_labels();
+    obj_int(SECT_RDATA, 0, 12);
+    obj_int(SECT_RDATA, rdata_rva + dll_pos, 4);
+    obj_int(SECT_RDATA, 1, 4);                   // ordinal base
+    obj_int(SECT_RDATA, n, 4);
+    obj_int(SECT_RDATA, n, 4);
+    obj_int(SECT_RDATA, rdata_rva + eat_pos, 4);
+    obj_int(SECT_RDATA, rdata_rva + names_pos, 4);
+    obj_int(SECT_RDATA, rdata_rva + ords_pos, 4);
+    for i in 0..<n { obj_int(SECT_RDATA, PE_TEXT_RVA + labels[exports[i].label].pos, 4); }
+    pos := dll_pos + dll_name.count + 1;
+    for i in 0..<n {
+        obj_int(SECT_RDATA, rdata_rva + pos, 4);
+        pos += exports[i].name.count + 1;
+    }
+    for i in 0..<n { obj_int(SECT_RDATA, i, 2); }
+    obj_bytes(SECT_RDATA, dll_name);
+    obj_int(SECT_RDATA, 0, 1);
+    for i in 0..<n {
+        obj_bytes(SECT_RDATA, exports[i].name);
+        obj_int(SECT_RDATA, 0, 1);
+    }
+    return dir_pos, obj_rdata.used - dir_pos;
+}
+
+// --- Debug entry ---
+
+// The path of the PDB: path with .pdb in place of its ending.
+pe_pdb_path :: (path: *u8) -> *u8 {
+    n := cstr_len(path);
+    stop := n;
+    i := n - 1;
+    while i >= 0 && path[i] != #char "/" && path[i] != #char "\\" && path[i] != #char ":" {
+        if path[i] == #char "." && stop == n { stop = i; }
+        i -= 1;
+    }
+    out := arena_alloc(*misc, stop + 5);
+    for k in 0..<stop { out[k] = path[k]; }
+    ext := ".pdb";
+    for c, k in ext { out[stop + k] = c; }
+    out[stop + 4] = 0;
+    return out;
+}
+
+// The debug directory (one CodeView entry) and the RSDS record that names
+// the PDB without its folders, at the end of .rdata at rva rdata_rva, in
+// a file whose .rdata starts at rdata_file (docs/specs/pdb.md, section 9).
+// Gives the directory's offset in .rdata.
+pe_debug_entry :: (rdata_rva: s64, rdata_file: s64, pdb_path: *u8) -> s64 {
+    n := cstr_len(pdb_path);
+    start := 0;
+    for i in 0..<n {
+        if pdb_path[i] == #char "/" || pdb_path[i] == #char "\\" || pdb_path[i] == #char ":" { start = i + 1; }
+    }
+    obj_align(SECT_RDATA, 4);
+    dir := obj_rdata.used;
+    rsds := dir + 28;
+    obj_int(SECT_RDATA, 0, 12);                  // characteristics, time stamp, version
+    obj_int(SECT_RDATA, 2, 4);                   // IMAGE_DEBUG_TYPE_CODEVIEW
+    obj_int(SECT_RDATA, 24 + n - start + 1, 4);
+    obj_int(SECT_RDATA, rdata_rva + rsds, 4);
+    obj_int(SECT_RDATA, rdata_file + rsds, 4);
+    obj_int(SECT_RDATA, 0x53445352, 4);          // "RSDS"
+    obj_bytes(SECT_RDATA, []u8{*pdb_guid[0], 16});
+    obj_int(SECT_RDATA, 1, 4);                   // age
+    obj_bytes(SECT_RDATA, []u8{*pdb_path[start], n - start});
+    obj_int(SECT_RDATA, 0, 1);
+    return dir;
+}
+
+// --- The file ---
+
+// Writes n bytes to a new file at path. false if it cannot.
+pe_write_file :: (path: *u8, data: *u8, n: s64) -> bool {
+    h := CreateFileA(path, PE_GENERIC_WRITE, 0, null, PE_CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null);
+    if cast(s64) h == -1 { return false; }
+    done: u32;
+    ok := WriteFile(h, data, cast(u32) n, *done, null) != 0 && cast(s64) done == n;
+    if CloseHandle(h) == 0 { ok = false; }
+    return ok;
+}
+
+// A 40-byte section header at p[pos].
+pe_section_header :: (p: *u8, pos: s64, name: string, vsize: s64, rva: s64, raw_size: s64, raw_pos: s64, flags: s64) {
+    for c, i in name { p[pos + i] = c; }
+    obj_set(p, pos + 8, vsize, 4);
+    obj_set(p, pos + 12, rva, 4);
+    obj_set(p, pos + 16, raw_size, 4);
+    obj_set(p, pos + 20, raw_pos, 4);
+    obj_set(p, pos + 36, flags, 4);
+}
+
+// Lays out the image, fills in the relocations and writes it to path; entry is
+// the code label where it starts. false (after a message on standard
+// error) if a label is not placed or the file cannot be written.
+// The layout of the image that pe_write computes: the sections' places in
+// memory (rva) and in the file, and the tables in .rdata.
+PE_Layout :: struct {
+    base: s64;              // the image base
+    rvas: [5]s64;           // the rva of each X64_SECT_*
+    text_size: s64;
+    text_raw: s64;
+    data_rva: s64;
+    bss_pos: s64;           // the zero tail of .data starts here
+    data_vsize: s64;
+    data_raw: s64;
+    data_file: s64;
+    rdata_rva: s64;
+    rdata_size: s64;
+    rdata_raw: s64;
+    rdata_file: s64;
+    pdata_rva: s64;
+    pdata_size: s64;
+    pdata_raw: s64;
+    pdata_file: s64;
+    import_pos: s64;        // offsets in .rdata, and sizes
+    import_size: s64;
+    iat_pos: s64;
+    iat_size: s64;
+    export_pos: s64;
+    export_size: s64;
+    reloc_pos: s64;
+    reloc_size: s64;
+    debug_pos: s64;
+    pdb_path: *u8;          // null without debug info
+    image_size: s64;
+    sections: s64;
+    file_size: s64;
+}
+
+// Lays out the image, fills in the relocations and writes it to path; entry is
+// the code label where it starts. false (after a message on standard
+// error) if a label is not placed or the file cannot be written.
+pe_write :: (path: *u8, entry: s64) -> bool {
+    l: PE_Layout;
+    pdata: Arena;
+    arena_init(*pdata);
+    pe_layout(*l, path, *pdata);
+    pe_layout_relocs(*l, pdata.used);
+    if !pe_place_labels(*l, entry) { return false; }
+
+    p := arena_alloc(*misc, l.file_size);
+    pe_headers(p, *l, entry);
+    pe_section_table(p, *l);
+    RtlMoveMemory(*p[PE_HEADERS_SIZE], obj_code.base, l.text_size);
+    RtlMoveMemory(*p[l.data_file], obj_data.base, obj_data.used);
+    RtlMoveMemory(*p[l.rdata_file], obj_rdata.base, l.rdata_size);
+    RtlMoveMemory(*p[l.pdata_file], pdata.base, l.pdata_size);
+
+    if !pe_write_file(path, p, l.file_size) {
+        write_error("joy: pe: cannot write the output file\n");
+        return false;
+    }
+    if l.pdb_path != null { return pdb_write(l.pdb_path, *p[PE_OPTIONAL + 240], l.sections); }
+    return true;
+}
+
+// The sections: .text, .data (with the zero tail), .rdata, which ends
+// with the base relocations (found through the data directory, so a
+// small program has one section and its file padding less), and .pdata,
+// the RUNTIME_FUNCTION table (into pdata), which tools find by its name.
+// This writes the tables of .rdata but the relocations.
+pe_layout :: (l: *PE_Layout, path: *u8, pdata: *Arena) {
+    l.base = PE_IMAGE_BASE;
+    if out_kind == OUT_DLL { l.base = PE_DLL_IMAGE_BASE; }
+    l.text_size = obj_code.used;
+    l.text_raw = obj_align_up(l.text_size, PE_FILE_ALIGN);
+    l.data_rva = PE_TEXT_RVA + obj_align_up(l.text_size, PE_SECTION_ALIGN);
+    l.bss_pos = obj_align_up(obj_data.used, 16);
+    l.data_vsize = l.bss_pos + obj_bss_size;
+    if obj_bss_size == 0 { l.data_vsize = obj_data.used; }
+    l.data_raw = obj_align_up(obj_data.used, PE_FILE_ALIGN);
+    l.rdata_rva = l.data_rva + obj_align_up(l.data_vsize, PE_SECTION_ALIGN);
+    l.rdata_file = PE_HEADERS_SIZE + l.text_raw + l.data_raw;
+    if obj_import_count > 0 {
+        import_pos, import_size, iat_pos, iat_size := pe_write_imports(l.rdata_rva);
+        l.import_pos = import_pos;
+        l.import_size = import_size;
+        l.iat_pos = iat_pos;
+        l.iat_size = iat_size;
+    }
+    if out_kind == OUT_DLL {
+        export_pos, export_size := pe_write_exports(l.rdata_rva, path);
+        l.export_pos = export_pos;
+        l.export_size = export_size;
+    }
+    if dbg_on {
+        l.pdb_path = pe_pdb_path(path);
+        pdb_make_guid();
+        l.debug_pos = pe_debug_entry(l.rdata_rva, l.rdata_file, l.pdb_path);
+    }
+    if x64_unwind_count > 0 { pe_write_unwind(PE_TEXT_RVA, l.rdata_rva, pdata); }
+}
+
+// The base relocations at the end of .rdata, then the size of the image
+// and the places of the sections in the file; pdata_size is the size of
+// .pdata.
+pe_layout_relocs :: (l: *PE_Layout, pdata_size: s64) {
+    l.pdata_size = pdata_size;
+    l.rvas[SECT_TEXT] = PE_TEXT_RVA;
+    l.rvas[SECT_RDATA] = l.rdata_rva;
+    l.rvas[SECT_DATA] = l.data_rva;
+    l.rvas[SECT_BSS] = l.data_rva + l.bss_pos;
+    relocs: Arena;
+    arena_init(*relocs);
+    pe_write_relocs(*relocs, *l.rvas[0]);
+    l.reloc_size = relocs.used;
+    obj_align(SECT_RDATA, 4);
+    l.reloc_pos = obj_rdata.used;
+    obj_bytes(SECT_RDATA, []u8{relocs.base, l.reloc_size});
+    l.rdata_size = obj_rdata.used;
+    l.pdata_rva = l.rdata_rva + obj_align_up(l.rdata_size, PE_SECTION_ALIGN);
+    l.image_size = l.pdata_rva + obj_align_up(l.pdata_size, PE_SECTION_ALIGN);
+
+    // The file: headers, then each section's bytes padded to PE_FILE_ALIGN.
+    l.sections = 1;
+    l.rdata_raw = obj_align_up(l.rdata_size, PE_FILE_ALIGN);
+    l.pdata_raw = obj_align_up(l.pdata_size, PE_FILE_ALIGN);
+    if l.data_vsize > 0 { l.sections += 1; }
+    if l.rdata_size > 0 { l.sections += 1; }
+    if l.pdata_size > 0 { l.sections += 1; }
+    l.data_file = PE_HEADERS_SIZE + l.text_raw;
+    l.pdata_file = l.rdata_file + l.rdata_raw;
+    l.file_size = l.pdata_file + l.pdata_raw;
+}
+
+// Fills in the relocations: rip-relative fields and absolute addresses.
+// false (after a message) if a label they need, or the entry label, is
+// not placed.
+pe_place_labels :: (l: *PE_Layout, entry: s64) -> bool {
+    if !obj_relocate("pe", *l.rvas[0], l.base) { return false; }
+    if obj_labels()[entry].sect != SECT_TEXT {
+        write_error("joy: pe: the entry label is not placed in the code\n");
+        return false;
+    }
+    return true;
+}
+
+// The MS-DOS header, the PE signature, the COFF file header and the
+// optional header (PE32+) with its data directories, into p.
+pe_headers :: (p: *u8, l: *PE_Layout, entry: s64) {
+    // MS-DOS header: "MZ" and the offset of the PE signature.
+    p[0] = #char "M";
+    p[1] = #char "Z";
+    obj_set(p, 0x3C, 0x40, 4);
+    // PE signature and COFF file header.
+    obj_set(p, 0x40, 0x4550, 4);
+    obj_set(p, 0x44, 0x8664, 2);                 // machine: x64
+    obj_set(p, 0x46, l.sections, 2);
+    obj_set(p, 0x54, 240, 2);                    // size of the optional header
+    obj_set(p, 0x56, 0x22, 2);                   // executable, large address aware
+    if out_kind == OUT_DLL { obj_set(p, 0x56, 0x2022, 2); }
+    // Optional header (PE32+).
+    o := PE_OPTIONAL;
+    obj_set(p, o, 0x20B, 2);
+    obj_set(p, o + 4, l.text_raw, 4);            // size of code
+    obj_set(p, o + 8, l.rdata_raw + l.data_raw + l.pdata_raw, 4);  // size of initialized data
+    obj_set(p, o + 16, PE_TEXT_RVA + obj_labels()[entry].pos, 4);
+    obj_set(p, o + 20, PE_TEXT_RVA, 4);          // base of code
+    obj_set(p, o + 24, l.base, 8);
+    obj_set(p, o + 32, PE_SECTION_ALIGN, 4);
+    obj_set(p, o + 36, PE_FILE_ALIGN, 4);
+    obj_set(p, o + 40, 6, 2);                    // OS version 6.0
+    obj_set(p, o + 48, 6, 2);                    // subsystem version 6.0
+    obj_set(p, o + 56, l.image_size, 4);
+    obj_set(p, o + 60, PE_HEADERS_SIZE, 4);
+    obj_set(p, o + 68, 3, 2);                    // subsystem: console
+    obj_set(p, o + 70, 0x8160, 2);               // high entropy va, dynamic base, nx compatible, terminal server aware
+    if out_kind == OUT_DLL { obj_set(p, o + 70, 0x160, 2); }
+    obj_set(p, o + 72, 0x100000, 8);             // stack reserve
+    obj_set(p, o + 80, 0x1000, 8);               // stack commit
+    obj_set(p, o + 88, 0x100000, 8);             // heap reserve
+    obj_set(p, o + 96, 0x1000, 8);               // heap commit
+    obj_set(p, o + 108, 16, 4);                  // number of data directories
+    pe_directories(p, l);
+}
+
+// The data directories of the optional header: exports, imports, .pdata,
+// base relocations, the debug entry and the import address table.
+pe_directories :: (p: *u8, l: *PE_Layout) {
+    d := PE_OPTIONAL + 112;
+    if l.export_size > 0 {
+        obj_set(p, d, l.rdata_rva + l.export_pos, 4);
+        obj_set(p, d + 4, l.export_size, 4);
+    }
+    if obj_import_count > 0 {
+        obj_set(p, d + 8 * 1, l.rdata_rva + l.import_pos, 4);
+        obj_set(p, d + 8 * 1 + 4, l.import_size, 4);
+        obj_set(p, d + 8 * 12, l.rdata_rva + l.iat_pos, 4);
+        obj_set(p, d + 8 * 12 + 4, l.iat_size, 4);
+    }
+    if l.pdata_size > 0 {
+        obj_set(p, d + 8 * 3, l.pdata_rva, 4);
+        obj_set(p, d + 8 * 3 + 4, l.pdata_size, 4);
+    }
+    if l.reloc_size > 0 {
+        obj_set(p, d + 8 * 5, l.rdata_rva + l.reloc_pos, 4);
+        obj_set(p, d + 8 * 5 + 4, l.reloc_size, 4);
+    }
+    if l.pdb_path != null {
+        obj_set(p, d + 8 * 6, l.rdata_rva + l.debug_pos, 4);
+        obj_set(p, d + 8 * 6 + 4, 28, 4);
+    }
+}
+
+// The section table after the optional header: one header per section
+// that has bytes.
+pe_section_table :: (p: *u8, l: *PE_Layout) {
+    s := PE_OPTIONAL + 240;
+    pe_section_header(p, s, ".text", l.text_size, PE_TEXT_RVA, l.text_raw, PE_HEADERS_SIZE, 0x60000020);
+    s += 40;
+    if l.data_vsize > 0 {
+        data_ptr := l.data_file;
+        if l.data_raw == 0 { data_ptr = 0; }
+        pe_section_header(p, s, ".data", l.data_vsize, l.data_rva, l.data_raw, data_ptr, 0xC0000040);
+        s += 40;
+    }
+    if l.rdata_size > 0 {
+        pe_section_header(p, s, ".rdata", l.rdata_size, l.rdata_rva, l.rdata_raw, l.rdata_file, 0x40000040);
+        s += 40;
+    }
+    if l.pdata_size > 0 {
+        pe_section_header(p, s, ".pdata", l.pdata_size, l.pdata_rva, l.pdata_raw, l.pdata_file, 0x40000040);
+    }
+}

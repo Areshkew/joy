@@ -1,0 +1,683 @@
+// pdb.joy: the PDB writer of joyc (docs/plan/joyc-abi-debug.md, "PDB";
+// docs/specs/pdb.md, whose sections the comments name). In a debug build
+// pe_write gives the .exe or .dll a CodeView debug entry (RSDS, a GUID
+// made from the program's bytes, age 1, the PDB's file name) and then
+// calls pdb_write, which writes the PDB next to it from the line records
+// of dbg.joy:
+//
+//   stream 0 old directory (empty)     6 /names (the source paths)
+//          1 PDB info                  7 globals (S_PROCREF hash)
+//          2 TPI (no types)            8 publics (S_PUB32 hash, address map)
+//          3 DBI (one module)          9 symbol records
+//          4 IPI (no types)           10 section headers (the image's)
+//          5 /LinkInfo (empty)        11 module 0: S_OBJNAME, S_COMPILE3,
+//                                        S_GPROC32 and S_END per procedure,
+//                                        file checksums and line tables
+//
+// The start code (joy_start, a .dll's entry too) and the stack probe
+// (joy_probe) are procedures with no lines, so a debugger names every
+// frame. Paths are those of dbg_path, relative to the current folder. Every procedure
+// is in .text, section 1. Nothing depends on the clock: the same input
+// gives the same bytes.
+
+PDB_BLOCK :: 4096;
+PDB_NSTREAMS :: 12;
+PDB_NAMES :: 6;
+PDB_MODULE :: 11;
+
+pdb_s: [12]Arena;               // the streams
+pdb_guid: [16]u8;
+pdb_paths: **u8;                // per source file, as the PDB gives it
+
+// Appends the n low bytes of v to stream s.
+pdb_int :: (s: s64, v: s64, n: s64) { obj_append(*pdb_s[s], v, n); }
+
+// Appends the n bytes at p to stream s, then a zero byte.
+pdb_cstr :: (s: s64, p: *u8, n: s64) {
+    for i in 0..<n { obj_append(*pdb_s[s], cast(s64) p[i], 1); }
+    obj_append(*pdb_s[s], 0, 1);
+}
+
+// Appends zero bytes to stream s up to a multiple of 4.
+pdb_pad :: (s: s64) {
+    while pdb_s[s].used % 4 != 0 { pdb_int(s, 0, 1); }
+}
+
+// Stores the n low bytes of v at offset pos of stream s.
+pdb_set :: (s: s64, pos: s64, v: s64, n: s64) { obj_set(pdb_s[s].base, pos, v, n); }
+
+// Ends the symbol record that starts at pos: zeros to a multiple of 4,
+// and its length (section 6, "Symbol records: common rules").
+pdb_end_record :: (s: s64, pos: s64) {
+    pdb_pad(s);
+    pdb_set(s, pos, pdb_s[s].used - pos - 2, 2);
+}
+
+// hashStringV1 (section 2).
+pdb_hash :: (p: *u8, n: s64) -> s64 {
+    h := 0;
+    i := 0;
+    while i + 4 <= n {
+        h = h ^ (cast(s64) p[i] | (cast(s64) p[i + 1] << 8) | (cast(s64) p[i + 2] << 16) | (cast(s64) p[i + 3] << 24));
+        i += 4;
+    }
+    if n - i >= 2 {
+        h = h ^ (cast(s64) p[i] | (cast(s64) p[i + 1] << 8));
+        i += 2;
+    }
+    if n - i == 1 { h = h ^ cast(s64) p[i]; }
+    h = h | 0x20202020;
+    h = h ^ (h >> 11);
+    return h ^ (h >> 16);
+}
+
+// The GUID: two FNV-1a hashes of the code, the data and the line records,
+// made before the debug entry is added to .rdata (section 9).
+pdb_make_guid :: () {
+    a: u64 = 0xCBF29CE484222325;
+    b: u64 = 0x84222325CBF29CE4;
+    for k in 0..<4 {
+        p := obj_code.base;
+        n := obj_code.used;
+        if k == 1 {
+            p = obj_rdata.base;
+            n = obj_rdata.used;
+        } else if k == 2 {
+            p = obj_data.base;
+            n = obj_data.used;
+        } else if k == 3 {
+            p = dbg_lines.base;
+            n = dbg_nlines * size_of(DbgLine);
+        }
+        // 8 bytes at a time, then the last bytes one by one.
+        i := 0;
+        while i + 8 <= n {
+            w := (cast(*u64) *p[i]).*;
+            a = (a ^ w) * 0x100000001B3;
+            b = (b ^ w) * 0x100000001B3;
+            i += 8;
+        }
+        while i < n {
+            a = (a ^ cast(u64) p[i]) * 0x100000001B3;
+            b = (b ^ cast(u64) p[i]) * 0x100000001B3;
+            i += 1;
+        }
+    }
+    b = b | 1;      // GUID bytes 4 to 15 are never all zero
+    for i in 0..<8 {
+        pdb_guid[i] = cast(u8) ((a >> cast(u64) (8 * i)) & 255);
+        pdb_guid[8 + i] = cast(u8) ((b >> cast(u64) (8 * i)) & 255);
+    }
+}
+
+// The source paths as the PDB gives them: those of dbg_path, with '\'
+// between folders.
+pdb_make_paths :: () {
+    pdb_paths = cast(**u8) arena_alloc(*misc, (src_count + 1) * 8);
+    for f in 0..<src_count {
+        path := dbg_path(f);
+        n := cstr_len(path);
+        out := arena_alloc(*misc, n + 1);
+        for k in 0..<n {
+            c := path[k];
+            if c == #char "/" { c = #char "\\"; }
+            out[k] = c;
+        }
+        out[n] = 0;
+        pdb_paths[f] = out;
+    }
+}
+
+// The symbols and line tables of module 0 (section 6). Gives the size of
+// its symbols (with the signature) and of its C13 lines, and stores the
+// stream offset of each procedure's S_GPROC32 in proc_off.
+pdb_module :: (name_off: *s64, proc_off: *s64) -> s64, s64 {
+    s := PDB_MODULE;
+    pdb_module_symbols(proc_off);
+    sym_size := pdb_s[s].used;
+
+    // DEBUG_S_FILECHKSMS: one 8-byte entry per file, with no checksum.
+    pdb_int(s, 0xF4, 4);
+    pdb_int(s, src_count * 8, 4);
+    for f in 0..<src_count {
+        pdb_int(s, name_off[f], 4);
+        pdb_int(s, 0, 4);
+    }
+    // DEBUG_S_LINES per procedure but the start code and the probe.
+    offs := cast(*s64) arena_alloc(*misc, (dbg_nlines + 1) * 8);
+    files := cast(*s64) arena_alloc(*misc, (dbg_nlines + 1) * 8);
+    lines := cast(*s64) arena_alloc(*misc, (dbg_nlines + 1) * 8);
+    for i in 2..<dbg_nlist { pdb_proc_lines(*dbg_list[i], offs, files, lines); }
+    c13_size := pdb_s[s].used - sym_size;
+    pdb_int(s, 0, 4);                               // no global references
+    return sym_size, c13_size;
+}
+
+// The symbols of module 0: the signature, S_OBJNAME, S_COMPILE3, then an
+// S_GPROC32 and S_END per procedure, whose offset goes to proc_off.
+pdb_module_symbols :: (proc_off: *s64) {
+    s := PDB_MODULE;
+    procs := dbg_list;
+    path := pdb_paths[0];
+    pdb_int(s, 4, 4);                               // CV_SIGNATURE_C13
+    r := pdb_s[s].used;
+    pdb_int(s, 0, 2);
+    pdb_int(s, 0x1101, 2);                          // S_OBJNAME
+    pdb_int(s, 0, 4);
+    pdb_cstr(s, path, cstr_len(path));
+    pdb_end_record(s, r);
+    r = pdb_s[s].used;
+    pdb_int(s, 0, 2);
+    pdb_int(s, 0x113C, 2);                          // S_COMPILE3
+    pdb_int(s, 0, 4);                               // language 0 (C), no flags
+    pdb_int(s, 0xD0, 2);                            // x64
+    pdb_int(s, 0, 16);                              // front and back end versions
+    pdb_cstr(s, "joyc", 4);
+    pdb_end_record(s, r);
+    for i in 0..<dbg_nlist {
+        p := *procs[i];
+        nm, nn := dbg_proc_name(p);
+        r = pdb_s[s].used;
+        proc_off[i] = r;
+        pdb_int(s, 0, 2);
+        pdb_int(s, 0x1110, 2);                      // S_GPROC32
+        pdb_int(s, 0, 4);                           // parent
+        pdb_int(s, 0, 4);                           // end: below
+        pdb_int(s, 0, 4);                           // next
+        pdb_int(s, cast(s64) (p.end - p.begin), 4);
+        pdb_int(s, 0, 8);                           // debug start and end, as LLVM writes
+        pdb_int(s, 0, 4);                           // T_NOTYPE
+        pdb_int(s, cast(s64) p.begin, 4);
+        pdb_int(s, 1, 2);                           // .text
+        pdb_int(s, 0, 1);
+        pdb_cstr(s, nm, nn);
+        pdb_end_record(s, r);
+        pdb_set(s, r + 8, pdb_s[s].used, 4);
+        pdb_int(s, 2, 2);
+        pdb_int(s, 6, 2);                           // S_END
+    }
+}
+
+// The DEBUG_S_LINES of procedure p: its declaration's line at its first
+// byte, then its records; a file block per run of one file. offs, files
+// and lines have room for every record.
+pdb_proc_lines :: (p: *DbgProc, offs: *s64, files: *s64, lines: *s64) {
+    s := PDB_MODULE;
+    recs := cast(*DbgLine) dbg_lines.base;
+    file, line := dbg_line_of(cast(s64) ck_tok(ck_decls[p.decl].node));
+    offs[0] = 0;
+    files[0] = file;
+    lines[0] = line;
+    n := 1;
+    for k in 0..<cast(s64) p.count {
+        rec := *recs[cast(s64) p.first + k];
+        f, l := dbg_line_of(cast(s64) rec.tok);
+        o := cast(s64) (rec.offset - p.begin);
+        if o == offs[n - 1] { n -= 1; }
+        offs[n] = o;
+        files[n] = f;
+        lines[n] = l;
+        n += 1;
+    }
+    start := pdb_s[s].used;
+    pdb_int(s, 0xF2, 4);
+    pdb_int(s, 0, 4);                               // length: below
+    pdb_int(s, cast(s64) p.begin, 4);
+    pdb_int(s, 1, 2);
+    pdb_int(s, 0, 2);                               // no columns
+    pdb_int(s, cast(s64) (p.end - p.begin), 4);
+    k := 0;
+    while k < n {
+        m := k + 1;
+        while m < n && files[m] == files[k] { m += 1; }
+        pdb_int(s, files[k] * 8, 4);
+        pdb_int(s, m - k, 4);
+        pdb_int(s, 12 + 8 * (m - k), 4);
+        for j in k..<m {
+            pdb_int(s, offs[j], 4);
+            pdb_int(s, lines[j] | 0x80000000, 4);   // a statement
+        }
+        k = m;
+    }
+    pdb_set(s, start + 4, pdb_s[s].used - start - 8, 4);
+}
+
+// /names (section 8): the source paths. Gives each file's offset in it.
+pdb_names :: (name_off: *s64) {
+    s := PDB_NAMES;
+    pdb_int(s, 0xEFFEEFFE, 4);
+    pdb_int(s, 1, 4);
+    pdb_int(s, 0, 4);                               // byte size: below
+    pdb_int(s, 0, 1);
+    for f in 0..<src_count {
+        name_off[f] = pdb_s[s].used - 12;
+        path := pdb_paths[f];
+        pdb_cstr(s, path, cstr_len(path));
+    }
+    pdb_set(s, 8, pdb_s[s].used - 12, 4);
+    count := 1;
+    for f in 0..<src_count {
+        if count * 3 / 4 < f + 1 { count = count * 3 / 2 + 1; }
+    }
+    buckets := cast(*s64) arena_alloc(*misc, count * 8);
+    for b in 0..<count { buckets[b] = 0; }
+    for f in 0..<src_count {
+        path := pdb_paths[f];
+        b := pdb_hash(path, cstr_len(path)) % count;
+        while buckets[b] != 0 { b = (b + 1) % count; }
+        buckets[b] = name_off[f];
+    }
+    pdb_int(s, count, 4);
+    for b in 0..<count { pdb_int(s, buckets[b], 4); }
+    pdb_int(s, src_count, 4);
+}
+
+// Does the name of procedure record i come before that of j in a GSI
+// bucket: shorter first, then without case (section 7, "GSI hash table")?
+pdb_gsi_before :: (i: s64, j: s64) -> bool {
+    procs := dbg_list;
+    a, an := dbg_proc_name(*procs[i]);
+    b, bn := dbg_proc_name(*procs[j]);
+    if an != bn { return an < bn; }
+    for k in 0..<an {
+        x := cast(s64) a[k];
+        y := cast(s64) b[k];
+        if x >= 97 && x <= 122 { x -= 32; }
+        if y >= 97 && y <= 122 { y -= 32; }
+        if x != y { return x < y; }
+    }
+    return false;
+}
+
+// A GSI hash table over one record per procedure, record i at offset
+// off[i] of the symbol record stream (section 7). Gives its size.
+pdb_gsi :: (s: s64, off: *s64) -> s64 {
+    n := dbg_nlist;
+    procs := dbg_list;
+    bucket := cast(*s64) arena_alloc(*misc, (n + 1) * 8);
+    order := cast(*s64) arena_alloc(*misc, (n + 1) * 8);
+    first := cast(*s64) arena_alloc(*misc, 4098 * 8);
+    for b in 0..<4098 { first[b] = 0; }
+    for i in 0..<n {
+        nm, nn := dbg_proc_name(*procs[i]);
+        bucket[i] = pdb_hash(nm, nn) % 4096;
+        first[bucket[i] + 1] += 1;
+    }
+    for b in 0..<4096 { first[b + 1] += first[b]; }
+    fill := cast(*s64) arena_alloc(*misc, 4097 * 8);
+    for b in 0..<4097 { fill[b] = first[b]; }
+    for i in 0..<n {
+        order[fill[bucket[i]]] = i;
+        fill[bucket[i]] += 1;
+    }
+    // Insertion sort inside each bucket.
+    for b in 0..<4096 {
+        for i in first[b] + 1..<first[b + 1] {
+            j := i;
+            while j > first[b] && pdb_gsi_before(order[j], order[j - 1]) {
+                t := order[j];
+                order[j] = order[j - 1];
+                order[j - 1] = t;
+                j -= 1;
+            }
+        }
+    }
+    used := 0;
+    for b in 0..<4096 {
+        if first[b + 1] > first[b] { used += 1; }
+    }
+    start := pdb_s[s].used;
+    pdb_int(s, 0xFFFFFFFF, 4);
+    pdb_int(s, 0xF12F091A, 4);
+    pdb_int(s, 8 * n, 4);
+    pdb_int(s, 516 + 4 * used, 4);
+    for i in 0..<n {
+        pdb_int(s, off[order[i]] + 1, 4);
+        pdb_int(s, 1, 4);
+    }
+    for w in 0..<129 {
+        bits := 0;
+        for k in 0..<32 {
+            b := w * 32 + k;
+            if b < 4096 && first[b + 1] > first[b] { bits = bits | (1 << k); }
+        }
+        pdb_int(s, bits, 4);
+    }
+    for b in 0..<4096 {
+        if first[b + 1] > first[b] { pdb_int(s, first[b] * 12, 4); }
+    }
+    return pdb_s[s].used - start;
+}
+
+// Writes the PDB to path. sections: the image's section table, nsect
+// headers of 40 bytes. false (after a message) if it cannot.
+pdb_write :: (path: *u8, sections: *u8, nsect: s64) -> bool {
+    for s in 0..<PDB_NSTREAMS { arena_init(*pdb_s[s]); }
+    dbg_list_procs();
+    pdb_make_paths();
+    name_off := cast(*s64) arena_alloc(*misc, (src_count + 1) * 8);
+    proc_off := cast(*s64) arena_alloc(*misc, (dbg_nlist + 1) * 8);
+    pdb_names(name_off);
+    sym_size, c13_size := pdb_module(name_off, proc_off);
+    pdb_info_stream();
+    pdb_type_streams();
+    pdb_symbol_streams(proc_off);
+    // 10: the section headers.
+    for i in 0..<nsect * 40 { pdb_int(10, cast(s64) sections[i], 1); }
+    pdb_dbi(sections, nsect, sym_size, c13_size);
+    return pdb_msf(path);
+}
+
+// Stream 1: PDB info, with the named stream map of /LinkInfo (5) and
+// /names (6).
+pdb_info_stream :: () {
+    pdb_int(1, 20000404, 4);
+    pdb_int(1, cast(s64) pdb_guid[0] | (cast(s64) pdb_guid[1] << 8) | (cast(s64) pdb_guid[2] << 16) | (cast(s64) pdb_guid[3] << 24), 4);
+    pdb_int(1, 1, 4);
+    for i in 0..<16 { pdb_int(1, cast(s64) pdb_guid[i], 1); }
+    pdb_int(1, 17, 4);
+    pdb_cstr(1, "/LinkInfo", 9);
+    pdb_cstr(1, "/names", 6);
+    pdb_int(1, 2, 4);
+    pdb_int(1, 4, 4);
+    pdb_int(1, 1, 4);
+    pdb_int(1, 6, 4);
+    pdb_int(1, 0, 4);
+    pdb_int(1, 10, 4);
+    pdb_int(1, 6, 4);
+    pdb_int(1, 0, 4);
+    pdb_int(1, 5, 4);
+    pdb_int(1, 0, 4);
+    pdb_int(1, 20140508, 4);                        // VC140
+}
+
+// Streams 2 and 4: TPI and IPI with no records.
+pdb_type_streams :: () {
+    for s in 0..<2 {
+        t := 2 + 2 * s;
+        pdb_int(t, 20040203, 4);
+        pdb_int(t, 56, 4);
+        pdb_int(t, 0x1000, 4);
+        pdb_int(t, 0x1000, 4);
+        pdb_int(t, 0, 4);
+        pdb_int(t, 0xFFFF, 2);
+        pdb_int(t, 0xFFFF, 2);
+        pdb_int(t, 4, 4);
+        pdb_int(t, 0x3FFFF, 4);
+        pdb_int(t, 0, 24);
+    }
+}
+
+// Stream 9: S_PUB32 per procedure, then S_PROCREF per procedure (to the
+// S_GPROC32 at proc_off[i] of the module). 7: the globals. 8: the
+// publics, then the address map (procedures are in code order) and no
+// thunks or sections.
+pdb_symbol_streams :: (proc_off: *s64) {
+    procs := dbg_list;
+    pub_off := cast(*s64) arena_alloc(*misc, (dbg_nlist + 1) * 8);
+    ref_off := cast(*s64) arena_alloc(*misc, (dbg_nlist + 1) * 8);
+    for i in 0..<dbg_nlist {
+        p := *procs[i];
+        nm, nn := dbg_proc_name(p);
+        r := pdb_s[9].used;
+        pub_off[i] = r;
+        pdb_int(9, 0, 2);
+        pdb_int(9, 0x110E, 2);
+        pdb_int(9, 2, 4);                           // a function
+        pdb_int(9, cast(s64) p.begin, 4);
+        pdb_int(9, 1, 2);
+        pdb_cstr(9, nm, nn);
+        pdb_end_record(9, r);
+    }
+    for i in 0..<dbg_nlist {
+        rnm, rnn := dbg_proc_name(*procs[i]);
+        rr := pdb_s[9].used;
+        ref_off[i] = rr;
+        pdb_int(9, 0, 2);
+        pdb_int(9, 0x1125, 2);
+        pdb_int(9, 0, 4);
+        pdb_int(9, proc_off[i], 4);
+        pdb_int(9, 1, 2);                           // module 0, plus 1
+        pdb_cstr(9, rnm, rnn);
+        pdb_end_record(9, rr);
+    }
+    pdb_gsi(7, ref_off);
+    pdb_int(8, 0, 28);
+    pdb_set(8, 0, pdb_gsi(8, pub_off), 4);
+    pdb_set(8, 4, 4 * dbg_nlist, 4);
+    for i in 0..<dbg_nlist { pdb_int(8, pub_off[i], 4); }
+}
+
+// Stream 3: DBI (section 5), with the program as one module whose symbols
+// and lines take sym_size and c13_size bytes. sections: the image's
+// section table, nsect headers of 40 bytes.
+pdb_dbi :: (sections: *u8, nsect: s64, sym_size: s64, c13_size: s64) {
+    d := 3;
+    text_size := cast(s64) sections[8] | (cast(s64) sections[9] << 8) | (cast(s64) sections[10] << 16) | (cast(s64) sections[11] << 24);
+    pdb_int(d, 0xFFFFFFFF, 4);
+    pdb_int(d, 19990903, 4);
+    pdb_int(d, 1, 4);                               // age
+    pdb_int(d, 7, 2);
+    pdb_int(d, 0x8E0B, 2);
+    pdb_int(d, 8, 2);
+    pdb_int(d, 0, 2);
+    pdb_int(d, 9, 2);
+    pdb_int(d, 0, 2);
+    pdb_int(d, 0, 40);                              // sizes: below; flags, machine, padding
+    pdb_set(d, 58, 0x8664, 2);
+    pdb_set(d, 48, 22, 4);
+    // Module info: the program as one module.
+    m := pdb_s[d].used;
+    pdb_int(d, 0, 4);
+    pdb_dbi_contribution(text_size);
+    pdb_int(d, 0, 2);
+    pdb_int(d, PDB_MODULE, 2);
+    pdb_int(d, sym_size, 4);
+    pdb_int(d, 0, 4);
+    pdb_int(d, c13_size, 4);
+    pdb_int(d, src_count, 2);
+    pdb_int(d, 0, 14);
+    modname := pdb_paths[0];
+    pdb_cstr(d, modname, cstr_len(modname));
+    pdb_cstr(d, modname, cstr_len(modname));
+    pdb_pad(d);
+    pdb_set(d, 24, pdb_s[d].used - m, 4);
+    // Section contributions: .text.
+    m = pdb_s[d].used;
+    pdb_int(d, 0xF12EBA2D, 4);
+    pdb_dbi_contribution(text_size);
+    pdb_set(d, 28, pdb_s[d].used - m, 4);
+    pdb_dbi_section_map(sections, nsect);
+    pdb_dbi_files();
+}
+
+// The section map of the DBI stream: one entry per section, then one for
+// absolute symbols.
+pdb_dbi_section_map :: (sections: *u8, nsect: s64) {
+    d := 3;
+    m := pdb_s[d].used;
+    pdb_int(d, nsect + 1, 2);
+    pdb_int(d, nsect + 1, 2);
+    for i in 0..<nsect {
+        h := *sections[i * 40];
+        c := cast(s64) h[39];
+        flags := 0x109;                             // read, 32-bit address, selector
+        if (c & 0x80) != 0 { flags = flags | 2; }   // write
+        if (c & 0x20) != 0 { flags = flags | 4; }   // execute
+        pdb_int(d, flags, 2);
+        pdb_int(d, 0, 4);
+        pdb_int(d, i + 1, 2);
+        pdb_int(d, 0xFFFFFFFF, 4);
+        pdb_int(d, 0, 4);
+        for k in 8..<12 { pdb_int(d, cast(s64) h[k], 1); }
+    }
+    pdb_int(d, 0x208, 2);
+    pdb_int(d, 0, 4);
+    pdb_int(d, nsect + 1, 2);
+    pdb_int(d, 0xFFFFFFFF, 4);
+    pdb_int(d, 0, 4);
+    pdb_int(d, 0xFFFFFFFF, 4);
+    pdb_set(d, 32, pdb_s[d].used - m, 4);
+}
+
+// The end of the DBI stream: the file info (the source files of the
+// module), the EC string table and the optional debug header.
+pdb_dbi_files :: () {
+    d := 3;
+    m := pdb_s[d].used;
+    nfiles := src_count;
+    if nfiles > 0xFFFF { nfiles = 0xFFFF; }
+    pdb_int(d, 1, 2);
+    pdb_int(d, nfiles, 2);
+    pdb_int(d, 0, 2);
+    pdb_int(d, nfiles, 2);
+    pos := 0;
+    for f in 0..<src_count {
+        pdb_int(d, pos, 4);
+        pos += cstr_len(pdb_paths[f]) + 1;
+    }
+    for f in 0..<src_count {
+        fpath := pdb_paths[f];
+        pdb_cstr(d, fpath, cstr_len(fpath));
+    }
+    pdb_pad(d);
+    pdb_set(d, 36, pdb_s[d].used - m, 4);
+    // EC: an empty string table in the form of /names, as the module's
+    // name indexes (0) point into it.
+    m = pdb_s[d].used;
+    pdb_int(d, 0xEFFEEFFE, 4);
+    pdb_int(d, 1, 4);
+    pdb_int(d, 1, 4);
+    pdb_int(d, 0, 1);
+    pdb_int(d, 1, 4);
+    pdb_int(d, 0, 4);
+    pdb_int(d, 0, 4);
+    pdb_set(d, 52, pdb_s[d].used - m, 4);
+    // Optional debug header: only the section headers (stream 10).
+    for i in 0..<11 {
+        if i == 5 { pdb_int(d, 10, 2); } else { pdb_int(d, 0xFFFF, 2); }
+    }
+}
+
+// A section contribution: all of .text, module 0.
+pdb_dbi_contribution :: (text_size: s64) {
+    pdb_int(3, 1, 2);
+    pdb_int(3, 0, 2);
+    pdb_int(3, 0, 4);
+    pdb_int(3, text_size, 4);
+    pdb_int(3, 0x60000020, 4);
+    pdb_int(3, 0, 4);                               // module 0, padding
+    pdb_int(3, 0, 8);                               // no CRCs
+}
+
+// Is block b one of a free block map's (section 1)?
+pdb_fpm_block :: (b: s64) -> bool {
+    return b % PDB_BLOCK == 1 || b % PDB_BLOCK == 2;
+}
+
+// Lays the streams out in an MSF file and writes it (section 1): block 0
+// the superblock, 1 and 2 the free block maps, 3 the block map, then the
+// streams in order, then the directory.
+pdb_msf :: (path: *u8) -> bool {
+    first := cast(*s64) arena_alloc(*misc, PDB_NSTREAMS * 8);
+    next := 4;
+    nblocks := 0;
+    for s in 0..<PDB_NSTREAMS {
+        first[s] = next;
+        n := (pdb_s[s].used + PDB_BLOCK - 1) / PDB_BLOCK;
+        nblocks += n;
+        for k in 0..<n {
+            while pdb_fpm_block(next) { next += 1; }
+            next += 1;
+        }
+    }
+    dir_size := 4 + 4 * PDB_NSTREAMS + 4 * nblocks;
+    dir: Arena;
+    arena_init(*dir);
+    obj_append(*dir, PDB_NSTREAMS, 4);
+    for s in 0..<PDB_NSTREAMS { obj_append(*dir, pdb_s[s].used, 4); }
+    // The same walk again gives each stream's block numbers.
+    b := 4;
+    for s in 0..<PDB_NSTREAMS {
+        n := (pdb_s[s].used + PDB_BLOCK - 1) / PDB_BLOCK;
+        for k in 0..<n {
+            while pdb_fpm_block(b) { b += 1; }
+            obj_append(*dir, b, 4);
+            b += 1;
+        }
+    }
+    ndir := (dir_size + PDB_BLOCK - 1) / PDB_BLOCK;
+    dir_blocks := cast(*s64) arena_alloc(*misc, (ndir + 1) * 8);
+    for k in 0..<ndir {
+        while pdb_fpm_block(next) { next += 1; }
+        dir_blocks[k] = next;
+        next += 1;
+    }
+    if ndir > PDB_BLOCK / 4 {
+        write_error("joy: pdb: the program is too big for one block map\n");
+        return false;
+    }
+    total := next;
+    size := total * PDB_BLOCK;
+    out := arena_alloc(*misc, size);
+    RtlZeroMemory(out, size);
+
+    pdb_msf_superblock(out, total, dir_size);
+    for k in 0..<ndir { obj_set(out, 3 * PDB_BLOCK + k * 4, dir_blocks[k], 4); }
+    pdb_msf_streams(out, *dir, dir_blocks);
+    if !pe_write_file(path, out, size) {
+        write_error("joy: pdb: cannot write the PDB file\n");
+        return false;
+    }
+    return true;
+}
+
+// The streams of the MSF file at out, block by block from block 4, then
+// directory dir in the blocks dir_blocks.
+pdb_msf_streams :: (out: *u8, dir: *Arena, dir_blocks: *s64) {
+    b := 4;
+    for s in 0..<PDB_NSTREAMS {
+        a := *pdb_s[s];
+        j := 0;
+        while j < a.used {
+            while pdb_fpm_block(b) { b += 1; }
+            n := a.used - j;
+            if n > PDB_BLOCK { n = PDB_BLOCK; }
+            RtlMoveMemory(*out[b * PDB_BLOCK], *a.base[j], n);
+            j += n;
+            b += 1;
+        }
+    }
+    for k in 0..<(dir.used + PDB_BLOCK - 1) / PDB_BLOCK {
+        n := dir.used - k * PDB_BLOCK;
+        if n > PDB_BLOCK { n = PDB_BLOCK; }
+        RtlMoveMemory(*out[dir_blocks[k] * PDB_BLOCK], *dir.base[k * PDB_BLOCK], n);
+    }
+}
+
+// The superblock and the free block maps of an MSF file of total blocks
+// at out, with a directory of dir_size bytes.
+pdb_msf_superblock :: (out: *u8, total: s64, dir_size: s64) {
+    // Superblock.
+    magic := "Microsoft C/C++ MSF 7.00\r\n";
+    for c, i in magic { out[i] = c; }
+    out[26] = 0x1A;
+    out[27] = 0x44;
+    out[28] = 0x53;
+    obj_set(out, 32, PDB_BLOCK, 4);
+    obj_set(out, 36, 1, 4);                          // free block map 1
+    obj_set(out, 40, total, 4);
+    obj_set(out, 44, dir_size, 4);
+    obj_set(out, 52, 3, 4);                          // the block map
+    // Free block maps: all 1 (free), then 0 for each block of the file.
+    for i in 0..<total {
+        if pdb_fpm_block(i) {
+            for k in 0..<PDB_BLOCK { out[i * PDB_BLOCK + k] = 0xFF; }
+        }
+    }
+    for i in 0..<total {
+        fpm := 1 + (i / (PDB_BLOCK * 8)) * PDB_BLOCK;
+        bit_at := fpm * PDB_BLOCK + (i % (PDB_BLOCK * 8)) / 8;
+        out[bit_at] = cast(u8) (cast(s64) out[bit_at] & (255 - (1 << (i % 8))));
+    }
+}

@@ -1,0 +1,126 @@
+// BOOT-5: the same input gives the same output bytes, also from folders
+// with different path lengths (milestone 2.4.9, docs/plan/joyc-abi-debug.md).
+//
+// Copies build.joy, src/joyc, lib, tests/dbg and tests/abi/joylib, with the
+// joyc under test as build/joyc/joyc.exe (so it finds the copy's runtime),
+// to two folders under build/repro/ whose paths differ in length. In each
+// copy it builds, from the copy's root:
+//
+//   joyc build                    joyc.exe and joyc.pdb (from build.joy)
+//   joyc build tests/dbg/002_files.joy           an .exe and its .pdb
+//   joyc build --no-debug tests/dbg/002_files.joy
+//   joyc build --dll tests/abi/joylib/joylib.joy a .dll and its .pdb
+//   joyc build --obj tests/abi/joylib/joylib.joy an .obj
+//
+// then builds the first copy a second time. Every output must have the
+// same bytes in all three builds, and none may hold the path of its copy.
+// With --wait, it waits that many seconds before each build after the
+// first, so the builds are at different times (tests/release/check_release.joy).
+//
+// Usage: joy run tests/joyc/check_repro.joy [-- --joyc build/joyc/joyc.exe] [--wait 0]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+time :: #import "std/time";
+fmt :: #import "std/fmt";
+
+ROOT: string;
+OUTPUTS: [..]string;
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    o := kit.options();
+    joyc := kit.option(*o, "--joyc", kit.path(ROOT, "build", "joyc", kit.exe_name("joyc")));
+    wait := kit.option(*o, "--wait", "0");
+    kit.rest(*o);
+    joyc = kit.absolute(joyc);
+    wait_s, wait_ok := str.to_f64(wait);
+    if !wait_ok {
+        print("--wait needs a number, not %\n", wait);
+        return 2;
+    }
+    for x in kit.words(kit.exe_name("joyc"), "out/files.exe", "out/files_nodebug.exe", "out/joylib.dll", "out/joylib.obj") { array_add(*OUTPUTS, x); }
+    if kit.on_windows() {
+        for x in kit.words("joyc.pdb", "out/files.pdb", "out/joylib.pdb") { array_add(*OUTPUTS, x); }
+    }
+    work := kit.path(ROOT, "build", "repro");
+    roots: [2]string;
+    roots[0] = kit.path(work, "a");
+    roots[1] = kit.path(work, "a_folder_with_a_much_longer_name", "b");
+    for r in roots { make_copy(joyc, r); }
+    runs: [3][..]string;
+    order: [3]string;
+    order[0] = roots[0];
+    order[1] = roots[1];
+    order[2] = roots[0];
+    for r, k in order {
+        if k > 0 { time.sleep_ms(cast(s64) (wait_s * 1000.0)); }
+        runs[k] = build(r);
+    }
+    failed := 0;
+    for name, i in OUTPUTS {
+        a := runs[0][i];
+        b := runs[1][i];
+        c := runs[2][i];
+        same := str.equal(a, b) && str.equal(b, c) && !str.contains(kit.join(kit.words(a, b), ""), "holds");
+        if !same { failed += 1; }
+        verdict := "PASS";
+        if !same { verdict = "FAIL"; }
+        print("% % %", verdict, fmt.pad_right(name, 24), a[0..<16]);
+        if !same { print("  %  %", first(b, 60), first(c, 60)); }
+        print("\n");
+    }
+    print("check_repro: % outputs, % differ\n", OUTPUTS.count, failed);
+    if failed > 0 { return 1; }
+    return 0;
+}
+
+first :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[0..<n];
+}
+
+make_copy :: (joyc: string, r: string) {
+    kit.remove_tree(r);
+    for c in kit.words("build.joy", "src/joyc", "lib", "tests/dbg", "tests/abi/joylib") {
+        from := kit.path(ROOT, c);
+        if os.is_directory(from) { kit.copy_tree(from, kit.path(r, c)); } else { kit.copy_file(from, kit.path(r, c)); }
+    }
+    kit.copy_program(joyc, kit.path(r, "build", "joyc", kit.exe_name("joyc")));
+}
+
+// The SHA-256 of each output, after building them all in copy r.
+build :: (r: string) -> [..]string {
+    for x in OUTPUTS { os.delete_file(kit.path(r, x)); }
+    kit.make_dirs(kit.path(r, "out"));
+    joyc := kit.path(r, "build", "joyc", kit.exe_name("joyc"));
+    builds: [5][..]string;
+    builds[0] = kit.words("build");
+    builds[1] = kit.words("build", "-o", "out/files.exe", "tests/dbg/002_files.joy");
+    builds[2] = kit.words("build", "--no-debug", "-o", "out/files_nodebug.exe", "tests/dbg/002_files.joy");
+    builds[3] = kit.words("build", "--dll", "-o", "out/joylib.dll", "tests/abi/joylib/joylib.joy");
+    builds[4] = kit.words("build", "--obj", "-o", "out/joylib.obj", "tests/abi/joylib/joylib.joy");
+    for args in builds {
+        w: [..]string;
+        array_add(*w, joyc);
+        for x in args { array_add(*w, x); }
+        p := kit.run(w, r);
+        if p.exit_code != 0 {
+            print("check_repro: joyc % in % failed with exit code %:\n%\n", kit.join(args, " "), r, p.exit_code,
+                  first(kit.join(kit.words(p.output, p.errors), ""), 2000));
+            os.exit(1);
+        }
+    }
+    sums: [..]string;
+    for x in OUTPUTS {
+        bytes := kit.read(kit.path(r, x));
+        s := kit.sha256_file(kit.path(r, x));
+        low := kit.lower(bytes);
+        for form in kit.words(r, kit.replace(r, "\\", "/")) {
+            if str.contains(low, kit.lower(form)) { s = fmt.sprint("% (holds the path %)", s, form); }
+        }
+        array_add(*sums, s);
+    }
+    return sums;
+}

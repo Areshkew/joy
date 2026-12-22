@@ -1,0 +1,48 @@
+# qoa
+
+Source: phoboslab/qoa at `e01e065` (MIT), `qoa.h`; the Jai port `666rayen999/qoa-jai` (README only). Written from the format description and the C behavior of `qoa.h`, not from the Jai code.
+Tests: 8
+
+## Behavior
+
+QOA is a lossy audio codec. `encode(samples, channels, samplerate)` takes interleaved signed 16-bit samples (`samples.count = channels * samples-per-channel`) and returns the `.qoa` bytes; `decode(bytes)` takes `.qoa` bytes and returns the decoded interleaved `s16` samples and a description (`channels`, `samplerate`, `samples` per channel). Invalid parameters make `encode` return `""`; an invalid or too-short input makes `decode` return an empty slice and a zero description.
+
+All fields of a `.qoa` file are big-endian.
+
+- File header (8 bytes): magic `"qoaf"` (`0x716f6166`) as a 32-bit value, then a 32-bit count of samples per channel in the whole file (must be non-zero).
+- A frame holds at most 5120 samples per channel: 256 slices of 20 samples. Frame header (8 bytes): `u8 channels` (1..8), `u24 samplerate` (1..16777215), `u16 frame_len` (samples per channel in this frame), `u16 frame_size` (bytes of the whole frame including its header). Its size is `8 + 16 * channels + 8 * slices * channels`, where `slices = ceil(frame_len / 20)`.
+- After the frame header come one LMS state per channel, 16 bytes each: four signed 16-bit history values most recent last, then four signed 16-bit weights most recent last (written as the low 16 bits of each 32-bit value).
+- After the LMS states come the slices, interleaved by channel at slice level: channel 0 of samples 0..19, channel 1 of samples 0..19, ..., channel 0 of samples 20..39, and so on. A slice is one 64-bit value: the top 4 bits are the scale-factor index 0..15, followed by twenty 3-bit quantized residuals, oldest first. A final slice with fewer than 20 samples is padded by left-shifting its bits so the unused low residual fields are zero; it is still 8 bytes.
+
+Scale-factor table `scale = [1, 7, 21, 45, 84, 138, 211, 304, 421, 562, 731, 928, 1157, 1419, 1715, 2048]` (`round((s+1)^2.75)`). Reciprocal table `reciprocal[s] = ceil(65536 / scale[s]) = [65536, 9363, 3121, 1457, 781, 475, 311, 216, 156, 117, 90, 71, 57, 47, 39, 32]`. The quantizer maps a clamped residual in -8..8 to a 3-bit index: for residuals -8..-1 the indices are `7, 7, 7, 5, 5, 3, 3, 1`, residual 0 maps to `0`, and residuals 1..8 map to `0, 2, 2, 4, 4, 6, 6, 6`. Dequantization values for index `q = 0..7` are `scale[s]` times `0.75, -0.75, 2.5, -2.5, 4.5, -4.5, 7, -7`, rounded to nearest with ties away from zero, giving the table of `qoa.h` (for example scale 1 gives `1,-1,3,-3,5,-5,7,-7`, scale 2048 gives `1536,-1536,5120,-5120,9216,-9216,14336,-14336`).
+
+LMS predictor and update use 32-bit signed two's-complement `int` arithmetic (wrapping as C `int`): `prediction = (w0*h0 + w1*h1 + w2*h2 + w3*h3) >> 13` with an arithmetic right shift. `delta = residual >> 4` (arithmetic); for each `i`, `w[i] += (h[i] < 0) ? -delta : delta`; then history shifts left (`h[0]=h[1], h[1]=h[2], h[2]=h[3], h[3]=sample`) and the weight sum/product uses the weights from before the update. A reconstructed sample is `clamp(prediction + dequantized, -32768, 32767)`. The encoder starts every channel with weights `{0, 0, -8192, 16384}` and history `{0, 0, 0, 0}`.
+
+Rounding division `qoa_div(v, sf)` uses the reciprocal: `n = (v * reciprocal[sf] + 32768) >> 16`; return `n + sign(v) - sign(n)`, where `sign(x)` is 1 for `x > 0`, -1 for `x < 0`, and 0 for 0; this rounds away from zero and keeps 0 as 0.
+
+Encoder: each frame encodes slices in order; for each slice and channel, it tries all 16 scale factors, starting at `(prev_scalefactor + sfi) & 15` (sfi = 0..15), with `prev_scalefactor` reset to 0 for every channel at the start of each frame. For a candidate it copies the channel's current LMS state and walks the samples in the slice: `predicted = lms_predict`; `residual = sample - predicted`; `scaled = qoa_div(residual, sf)`; clamp `scaled` to -8..8; `quantized = quant_tab[clamped + 8]`; `dequantized = dequant_tab[sf][quantized]`; `reconstructed = clamp_s16(predicted + dequantized)`. The penalty is `max(0, ((w0^2 + w1^2 + w2^2 + w3^2) >> 18) - 0x8ff)` using the weights before update. The candidate rank (64-bit unsigned) adds `(sample - reconstructed)^2 + penalty * penalty` for each sample. As soon as the running rank is greater than the best rank so far, the candidate stops immediately (without updating LMS or the slice bits for that sample). Otherwise it updates LMS with `(reconstructed, dequantized)` and appends the 3-bit quantized value to the slice (`slice = (slice << 3) | quantized`), starting from `slice = sf`. The candidate with the strictly smallest rank wins (ties keep the earlier candidate). The winning slice updates the channel's LMS state and `prev_scalefactor`; its bits are left-shifted by `(20 - slice_len) * 3` if the slice has fewer than 20 samples, and written.
+
+Decoder: reads and validates the file header (at least 16 bytes, magic, non-zero samples), peeks the first frame header for channels (1..8) and samplerate (non-zero). It decodes frames sequentially into a buffer: each frame must match channels and samplerate, have `frame_size >= 8 + 16*channels` and at most the remaining input, `num_slices <= 256`, and enough slice bytes. It loads each channel's four history and four weight values as signed 16-bit values sign-extended to 32-bit, then for each slice reads the 4-bit scale factor and twenty 3-bit quantized residuals; for each sample: `predicted = lms_predict`, `dequantized = dequant_tab[sf][quantized]`, `reconstructed = clamp_s16(predicted + dequantized)`, store `reconstructed`, and update LMS with `(reconstructed, dequantized)`. Decoding stops when a frame has fewer than 5120 samples or the decoded sample count reaches the file header's total; the description reports channels, samplerate and the decoded samples per channel. For valid files this equals the input count and the output samples match `qoa.h`'s `qoa_decode` byte for byte.
+
+## Cases
+
+The four main signals are generated with integer arithmetic only, exactly as in `qoa.joy` and `ref/driver.c` (integer `/` truncates toward zero; LCG arithmetic is 32-bit unsigned wrapping):
+
+- `mono_triangle_lcg`: channels 1, samplerate 8000, 5000 samples. State starts 12345; per sample `state = state * 1664525 + 1013904223` (mod 2^32), `noise = ((state >> 16) & 0xffff) - 32768`, `ph = i % 64`, triangle `tri = ph < 32 ? -16000 + ph * 1000 : 16000 - (ph - 32) * 1000`, sample `(tri * 3) / 4 + noise / 2`.
+- `stereo_loud_quiet_peaks`: channels 2, samplerate 44100, `3 * 5120 + 777 = 16137` samples per channel (three full frames plus 777 samples). Left and right use separate LCG states `sl = 0x13579BDF`, `sr = 0x2468ACE1`, each updated `state = state * 1664525 + 1013904223` per frame index, `nl = ((sl >> 12) & 0xffff) - 32768`, `nr = ((sr >> 12) & 0xffff) - 32768`. Left triangle period 160: `phl = i % 160`, `tril = phl < 80 ? -16000 + phl * 400 : 16000 - (phl - 80) * 400`; `segl = (i / 1024) % 4`; left is `tril / 8 + nl / 16` when `segl` is even (quiet) and `(tril * 7) / 8 + nl / 2` when odd (loud). Right square period 250: `phr = i % 250`, `sqr = phr < 125 ? -18000 : 18000`; `segr = ((i + 512) / 1024) % 4`; right is `sqr / 10 + nr / 20` when even (quiet) and `(sqr * 4) / 5 + nr / 3` when odd (loud). Full-scale peaks override: `i % 4096 == 100` left = 32767, `== 200` left = -32768, `== 300` right = -32768, `== 400` right = 32767.
+- `silence_300`: channels 1, samplerate 8000, 300 zero samples.
+- `one_sample`: channels 1, samplerate 8000, one sample with value 12345.
+
+The eight `@test` procedures cover exact reference bytes from `qoa.h` for a 20-sample mono signal, a 1-sample file (including its 8-byte file header and decoded sample 12005), a 23-frame stereo 44100 Hz signal, and a 21-sample two-slice signal; decoding the 20-sample reference bytes to its exact 20 samples; 300 zero samples round-tripping to samples in -1..1 with size 152; a 27-frame stereo file's header, description, count and deterministic decode; and a 200-sample constant signal's size, description and decoded values near 1000.
+
+## Output
+
+`main` runs the tests, then for each of the four signals encodes, decodes, and prints one line:
+
+`<name> channels=<c> samplerate=<sr> samples=<n> encoded_size=<bytes> sha256=<hex> decoded_samples=<n2> decoded_sha256=<hex>`
+
+`name`, `channels`, `samplerate` and `samples` are the signal's name and parameters (`samples` per channel); `encoded_size` is the encoded byte count; `sha256` is the lowercase hex SHA-256 of the encoded `.qoa` bytes; `decoded_samples` is the decoded samples per channel from the decoder's description; `decoded_sha256` is the lowercase hex SHA-256 of all decoded interleaved samples serialized as little-endian signed 16-bit values (low byte first, 2 bytes per sample, `decoded_samples * channels` samples). The last line is `qoa: 8 tests passed`.
+
+## Reference
+
+`ref/driver.c` includes the original `qoa.h` from `joy-ref` with `QOA_IMPLEMENTATION`, builds the same four signals, and writes `<name>.qoa` and little-endian decoded `<name>.raw` files plus `signals.txt` into `tests/work/ports-ref/qoa/`; `driver.exe vectors` prints the small reference byte/sample vectors used by the tests. `ref/make_expected.py` compiles `driver.c` with tcc into `tests/work/ports-ref/qoa/`, runs it, hashes the files with Python's `hashlib`, and writes `expected.txt` in this folder.

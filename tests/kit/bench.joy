@@ -1,0 +1,255 @@
+// What the runners that measure share (tests/joyc/cg_bench.joy,
+// tests/real/measure_real.joy, tests/bench/run_speed3.joy,
+// tests/release/check_release.joy): the tools of the measurements of
+// docs/measurements/ (their Python scripts stay as the record of phase 0),
+// statistics as Python's statistics module computes them, the state of
+// the machine, and numbers written as Python's format writes them.
+
+json :: #import "std/json";
+random :: #import "std/random";
+time :: #import "std/time";
+
+// --- Tools, as docs/measurements/scripts/run_bench_v2.py names them ---
+
+tools :: () -> string { return path(os.dir_name(root()), "joy-tools"); }
+bench_src :: () -> string { return path(tools(), "bench-src"); }
+tcc :: () -> string { return path(tools(), "tcc", "tcc", "tcc.exe"); }
+// The words that start tcc: on Linux that of Ubuntu's package, unpacked in
+// joy-tools/tcc-linux ("dpkg -x"), with the folder of its own files.
+tcc_words :: () -> [..]string {
+    if !on_linux() { return words(tcc()); }
+    dir := path(tools(), "tcc-linux", "usr");
+    return words(path(dir, "bin", "tcc"), "-B", path(dir, "lib", "x86_64-linux-gnu", "tcc"));
+}
+hyperfine :: () -> string { return path(tools(), "hyperfine", "hyperfine-v2.0.0-x86_64-pc-windows-msvc", "hyperfine.exe"); }
+
+// The JOY_ENV_PAD of each of the three sessions (baseline-v2.md).
+env_pad :: (session: s64) -> s64 {
+    if session == 2 { return 1024; }
+    if session == 3 { return 4096; }
+    return 0;
+}
+
+// Sets this process's environment, which the programs it starts get, as
+// run_bench_v2.base_env does for the programs measured here: TEMP and TMP
+// in joy-tools/bench-work-v2/tmp, and JOY_ENV_PAD of pad characters (none
+// when pad is 0).
+bench_env :: (pad: s64) {
+    tmp := path(tools(), "bench-work-v2", "tmp");
+    make_dirs(tmp);
+    os.set_env("TEMP", tmp);
+    os.set_env("TMP", tmp);
+    if pad == 0 {
+        unset_env("JOY_ENV_PAD");
+    } else {
+        b: str.Builder;
+        for i in 0..<pad { str.append_byte(*b, #char "x"); }
+        os.set_env("JOY_ENV_PAD", str.to_string(*b));
+    }
+}
+
+// Removes an environment variable from this process.
+unset_env :: (name: string) {
+    w := os.to_wide(name);
+    SetEnvironmentVariableW(w, null);
+    free(cast(*u8) w);
+}
+
+SetEnvironmentVariableW :: (name: *u16, value: *u16) -> s32 #foreign kernel32;
+
+// A path in double quotes with "/" between its parts, as run_bench_v2.q.
+quote_path :: (p: string) -> string {
+    return fmt.sprint("\"%\"", replace(p, "\\", "/"));
+}
+
+// The words as one command line, quoting those with a space or a slash,
+// as run_bench_v2.to_cmdline.
+to_cmdline :: (w: []string) -> string {
+    parts: [..]string;
+    for x in w {
+        if str.contains(x, " ") || str.contains(x, "\\") || str.contains(x, "/") { array_add(*parts, quote_path(x)); } else { array_add(*parts, x); }
+    }
+    return join(parts, " ");
+}
+
+// --- Statistics ---
+
+// The median, as Python's statistics.median.
+median :: (xs: []f64) -> f64 {
+    s: [..]f64;
+    for x in xs { array_add(*s, x); }
+    sort.sort(s);
+    n := s.count;
+    if n % 2 == 1 { return s[n / 2]; }
+    return (s[n / 2 - 1] + s[n / 2]) / 2.0;
+}
+
+BOOT :: 10000;
+
+// The 95% percentile bootstrap interval of the median, as
+// run_bench_v2.boot_ci with rng: the same draws as Python's
+// rng.choices(xs, k=len(xs)), 10,000 times.
+boot_ci :: (xs: []f64, rng: *random.Random) -> f64, f64 {
+    n := xs.count;
+    medians: [..]f64;
+    sample: [..]f64;
+    for b in 0..<BOOT {
+        sample.count = 0;
+        for i in 0..<n { array_add(*sample, xs[cast(s64) (random.next_f64(rng) * cast(f64) n)]); }
+        array_add(*medians, median(sample));
+    }
+    sort.sort(medians);
+    return medians[250], medians[9749];
+}
+
+// --- The machine ---
+
+// The output of a PowerShell command as JSON (ConvertTo-Json), as
+// run_bench_v2.ps_json.
+ps_json :: (command: string) -> json.Value {
+    r := run(words("powershell", "-NoProfile", "-Command", fmt.sprint("% | ConvertTo-Json -Depth 4", command)));
+    v, ok := json.parse(r.output);
+    if ok { return v; }
+    e := json.new_object();
+    text := str.trim(join(words(r.output, r.errors), ""));
+    if text.count > 2000 { text = text[0..<2000]; }
+    json.set(*e, "error", json.from_string(text));
+    return e;
+}
+
+// The power plan and Defender's state now, as run_bench_v2.machine_state.
+machine_state :: () -> json.Value {
+    pc := run(words("powercfg", "/getactivescheme"));
+    v := json.new_object();
+    json.set(*v, "time", json.from_string(now_text()));
+    json.set(*v, "power_plan", json.from_string(str.trim(join(words(unix_lines(pc.output), unix_lines(pc.errors)), ""))));
+    json.set(*v, "defender", ps_json("Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,OnAccessProtectionEnabled,IoavProtectionEnabled,BehaviorMonitorEnabled,IsTamperProtected,AMProductVersion,AMRunningMode"));
+    return v;
+}
+
+// The processor, memory, Windows and disk, as run_bench_v2.machine_info
+// (without Python's version).
+machine_info :: () -> json.Value {
+    return ps_json("$c=Get-CimInstance Win32_Processor; $o=Get-CimInstance Win32_OperatingSystem; $m=(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory; $f=Get-Partition -DriveLetter F | Get-Disk | Select-Object FriendlyName,BusType; [pscustomobject]@{cpu=$c.Name; cores=$c.NumberOfCores; threads=$c.NumberOfLogicalProcessors; max_mhz=$c.MaxClockSpeed; ram_bytes=$m; os=$o.Caption; os_version=$o.Version; os_build=$o.BuildNumber; f_drive_disk=$f}");
+}
+
+// The local date and time, "2026-12-17 14:03:09" (time.strftime's
+// "%Y-%m-%d %H:%M:%S"), or with sep "T" as datetime's isoformat.
+now_text :: (sep: string = " ") -> string {
+    if on_linux() { return replace(str.trim(run(words("date", "+%F %T")).output), " ", sep); }
+    st: SystemTime;
+    GetLocalTime(*st);
+    day := fmt.sprint("%-%-%", st.year, two(st.month), two(st.day));
+    clock := fmt.sprint("%:%:%", two(st.hour), two(st.minute), two(st.second));
+    return join(words(day, clock), sep);
+}
+
+// The local date, "2026-12-17".
+today_text :: () -> string {
+    return now_text()[0..<10];
+}
+
+two :: (n: u16) -> string {
+    if n < 10 { return fmt.sprint("0%", n); }
+    return fmt.sprint("%", n);
+}
+
+SystemTime :: struct {
+    year: u16;
+    month: u16;
+    day_of_week: u16;
+    day: u16;
+    hour: u16;
+    minute: u16;
+    second: u16;
+    milliseconds: u16;
+}
+
+GetLocalTime :: (t: *SystemTime) #foreign kernel32;
+
+// --- Numbers as Python's format writes them ---
+
+// x with digits digits after the point, as "{:.3f}".format(x) (rounded
+// half to even from x's decimal value; text for the rare halfway float
+// may differ from Python's in the last digit).
+fixed :: (x: f64, digits: s64) -> string {
+    negative := x < 0.0;
+    size := x;
+    if negative { size = -x; }
+    scale := 1.0;
+    for i in 0..<digits { scale *= 10.0; }
+    whole := size * scale;
+    n := cast(s64) whole;
+    left := whole - cast(f64) n;
+    if left > 0.5 || (left == 0.5 && n % 2 == 1) { n += 1; }
+    b: str.Builder;
+    if negative { str.append(*b, "-"); }
+    p := 1;
+    for i in 0..<digits { p *= 10; }
+    str.append_int(*b, n / p);
+    if digits > 0 {
+        str.append(*b, ".");
+        frac := fmt.sprint("%", n % p);
+        for i in frac.count..<digits { str.append(*b, "0"); }
+        str.append(*b, frac);
+    }
+    return str.to_string(*b);
+}
+
+// n with "," between groups of three digits, as "{:,}".format(n).
+grouped :: (n: s64) -> string {
+    digits := fmt.sprint("%", n);
+    start := 0;
+    if n < 0 { start = 1; }
+    b: str.Builder;
+    str.append(*b, digits[0..<start]);
+    body := digits[start..<digits.count];
+    for c, i in body {
+        if i > 0 && (body.count - i) % 3 == 0 { str.append(*b, ","); }
+        str.append_byte(*b, c);
+    }
+    return str.to_string(*b);
+}
+
+// x rounded to digits digits after the point, as Python's round(x, digits).
+round_to :: (x: f64, digits: s64) -> f64 {
+    t, ok := str.to_f64(fixed(x, digits));
+    return t;
+}
+
+// A JSON value as Python's repr writes the dict, list, int, float, str,
+// bool or None it stands for (a number made by json.from_f64 as a float).
+py_repr :: (v: json.Value) -> string {
+    b: str.Builder;
+    put_py_repr(*b, v);
+    return str.to_string(*b);
+}
+
+put_py_repr :: (b: *str.Builder, v: json.Value) {
+    switch v.kind {
+    case .NULL: str.append(b, "None");
+    case .BOOL: if v.b { str.append(b, "True"); } else { str.append(b, "False"); }
+    case .NUMBER: if v.text.count > 0 { str.append(b, v.text); } else { str.append(b, str.from_f64(v.number)); }
+    case .STRING:
+        str.append(b, "'");
+        str.append(b, v.text);
+        str.append(b, "'");
+    case .ARRAY:
+        str.append(b, "[");
+        for x, i in v.items {
+            if i > 0 { str.append(b, ", "); }
+            put_py_repr(b, x);
+        }
+        str.append(b, "]");
+    case .OBJECT:
+        str.append(b, "{");
+        for x, i in v.items {
+            if i > 0 { str.append(b, ", "); }
+            str.append(b, "'");
+            str.append(b, v.keys[i]);
+            str.append(b, "': ");
+            put_py_repr(b, x);
+        }
+        str.append(b, "}");
+    }
+}

@@ -1,0 +1,191 @@
+// pack: makes the VS Code extension's .vsix from editors/vscode, without
+// Microsoft's vsce tool. A .vsix is a zip archive with
+//     [Content_Types].xml          the type of each file ending
+//     extension.vsixmanifest       the extension's name, version and files
+//     extension/...                the files of editors/vscode, and LICENSE
+// Its files are stored, not compressed, and dated 1980-01-01, so two runs
+// give the same bytes. The name, version and description come from
+// editors/vscode/package.json.
+//
+// Usage, in the project folder:
+//     joy run editors/vscode/pack.joy [-- <out.vsix>]
+// The default is build/editor/joy-<version>.vsix. Install it with
+//     code --install-extension build/editor/joy-<version>.vsix
+
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+hash :: #import "std/hash";
+json :: #import "std/json";
+
+// The files of the extension: the path in editors/vscode, and in the archive.
+FILES :: "package.json language-configuration.json syntaxes/joy.tmLanguage.json README.md";
+
+Entry :: struct {
+    name: string;
+    data: string;
+    crc: u32;
+    offset: s64;
+}
+
+main :: () -> s64 {
+    words := os.args();
+    dir := os.join("editors", "vscode");
+    pkg_text, ok := os.read_file(os.join(dir, "package.json"));
+    if !ok { fail("run this in the project folder: there is no editors/vscode/package.json"); }
+    pkg, pkg_ok := json.parse(pkg_text);
+    if !pkg_ok { fail("editors/vscode/package.json is not JSON"); }
+    version := json.get(pkg, "version").text;
+    out := os.join(os.join("build", "editor"), fmt.sprint("joy-%.vsix", version));
+    if words.count == 2 { out = words[1]; }
+    if words.count > 2 { fail("usage: joy run editors/vscode/pack.joy [-- <out.vsix>]"); }
+
+    entries: [..]Entry;
+    add(*entries, "[Content_Types].xml", content_types());
+    add(*entries, "extension.vsixmanifest", manifest(pkg));
+    for f in str.split(FILES, " ") {
+        data, read_ok := os.read_file(os.join(dir, f));
+        if !read_ok { fail(fmt.sprint("cannot read editors/vscode/%", f)); }
+        add(*entries, fmt.sprint("extension/%", f), data);
+    }
+    license, license_ok := os.read_file("LICENSE");
+    if !license_ok { fail("cannot read LICENSE"); }
+    add(*entries, "extension/LICENSE.txt", license);
+
+    make_dirs(os.dir_name(out));
+    if !os.write_file(out, zip(entries)) { fail(fmt.sprint("cannot write %", out)); }
+    print("% (% files)\n", out, entries.count);
+    return 0;
+}
+
+// Makes folder p and the folders above it that are not there.
+make_dirs :: (p: string) {
+    if p.count == 0 || os.is_directory(p) { return; }
+    up := os.dir_name(p);
+    if up.count < p.count { make_dirs(up); }
+    os.make_directory(p);
+}
+
+fail :: (why: string) {
+    print("pack: %\n", why);
+    os.exit(1);
+}
+
+add :: (entries: *[..]Entry, name: string, data: string) {
+    e: Entry;
+    e.name = name;
+    e.data = data;
+    e.crc = hash.crc32([]u8{data.data, data.count});
+    array_add(entries, e);
+}
+
+content_types :: () -> string {
+    return #string END
+<?xml version="1.0" encoding="utf-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension=".json" ContentType="application/json"/><Default Extension=".vsixmanifest" ContentType="text/xml"/><Default Extension=".md" ContentType="text/markdown"/><Default Extension=".txt" ContentType="text/plain"/></Types>
+END;
+}
+
+// The manifest VS Code reads when it installs the file.
+manifest :: (pkg: json.Value) -> string {
+    engine := json.get(json.get(pkg, "engines"), "vscode").text;
+    b: str.Builder;
+    str.append(*b, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    str.append(*b, "<PackageManifest Version=\"2.0.0\" xmlns=\"http://schemas.microsoft.com/developer/vsx-schema/2011\" xmlns:d=\"http://schemas.microsoft.com/developer/vsx-schema-design/2011\">\n");
+    str.append(*b, "  <Metadata>\n");
+    str.append(*b, fmt.sprint("    <Identity Language=\"en-US\" Id=\"%\" Version=\"%\" Publisher=\"%\" />\n",
+        xml(json.get(pkg, "name").text), xml(json.get(pkg, "version").text), xml(json.get(pkg, "publisher").text)));
+    str.append(*b, fmt.sprint("    <DisplayName>%</DisplayName>\n", xml(json.get(pkg, "displayName").text)));
+    str.append(*b, fmt.sprint("    <Description xml:space=\"preserve\">%</Description>\n", xml(json.get(pkg, "description").text)));
+    str.append(*b, "    <Categories>Programming Languages</Categories>\n");
+    str.append(*b, "    <Properties>\n");
+    str.append(*b, fmt.sprint("      <Property Id=\"Microsoft.VisualStudio.Code.Engine\" Value=\"%\" />\n", xml(engine)));
+    str.append(*b, "      <Property Id=\"Microsoft.VisualStudio.Code.ExtensionKind\" Value=\"workspace\" />\n");
+    str.append(*b, "    </Properties>\n");
+    str.append(*b, "  </Metadata>\n");
+    str.append(*b, "  <Installation>\n    <InstallationTarget Id=\"Microsoft.VisualStudio.Code\" />\n  </Installation>\n");
+    str.append(*b, "  <Dependencies />\n");
+    str.append(*b, "  <Assets>\n");
+    str.append(*b, "    <Asset Type=\"Microsoft.VisualStudio.Code.Manifest\" Path=\"extension/package.json\" Addressable=\"true\" />\n");
+    str.append(*b, "    <Asset Type=\"Microsoft.VisualStudio.Services.Content.Details\" Path=\"extension/README.md\" Addressable=\"true\" />\n");
+    str.append(*b, "    <Asset Type=\"Microsoft.VisualStudio.Services.Content.License\" Path=\"extension/LICENSE.txt\" Addressable=\"true\" />\n");
+    str.append(*b, "  </Assets>\n");
+    str.append(*b, "</PackageManifest>\n");
+    return str.to_string(*b);
+}
+
+// s with &, <, > and " written as XML entities.
+xml :: (s: string) -> string {
+    b: str.Builder;
+    for c in s {
+        if c == #char "&" { str.append(*b, "&amp;"); }
+        else if c == #char "<" { str.append(*b, "&lt;"); }
+        else if c == #char ">" { str.append(*b, "&gt;"); }
+        else if c == #char "\"" { str.append(*b, "&quot;"); }
+        else { str.append_byte(*b, c); }
+    }
+    return str.to_string(*b);
+}
+
+// --- Zip: stored entries, DOS date 1980-01-01 00:00 ---
+
+DOS_DATE :: 0x21;
+
+u16le :: (b: *str.Builder, v: s64) {
+    str.append_byte(b, cast(u8) (v & 0xff));
+    str.append_byte(b, cast(u8) ((v >> 8) & 0xff));
+}
+
+u32le :: (b: *str.Builder, v: s64) {
+    u16le(b, v & 0xffff);
+    u16le(b, (v >> 16) & 0xffff);
+}
+
+// The fields a local header and a central directory entry share, from the
+// version needed to the extra field's length.
+common :: (b: *str.Builder, e: Entry) {
+    u16le(b, 10);               // version needed: 1.0
+    u16le(b, 0);                // flags
+    u16le(b, 0);                // method: stored
+    u16le(b, 0);                // time
+    u16le(b, DOS_DATE);         // date
+    u32le(b, cast(s64) e.crc);
+    u32le(b, e.data.count);     // compressed size
+    u32le(b, e.data.count);     // size
+    u16le(b, e.name.count);
+    u16le(b, 0);                // extra field length
+}
+
+// The archive of entries.
+zip :: (entries: []Entry) -> string {
+    b: str.Builder;
+    for *e in entries {
+        e.offset = b.bytes.count;
+        u32le(*b, 0x04034b50);
+        common(*b, e.*);
+        str.append(*b, e.name);
+        str.append(*b, e.data);
+    }
+    directory := b.bytes.count;
+    for e in entries {
+        u32le(*b, 0x02014b50);
+        u16le(*b, 20);          // made by: 2.0
+        common(*b, e);
+        u16le(*b, 0);           // comment length
+        u16le(*b, 0);           // disk
+        u16le(*b, 0);           // internal attributes
+        u32le(*b, 0);           // external attributes
+        u32le(*b, e.offset);
+        str.append(*b, e.name);
+    }
+    size := b.bytes.count - directory;
+    u32le(*b, 0x06054b50);
+    u16le(*b, 0);
+    u16le(*b, 0);
+    u16le(*b, entries.count);
+    u16le(*b, entries.count);
+    u32le(*b, size);
+    u32le(*b, directory);
+    u16le(*b, 0);               // comment length
+    return str.to_string(*b);
+}

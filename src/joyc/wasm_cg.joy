@@ -1,0 +1,1277 @@
+// wasm_cg.joy: the code of one procedure for WebAssembly
+// (docs/specs/wasm.md). It starts with the analysis that all targets share
+// (cg_analyze, cg.joy): positions, loops, uses and the frame objects.
+//
+// Values: the operands of an instruction are on wasm's stack. A value with
+// one use, made right before the code that uses it, is computed there: it
+// is part of the tree of its user (wasm_find_trees). No instruction moves
+// past another so. Constants and addresses are made where they are used.
+// Every other value has a local, which values that are never live at the
+// same time share (wasm_give_locals).
+//
+// Control flow: the IR has blocks and jumps, wasm has nested blocks. The
+// method is that of N. Ramsey, "Beyond Relooper" (2022): the code of a
+// block holds the code of the blocks it dominates. A block that more than
+// one jump forward goes to comes after a wasm "block" that those jumps
+// leave; a loop header starts a wasm "loop"; any other block is written in
+// place of the one jump to it.
+//
+// An i8 or i16 is in an i32 whose upper bits are garbage; wasm_norm extends
+// it where they matter. A pointer is an i32.
+//
+// Frame objects are at offsets from the frame pointer, a local, in linear
+// memory. In a debug build a procedure that calls has its frame record
+// there first: the address of the caller's record, and a code offset in
+// the call that runs now, for stack traces (docs/plan/joyc-abi-debug.md).
+
+WASM_BLOCK :: 0;            // kinds of wasm_ctx_kind
+WASM_LOOP :: 1;
+WASM_IF :: 2;
+WASM_INLINE :: 64;          // the most bytes copied or zeroed without memory.copy or memory.fill
+
+wasm_ops: *s64;             // the operands of an instruction (wasm_operands)
+wasm_nops: s64;
+wasm_nuse: *s64;            // per value: its uses as an operand
+wasm_tree: *s64;            // per value: 1 if it is computed in its user's tree
+wasm_root: *s64;            // per value in a tree: the position of the tree's root
+wasm_seq: *s64;             // the instructions of a block that make code, 0 for a LINE
+wasm_seq_start: *s64;       // for each, the place in wasm_seq where its tree starts
+wasm_local: *s64;           // per value: its local + 1, 0 if none
+wasm_free: [4]s64;          // per value type: the first free local + 1
+wasm_free_next: *s64;       // per local: the next free one + 1
+
+wasm_header: *s64;          // per block: 1 for a loop header
+wasm_forward: *s64;         // per block: the jumps forward to it
+wasm_child: *s64;           // per block: the first block it dominates that starts after a wasm block
+wasm_sibling: *s64;         // per block: the next of those, in falling order
+wasm_ctx_kind: *s64;        // the wasm blocks around the code being made
+wasm_ctx_block: *s64;
+wasm_nctx: s64;
+
+wasm_frame: s64;            // bytes of the frame, 0 if none
+wasm_fp: s64;               // the local with its address
+wasm_record: bool;          // it starts with a frame record
+wasm_tok: s64;              // the token of the last LINE, -1 for none
+wasm_ret_end: s64;          // the code offset after the last return
+
+// The code of procedure ir_proc.
+wasm_proc :: () {
+    cg_analyze();
+    n := ir_nins;
+    wasm_ops = cg_words(ir_nargs + ir_nphiops + 8);
+    wasm_nuse = cg_words(n);
+    wasm_tree = cg_words(n);
+    wasm_root = cg_words(n);
+    wasm_seq = cg_words(n + 1);
+    wasm_seq_start = cg_words(n + 1);
+    wasm_local = cg_words(n);
+    d := cast(s64) ir_proc;
+    sig := wasm_sig_of(ck_decls[d].ty);
+    dbg_proc_start();
+    wasm_begin(cg_proc_label(d), sig);
+    begin := obj_pos();
+    wasm_find_trees();
+    wasm_frame = round_up(cg_spill_base, 16);
+    wasm_fp = -1;
+    if wasm_frame > 0 { wasm_fp = wasm_new_local(WASM_I32); }
+    wasm_give_locals(wasm_sig_count(sig));
+    wasm_enter();
+    wasm_find_blocks();
+    wasm_tok = -1;
+    wasm_ret_end = -1;
+    wasm_blocks(1);
+    if wasm_ret_end == obj_pos() { obj_code.used -= 1; }    // the end of the function returns
+    wasm_end();
+    dbg_proc_done(cast(u32) ir_proc, begin, obj_pos());
+}
+
+// The bytes at the start of the frame (tg_out_area): those of the frame
+// record, in a procedure of a debug build that calls or can fail a check,
+// unless traces leave it out (dbg_trace_table).
+wasm_out_area :: () -> s64 {
+    wasm_record = false;
+    if !dbg_on || cast(s64) ck_decls[ir_proc].module == rt_module || ck_is_entry(cast(u32) ir_proc) { return 0; }
+    wasm_record = cg_has_call;
+    for b in 1..<ir_nblocks {
+        if cg_is_fail(b) { wasm_record = true; }
+    }
+    if wasm_record { return 8; }
+    return 0;
+}
+
+// Takes the frame from the stack pointer, and puts the frame record in.
+wasm_enter :: () {
+    if wasm_frame == 0 { return; }
+    obj_imm(2, 0x0023);         // global.get 0
+    wasm_i32(wasm_frame);
+    obj_byte(0x6B);
+    wasm_local_op(0x22, wasm_fp);
+    obj_imm(2, 0x0024);         // global.set 0
+    if wasm_record {
+        wasm_get(wasm_fp);
+        obj_imm(2, 0x0123);     // global.get 1
+        wasm_memory(0x36, 2, 0);
+        wasm_get(wasm_fp);
+        obj_imm(2, 0x0124);     // global.set 1
+    }
+}
+
+// Gives the frame back.
+wasm_leave :: () {
+    if wasm_frame == 0 { return; }
+    if wasm_record {
+        wasm_get(wasm_fp);
+        wasm_memory(0x28, 2, 0);
+        obj_imm(2, 0x0124);     // global.set 1
+    }
+    wasm_get(wasm_fp);
+    wasm_i32(wasm_frame);
+    obj_byte(0x6A);
+    obj_imm(2, 0x0024);         // global.set 0
+}
+
+// --- Trees ---
+
+// Adds operand v to wasm_ops.
+wasm_op :: (v: s64) {
+    wasm_ops[wasm_nops] = v;
+    wasm_nops += 1;
+}
+
+// The value whose bits the code of address a starts from: the base of an
+// ADD that is part of the address (cg_fold).
+wasm_base_of :: (a: s64) -> s64 {
+    if cg_fold[a] != 0 { return cast(s64) ir_ins[a].a; }
+    return a;
+}
+
+// Is n bytes the size of one load or store?
+wasm_one_piece :: (n: s64) -> bool { return n == 1 || n == 2 || n == 4 || n == 8; }
+
+// Does DIVS instruction i need a test for -1? The smallest value divided by
+// -1 traps in wasm; in Joy it is itself.
+wasm_div_guard :: (i: s64) -> bool {
+    x := *ir_ins[i];
+    return x.op == .DIVS && ir_size_of_ty(x.ty) >= 4 && ir_ins[cast(s64) x.b].op != .CONST;
+}
+
+// Puts the operands of instruction i in wasm_ops, in the order its code
+// (wasm_ins) pushes them. One that it pushes more than once is there twice,
+// so that it gets a local.
+wasm_operands :: (i: s64) {
+    wasm_nops = 0;
+    x := *ir_ins[i];
+    a := cast(s64) x.a;
+    b := cast(s64) x.b;
+    op := x.op;
+    if op == .CALL || op == .CALLI {
+        for k in b..<b + cast(s64) x.c { wasm_op(cast(s64) ir_args[k]); }
+        if op == .CALLI { wasm_op(a); }
+        return;
+    }
+    n := cast(s64) x.c;
+    twice := (op == .FTOS) || (op == .FTOU) || wasm_div_guard(i)
+        || ((op == .COPY || op == .ZERO) && n <= WASM_INLINE && !wasm_one_piece(n));
+    k := ir_uses(op);
+    if (k & 1) != 0 {
+        wasm_op(wasm_base_of(a));
+        if twice { wasm_op(wasm_base_of(a)); }
+    }
+    if (k & 2) != 0 {
+        wasm_op(b);
+        if twice { wasm_op(b); }
+    }
+}
+
+// The operands of the terminator of block b, in the order wasm_term pushes
+// them: for a JMP those of the phis it writes. all counts them for phis
+// without a use and for both ways of a BR too.
+wasm_term_operands :: (b: s64, all: bool) {
+    wasm_nops = 0;
+    blk := *ir_blocks[b];
+    if blk.term == .BR || (blk.term == .RET && blk.cond != 0) { wasm_op(cast(s64) blk.cond); }
+    if blk.term == .BR && !all { return; }
+    for k in 0..<cg_succ_count(b) {
+        s := cg_succ(b, k);
+        if cg_is_fail(s) { continue; }
+        e := cg_edge_index(b, s);
+        p := cast(s64) ir_blocks[s].phis;
+        while p != 0 {
+            if all || wasm_nuse[p] > 0 { wasm_op(cast(s64) ir_phiops[cast(s64) ir_ins[p].a + e]); }
+            p = cast(s64) ir_next(cast(u32) p);
+        }
+    }
+}
+
+// Adds the uses in wasm_ops to wasm_nuse.
+wasm_count_ops :: () {
+    for k in 0..<wasm_nops { wasm_nuse[wasm_ops[k]] += 1; }
+}
+
+// Does instruction i make no code where it is: a value made at its uses,
+// or none?
+wasm_silent :: (i: s64) -> bool {
+    op := ir_ins[i].op;
+    return op == .NOP || op == .PARAM || cg_remat(i) || cg_fold[i] != 0;
+}
+
+// Finds the values that are computed in the tree of their one use
+// (wasm_tree), and makes the ranges of the other operands (cg_ext) go to
+// the root of the tree that uses them.
+wasm_find_trees :: () {
+    for u in 0..<cg_nlay {
+        b := cg_order[u];
+        i := cast(s64) ir_blocks[b].first;
+        while i != 0 {
+            if !wasm_silent(i) {
+                wasm_operands(i);
+                wasm_count_ops();
+            }
+            i = cast(s64) ir_next(cast(u32) i);
+        }
+        wasm_term_operands(b, true);
+        wasm_count_ops();
+    }
+    for u in 0..<cg_nlay {
+        b := cg_order[u];
+        n := 0;
+        i := cast(s64) ir_blocks[b].first;
+        while i != 0 {
+            if ir_ins[i].op == .LINE {
+                wasm_seq[n] = 0;
+                wasm_seq_start[n] = n;
+                n += 1;
+            } else if !wasm_silent(i) {
+                wasm_operands(i);
+                wasm_seq_start[n] = wasm_take_trees(n);
+                wasm_seq[n] = i;
+                n += 1;
+            }
+            i = cast(s64) ir_next(cast(u32) i);
+        }
+        wasm_term_operands(b, false);
+        wasm_take_trees(n);
+        wasm_extend(cg_bterm[b]);
+        while n > 0 {
+            n -= 1;
+            v := wasm_seq[n];
+            if v != 0 {
+                p := cg_pos[v];
+                if wasm_tree[v] != 0 { p = wasm_root[v]; }
+                wasm_operands(v);
+                wasm_extend(p);
+            }
+        }
+    }
+}
+
+// Marks the operands in wasm_ops whose code is right before place n of
+// wasm_seq, the last operand first. Gives the place where their code
+// starts.
+wasm_take_trees :: (n: s64) -> s64 {
+    c := n - 1;
+    k := wasm_nops - 1;
+    while k >= 0 {
+        v := wasm_ops[k];
+        if c >= 0 && wasm_seq[c] == v && wasm_nuse[v] == 1 {
+            wasm_tree[v] = 1;
+            c = wasm_seq_start[c] - 1;
+        }
+        k -= 1;
+    }
+    return c + 1;
+}
+
+// The operands in wasm_ops are read at position p.
+wasm_extend :: (p: s64) {
+    for k in 0..<wasm_nops {
+        v := wasm_ops[k];
+        if wasm_tree[v] != 0 {
+            wasm_root[v] = p;
+        } else if p > cg_ext[v] {
+            cg_ext[v] = p;
+        }
+    }
+}
+
+// --- Locals ---
+
+// The place of the value type of IR type t in wasm_free.
+wasm_class :: (t: IrTy) -> s64 { return WASM_I32 - wasm_type(t); }
+
+// Does value v need a local of its own?
+wasm_wants_local :: (v: s64) -> bool {
+    x := *ir_ins[v];
+    if x.ty == .NONE || x.op == .PARAM || wasm_nuse[v] == 0 || wasm_tree[v] != 0 { return false; }
+    b := cast(s64) ir_blk(cast(u32) v);
+    return cg_lay[b] != 0 && !cg_is_fail(b) && !wasm_silent(v);
+}
+
+// Gives each value that needs one a local, by a scan over the positions:
+// a value holds its local from its definition (a phi, from the end of the
+// first block that writes it) to cg_ext. The nparams parameters have the
+// first locals, which are free after them too.
+wasm_give_locals :: (nparams: s64) {
+    n := ir_nins;
+    from := cg_words(cg_npos + 1);      // per position: the first value that starts there
+    from_next := cg_words(n);
+    until := cg_words(cg_npos + 1);     // and that ends there
+    until_next := cg_words(n);
+    wasm_free_next = cg_words(nparams + n + 1);
+    for k in 0..<4 { wasm_free[k] = 0; }
+    for v in 1..<n {
+        if ir_ins[v].op == .PARAM {
+            wasm_local[v] = cast(s64) ir_ins[v].a + 1;
+        } else if wasm_wants_local(v) {
+            s := cg_pos[v];
+            if ir_ins[v].op == .PHI { s = wasm_phi_start(v); }
+            from_next[v] = from[s];
+            from[s] = v;
+        } else {
+            continue;
+        }
+        until_next[v] = until[cg_ext[v]];
+        until[cg_ext[v]] = v;
+    }
+    for p in 0..<cg_npos {
+        v := until[p];
+        while v != 0 {
+            k := wasm_class(ir_ins[v].ty);
+            l := wasm_local[v];
+            wasm_free_next[l - 1] = wasm_free[k];
+            wasm_free[k] = l;
+            v = until_next[v];
+        }
+        v = from[p];
+        while v != 0 {
+            k := wasm_class(ir_ins[v].ty);
+            l := wasm_free[k];
+            if l != 0 { wasm_free[k] = wasm_free_next[l - 1]; } else { l = wasm_new_local(wasm_type(ir_ins[v].ty)) + 1; }
+            wasm_local[v] = l;
+            v = from_next[v];
+        }
+    }
+}
+
+// The position where phi v is first written: the end of the first of its
+// predecessors.
+wasm_phi_start :: (v: s64) -> s64 {
+    s := cg_pos[v];
+    e := ir_blocks[cast(s64) ir_blk(cast(u32) v)].pred;
+    while e != 0 {
+        f := cast(s64) ir_edges[e].from;
+        if cg_lay[f] != 0 && cg_bterm[f] < s { s = cg_bterm[f]; }
+        e = ir_edges[e].next;
+    }
+    return s;
+}
+
+// --- Bytes ---
+
+// i32.const v.
+wasm_i32 :: (v: s64) {
+    obj_byte(0x41);
+    wasm_sleb(*obj_code, x64_signed(4, v));
+}
+
+// i64.const v.
+wasm_i64 :: (v: s64) {
+    obj_byte(0x42);
+    wasm_sleb(*obj_code, v);
+}
+
+// Instruction op (local.get, local.set, local.tee) of local l.
+wasm_local_op :: (op: s64, l: s64) {
+    obj_byte(op);
+    obj_leb(*obj_code, cast(u64) l);
+}
+
+// local.get l; after a local.set of l, that one is made a local.tee.
+wasm_get :: (l: s64) {
+    if wasm_set_end == obj_pos() && wasm_set_local == l {
+        obj_code.base[wasm_set_at] = 0x22;
+        wasm_set_end = -1;
+        return;
+    }
+    wasm_local_op(0x20, l);
+}
+
+wasm_set_at: s64;           // the last local.set: its place, its local and its end
+wasm_set_local: s64;
+wasm_set_end: s64;
+
+// local.set l.
+wasm_set :: (l: s64) {
+    wasm_set_at = obj_pos();
+    wasm_set_local = l;
+    wasm_local_op(0x21, l);
+    wasm_set_end = obj_pos();
+}
+
+// The load or store op with an address aligned to 1 << align, at offset
+// offset.
+wasm_memory :: (op: s64, align: s64, offset: s64) {
+    obj_byte(op);
+    obj_byte(align);
+    obj_leb(*obj_code, cast(u64) offset);
+}
+
+// i32.const with the address of label plus add.
+wasm_address :: (label: s64, add: s64) {
+    obj_byte(0x41);
+    obj_reloc(SECT_TEXT, obj_pos(), WASM_ADDR, label, add);
+}
+
+// --- Values ---
+
+// Pushes value v.
+wasm_value :: (v: s64) {
+    x := *ir_ins[v];
+    if x.op == .CONST {
+        wasm_const(v);
+    } else if x.op == .FUNC {
+        obj_byte(0x41);
+        obj_reloc(SECT_TEXT, obj_pos(), WASM_TABLE, wasm_label(cast(s64) x.a), 0);
+    } else if cg_remat(v) {
+        wasm_push_address(v);
+    } else if wasm_tree[v] != 0 {
+        wasm_ins(v);
+    } else {
+        if wasm_local[v] == 0 { cg_internal("wasm: a value without a local"); }
+        wasm_get(wasm_local[v] - 1);
+    }
+}
+
+// Pushes constant v; an i8 or i16 with zero upper bits.
+wasm_const :: (v: s64) {
+    t := ir_ins[v].ty;
+    bits := cg_const_bits(v);
+    if t == .I64 {
+        wasm_i64(bits);
+    } else if t == .F32 {
+        obj_byte(0x43);
+        obj_imm(4, bits);
+    } else if t == .F64 {
+        obj_byte(0x44);
+        obj_imm(8, bits);
+    } else {
+        wasm_i32(bits);
+    }
+}
+
+// Pushes the start of address a, and gives the offset to add to it: for a
+// load or store, which adds it itself. It does so without cutting the sum to
+// 32 bits, so an offset is added here if the sum could pass 4 GB and come to
+// memory in use, which starts above the last bytes of the stack.
+wasm_push_base :: (a: s64) -> s64 {
+    v := a;
+    off := 0;
+    if cg_fold[a] != 0 || cg_fixed_addr(a) {
+        v = cast(s64) ir_ins[a].a;
+        off = cg_const_value(cast(s64) ir_ins[a].b);
+    }
+    x := *ir_ins[v];
+    if x.op == .GLOBAL {
+        wasm_address(cg_global_labels[x.a] - 1, off);
+        return 0;
+    }
+    if x.op == .STR {
+        wasm_address(cg_str_label(cast(s64) x.a), off);
+        return 0;
+    }
+    if x.op == .ALLOC {
+        off += cg_slot[v];
+        wasm_get(wasm_fp);
+    } else {
+        wasm_value(v);
+    }
+    if off >= 0 && (off < 1024 || x.op == .ALLOC) { return off; }
+    wasm_i32(off);
+    obj_byte(0x6A);
+    return 0;
+}
+
+// Pushes address a.
+wasm_push_address :: (a: s64) {
+    off := wasm_push_base(a);
+    if off != 0 {
+        wasm_i32(off);
+        obj_byte(0x6A);
+    }
+}
+
+// Pushes the low 32 bits of i64 value v, computed with 32 bits where that
+// gives the same.
+wasm_low :: (v: s64) {
+    x := *ir_ins[v];
+    a := cast(s64) x.a;
+    if x.op == .CONST {
+        wasm_i32(cg_const_bits(v));
+        return;
+    }
+    if wasm_tree[v] != 0 {
+        if x.op == .ADD || x.op == .SUB || x.op == .MUL || x.op == .AND || x.op == .OR || x.op == .XOR {
+            wasm_low(a);
+            wasm_low(cast(s64) x.b);
+            obj_byte(wasm_int_op(x.op));
+            return;
+        }
+        if x.op == .SEXT || x.op == .ZEXT {
+            wasm_norm(a, x.op == .SEXT);
+            return;
+        }
+        if x.op == .BITS {
+            wasm_value(a);
+            return;
+        }
+    }
+    wasm_value(v);
+    obj_byte(0xA7);
+}
+
+// Has the i32 of i8 or i16 value v zero upper bits, or, with signed, is it
+// its value with a sign too?
+wasm_clean :: (v: s64, signed: bool) -> bool {
+    x := *ir_ins[v];
+    if x.op >= .EQ && x.op <= .FGE || x.op == .OUT_OF_FRAME { return true; }
+    if signed { return false; }
+    if x.op == .AND { return ir_ins[cast(s64) x.b].op == .CONST; }
+    return x.op == .LOAD || x.op == .ZEXT || x.op == .SHRU || x.op == .DIVU || x.op == .REMU;
+}
+
+// Pushes integer or pointer value v of at most 32 bits as an i32 of the
+// same value, signed or unsigned.
+wasm_norm :: (v: s64, signed: bool) {
+    x := *ir_ins[v];
+    size := ir_size_of_ty(x.ty);
+    if x.op == .CONST {
+        if signed { wasm_i32(cg_const_value(v)); } else { wasm_i32(cg_const_bits(v)); }
+        return;
+    }
+    if size < 4 && signed && x.op == .LOAD && wasm_tree[v] != 0 {
+        wasm_load(v, true);
+        return;
+    }
+    wasm_value(v);
+    if size >= 4 || wasm_clean(v, signed) { return; }
+    if signed {
+        if size == 1 { obj_byte(0xC0); } else { obj_byte(0xC1); }
+    } else {
+        if size == 1 { wasm_i32(0xFF); } else { wasm_i32(0xFFFF); }
+        obj_byte(0x71);
+    }
+}
+
+// Pushes integer value v as an i64, extended with its sign or zeros.
+wasm_wide :: (v: s64, signed: bool) {
+    if ir_ins[v].ty == .I64 {
+        wasm_value(v);
+        return;
+    }
+    wasm_norm(v, signed);
+    if signed { obj_byte(0xAC); } else { obj_byte(0xAD); }
+}
+
+// --- Instructions ---
+
+// The i32 instruction of integer operation op. That for i64 is 0x12 above.
+wasm_int_op :: (op: IrOp) -> s64 {
+    if op == .ADD { return 0x6A; }
+    if op == .SUB { return 0x6B; }
+    if op == .MUL { return 0x6C; }
+    if op == .DIVS { return 0x6D; }
+    if op == .DIVU { return 0x6E; }
+    if op == .REMS { return 0x6F; }
+    if op == .REMU { return 0x70; }
+    if op == .AND { return 0x71; }
+    if op == .OR { return 0x72; }
+    if op == .XOR { return 0x73; }
+    if op == .SHL { return 0x74; }
+    if op == .SHRS { return 0x75; }
+    return 0x76;
+}
+
+// The code of instruction i: it pushes its operands and leaves its value,
+// if it has one, on the stack.
+wasm_ins :: (i: s64) {
+    x := *ir_ins[i];
+    op := x.op;
+    a := cast(s64) x.a;
+    b := cast(s64) x.b;
+    wide := x.ty == .I64;
+    if op == .ADD && x.ty == .PTR {
+        wasm_value(a);
+        wasm_low(b);
+        obj_byte(0x6A);
+    } else if (op >= .ADD && op <= .MUL) || (op >= .AND && op <= .XOR) {
+        wasm_value(a);
+        wasm_value(b);
+        wasm_sized(wide, wasm_int_op(op));
+    } else if op >= .DIVS && op <= .REMU {
+        wasm_div(i);
+    } else if op == .SHL || op == .SHRS || op == .SHRU {
+        wasm_shift(i);
+    } else if op == .NEG {
+        if wide { wasm_i64(0); } else { wasm_i32(0); }
+        wasm_value(a);
+        wasm_sized(wide, 0x6B);
+    } else if op == .NOT {
+        wasm_value(a);
+        if wide { wasm_i64(-1); } else { wasm_i32(-1); }
+        wasm_sized(wide, 0x73);
+    } else if op >= .FADD && op <= .FNEG {
+        wasm_value(a);
+        k := 0x8C;                          // f32.neg
+        if op != .FNEG {
+            wasm_value(b);
+            k = 0x92 + cast(s64) op - cast(s64) IrOp.FADD;
+        }
+        if x.ty == .F64 { k += 0x0E; }
+        obj_byte(k);
+    } else if op >= .EQ && op <= .GEU {
+        wasm_compare(i, op);
+    } else if op >= .FEQ && op <= .FGE {
+        wasm_value(a);
+        wasm_value(b);
+        k := 0x5B + cast(s64) op - cast(s64) IrOp.FEQ;
+        if op == .FLE { k = 0x5F; }
+        if op == .FGT { k = 0x5E; }
+        if ir_ins[a].ty == .F64 { k += 6; }
+        obj_byte(k);
+    } else if op == .LOAD {
+        wasm_load(i, false);
+    } else {
+        wasm_ins_rest(i);
+    }
+}
+
+// Instruction op of i32, or with wide that of i64.
+wasm_sized :: (wide: bool, op: s64) {
+    if wide { obj_byte(op + 0x12); } else { obj_byte(op); }
+}
+
+// wasm_ins of the other instructions: conversions, stores, copies, calls.
+wasm_ins_rest :: (i: s64) {
+    x := *ir_ins[i];
+    op := x.op;
+    a := cast(s64) x.a;
+    if op >= .SEXT && op <= .BITS {
+        wasm_convert(i);
+    } else if op == .STORE {
+        off := wasm_push_base(a);
+        wasm_value(cast(s64) x.b);
+        t := ir_ins[cast(s64) x.b].ty;
+        wasm_memory(wasm_store_op(t), wasm_align(ir_size_of_ty(t)), off);
+    } else if op == .COPY {
+        wasm_copy_bytes(a, cast(s64) x.b, cast(s64) x.c);
+    } else if op == .ZERO {
+        wasm_zero_bytes(a, cast(s64) x.c);
+    } else if op == .CALL || op == .CALLI {
+        wasm_call(i);
+    } else if op == .OUT_OF_FRAME {
+        // a - frame, unsigned, is at least the size of the frame.
+        wasm_value(a);
+        if wasm_frame > 0 {
+            wasm_get(wasm_fp);
+            obj_byte(0x6B);
+        }
+        wasm_i32(wasm_frame);
+        obj_byte(0x4F);
+    } else {
+        cg_internal("wasm: an instruction without code");
+    }
+}
+
+// The power of two that size is.
+wasm_align :: (size: s64) -> s64 {
+    if size == 8 { return 3; }
+    if size == 4 { return 2; }
+    if size == 2 { return 1; }
+    return 0;
+}
+
+// The store instruction of a value of type t.
+wasm_store_op :: (t: IrTy) -> s64 {
+    if t == .I64 { return 0x37; }
+    if t == .F32 { return 0x38; }
+    if t == .F64 { return 0x39; }
+    if t == .I8 { return 0x3A; }
+    if t == .I16 { return 0x3B; }
+    return 0x36;
+}
+
+// LOAD i; an i8 or i16 is extended with zeros, or with signed its sign.
+wasm_load :: (i: s64, signed: bool) {
+    off := wasm_push_base(cast(s64) ir_ins[i].a);
+    t := ir_ins[i].ty;
+    op := 0x28;
+    if t == .I64 { op = 0x29; }
+    if t == .F32 { op = 0x2A; }
+    if t == .F64 { op = 0x2B; }
+    if t == .I8 { op = 0x2D; }
+    if t == .I16 { op = 0x2F; }
+    if signed { op -= 1; }
+    wasm_memory(op, wasm_align(ir_size_of_ty(t)), off);
+}
+
+// DIVS, DIVU, REMS or REMU i.
+wasm_div :: (i: s64) {
+    x := *ir_ins[i];
+    a := cast(s64) x.a;
+    b := cast(s64) x.b;
+    wide := x.ty == .I64;
+    signed := x.op == .DIVS || x.op == .REMS;
+    if wasm_div_guard(i) || (x.op == .DIVS && ir_size_of_ty(x.ty) >= 4 && cg_const_value(b) == -1) {
+        // x / -1 is -x, also for the smallest x.
+        guard := ir_ins[b].op != .CONST;
+        if guard {
+            wasm_value(b);
+            if wide { wasm_i64(-1); } else { wasm_i32(-1); }
+            if wide { obj_byte(0x51); } else { obj_byte(0x46); }
+            obj_byte(0x04);
+            obj_byte(wasm_type(x.ty));
+        }
+        if wide { wasm_i64(0); } else { wasm_i32(0); }
+        wasm_value(a);
+        wasm_sized(wide, 0x6B);
+        if !guard { return; }
+        obj_byte(0x05);
+        wasm_value(a);
+        wasm_value(b);
+        wasm_sized(wide, 0x6D);
+        obj_byte(0x0B);
+        return;
+    }
+    if wide {
+        wasm_value(a);
+        wasm_value(b);
+    } else {
+        wasm_norm(a, signed);
+        wasm_norm(b, signed);
+    }
+    wasm_sized(wide, wasm_int_op(x.op));
+}
+
+// SHL, SHRS or SHRU i. The count's low 6 bits count, so an i32 shifted by
+// a count that is not a constant is shifted as an i64.
+wasm_shift :: (i: s64) {
+    x := *ir_ins[i];
+    a := cast(s64) x.a;
+    b := cast(s64) x.b;
+    signed := x.op == .SHRS;
+    if x.ty == .I64 {
+        wasm_value(a);
+        wasm_wide(b, false);
+        wasm_sized(true, wasm_int_op(x.op));
+        return;
+    }
+    if ir_ins[b].op == .CONST {
+        n := cg_const_bits(b) & 63;
+        if n > 31 && signed { n = 31; }
+        if x.op == .SHL { wasm_value(a); } else { wasm_norm(a, signed); }
+        if n > 31 {
+            obj_byte(0x1A);     // drop
+            wasm_i32(0);
+        } else {
+            wasm_i32(n);
+            obj_byte(wasm_int_op(x.op));
+        }
+        return;
+    }
+    wasm_wide(a, signed);
+    wasm_wide(b, false);
+    wasm_sized(true, wasm_int_op(x.op));
+    obj_byte(0xA7);
+}
+
+// The integer compare op of the operands of instruction i.
+wasm_compare :: (i: s64, op: IrOp) {
+    a := cast(s64) ir_ins[i].a;
+    b := cast(s64) ir_ins[i].b;
+    wide := ir_ins[a].ty == .I64;
+    signed := op >= .LTS && op <= .GES;
+    k := 0x46;                              // i32.eq
+    if op == .NE { k = 0x47; }
+    if op == .LTS || op == .LTU { k = 0x48; }
+    if op == .GTS || op == .GTU { k = 0x4A; }
+    if op == .LES || op == .LEU { k = 0x4C; }
+    if op == .GES || op == .GEU { k = 0x4E; }
+    if op >= .LTU { k += 1; }
+    if wide { wasm_value(a); } else { wasm_norm(a, signed); }
+    if op == .EQ && wasm_is_zero(b) {
+        k = 0x45;                           // i32.eqz
+    } else {
+        if wide { wasm_value(b); } else { wasm_norm(b, signed); }
+    }
+    if wide { k += 0x0B; }
+    obj_byte(k);
+}
+
+// Is v the constant 0?
+wasm_is_zero :: (v: s64) -> bool { return ir_ins[v].op == .CONST && cg_const_bits(v) == 0; }
+
+// Conversion i.
+wasm_convert :: (i: s64) {
+    x := *ir_ins[i];
+    op := x.op;
+    a := cast(s64) x.a;
+    s := ir_ins[a].ty;
+    if op == .SEXT || op == .ZEXT {
+        if x.ty == .I64 { wasm_wide(a, op == .SEXT); } else { wasm_norm(a, op == .SEXT); }
+    } else if op == .TRUNC || op == .BITS {
+        if s == .I64 {
+            wasm_low(a);
+        } else {
+            wasm_value(a);
+            if x.ty == .I64 { obj_byte(0xAD); }
+        }
+    } else if op == .FEXT {
+        wasm_value(a);
+        obj_byte(0xBB);
+    } else if op == .FTRUNC {
+        wasm_value(a);
+        obj_byte(0xB6);
+    } else if op == .STOF || op == .UTOF {
+        k := 0xB2;                          // f32.convert_i32_s
+        if op == .UTOF { k += 1; }
+        if x.ty == .F64 { k += 5; }
+        if s == .I64 {
+            wasm_value(a);
+            k += 2;
+        } else {
+            wasm_norm(a, op == .STOF);
+        }
+        obj_byte(k);
+    } else if op == .FTOS {
+        wasm_to_s64(a, -1);
+    } else {
+        wasm_to_u64(a);
+    }
+}
+
+// The code of FTOS for float value v, or for the float in local l if that
+// is not -1. As on x64, a value that does not fit gives the smallest s64;
+// wasm's instruction gives the largest one for a value that is too large,
+// and 0 for a value that is no number.
+wasm_to_s64 :: (v: s64, l: s64) {
+    big := ir_ins[v].ty == .F64;
+    r := wasm_temp(0, .I64);
+    for k in 0..<3 {
+        if l >= 0 { wasm_get(l); } else { wasm_value(v); }
+        if k == 0 {
+            obj_byte(0xFC);
+            if big { obj_byte(6); } else { obj_byte(4); }
+            wasm_local_op(0x22, r);
+            wasm_i64(CG_SIGN);
+            wasm_local_op(0x20, r);
+            wasm_i64(CG_INF);
+            obj_byte(0x52);                 // i64.ne
+        }
+    }
+    if big { obj_byte(0x61); } else { obj_byte(0x5B); }     // equal to itself
+    obj_byte(0x71);
+    obj_byte(0x1B);                         // select
+}
+
+// The code of FTOU for float value v: from 2^63 up it is 2^63 taken off,
+// FTOS, and the top bit changed.
+wasm_to_u64 :: (v: s64) {
+    t := ir_ins[v].ty;
+    wasm_value(v);
+    wasm_2_63(t);
+    if t == .F64 { obj_byte(0x66); } else { obj_byte(0x60); }
+    obj_imm(2, 0x7E04);                     // if, with an i64 as its result
+    l := wasm_temp(1, t);
+    wasm_value(v);
+    wasm_2_63(t);
+    if t == .F64 { obj_byte(0xA1); } else { obj_byte(0x93); }
+    wasm_local_op(0x21, l);
+    wasm_to_s64(v, l);
+    wasm_i64(CG_SIGN);
+    obj_byte(0x85);                         // i64.xor
+    obj_byte(0x05);
+    wasm_to_s64(v, -1);
+    obj_byte(0x0B);
+}
+
+// Pushes 2^63 as a float of type t.
+wasm_2_63 :: (t: IrTy) {
+    if t == .F64 {
+        obj_byte(0x44);
+        obj_imm(8, 0x43E0000000000000);
+    } else {
+        obj_byte(0x43);
+        obj_imm(4, 0x5F000000);
+    }
+}
+
+wasm_temps: [2]s64;             // the locals of wasm_temp + 1, for the function wasm_temp_func
+wasm_temp_types: [2]IrTy;
+wasm_temp_func: s64;
+
+// Local k (0 or 1) for a value in the code of one instruction, of type t.
+wasm_temp :: (k: s64, t: IrTy) -> s64 {
+    if wasm_temp_func != wasm_nfuncs {
+        wasm_temp_func = wasm_nfuncs;
+        wasm_temps[0] = 0;
+        wasm_temps[1] = 0;
+    }
+    if wasm_temps[k] == 0 || wasm_temp_types[k] != t {
+        wasm_temps[k] = wasm_new_local(wasm_type(t)) + 1;
+        wasm_temp_types[k] = t;
+    }
+    return wasm_temps[k] - 1;
+}
+
+// The size of the next piece of n bytes that are left.
+wasm_piece :: (n: s64) -> s64 {
+    if n >= 8 { return 8; }
+    if n >= 4 { return 4; }
+    if n >= 2 { return 2; }
+    return 1;
+}
+
+// COPY of n bytes from address b to address a. A few pieces are all loaded
+// before the first is stored, as the two may overlap.
+wasm_copy_bytes :: (a: s64, b: s64, n: s64) {
+    if n > WASM_INLINE {
+        wasm_push_address(a);
+        wasm_push_address(b);
+        wasm_i32(n);
+        obj_imm(4, 0x00000AFC);             // memory.copy
+        return;
+    }
+    offs: [16]s64;
+    sizes: [16]s64;
+    count := 0;
+    pos := 0;
+    while pos < n {
+        size := wasm_piece(n - pos);
+        offs[count] = wasm_push_base(a) + pos;
+        off := wasm_push_base(b) + pos;
+        op := 0x29;                         // i64.load
+        if size == 4 { op = 0x28; }
+        if size == 2 { op = 0x2F; }
+        if size == 1 { op = 0x2D; }
+        wasm_memory(op, wasm_align(size), off);
+        sizes[count] = size;
+        count += 1;
+        pos += size;
+    }
+    while count > 0 {
+        count -= 1;
+        wasm_memory(wasm_store_op(ir_int_ty(sizes[count])), wasm_align(sizes[count]), offs[count]);
+    }
+}
+
+// ZERO of n bytes at address a.
+wasm_zero_bytes :: (a: s64, n: s64) {
+    if n > WASM_INLINE {
+        wasm_push_address(a);
+        wasm_i32(0);
+        wasm_i32(n);
+        obj_imm(3, 0x000BFC);               // memory.fill
+        return;
+    }
+    pos := 0;
+    while pos < n {
+        size := wasm_piece(n - pos);
+        off := wasm_push_base(a) + pos;
+        if size == 8 { wasm_i64(0); } else { wasm_i32(0); }
+        wasm_memory(wasm_store_op(ir_int_ty(size)), wasm_align(size), off);
+        pos += size;
+    }
+}
+
+// CALL or CALLI i. An i8 or i16 for a #foreign procedure is extended: the
+// host reads all of its i32.
+wasm_call :: (i: s64) {
+    x := *ir_ins[i];
+    first := cast(s64) x.b;
+    count := cast(s64) x.c;
+    pt: u32 = 0;
+    f: u32 = 0;
+    if x.op == .CALL && ck_decls[x.a].kind == .FOREIGN {
+        pt = ck_decls[x.a].ty;
+        f = ty_table[pt].fields;
+    }
+    for k in 0..<count {
+        v := cast(s64) ir_args[first + k];
+        if f == 0 || (k == 0 && ir_ret_mode(pt) == IR_RET_HIDDEN) {
+            wasm_value(v);
+        } else {
+            if ir_size_of_ty(ir_ins[v].ty) < 4 { wasm_norm(v, ty_table[ty_fields[f].ty].signed); } else { wasm_value(v); }
+            f = ty_fields[f].next;
+        }
+    }
+    if x.op == .CALL {
+        wasm_store_pc();
+        obj_byte(0x10);
+        obj_reloc(SECT_TEXT, obj_pos(), WASM_FUNC, wasm_label(cast(s64) x.a), 0);
+        return;
+    }
+    wasm_value(cast(s64) x.a);
+    wasm_store_pc();
+    for k in 0..<count { wasm_sig_param(ir_ins[ir_args[first + k]].ty); }
+    obj_byte(0x11);
+    obj_leb(*obj_code, cast(u64) wasm_sig_end(x.ty));
+    obj_byte(0);
+}
+
+// Puts the place of the next call in the frame record: a code offset after
+// the start of its code, as a return address is after the call.
+wasm_store_pc :: () {
+    if !wasm_record { return; }
+    pc := obj_pos() + 1;
+    wasm_get(wasm_fp);
+    wasm_i32(pc);
+    wasm_memory(0x36, 2, 4);
+}
+
+// --- Blocks ---
+
+// Finds the loop headers, the jumps forward to each block, and for each
+// block those that it dominates and that more than one jump goes to.
+wasm_find_blocks :: () {
+    ir_number_blocks();
+    ir_dominators();
+    nb := ir_nblocks;
+    wasm_header = cg_words(nb);
+    wasm_forward = cg_words(nb);
+    wasm_child = cg_words(nb);
+    wasm_sibling = cg_words(nb);
+    wasm_ctx_kind = cg_words(3 * nb + 3);
+    wasm_ctx_block = cg_words(3 * nb + 3);
+    wasm_nctx = 0;
+    for i in 0..<ir_rpo_count {
+        b := cast(s64) ir_rpo_list[i];
+        for k in 0..<cg_succ_count(b) {
+            s := cg_succ(b, k);
+            if ir_rpo[s] <= ir_rpo[b] { wasm_header[s] = 1; } else { wasm_forward[s] += 1; }
+        }
+    }
+    for i in 1..<ir_rpo_count {
+        b := cast(s64) ir_rpo_list[i];
+        if wasm_forward[b] > 1 && !cg_is_fail(b) {
+            d := cast(s64) ir_idom[b];
+            wasm_sibling[b] = wasm_child[d];
+            wasm_child[d] = b;
+        }
+    }
+}
+
+// Starts wasm block or loop op for block b.
+wasm_open :: (op: s64, kind: s64, b: s64) {
+    obj_byte(op);
+    obj_byte(0x40);
+    wasm_ctx_kind[wasm_nctx] = kind;
+    wasm_ctx_block[wasm_nctx] = b;
+    wasm_nctx += 1;
+}
+
+// The code of block start and of the blocks it dominates. A block that is
+// written in place of the jump to it goes on in the same pass; when there
+// is none, the innermost wasm block ends, and the block it was opened for
+// comes next.
+wasm_blocks :: (start: s64) {
+    base := wasm_nctx;
+    b := start;
+    while b != 0 {
+        if wasm_header[b] != 0 { wasm_open(0x03, WASM_LOOP, b); }
+        c := wasm_child[b];
+        while c != 0 {
+            wasm_open(0x02, WASM_BLOCK, c);
+            c = wasm_sibling[c];
+        }
+        wasm_block_code(b);
+        b = wasm_term(b);
+        while b == 0 && wasm_nctx > base {
+            wasm_nctx -= 1;
+            obj_byte(0x0B);
+            if wasm_ctx_kind[wasm_nctx] == WASM_LOOP {
+                obj_byte(0);                // unreachable: a loop is left by a jump
+            } else {
+                b = wasm_ctx_block[wasm_nctx];
+            }
+        }
+    }
+}
+
+// The code of the instructions of block b that are in no tree.
+wasm_block_code :: (b: s64) {
+    i := cast(s64) ir_blocks[b].first;
+    while i != 0 {
+        x := *ir_ins[i];
+        if x.op == .LINE {
+            wasm_tok = cast(s64) x.a;
+            dbg_line(obj_pos(), wasm_tok);
+        } else if !wasm_silent(i) && wasm_tree[i] == 0 {
+            wasm_ins(i);
+            if wasm_local[i] != 0 {
+                wasm_set(wasm_local[i] - 1);
+            } else if x.ty != .NONE {
+                obj_byte(0x1A);             // drop
+            }
+        }
+        i = cast(s64) ir_next(cast(u32) i);
+    }
+}
+
+// The terminator of block b. Gives the block whose code comes in its
+// place, 0 for none.
+wasm_term :: (b: s64) -> s64 {
+    blk := *ir_blocks[b];
+    if blk.term == .RET {
+        wasm_return(cast(s64) blk.cond);
+        return 0;
+    }
+    if blk.term == .JMP { return wasm_goto(b, cast(s64) blk.t1); }
+    c := cast(s64) blk.cond;
+    yes := cast(s64) blk.t1;
+    no := cast(s64) blk.t2;
+    if ir_ins[c].op == .CONST {
+        if cg_const_bits(c) & 0xFF != 0 { return wasm_goto(b, yes); }
+        return wasm_goto(b, no);
+    }
+    if wasm_is_jump(b, yes) && !cg_is_fail(no) && wasm_phi_copies(b, yes, false) == 0 {
+        wasm_cond(c, true);
+        wasm_br(0x0D, b, yes);
+        return wasm_goto(b, no);
+    }
+    if wasm_is_jump(b, no) && !cg_is_fail(yes) && wasm_phi_copies(b, no, false) == 0 {
+        wasm_cond(c, false);
+        wasm_br(0x0D, b, no);
+        return wasm_goto(b, yes);
+    }
+    first := yes;
+    second := no;
+    if cg_is_fail(no) {
+        first = no;
+        second = yes;
+    }
+    wasm_cond(c, first == yes);
+    wasm_open(0x04, WASM_IF, 0);
+    t := wasm_goto(b, first);
+    if t != 0 { wasm_blocks(t); }
+    wasm_nctx -= 1;
+    obj_byte(0x0B);
+    if cg_is_fail(first) && wasm_tok >= 0 { dbg_line(obj_pos(), wasm_tok); }
+    return wasm_goto(b, second);
+}
+
+// Pushes an i32 that is not 0 when bool c is want.
+wasm_cond :: (c: s64, want: bool) {
+    x := *ir_ins[c];
+    if wasm_tree[c] != 0 && x.op >= .EQ && x.op <= .GEU {
+        op := x.op;
+        if !want { op = wasm_opposite(op); }
+        if op == .NE && wasm_is_zero(cast(s64) x.b) && ir_ins[cast(s64) x.a].ty != .I64 {
+            wasm_norm(cast(s64) x.a, false);
+        } else {
+            wasm_compare(c, op);
+        }
+        return;
+    }
+    wasm_norm(c, false);
+    if !want { obj_byte(0x45); }            // i32.eqz
+}
+
+// The integer compare that is true when op is false.
+wasm_opposite :: (op: IrOp) -> IrOp {
+    if op == .EQ { return .NE; }
+    if op == .NE { return .EQ; }
+    if op == .LTS { return .GES; }
+    if op == .LES { return .GTS; }
+    if op == .GTS { return .LES; }
+    if op == .GES { return .LTS; }
+    if op == .LTU { return .GEU; }
+    if op == .LEU { return .GTU; }
+    if op == .GTU { return .LEU; }
+    return .LTU;
+}
+
+// Does block b go to block s by a wasm jump: back to a loop, or to a block
+// that others go to too?
+wasm_is_jump :: (b: s64, s: s64) -> bool {
+    return !cg_is_fail(s) && (ir_rpo[s] <= ir_rpo[b] || wasm_forward[s] > 1);
+}
+
+// Goes from block b to block s: the phi copies, then a jump. Gives s if its
+// code comes here in place of a jump, else 0.
+wasm_goto :: (b: s64, s: s64) -> s64 {
+    if cg_is_fail(s) {
+        pos := cg_fail_position(b, s);
+        dbg_line(obj_pos(), pos & (IR_FRAME_FAIL - 1));
+        cg_fail_stub(pos);
+        return 0;
+    }
+    wasm_phi_copies(b, s, true);
+    if !wasm_is_jump(b, s) { return s; }
+    wasm_br(0x0C, b, s);
+    return 0;
+}
+
+// The jump op (br or br_if) from block b to block s. A br to the end of the
+// innermost wasm block is not needed.
+wasm_br :: (op: s64, b: s64, s: s64) {
+    kind := WASM_BLOCK;
+    if ir_rpo[s] <= ir_rpo[b] { kind = WASM_LOOP; }
+    k := wasm_nctx - 1;
+    while k >= 0 && (wasm_ctx_block[k] != s || wasm_ctx_kind[k] != kind) { k -= 1; }
+    if k < 0 { cg_internal("wasm: a jump to a block that is not around it"); }
+    if op == 0x0C && kind == WASM_BLOCK && k == wasm_nctx - 1 { return; }
+    obj_byte(op);
+    obj_leb(*obj_code, cast(u64) (wasm_nctx - 1 - k));
+}
+
+// The phi copies on the edge from block b to block s, with make: all
+// values are pushed before the first local is set, so the copies are
+// parallel. Gives how many there are.
+wasm_phi_copies :: (b: s64, s: s64, make: bool) -> s64 {
+    p := cast(s64) ir_blocks[s].phis;
+    if p == 0 { return 0; }
+    e := cg_edge_index(b, s);
+    mark := cg_tmp.used;
+    list := cg_words(0);
+    n := 0;
+    while p != 0 {
+        v := cast(s64) ir_phiops[cast(s64) ir_ins[p].a + e];
+        if wasm_local[p] != 0 && (wasm_tree[v] != 0 || wasm_local[v] != wasm_local[p]) {
+            if make { wasm_value(v); }
+            cg_words(1).* = wasm_local[p] - 1;
+            n += 1;
+        }
+        p = cast(s64) ir_next(cast(u32) p);
+    }
+    if make {
+        for k in 0..<n { wasm_set(list[n - 1 - k]); }
+    }
+    arena_clear(*cg_tmp, mark);
+    return n;
+}
+
+// RET of value v, 0 for none. The result of a C procedure is extended to
+// the i32 that the host reads.
+wasm_return :: (v: s64) {
+    if v != 0 {
+        pt := ck_decls[ir_proc].ty;
+        if ty_table[pt].c_abi && ir_size_of_ty(ir_ins[v].ty) < 4 {
+            wasm_norm(v, ty_table[ty_table[pt].ret].signed);
+        } else {
+            wasm_value(v);
+        }
+    }
+    wasm_leave();
+    obj_byte(0x0F);
+    wasm_ret_end = obj_pos();
+}
+
+// The call of the runtime's runtime_fail with the message at label l, n
+// bytes (tg_fail_call).
+wasm_fail_call :: (l: s64, n: s64) {
+    wasm_address(l, 0);
+    wasm_i64(n);
+    wasm_store_pc();
+    wasm_call_proc(ck_rt_fail);
+    obj_byte(0);                            // unreachable
+}

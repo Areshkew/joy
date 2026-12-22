@@ -1,0 +1,377 @@
+// lexer.joy: turns the bytes of a source file into tokens.
+// Rules: docs/language/joy0.md sections 1 and 2, with the changes of
+// docs/language/joy1.md section 2 (FLOAT, /* */ comments, new keywords,
+// directives and PUNCT).
+
+name_table: Table;
+
+// Returns the Name for the n bytes at p, making it on first use.
+intern :: (p: *u8, n: s64) -> *Name {
+    found := table_get(*name_table, p, n);
+    if found != 0 { return cast(*Name) found; }
+    name := cast(*Name) mem_alloc(size_of(Name));
+    name.text = cstr_copy(p, n);
+    name.len = n;
+    table_put(*name_table, name.text, n, cast(s64) name);
+    return name;
+}
+
+intern_cstr :: (s: *u8) -> *Name {
+    return intern(s, cstr_len(s));
+}
+
+add_keyword :: (s: *u8, kw: s64) {
+    intern_cstr(s).keyword = kw;
+}
+
+lexer_init :: () {
+    table_init(*name_table, 4096);
+    add_keyword("if", KW_IF);
+    add_keyword("else", KW_ELSE);
+    add_keyword("while", KW_WHILE);
+    add_keyword("break", KW_BREAK);
+    add_keyword("continue", KW_CONTINUE);
+    add_keyword("return", KW_RETURN);
+    add_keyword("struct", KW_STRUCT);
+    add_keyword("cast", KW_CAST);
+    add_keyword("size_of", KW_SIZE_OF);
+    add_keyword("true", KW_TRUE);
+    add_keyword("false", KW_FALSE);
+    add_keyword("null", KW_NULL);
+    add_keyword("enum", KW_ENUM);
+    add_keyword("switch", KW_SWITCH);
+    add_keyword("case", KW_CASE);
+    add_keyword("defer", KW_DEFER);
+    add_keyword("for", KW_FOR);
+    add_keyword("in", KW_IN);
+}
+
+is_letter :: (c: u8) -> bool {
+    return (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z") || c == #char "_";
+}
+
+is_digit :: (c: u8) -> bool {
+    return c >= #char "0" && c <= #char "9";
+}
+
+is_hex :: (c: u8) -> bool {
+    return is_digit(c) || (c >= #char "a" && c <= #char "f") || (c >= #char "A" && c <= #char "F");
+}
+
+hex_value :: (c: u8) -> s64 {
+    if is_digit(c) { return cast(s64) (c - #char "0"); }
+    if c >= #char "a" { return cast(s64) (c - #char "a") + 10; }
+    return cast(s64) (c - #char "A") + 10;
+}
+
+// The state of the lexer for the file being read.
+lx_text: *u8;
+lx_len: s64;
+lx_i: s64;
+lx_line: s64;
+lx_line_start: s64;     // index of the first byte of the line
+lx_file: s64;
+lx_tokens: *Token;
+lx_count: s64;
+lx_cap: s64;
+
+lx_pos :: (i: s64) -> s64 {
+    return pos_make(lx_file, lx_line, i - lx_line_start + 1);
+}
+
+lx_fail :: (i: s64, message: *u8) {
+    fail(lx_pos(i), message);
+}
+
+// Reports a byte that Joy source may not hold (joy0.md, section 1).
+lx_bad_byte :: (i: s64) {
+    err_start(lx_pos(i));
+    err_text("byte ");
+    err_dec(cast(s64) lx_text[i]);
+    err_text(" is not allowed in Joy-1 source");
+    err_end();
+}
+
+is_allowed :: (c: u8) -> bool {
+    return c == 9 || c == 10 || c == 13 || (c >= 32 && c <= 126);
+}
+
+lx_add :: (kind: s64, start: s64, val: s64) -> *Token {
+    if lx_count == lx_cap {
+        cap := lx_cap * 2;
+        tokens := cast(*Token) mem_alloc(cap * size_of(Token));
+        mem_copy(cast(*u8) tokens, cast(*u8) lx_tokens, lx_count * size_of(Token));
+        lx_tokens = tokens;
+        lx_cap = cap;
+    }
+    t := *lx_tokens[lx_count];
+    lx_count = lx_count + 1;
+    t.kind = kind;
+    t.val = val;
+    t.pos = lx_pos(start);
+    t.text = *lx_text[start];
+    t.len = lx_i - start;
+    return t;
+}
+
+// Skips spaces, line ends and comments. Checks every byte it passes.
+lx_skip :: () {
+    while lx_i < lx_len {
+        c := lx_text[lx_i];
+        if c == 10 {
+            lx_i = lx_i + 1;
+            lx_line = lx_line + 1;
+            lx_line_start = lx_i;
+        } else if c == #char " " || c == 9 || c == 13 {
+            lx_i = lx_i + 1;
+        } else if c == #char "/" && lx_text[lx_i + 1] == #char "/" {
+            while lx_i < lx_len && lx_text[lx_i] != 10 {
+                if !is_allowed(lx_text[lx_i]) { lx_bad_byte(lx_i); }
+                lx_i = lx_i + 1;
+            }
+        } else if c == #char "/" && lx_text[lx_i + 1] == #char "*" {
+            lx_block_comment();
+        } else {
+            if !is_allowed(c) { lx_bad_byte(lx_i); }
+            return;
+        }
+    }
+}
+
+// A /* */ comment, which may hold other /* */ comments.
+lx_block_comment :: () {
+    start := lx_i;
+    start_line := lx_line;
+    start_line_start := lx_line_start;
+    depth: s64 = 0;
+    while true {
+        if lx_i >= lx_len {
+            lx_line = start_line;
+            lx_line_start = start_line_start;
+            lx_fail(start, "the comment is not closed before the end of the file");
+        }
+        c := lx_text[lx_i];
+        if c == #char "/" && lx_text[lx_i + 1] == #char "*" {
+            depth = depth + 1;
+            lx_i = lx_i + 2;
+        } else if c == #char "*" && lx_text[lx_i + 1] == #char "/" {
+            depth = depth - 1;
+            lx_i = lx_i + 2;
+            if depth == 0 { return; }
+        } else {
+            if !is_allowed(c) { lx_bad_byte(lx_i); }
+            if c == 10 {
+                lx_line = lx_line + 1;
+                lx_line_start = lx_i + 1;
+            }
+            lx_i = lx_i + 1;
+        }
+    }
+}
+
+// Reads all tokens of file number index. The last token is EOF.
+lex_file :: (index: s64) {
+    f := cast(*SrcFile) src_files.items[index];
+    lx_text = f.text;
+    lx_len = f.len;
+    lx_i = 0;
+    lx_line = 1;
+    lx_line_start = 0;
+    lx_file = index;
+    lx_cap = lx_len / 4 + 16;
+    lx_tokens = cast(*Token) mem_alloc(lx_cap * size_of(Token));
+    lx_count = 0;
+    f.first_pos = lx_pos(0);
+    while true {
+        lx_skip();
+        if lx_i >= lx_len {
+            lx_add(TK_EOF, lx_i, 0);
+            break;
+        }
+        lex_token();
+    }
+    f.tokens = lx_tokens;
+}
+
+lex_token :: () {
+    start := lx_i;
+    c := lx_text[start];
+    if is_letter(c) {
+        while is_letter(lx_text[lx_i]) || is_digit(lx_text[lx_i]) { lx_i = lx_i + 1; }
+        name := intern(*lx_text[start], lx_i - start);
+        if name.keyword != 0 {
+            lx_add(TK_KEYWORD, start, name.keyword);
+        } else {
+            lx_add(TK_NAME, start, cast(s64) name);
+        }
+    } else if is_digit(c) {
+        lex_number();
+    } else if c == #char "\"" {
+        lex_string();
+    } else if c == #char "#" {
+        lex_directive();
+    } else {
+        lex_punct();
+    }
+}
+
+U64_TENTH :: 1844674407370955161;   // (2^64 - 1) / 10
+
+// INT: decimal digits, or 0x and hex digits. FLOAT: digits, '.', digits,
+// then an optional exponent.
+lex_number :: () {
+    start := lx_i;
+    t := lx_text;
+    value: s64 = 0;
+    kind := TK_INT;
+    too_big := false;
+    if t[start] == #char "0" && t[start + 1] == #char "x" {
+        lx_i = start + 2;
+        while is_hex(t[lx_i]) {
+            if (value >> 60) != 0 { too_big = true; }
+            value = value << 4 | hex_value(t[lx_i]);
+            lx_i = lx_i + 1;
+        }
+        if lx_i == start + 2 { lx_fail(start, "0x must be followed by hex digits"); }
+    } else {
+        while is_digit(t[lx_i]) {
+            d := cast(s64) (t[lx_i] - #char "0");
+            if u_less(U64_TENTH, value) || (value == U64_TENTH && d > 5) { too_big = true; }
+            value = value * 10 + d;
+            lx_i = lx_i + 1;
+        }
+        if lx_i - start > 1 && t[start] == #char "0" {
+            lx_fail(start, "a decimal number may not start with 0");
+        }
+        if t[lx_i] == #char "." && is_digit(t[lx_i + 1]) {
+            kind = TK_FLOAT;
+            lx_i = lx_i + 1;
+            while is_digit(t[lx_i]) { lx_i = lx_i + 1; }
+            if t[lx_i] == #char "e" || t[lx_i] == #char "E" {
+                lx_i = lx_i + 1;
+                if t[lx_i] == #char "+" || t[lx_i] == #char "-" { lx_i = lx_i + 1; }
+                if !is_digit(t[lx_i]) { lx_fail(start, "the exponent of a float needs digits"); }
+                while is_digit(t[lx_i]) { lx_i = lx_i + 1; }
+            }
+            too_big = false;
+        }
+    }
+    if is_letter(t[lx_i]) || is_digit(t[lx_i]) {
+        lx_fail(start, "a number must not be followed directly by a letter, digit or _");
+    }
+    if too_big { lx_fail(start, "the number does not fit in 64 bits"); }
+    lx_add(kind, start, value);
+}
+
+// a < b, with both read as unsigned 64-bit numbers.
+u_less :: (a: s64, b: s64) -> bool {
+    return (a ^ S64_MIN) < (b ^ S64_MIN);
+}
+
+S64_MIN :: -9223372036854775808;
+
+// STRING: the bytes between the quotes, after escapes.
+lex_string :: () {
+    start := lx_i;
+    t := lx_text;
+    bytes := mem_alloc(lx_len - start + 1);
+    n: s64 = 0;
+    j := start + 1;
+    while true {
+        if j >= lx_len || t[j] == 10 || t[j] == 13 {
+            lx_fail(start, "the string is not closed before the line end");
+        }
+        c := t[j];
+        if !is_allowed(c) { lx_bad_byte(j); }
+        if c == #char "\"" {
+            j = j + 1;
+            break;
+        }
+        if c == #char "\\" {
+            e := t[j + 1];
+            if e == #char "x" {
+                if !is_hex(t[j + 2]) || !is_hex(t[j + 3]) {
+                    lx_fail(j, "\\x must be followed by exactly two hex digits");
+                }
+                c = cast(u8) (hex_value(t[j + 2]) * 16 + hex_value(t[j + 3]));
+                j = j + 4;
+            } else {
+                if e == #char "n" { c = 10; }
+                else if e == #char "t" { c = 9; }
+                else if e == #char "r" { c = 13; }
+                else if e == #char "0" { c = 0; }
+                else if e == #char "\\" { c = #char "\\"; }
+                else if e == #char "\"" { c = #char "\""; }
+                else { lx_fail(j, "unknown escape in string"); }
+                j = j + 2;
+            }
+        } else {
+            j = j + 1;
+        }
+        bytes[n] = c;
+        n = n + 1;
+    }
+    lx_i = j;
+    tok := lx_add(TK_STRING, start, 0);
+    tok.str = bytes;
+    tok.str_len = n;
+}
+
+lex_directive :: () {
+    start := lx_i;
+    lx_i = lx_i + 1;
+    while is_letter(lx_text[lx_i]) || is_digit(lx_text[lx_i]) { lx_i = lx_i + 1; }
+    word := *lx_text[start + 1];
+    n := lx_i - start - 1;
+    d: s64 = 0;
+    if n == 7 && mem_eq(word, "foreign", 7) { d = DIR_FOREIGN; }
+    else if n == 7 && mem_eq(word, "library", 7) { d = DIR_LIBRARY; }
+    else if n == 4 && mem_eq(word, "char", 4) { d = DIR_CHAR; }
+    else if n == 4 && mem_eq(word, "load", 4) { d = DIR_LOAD; }
+    else if n == 6 && mem_eq(word, "import", 6) { d = DIR_IMPORT; }
+    else if n == 9 && mem_eq(word, "all_cases", 9) { d = DIR_ALL_CASES; }
+    else {
+        lx_fail(start, "unknown directive; expected #foreign, #library, #char, #load, #import or #all_cases");
+    }
+    lx_add(TK_DIRECTIVE, start, d);
+}
+
+// The PUNCT tokens of two bytes, as their values.
+two_byte_punct :: (v: s64) -> bool {
+    return v == P_COLON2 || v == P_DEFINE || v == P_ARROW || v == P_EQ || v == P_NE
+        || v == P_LE || v == P_GE || v == P_SHL || v == P_SHR || v == P_ANDAND
+        || v == P_OROR || v == P_DEREF || v == P_RANGE || v == P_ADD_EQ
+        || v == P_SUB_EQ || v == P_MUL_EQ || v == P_DIV_EQ;
+}
+
+lex_punct :: () {
+    start := lx_i;
+    t := lx_text;
+    c := cast(s64) t[start];
+    two := c << 8 | cast(s64) t[start + 1];
+    if two == P_RANGE && t[start + 2] == #char "<" {
+        lx_i = start + 3;
+        lx_add(TK_PUNCT, start, P_RANGE_EX);
+        return;
+    }
+    if two_byte_punct(two) {
+        lx_i = start + 2;
+        lx_add(TK_PUNCT, start, two);
+        return;
+    }
+    i: s64 = 0;
+    singles: *u8 = ":;,.(){}[]=<>+-*/%&|^~!";
+    while singles[i] != 0 {
+        if cast(s64) singles[i] == c {
+            lx_i = start + 1;
+            lx_add(TK_PUNCT, start, c);
+            return;
+        }
+        i = i + 1;
+    }
+    err_start(lx_pos(start));
+    err_text("unexpected character '");
+    buf_byte(*err_buf, t[start]);
+    err_text("'");
+    err_end();
+}

@@ -1,0 +1,373 @@
+// Two joyc builds give the same output for every test program: the check
+// of a pure refactoring of src/joyc (docs/plan/joyc-std.md, step 2.6.2,
+// READ-4).
+//
+// For each .joy file under tests/ (not tests/work, not tests/mem,
+// whose programs test the memory checks of 2.9 that the reference joyc
+// does not have, and read freed memory, and not the tests of a newer rule
+// that the reference joyc accepts, new_rule), lib/, src/ (not src/joyc, which
+// changes) it runs, with
+// each joyc:
+//   joyc check --json <file>       exit code, output
+//   joyc tree <file>               exit code, output
+//   joyc build -o t.exe <file>     exit code, output, the .exe and PDB bytes
+// and when that build passed:
+//   joyc build --ir --verify <file>        exit code, output
+//   joyc build --obj -o t.obj <file>       exit code, output, the .obj bytes
+//   joyc build --dll -o t.dll <file>       exit code, output, the .dll bytes
+//   joyc run <file>                exit code, output (standard input from
+//                                  name.in if there is one); not for a
+//                                  test runner, which imports tests/kit
+// and builds src/joyc of the commit given by --source (a fixed copy of the
+// compiler's own source) as one more program. Every result of the new
+// joyc must equal the reference's. The reference results are kept in
+// build/same/<sha of the reference joyc>-<source>.json, so they are made
+// once.
+//
+// With --code (a change of the code generator, which changes the bytes of
+// what joyc builds but not what the programs do) the bytes of built files
+// are not compared, and each .exe that the build made is run as "run"
+// runs the file (not for a test runner); its exit code and output are
+// compared. The IR text is not compared either, only the exit code of
+// "build --ir --verify": the debug checks of the code (2.10.4) add
+// instructions to it. The reference results then go to <sha>-<source>-code.json. Each command runs in a folder of its own at the same depth,
+// build/same/<ref|new>/<n><kind>, so the relative paths in its output are
+// those of the other joyc.
+//
+// On Linux the fixed copy is a later one, the first that builds there, and
+// there is no PDB.
+//
+// Usage: joy run tests/joyc/check_same_output.joy -- --ref <joyc.exe>
+//            [--new build/joyc/joyc.exe] [--source 9a9278b] [--jobs N] [--code]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+hash :: #import "std/hash";
+json :: #import "std/json";
+fmt :: #import "std/fmt";
+sort :: #import "std/sort";
+
+ROOT: string;
+WORK: string;
+CODE: bool;         // --code: built bytes left out, built .exe files run
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    WORK = kit.path(ROOT, "build", "same");
+    o := kit.options();
+    ref_option := kit.option(*o, "--ref", "");
+    new_option := kit.option(*o, "--new", kit.path(ROOT, "build", "joyc", kit.exe_name("joyc")));
+    fixed := "9a9278b";
+    if kit.on_linux() { fixed = "5e62de4"; }
+    source := kit.option(*o, "--source", fixed);
+    jobs := kit.int_option(*o, "--jobs", kit.cpu_count());
+    CODE = kit.flag(*o, "--code");
+    kit.rest(*o);
+    if ref_option.count == 0 {
+        print("check_same_output: --ref is needed\n");
+        return 2;
+    }
+    files: [..]string;
+    for f in kit.files_under(kit.path(ROOT, "tests"), ".joy") {
+        if !in_work(f) && !str.starts_with(f, kit.path(ROOT, "tests", "mem")) && !new_rule(f) { array_add(*files, f); }
+    }
+    dirs: [4]string;
+    dirs[0] = "lib";
+    dirs[1] = kit.path("src", "boot0");
+    dirs[2] = kit.path("src", "joy1");
+    dirs[3] = kit.path("src", "proto");
+    for d in dirs {
+        for f in kit.files_under(kit.path(ROOT, d), ".joy") { array_add(*files, f); }
+    }
+    ref_exe := kit.absolute(ref_option);
+    name := fmt.sprint("%-%", digest(kit.read(ref_exe)), source);
+    if CODE { name = fmt.sprint("%-code", name); }
+    cache := kit.path(WORK, fmt.sprint("%.json", name));
+    ref: json.Value;
+    if os.exists(cache) {
+        v, ok := json.parse(kit.read(cache));
+        if !ok {
+            print("check_same_output: cannot read %\n", cache);
+            return 2;
+        }
+        ref = v;
+    } else {
+        ref = results(ref_exe, "ref", files, source, jobs);
+        kit.write(cache, json.write(ref, 1));
+    }
+    new := results(kit.absolute(new_option), "new", files, source, jobs);
+    keys: [..]string;
+    for k in ref.keys { array_add(*keys, k); }
+    sort.sort(keys);
+    differ := 0;
+    for k in keys {
+        a := json.get(ref, k);
+        b := json.get(new, k);
+        if !same(a, b) {
+            differ += 1;
+            if differ <= 20 { print("differs: %\n  ref %\n  new %\n", k, repr(a), repr(b)); }
+        }
+    }
+    print("check_same_output: % programs, % differ\n", ref.keys.count, differ);
+    if differ > 0 { return 1; }
+    return 0;
+}
+
+// Whether two results are equal, as Python's == compares them: an
+// object's keys in any order.
+same :: (a: json.Value, b: json.Value) -> bool {
+    if a.kind != b.kind { return false; }
+    if a.kind != .OBJECT { return str.equal(json.write(a), json.write(b)); }
+    if a.keys.count != b.keys.count { return false; }
+    for k, i in a.keys {
+        if !json.has(b, k) || !same(a.items[i], json.get(b, k)) { return false; }
+    }
+    return true;
+}
+
+in_work :: (f: string) -> bool {
+    rel := f[ROOT.count + 1..<f.count];
+    for part in str.split(kit.replace(rel, "\\", "/"), "/") {
+        if str.equal(part, "work") { return true; }
+    }
+    return false;
+}
+
+// Whether f is a test runner: a program that imports tests/kit. A runner
+// works on the project itself (it builds, starts other programs, writes
+// under build/ and tests/work/), so it is built here but not run.
+is_runner :: (f: string) -> bool {
+    text := kit.read(f);
+    return str.contains(text, "kit\";");
+}
+
+// The first 16 hex digits of the SHA-256 of b.
+digest :: (b: string) -> string {
+    return hash.digest_hex(hash.sha256(b))[0..<16];
+}
+
+// One command for one file: what it runs, where, and where its results go.
+Job :: struct {
+    file: s64;
+    kind: string;       // check, tree, build, ir, obj, dll, run, exe
+    dir: string;
+    output: string;     // the file it writes, "" for none; for exe, the .exe it runs
+}
+
+// The results of every file with joyc, as a JSON object keyed by the
+// file's path relative to the project, with forward slashes, plus the
+// build of the fixed source.
+results :: (joyc: string, tag: string, files: []string, source: string, jobs: s64) -> json.Value {
+    per_file: [..]json.Value;
+    for f in files { array_add(*per_file, json.new_object()); }
+    // First: check, tree and build; then, for each build that passed, the rest.
+    first: [..]Job;
+    for f, i in files {
+        add_job(*first, i, "check", tag, "", "");
+        add_job(*first, i, "tree", tag, "", "");
+        add_job(*first, i, "build", tag, "", "t.exe");
+    }
+    for j in first {
+        kit.remove_tree(j.dir);
+        kit.make_dirs(j.dir);
+    }
+    done := run_jobs(joyc, first, files, jobs);
+    second: [..]Job;
+    for j, n in first {
+        r := done[n];
+        if str.equal(j.kind, "build") {
+            b := result_of(r);
+            if !CODE {
+                for name in kit.words("t.exe", "t.pdb") { json.add(*b, file_digest(kit.path(j.dir, name))); }
+            }
+            json.set(*per_file[j.file], "build", b);
+            if r.exit_code == 0 && !r.timed_out {
+                add_job(*second, j.file, "ir", tag, "i", "");
+                add_job(*second, j.file, "obj", tag, "o", "t.obj");
+                add_job(*second, j.file, "dll", tag, "d", "t.dll");
+                if !is_runner(files[j.file]) { add_job(*second, j.file, "run", tag, "r", ""); }
+                if CODE && !is_runner(files[j.file]) {
+                    add_job(*second, j.file, "exe", tag, "x", "");
+                    second[second.count - 1].output = kit.path(j.dir, "t.exe");
+                }
+            }
+        } else {
+            json.set(*per_file[j.file], j.kind, result_of(r));
+        }
+    }
+    for j in second {
+        kit.remove_tree(j.dir);
+        kit.make_dirs(j.dir);
+    }
+    done2 := run_jobs(joyc, second, files, jobs);
+    for j, n in second {
+        k := result_of(done2[n]);
+        if j.output.count > 0 && !CODE { json.add(*k, file_digest(kit.path(j.dir, j.output))); }
+        if CODE && str.equal(j.kind, "ir") {
+            // Only whether the IR verifies: a debug check adds instructions.
+            json.free_value(*k);
+            k = json.new_array();
+            json.add(*k, json.from_int(done2[n].exit_code));
+        }
+        json.set(*per_file[j.file], j.kind, k);
+    }
+    for j in first { kit.remove_tree(j.dir); }
+    for j in second { kit.remove_tree(j.dir); }
+    out := json.new_object();
+    for f, i in files {
+        // The keys of each file in the order Python's runner adds them.
+        sorted := json.new_object();
+        for name in kit.words("check", "tree", "build", "ir", "obj", "dll", "run", "exe") {
+            if json.has(per_file[i], name) { json.set(*sorted, name, json.get(per_file[i], name)); }
+        }
+        json.set(*out, kit.replace(f[ROOT.count + 1..<f.count], "\\", "/"), sorted);
+    }
+    // The fixed compiler source as a project: joyc build at its root.
+    d := kit.path(WORK, tag, "source");
+    if !os.exists(kit.path(d, "build.joy")) {
+        kit.remove_tree(d);
+        kit.make_dirs(d);
+        tar := kit.path(WORK, tag, "source.tar");
+        g := kit.run(kit.words("git", "archive", "-o", tar, source, "src/joyc", "build.joy"), ROOT);
+        t := kit.run(kit.words("tar", "-xf", tar), d);
+        if g.exit_code != 0 || t.exit_code != 0 {
+            print("check_same_output: cannot unpack %: % %\n", source, g.errors, t.errors);
+            os.exit(1);
+        }
+        os.delete_file(tar);
+    }
+    w: [..]string;
+    array_add(*w, joyc);
+    array_add(*w, "build");
+    array_add(*w, "-o");
+    array_add(*w, "joyc.exe");
+    c: os.Command;
+    c.words = w;
+    c.directory = d;
+    c.timeout_ms = 120000;
+    one: [..]os.Command;
+    array_add(*one, c);
+    b := result_of(os.run_processes(one, 1)[0]);
+    if !CODE {
+        for name in kit.words("joyc.exe", "joyc.pdb") { json.add(*b, file_digest(kit.path(d, name))); }
+    }
+    entry := json.new_object();
+    json.set(*entry, "build", b);
+    json.set(*out, fmt.sprint("source %", source), entry);
+    return out;
+}
+
+add_job :: (jobs: *[..]Job, file: s64, kind: string, tag: string, suffix: string, output: string) {
+    j: Job;
+    j.file = file;
+    j.kind = kind;
+    j.dir = kit.path(WORK, tag, kit.join(kit.words(fmt.sprint("%", file), suffix), ""));
+    j.output = output;
+    array_add(jobs, j);
+}
+
+run_jobs :: (joyc: string, jobs: []Job, files: []string, workers: s64) -> []os.ProcessResult {
+    commands: [..]os.Command;
+    for j in jobs {
+        f := files[j.file];
+        c: os.Command;
+        c.directory = j.dir;
+        c.timeout_ms = 120000;
+        w: [..]string;
+        if !str.equal(j.kind, "exe") { array_add(*w, joyc); }
+        if str.equal(j.kind, "exe") {
+            array_add(*w, j.output);
+            name_in := fmt.sprint("%.in", f[0..<f.count - 4]);
+            if os.exists(name_in) { c.input = kit.read(name_in); }
+        } else if str.equal(j.kind, "check") {
+            add_all(*w, kit.words("check", "--json", f));
+        } else if str.equal(j.kind, "tree") {
+            add_all(*w, kit.words("tree", f));
+        } else if str.equal(j.kind, "build") {
+            add_all(*w, kit.words("build", "-o", "t.exe", f));
+        } else if str.equal(j.kind, "ir") {
+            add_all(*w, kit.words("build", "--ir", "--verify", f));
+        } else if str.equal(j.kind, "obj") {
+            add_all(*w, kit.words("build", "--obj", "-o", "t.obj", f));
+        } else if str.equal(j.kind, "dll") {
+            add_all(*w, kit.words("build", "--dll", "-o", "t.dll", f));
+        } else {
+            add_all(*w, kit.words("run", f));
+            name_in := fmt.sprint("%.in", f[0..<f.count - 4]);
+            if os.exists(name_in) { c.input = kit.read(name_in); }
+        }
+        c.words = w;
+        array_add(*commands, c);
+    }
+    return os.run_processes(commands, workers);
+}
+
+// Is f a test of a rule of the language newer than the reference joyc,
+// which accepts it: the E0554 tests of 2.10.4?
+new_rule :: (f: string) -> bool {
+    for name in kit.words("lang_042_return_address.joy", "lang_043_return_array_slice.joy", "lang_044_return_slicing.joy", "lang_045_return_member_address.joy") {
+        if str.equal(f, kit.path(ROOT, "tests", "joy2", "reject", name)) { return true; }
+    }
+    return false;
+}
+
+add_all :: (w: *[..]string, more: []string) {
+    for x in more { array_add(w, x); }
+}
+
+// [exit code, digest of standard output, a zero byte and standard error],
+// or ["timeout"].
+result_of :: (r: os.ProcessResult) -> json.Value {
+    v := json.new_array();
+    if r.timed_out {
+        json.add(*v, json.from_string("timeout"));
+        return v;
+    }
+    json.add(*v, json.from_int(r.exit_code));
+    json.add(*v, json.from_string(digest(fmt.sprint("%\0%", r.output, r.errors))));
+    return v;
+}
+
+file_digest :: (p: string) -> json.Value {
+    none: json.Value;
+    if !os.exists(p) { return none; }
+    return json.from_string(digest(kit.read(p)));
+}
+
+// A value as Python's repr writes the dict, list, int, str or None that
+// json.loads gives for it.
+repr :: (v: json.Value) -> string {
+    b: str.Builder;
+    put_repr(*b, v);
+    return str.to_string(*b);
+}
+
+put_repr :: (b: *str.Builder, v: json.Value) {
+    switch v.kind {
+    case .NULL: str.append(b, "None");
+    case .BOOL: if v.b { str.append(b, "True"); } else { str.append(b, "False"); }
+    case .NUMBER: str.append(b, v.text);
+    case .STRING:
+        str.append(b, "'");
+        str.append(b, v.text);
+        str.append(b, "'");
+    case .ARRAY:
+        str.append(b, "[");
+        for x, i in v.items {
+            if i > 0 { str.append(b, ", "); }
+            put_repr(b, x);
+        }
+        str.append(b, "]");
+    case .OBJECT:
+        str.append(b, "{");
+        for x, i in v.items {
+            if i > 0 { str.append(b, ", "); }
+            str.append(b, "'");
+            str.append(b, v.keys[i]);
+            str.append(b, "': ");
+            put_repr(b, x);
+        }
+        str.append(b, "}");
+    }
+}

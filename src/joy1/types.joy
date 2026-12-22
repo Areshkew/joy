@@ -1,0 +1,256 @@
+// types.joy: the built-in types and the types made from other types.
+//
+// Types are made once: *T, []T, [N]T, procedure and tuple types are kept
+// in lists, so two types are the same exactly when their addresses are
+// equal.
+
+ty_s8: *Type;
+ty_s16: *Type;
+ty_s32: *Type;
+ty_s64: *Type;
+ty_u8: *Type;
+ty_u16: *Type;
+ty_u32: *Type;
+ty_u64: *Type;
+ty_f32: *Type;
+ty_f64: *Type;
+ty_bool: *Type;
+ty_string: *Type;       // []u8
+ty_ptr_u8: *Type;
+proc_types: *Type;      // all procedure types, linked through next
+tuple_types: *Type;     // all tuple types, linked through next
+
+new_type :: (kind: s64, size: s64, align: s64) -> *Type {
+    t := cast(*Type) mem_alloc(size_of(Type));
+    t.kind = kind;
+    t.size = size;
+    t.align = align;
+    t.state = 2;
+    return t;
+}
+
+// A built-in type with its reserved name.
+builtin_type :: (text: *u8, kind: s64, size: s64) -> *Type {
+    t := new_type(kind, size, size);
+    t.name = intern_cstr(text);
+    t.name.builtin = t;
+    return t;
+}
+
+// An integer type with its range, as constants: min is -min_mag or 0.
+int_type :: (text: *u8, size: s64, signed: bool) -> *Type {
+    t := builtin_type(text, TY_INT, size);
+    t.signed = signed;
+    bits := size * 8;
+    if signed {
+        t.min_neg = true;
+        t.min_mag = 1 << (bits - 1);
+        t.max_mag = (1 << (bits - 1)) - 1;
+    } else if bits == 64 {
+        t.max_mag = -1;
+    } else {
+        t.max_mag = (1 << bits) - 1;
+    }
+    return t;
+}
+
+types_init :: () {
+    ty_s8 = int_type("s8", 1, true);
+    ty_s16 = int_type("s16", 2, true);
+    ty_s32 = int_type("s32", 4, true);
+    ty_s64 = int_type("s64", 8, true);
+    ty_u8 = int_type("u8", 1, false);
+    ty_u16 = int_type("u16", 2, false);
+    ty_u32 = int_type("u32", 4, false);
+    ty_u64 = int_type("u64", 8, false);
+    ty_f32 = builtin_type("f32", TY_FLOAT, 4);
+    ty_f64 = builtin_type("f64", TY_FLOAT, 8);
+    ty_bool = builtin_type("bool", TY_BOOL, 1);
+    ty_string = slice_of(ty_u8);
+    name := intern_cstr("string");
+    name.builtin = ty_string;
+    ty_ptr_u8 = pointer_to(ty_u8);
+}
+
+pointer_to :: (t: *Type) -> *Type {
+    if t.pointer == null {
+        p := new_type(TY_POINTER, 8, 8);
+        p.elem = t;
+        t.pointer = p;
+    }
+    return t.pointer;
+}
+
+slice_of :: (t: *Type) -> *Type {
+    if t.slice == null {
+        s := new_type(TY_SLICE, 16, 8);
+        s.elem = t;
+        t.slice = s;
+    }
+    return t.slice;
+}
+
+// [n]t. The size of t must be known.
+array_of :: (t: *Type, n: s64) -> *Type {
+    a := t.arrays;
+    while a != null {
+        if a.count == n { return a; }
+        a = a.next;
+    }
+    a = new_type(TY_ARRAY, n * t.size, t.align);
+    a.elem = t;
+    a.count = n;
+    a.next = t.arrays;
+    t.arrays = a;
+    return a;
+}
+
+// Are the types of two field lists the same, in order?
+same_field_types :: (a: *Field, b: *Field) -> bool {
+    while a != null && b != null {
+        if a.ty != b.ty { return false; }
+        a = a.next;
+        b = b.next;
+    }
+    return a == null && b == null;
+}
+
+// The procedure type with these parameter types (fields with no names)
+// and return type (null: none; a tuple for several values).
+proc_type :: (params: *Field, ret: *Type) -> *Type {
+    t := proc_types;
+    while t != null {
+        if t.ret == ret && same_field_types(t.fields, params) { return t; }
+        t = t.next;
+    }
+    t = new_type(TY_PROC, 8, 8);
+    t.fields = params;
+    t.ret = ret;
+    n: s64 = 0;
+    f := params;
+    while f != null {
+        n = n + 1;
+        f = f.next;
+    }
+    t.count = n;
+    t.next = proc_types;
+    proc_types = t;
+    return t;
+}
+
+// The tuple type of several return values, laid out like a struct.
+tuple_type :: (values: *Field) -> *Type {
+    t := tuple_types;
+    while t != null {
+        if same_field_types(t.fields, values) { return t; }
+        t = t.next;
+    }
+    t = new_type(TY_TUPLE, 0, 1);
+    t.fields = values;
+    offset: s64 = 0;
+    n: s64 = 0;
+    f := values;
+    while f != null {
+        offset = round_up(offset, f.ty.align);
+        f.offset = offset;
+        offset = offset + f.ty.size;
+        if f.ty.align > t.align { t.align = f.ty.align; }
+        n = n + 1;
+        f = f.next;
+    }
+    t.size = round_up(offset, t.align);
+    t.count = n;
+    t.next = tuple_types;
+    tuple_types = t;
+    return t;
+}
+
+new_field :: (name: *Name, t: *Type, pos: s64) -> *Field {
+    f := cast(*Field) mem_alloc(size_of(Field));
+    f.name = name;
+    f.ty = t;
+    f.pos = pos;
+    return f;
+}
+
+round_up :: (n: s64, align: s64) -> s64 {
+    return (n + align - 1) / align * align;
+}
+
+is_int :: (t: *Type) -> bool { return t != null && t.kind == TY_INT; }
+is_float :: (t: *Type) -> bool { return t != null && t.kind == TY_FLOAT; }
+is_pointer :: (t: *Type) -> bool { return t != null && t.kind == TY_POINTER; }
+is_enum :: (t: *Type) -> bool { return t != null && t.kind == TY_ENUM; }
+
+// Values kept in memory and handled by address: structs, arrays,
+// slices and tuples. All other values fit in a register.
+is_aggregate :: (t: *Type) -> bool {
+    k := t.kind;
+    return k == TY_STRUCT || k == TY_ARRAY || k == TY_SLICE || k == TY_TUPLE;
+}
+
+// An aggregate that the Windows x64 convention passes and returns in a
+// register: 1, 2, 4 or 8 bytes. Fixed arrays are never passed.
+in_register :: (t: *Type) -> bool {
+    if !is_aggregate(t) { return true; }
+    s := t.size;
+    return s == 1 || s == 2 || s == 4 || s == 8;
+}
+
+// Writes a type for an error message.
+err_type :: (t: *Type) {
+    k := t.kind;
+    if k == TY_POINTER {
+        err_text("*");
+        err_type(t.elem);
+    } else if k == TY_SLICE {
+        err_text("[]");
+        err_type(t.elem);
+    } else if k == TY_ARRAY {
+        err_text("[");
+        err_dec(t.count);
+        err_text("]");
+        err_type(t.elem);
+    } else if k == TY_PROC {
+        err_text("(");
+        f := t.fields;
+        while f != null {
+            err_type(f.ty);
+            if f.next != null { err_text(", "); }
+            f = f.next;
+        }
+        err_text(")");
+        if t.ret != null {
+            err_text(" -> ");
+            err_type(t.ret);
+        }
+    } else if k == TY_TUPLE {
+        f := t.fields;
+        while f != null {
+            err_type(f.ty);
+            if f.next != null { err_text(", "); }
+            f = f.next;
+        }
+    } else {
+        err_name(t.name);
+    }
+}
+
+// fail with a message of the form: before <type> after.
+fail_type :: (pos: s64, before: *u8, t: *Type, after: *u8) {
+    err_start(pos);
+    err_text(before);
+    err_type(t);
+    err_text(after);
+    err_end();
+}
+
+// "expected <t>, got <u>".
+fail_expected_type :: (pos: s64, t: *Type, u: *Type) {
+    err_start(pos);
+    err_text("expected ");
+    err_type(t);
+    err_text(", got ");
+    err_type(u);
+    err_end();
+}

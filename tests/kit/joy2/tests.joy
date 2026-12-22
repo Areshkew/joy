@@ -1,0 +1,555 @@
+// The Joy-2 tests (docs/plan/joyc-language.md, "Tests"): their headers and
+// what a result must be. run_joy2.joy and run_wasm.joy load this file with
+// #load; they import kit, str, os, json and fmt.
+
+BUILD_ONLY :: ", build only";
+
+// What the header lines of a test say.
+J2Head :: struct {
+    ok: bool;
+    kind: string;
+    value: s64;
+    code: string;
+    joy0_only: bool;
+    target: string;         // the only target of the test, or ""
+    build_only: bool;       // joyc run cannot run the test
+}
+
+// A test, what it must give, and what was wrong.
+J2Test :: struct {
+    path: string;
+    name: string;
+    work: string;
+    kind: string;
+    value: s64;
+    code: string;
+    stdin_s: string;
+    want: string;
+    want_err: string;
+    has_want_err: bool;
+    build_only: bool;
+    exe: string;
+    fail: string;
+}
+
+// a and b as one string.
+j2_cat :: (a: string, b: string) -> string {
+    out: str.Builder;
+    str.append(*out, a);
+    str.append(*out, b);
+    return str.to_string(*out);
+}
+
+// s with each byte that is not UTF-8 made U+FFFD.
+j2_decode_utf8 :: (s: string) -> string {
+    out: str.Builder;
+    at := 0;
+    while at < s.count {
+        r, n, good := str.decode_checked(s, at);
+        if good {
+            str.append(*out, s[at..<at + n]);
+        } else {
+            str.append_byte(*out, 0xEF);
+            str.append_byte(*out, 0xBF);
+            str.append_byte(*out, 0xBD);
+        }
+        at += n;
+    }
+    return str.to_string(*out);
+}
+
+// s with each byte that is not ASCII made U+FFFD.
+j2_decode_ascii :: (s: string) -> string {
+    out: str.Builder;
+    for c in s {
+        if c < 0x80 {
+            str.append_byte(*out, c);
+        } else {
+            str.append_byte(*out, 0xEF);
+            str.append_byte(*out, 0xBF);
+            str.append_byte(*out, 0xBD);
+        }
+    }
+    return str.to_string(*out);
+}
+
+// s as Python writes bytes: b'...'.
+j2_bytes_repr :: (s: string) -> string {
+    has_single := false;
+    has_double := false;
+    for c in s {
+        if c == #char "'" { has_single = true; }
+        if c == #char "\"" { has_double = true; }
+    }
+    quote: u8 = #char "'";
+    if has_single && !has_double { quote = #char "\""; }
+    out: str.Builder;
+    str.append_byte(*out, #char "b");
+    str.append_byte(*out, quote);
+    hexdigits := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" {
+            str.append(*out, "\\\\");
+        } else if c == 9 {
+            str.append(*out, "\\t");
+        } else if c == 10 {
+            str.append(*out, "\\n");
+        } else if c == 13 {
+            str.append(*out, "\\r");
+        } else if c == quote {
+            str.append_byte(*out, #char "\\");
+            str.append_byte(*out, c);
+        } else if c >= 0x20 && c <= 0x7E {
+            str.append_byte(*out, c);
+        } else {
+            str.append(*out, "\\x");
+            str.append_byte(*out, hexdigits[c >> 4]);
+            str.append_byte(*out, hexdigits[c & 15]);
+        }
+    }
+    str.append_byte(*out, quote);
+    return str.to_string(*out);
+}
+
+// s as Python writes a string: '...'.
+j2_repr_str :: (s: string) -> string {
+    has_single := false;
+    has_double := false;
+    for c in s {
+        if c == #char "'" { has_single = true; }
+        if c == #char "\"" { has_double = true; }
+    }
+    quote: u8 = #char "'";
+    if has_single && !has_double { quote = #char "\""; }
+    out: str.Builder;
+    str.append_byte(*out, quote);
+    hexdigits := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" {
+            str.append(*out, "\\\\");
+        } else if c == 9 {
+            str.append(*out, "\\t");
+        } else if c == 10 {
+            str.append(*out, "\\n");
+        } else if c == 13 {
+            str.append(*out, "\\r");
+        } else if c == quote {
+            str.append_byte(*out, #char "\\");
+            str.append_byte(*out, c);
+        } else if c < 0x20 || c == 0x7F {
+            str.append(*out, "\\x");
+            str.append_byte(*out, hexdigits[c >> 4]);
+            str.append_byte(*out, hexdigits[c & 15]);
+        } else {
+            str.append_byte(*out, c);
+        }
+    }
+    str.append_byte(*out, quote);
+    return str.to_string(*out);
+}
+
+// The first n bytes of s.
+j2_prefix :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[0..<n];
+}
+
+// The first n bytes of s, as j2_bytes_repr writes them.
+j2_bytes_repr_prefix :: (s: string, n: s64) -> string {
+    return j2_bytes_repr(j2_prefix(s, n));
+}
+
+// Is c a space for Python?
+j2_is_py_space :: (c: u8) -> bool {
+    return c == #char " " || (c >= 9 && c <= 13) || (c >= 28 && c <= 31);
+}
+
+// p with its extension made ext.
+j2_with_suffix :: (p: string, ext: string) -> string {
+    start := os.name_start(p);
+    dot := p.count - 1;
+    while dot >= start && p[dot] != #char "." { dot -= 1; }
+    if dot <= start { return j2_cat(p, ext); }
+    return j2_cat(p[0..<dot], ext);
+}
+
+// The name of p without its extension.
+j2_path_stem :: (p: string) -> string {
+    base := os.base_name(p);
+    start := 0;
+    dot := base.count - 1;
+    while dot > start && base[dot] != #char "." { dot -= 1; }
+    if dot <= start || base[dot] != #char "." { return base; }
+    return base[0..<dot];
+}
+
+// p relative to root when p is below root, otherwise just its name.
+j2_rel_or_name :: (p: string) -> string {
+    root := kit.root();
+    if p.count > root.count + 1 {
+        matched := true;
+        for i in 0..<root.count {
+            a := p[i];
+            b := root[i];
+            if a >= #char "A" && a <= #char "Z" { a += 32; }
+            if b >= #char "A" && b <= #char "Z" { b += 32; }
+            if a != b { matched = false; break; }
+        }
+        if matched && os.is_separator(p[root.count]) {
+            return p[root.count + 1..<p.count];
+        }
+    }
+    return os.base_name(p);
+}
+
+// Is p below the project's folder?
+j2_inside_root :: (p: string) -> bool {
+    root := kit.root();
+    if p.count <= root.count + 1 { return false; }
+    for i in 0..<root.count {
+        a := p[i];
+        b := root[i];
+        if a >= #char "A" && a <= #char "Z" { a += 32; }
+        if b >= #char "A" && b <= #char "Z" { b += 32; }
+        if a != b { return false; }
+    }
+    return os.is_separator(p[root.count]);
+}
+
+// The name of the test at p in the report.
+j2_display_name :: (p: string) -> string {
+    if j2_inside_root(p) { return p[kit.root().count + 1..<p.count]; }
+    return p;
+}
+
+// The name of the work folder of the test at p.
+j2_work_name :: (p: string) -> string {
+    rel := os.base_name(p);
+    if j2_inside_root(p) { rel = p[kit.root().count + 1..<p.count]; }
+    stem := j2_with_suffix(rel, "");
+    out: str.Builder;
+    for c in stem {
+        if c == #char "\\" || c == #char "/" { str.append_byte(*out, #char "_"); }
+        else { str.append_byte(*out, c); }
+    }
+    return str.to_string(*out);
+}
+
+// os.path.relpath(target, start) for two absolute paths on one drive.
+j2_relpath :: (target: string, start: string) -> string {
+    t := kit.absolute(target);
+    s := kit.absolute(start);
+    td := os.drive_length(t);
+    sd := os.drive_length(s);
+    tparts: [..]string;
+    sparts: [..]string;
+    ti := td;
+    if ti < t.count && os.is_separator(t[ti]) { ti += 1; }
+    si := sd;
+    if si < s.count && os.is_separator(s[si]) { si += 1; }
+    while ti < t.count {
+        end := ti;
+        while end < t.count && !os.is_separator(t[end]) { end += 1; }
+        if end > ti { array_add(*tparts, t[ti..<end]); }
+        ti = end + 1;
+    }
+    while si < s.count {
+        end := si;
+        while end < s.count && !os.is_separator(s[end]) { end += 1; }
+        if end > si { array_add(*sparts, s[si..<end]); }
+        si = end + 1;
+    }
+    common := 0;
+    while common < tparts.count && common < sparts.count {
+        a := tparts[common];
+        b := sparts[common];
+        same := a.count == b.count;
+        if same {
+            for k in 0..<a.count {
+                ca := a[k]; cb := b[k];
+                if ca >= #char "A" && ca <= #char "Z" { ca += 32; }
+                if cb >= #char "A" && cb <= #char "Z" { cb += 32; }
+                if ca != cb { same = false; break; }
+            }
+        }
+        if !same { break; }
+        common += 1;
+    }
+    out: str.Builder;
+    first := true;
+    for k in common..<sparts.count {
+        if !first { str.append_byte(*out, os.SEPARATOR); }
+        str.append(*out, "..");
+        first = false;
+    }
+    for k in common..<tparts.count {
+        if !first { str.append_byte(*out, os.SEPARATOR); }
+        str.append(*out, tparts[k]);
+        first = false;
+    }
+    if first { return "."; }
+    return str.to_string(*out);
+}
+
+// The header of the test at path; ok is false when it has none.
+j2_header :: (path: string) -> J2Head {
+    hd: J2Head;
+    data := kit.read(path);
+    nl := str.find_byte(data, 10);
+    first_raw := data;
+    second_raw := "";
+    if nl >= 0 {
+        first_raw = data[0..<nl];
+        start := nl + 1;
+        nl2 := str.find_byte(data[start..<data.count], 10);
+        if nl2 >= 0 {
+            second_raw = data[start..<start + nl2];
+        } else {
+            second_raw = data[start..<data.count];
+        }
+    }
+    if first_raw.count >= 3 && first_raw[0] == 0xEF && first_raw[1] == 0xBB && first_raw[2] == 0xBF {
+        first_raw = first_raw[3..<first_raw.count];
+    }
+    first := j2_decode_ascii(first_raw);
+    end := first.count;
+    while end > 0 && (first[end - 1] == #char "\r" || first[end - 1] == #char "\n") { end -= 1; }
+    first = first[0..<end];
+    hd.joy0_only = str.starts_with(second_raw, "// Joy-0 only:");
+    all := kit.lines(data);
+    if all.count > 2 && str.starts_with(all[2], "// target: ") {
+        hd.target = all[2][11..<all[2].count];
+        if str.ends_with(hd.target, BUILD_ONLY) {
+            hd.target.count -= BUILD_ONLY.count;
+            hd.build_only = true;
+        }
+    }
+    prefix := "";
+    if str.starts_with(first, "// exit: ") {
+        hd.kind = "exit";
+        prefix = "// exit: ";
+    } else if str.starts_with(first, "// error: ") {
+        hd.kind = "error";
+        prefix = "// error: ";
+    } else {
+        return hd;
+    }
+    rest := first[prefix.count..<first.count];
+    d := 0;
+    while d < rest.count && rest[d] >= #char "0" && rest[d] <= #char "9" { d += 1; }
+    if d == 0 { return hd; }
+    num, ok := str.to_int(rest[0..<d]);
+    if !ok { return hd; }
+    tail := rest[d..<rest.count];
+    tend := tail.count;
+    while tend > 0 && j2_is_py_space(tail[tend - 1]) { tend -= 1; }
+    body := tail[0..<tend];
+    code := "";
+    if body.count > 0 {
+        if body.count != 6 || body[0] != #char " " || body[1] != #char "E" {
+            return hd;
+        }
+        for k in 2..<6 {
+            if body[k] < #char "0" || body[k] > #char "9" { return hd; }
+        }
+        code = body[1..<6];
+    }
+    hd.ok = true;
+    hd.value = num;
+    hd.code = code;
+    return hd;
+}
+
+// The tests among the files and under the folders of paths.
+j2_find_tests :: (paths: []string) -> [..]string {
+    tests: [..]string;
+    for inp in paths {
+        p := kit.absolute(inp);
+        files: [..]string;
+        if os.exists(p) && !os.is_directory(p) {
+            array_add(*files, p);
+        } else {
+            files = kit.files_under(p, ".joy");
+        }
+        for f in files {
+            hd := j2_header(f);
+            if hd.ok { array_add(*tests, f); }
+        }
+    }
+    return tests;
+}
+
+// v as Python writes it.
+j2_json_value_repr :: (v: json.Value) -> string {
+    if v.kind == .STRING { return j2_repr_str(v.text); }
+    if v.kind == .BOOL { if v.b { return "True"; } return "False"; }
+    if v.kind == .NULL { return "None"; }
+    if v.kind == .NUMBER {
+        n, ok := json.as_int(v);
+        if ok { return str.from_int(n); }
+        return v.text;
+    }
+    if v.kind == .ARRAY {
+        out: str.Builder;
+        str.append(*out, "[");
+        for item, i in v.items {
+            if i > 0 { str.append(*out, ", "); }
+            str.append(*out, j2_json_value_repr(item));
+        }
+        str.append(*out, "]");
+        return str.to_string(*out);
+    }
+    if v.kind == .OBJECT {
+        out: str.Builder;
+        str.append(*out, "{");
+        for item, i in v.items {
+            if i > 0 { str.append(*out, ", "); }
+            str.append(*out, j2_repr_str(v.keys[i]));
+            str.append(*out, ": ");
+            str.append(*out, j2_json_value_repr(item));
+        }
+        str.append(*out, "}");
+        return str.to_string(*out);
+    }
+    return "None";
+}
+
+// The first two errors, as Python writes a list.
+j2_errs_repr :: (errs: []json.Value) -> string {
+    out: str.Builder;
+    str.append(*out, "[");
+    n := errs.count;
+    if n > 2 { n = 2; }
+    for i in 0..<n {
+        if i > 0 { str.append(*out, ", "); }
+        str.append(*out, j2_json_value_repr(errs[i]));
+    }
+    str.append(*out, "]");
+    return str.to_string(*out);
+}
+
+// The text of v.
+j2_value_text :: (v: json.Value) -> string {
+    if v.kind == .STRING { return v.text; }
+    return j2_json_value_repr(v);
+}
+
+// What is wrong with the result of "joyc check --json" for an error test, or "".
+j2_error_check :: (st: *J2Test, res: os.ProcessResult, timeout: s64) -> string {
+    if res.timed_out {
+        return fmt.sprint("timed out after % s", timeout);
+    }
+    if res.exit_code != 1 {
+        return fmt.sprint("check exit %, want 1: %", res.exit_code, j2_bytes_repr_prefix(res.errors, 200));
+    }
+    text := j2_decode_utf8(res.errors);
+    lines := kit.lines(text);
+    errs: [..]json.Value;
+    for line in lines {
+        val, parsed := json.parse(line);
+        if !parsed {
+            return fmt.sprint("not a JSON line: %", j2_repr_str(line));
+        }
+        array_add(*errs, val);
+    }
+    if errs.count == 0 {
+        return fmt.sprint("first error not on line %: []", st.value);
+    }
+    lv := json.get(errs[0], "line");
+    lnum, lok := json.as_int(lv);
+    if !lok || lnum != st.value {
+        return fmt.sprint("first error not on line %: %", st.value, j2_errs_repr(errs));
+    }
+    if st.code.count > 0 {
+        cv := json.get(errs[0], "code");
+        code_text := j2_value_text(cv);
+        if !str.equal(code_text, st.code) {
+            return fmt.sprint("first error has code %, want %", code_text, st.code);
+        }
+    }
+    return "";
+}
+
+// What is wrong with a run of a test's program, or "".
+j2_run_check :: (st: *J2Test, res: os.ProcessResult, cmd_name: string, timeout: s64, system: kit.System) -> string {
+    if res.timed_out {
+        return fmt.sprint("timed out after % s", timeout);
+    }
+    want_code := st.value;
+    want_code = kit.target_code(want_code, system);
+    if res.exit_code != want_code {
+        return fmt.sprint("%: exit %, want %; stderr: %", cmd_name, res.exit_code, want_code,
+            j2_bytes_repr_prefix(res.errors, 200));
+    }
+    return j2_output_check(st, res.output, res.errors, cmd_name, system, true);
+}
+
+// What is wrong with the output of a run, or "": a leak report, stdout, and
+// with check_err the .err file, as a program of system writes it.
+j2_output_check :: (st: *J2Test, output: string, errors: string, cmd_name: string, system: kit.System, check_err: bool) -> string {
+    leak := kit.leak_report(errors);
+    if leak.count > 0 {
+        return fmt.sprint("%: leaks: %", cmd_name, j2_bytes_repr_prefix(leak, 300));
+    }
+    if !str.equal(output, st.want) {
+        return fmt.sprint("%: stdout %, want %", cmd_name,
+            j2_bytes_repr_prefix(output, 80), j2_bytes_repr_prefix(st.want, 80));
+    }
+    if st.has_want_err && check_err {
+        parent := j2_cat(os.dir_name(st.path), "\\");
+        rel := j2_cat(j2_relpath(os.dir_name(st.path), st.work), "\\");
+        want_norm := kit.replace(st.want_err, "\r\n", "\n");
+        if system != .WINDOWS {
+            parent = kit.target_text(parent, system);
+            rel = kit.target_text(rel, system);
+            want_norm = kit.target_text(want_norm, system);
+        }
+        err := kit.replace(errors, parent, "");
+        err = kit.replace(err, rel, "");
+        if !str.equal(err, want_norm) {
+            return fmt.sprint("%: stderr %, want %", cmd_name,
+                j2_bytes_repr_prefix(err, 300), j2_bytes_repr_prefix(st.want_err, 300));
+        }
+    }
+    return "";
+}
+
+// The text of the file at p, and whether it was read.
+j2_read_opt :: (p: string) -> string, bool {
+    if !os.exists(p) { return "", false; }
+    data, ok := os.read_file(p);
+    if !ok { return "", false; }
+    return data, true;
+}
+
+// Is the test with header hd for target, such as "linux-x64"? A header
+// with "x64" is for the two x64 targets.
+j2_for_target :: (hd: J2Head, target: string) -> bool {
+    if hd.target.count == 0 || str.equal(hd.target, target) { return true; }
+    return str.equal(hd.target, "x64") && str.ends_with(target, "-x64");
+}
+
+// The test at tp, with the files that say what it must give. work is its
+// work folder, and its program is <stem><suffix> there.
+j2_load :: (tp: string, work: string, suffix: string) -> J2Test {
+    hd := j2_header(tp);
+    st: J2Test;
+    st.path = tp;
+    st.name = j2_display_name(tp);
+    st.kind = hd.kind;
+    st.value = hd.value;
+    st.code = hd.code;
+    st.build_only = hd.build_only;
+    st.work = work;
+    st.exe = os.join(st.work, j2_cat(j2_path_stem(tp), suffix));
+    in_data, have_in := j2_read_opt(j2_with_suffix(tp, ".in"));
+    if !have_in { in_data = ""; }
+    out_data, have_out := j2_read_opt(j2_with_suffix(tp, ".out"));
+    if !have_out { out_data = ""; }
+    err_data, have_err := j2_read_opt(j2_with_suffix(tp, ".err"));
+    st.stdin_s = in_data;
+    st.want = out_data;
+    st.want_err = err_data;
+    st.has_want_err = have_err;
+    return st;
+}

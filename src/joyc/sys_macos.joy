@@ -1,0 +1,386 @@
+// sys_macos.joy: what joyc needs of macOS, in place of sys_windows.joy: the
+// C library libSystem, whose procedures give -1 for an error, with its
+// number at the address of sys_error. joyc for macOS is built by a joyc of
+// another system, not from the seed (D18), so this file may be Joy-2.
+
+HOST_OS :: 2;                   // where joyc runs: TARGET_MACOS (main.joy)
+HOST_ARCH :: 1;                 // TARGET_ARM64
+PATH_SEPARATOR: *u8 = "/";      // what joyc puts between folders of the host
+
+apple_c :: #library "System";
+
+sys_error :: () -> *s32 #foreign apple_c "__error";
+sys_write :: (fd: s32, bytes: *u8, n: s64) -> s64 #foreign apple_c "write";
+sys_read :: (fd: s32, bytes: *u8, n: s64) -> s64 #foreign apple_c "read";
+sys_open :: (path: *u8, flags: s32, mode: ..Any) -> s32 #foreign apple_c "open";
+sys_close :: (fd: s32) -> s32 #foreign apple_c "close";
+sys_fcntl :: (fd: s32, what: s32, value: ..Any) -> s32 #foreign apple_c "fcntl";
+sys_fstat :: (fd: s32, stat: *SysStat) -> s32 #foreign apple_c "fstat";
+sys_lstat :: (path: *u8, stat: *SysStat) -> s32 #foreign apple_c "lstat";
+sys_unlink :: (path: *u8) -> s32 #foreign apple_c "unlink";
+sys_chmod :: (path: *u8, mode: u16) -> s32 #foreign apple_c "chmod";
+sys_opendir :: (path: *u8) -> *u8 #foreign apple_c "opendir";
+sys_readdir :: (folder: *u8) -> *u8 #foreign apple_c "readdir";
+sys_closedir :: (folder: *u8) -> s32 #foreign apple_c "closedir";
+sys_getcwd :: (path: *u8, n: s64) -> *u8 #foreign apple_c "getcwd";
+sys_realpath :: (path: *u8, to: *u8) -> *u8 #foreign apple_c "realpath";
+sys_exe_path :: (path: *u8, size: *u32) -> s32 #foreign apple_c "_NSGetExecutablePath";
+sys_mmap :: (p: *u8, size: s64, protect: s32, flags: s32, fd: s32, offset: s64) -> s64 #foreign apple_c "mmap";
+sys_munmap :: (p: *u8, size: s64) -> s32 #foreign apple_c "munmap";
+sys_mprotect :: (p: *u8, size: s64, protect: s32) -> s32 #foreign apple_c "mprotect";
+sys_clock_gettime :: (clock: s32, time: *s64) -> s32 #foreign apple_c "clock_gettime";
+sys_access :: (path: *u8, mode: s32) -> s32 #foreign apple_c "access";
+sys_fork :: () -> s32 #foreign apple_c "fork";
+sys_execve :: (path: *u8, words: **u8, environment: **u8) -> s32 #foreign apple_c "execve";
+sys_wait4 :: (pid: s32, status: *u32, options: s32, usage: *u8) -> s32 #foreign apple_c "wait4";
+sys_exit :: (code: u32) #foreign apple_c "_exit";
+sys_attr_init :: (attr: *u64) -> s32 #foreign apple_c "pthread_attr_init";
+sys_attr_stack :: (attr: *u64, size: s64) -> s32 #foreign apple_c "pthread_attr_setstacksize";
+sys_thread_start :: (thread: **u8, attr: *u64, start: (*u8) -> *u8 #c_abi, argument: *u8) -> s32 #foreign apple_c "pthread_create";
+sys_thread_wait :: (thread: *u8, result: **u8) -> s32 #foreign apple_c "pthread_join";
+
+SysStat :: struct {
+    dev: s32;
+    mode: u16;
+    links: u16;
+    middle: [11]u64;            // the file number, owner and times
+    size: s64;
+    rest: [5]u64;
+}
+
+SYS_EINTR :: 4;
+SYS_O_WRONLY_CREAT_TRUNC :: 0x601;
+SYS_O_CLOEXEC :: 0x1000000;
+SYS_F_GETPATH :: 50;
+SYS_S_IFMT :: 0xF000;           // the kind of file in mode
+SYS_S_IFDIR :: 0x4000;
+SYS_S_IFREG :: 0x8000;
+SYS_PRIVATE_ANONYMOUS :: 0x1002;
+SYS_MAP_FIXED :: 0x10;
+SYS_READ_WRITE :: 3;            // PROT_READ and PROT_WRITE
+SYS_PAGE :: 16384;
+SYS_PATH :: 1024;               // the most bytes of a path: MAXPATHLEN
+
+// --- The procedures of kernel32.dll ---
+//
+// They have the names and parameters that sys_windows.joy declares, and do
+// what joyc uses of them. A handle is a file number; -1 is none.
+
+// The file number in handle h.
+sys_fd :: (h: *u8) -> s32 { return cast(s32) cast(s64) h; }
+
+// The handle of standard input (-10), output (-11) or error (-12).
+GetStdHandle :: (which: s32) -> *u8 { return cast(*u8) (-10 - cast(s64) which); }
+
+// Writes n bytes to h; done gets how many, and the result is 0 when not all.
+WriteFile :: (h: *u8, bytes: *u8, n: u32, done: *u32, ov: *u8) -> s32 {
+    done.* = 0;
+    while done.* < n {
+        k := sys_write(sys_fd(h), *bytes[cast(s64) done.*], cast(s64) (n - done.*));
+        if k < 0 && sys_error().* == SYS_EINTR { continue; }
+        if k <= 0 { return 0; }
+        done.* += cast(u32) k;
+    }
+    return 1;
+}
+
+// Reads at most n bytes of h; done gets how many, 0 at the end.
+ReadFile :: (h: *u8, bytes: *u8, n: u32, done: *u32, ov: *u8) -> s32 {
+    done.* = 0;
+    k := sys_read(sys_fd(h), bytes, cast(s64) n);
+    while k < 0 && sys_error().* == SYS_EINTR { k = sys_read(sys_fd(h), bytes, cast(s64) n); }
+    if k < 0 { return 0; }
+    done.* = cast(u32) k;
+    return 1;
+}
+
+FILE_FLAG_BACKUP_SEMANTICS :: 0x02000000;
+
+// Opens the file at path to read it, or with CREATE_ALWAYS (2) as a new
+// empty file to write. Like Windows it opens a folder only with
+// FILE_FLAG_BACKUP_SEMANTICS. A file that is there is deleted first, not
+// changed: macOS keeps the signature of a program that has run, and would
+// not run the new one in the same file.
+CreateFileA :: (path: *u8, access: u32, share: u32, sec: *u8, disposition: u32, flags: u32, template: *u8) -> *u8 {
+    stat: SysStat;
+    fd: s32;
+    if disposition == 2 {
+        if sys_lstat(path, *stat) == 0 && (stat.mode & SYS_S_IFMT) == SYS_S_IFREG { sys_unlink(path); }
+        fd = sys_open(path, SYS_O_WRONLY_CREAT_TRUNC | SYS_O_CLOEXEC, 0x1B6);       // rw-rw-rw-
+    } else {
+        fd = sys_open(path, SYS_O_CLOEXEC);
+    }
+    if fd < 0 { return cast(*u8) -1; }
+    if (flags & FILE_FLAG_BACKUP_SEMANTICS) == 0 && sys_fstat(fd, *stat) == 0 && (stat.mode & SYS_S_IFMT) == SYS_S_IFDIR {
+        sys_close(fd);
+        return cast(*u8) -1;
+    }
+    return cast(*u8) cast(s64) fd;
+}
+
+// Closes the file h.
+CloseHandle :: (h: *u8) -> s32 { return cast(s32) (sys_close(sys_fd(h)) == 0); }
+
+// Puts the size of the file h in size.
+GetFileSizeEx :: (h: *u8, size: *s64) -> s32 {
+    stat: SysStat;
+    if sys_fstat(sys_fd(h), *stat) != 0 { return 0; }
+    size.* = stat.size;
+    return 1;
+}
+
+// The path of the file or folder open as h, with links followed, or null.
+file_final_path :: (h: *u8) -> *u8 {
+    path := arena_alloc(*misc, SYS_PATH);
+    if sys_fcntl(sys_fd(h), SYS_F_GETPATH, path) < 0 { return null; }
+    return path;
+}
+
+// Memory: reserves address space (MEM_RESERVE), makes pages of it usable
+// (MEM_COMMIT with an address), or both. The pages are zero.
+VirtualAlloc :: (addr: *u8, size: s64, kind: u32, protect: u32) -> *u8 {
+    if addr != null {
+        start := cast(s64) addr & ~(SYS_PAGE - 1);
+        if sys_mprotect(cast(*u8) start, round_up(cast(s64) addr + size, SYS_PAGE) - start, SYS_READ_WRITE) != 0 { return null; }
+        return addr;
+    }
+    use: s32 = 0;
+    if (kind & MEM_COMMIT) != 0 { use = SYS_READ_WRITE; }
+    p := sys_mmap(null, size, use, SYS_PRIVATE_ANONYMOUS, -1, 0);
+    if p == -1 { return null; }
+    return cast(*u8) p;
+}
+
+// Reserves size bytes of address space at addr, or gives null. A program of
+// macOS arm64 has no memory below 4 GB, so this never succeeds there.
+memory_reserve_at :: (addr: *u8, size: s64) -> *u8 {
+    p := sys_mmap(addr, size, 0, SYS_PRIVATE_ANONYMOUS, -1, 0);
+    if p == cast(s64) addr { return addr; }
+    if p != -1 { sys_munmap(cast(*u8) p, size); }
+    return null;
+}
+
+// The bytes that an arena commits at a time.
+arena_step :: (committed: s64) -> s64 { return 0x100000; }
+
+// Takes the pages of 4 KB at addr away (MEM_DECOMMIT): whole pages of macOS
+// go, and the rest is zero when it is used again.
+VirtualFree :: (addr: *u8, size: s64, kind: u32) -> s32 {
+    start := cast(s64) addr & ~4095;
+    end := round_up(cast(s64) addr + size, 4096);
+    first := round_up(start, SYS_PAGE);
+    last := end & ~(SYS_PAGE - 1);
+    if first >= last {
+        rt_zero(cast(*u8) start, end - start);
+        return 1;
+    }
+    rt_zero(cast(*u8) start, first - start);
+    rt_zero(cast(*u8) last, end - last);
+    return cast(s32) (sys_mmap(cast(*u8) first, last - first, 0, SYS_PRIVATE_ANONYMOUS | SYS_MAP_FIXED, -1, 0) != -1);
+}
+
+// Gives the whole reservation of size bytes at addr back.
+memory_release :: (addr: *u8, size: s64) -> s32 { return cast(s32) (sys_munmap(addr, size) == 0); }
+
+// The heap is that of the runtime. Its blocks start as zeros, whatever the
+// flags; a block may move when it grows.
+GetProcessHeap :: () -> *u8 { return cast(*u8) 1; }
+// A new block of size bytes, or null.
+HeapAlloc :: (heap: *u8, flags: u32, size: u64) -> *u8 { return runtime_heap_proc(.ALLOCATE, cast(s64) size, 0, null, null); }
+// The block p with size bytes, or null.
+HeapReAlloc :: (heap: *u8, flags: u32, p: *u8, size: u64) -> *u8 { return runtime_heap_proc(.RESIZE, cast(s64) size, 0, p, null); }
+// Gives the block p back.
+HeapFree :: (heap: *u8, flags: u32, p: *u8) -> s32 {
+    runtime_heap_proc(.FREE, 0, 0, p, null);
+    return 1;
+}
+
+// Ends joyc with this exit code.
+ExitProcess :: (code: u32) { sys_exit(code); }
+
+// Counts nanoseconds.
+QueryPerformanceCounter :: (count: *s64) -> s32 {
+    t: [2]s64;
+    sys_clock_gettime(6, *t[0]);
+    count.* = t[0] * 1000000000 + t[1];
+    return 1;
+}
+
+// The counts in a second.
+QueryPerformanceFrequency :: (freq: *s64) -> s32 {
+    freq.* = 1000000000;
+    return 1;
+}
+
+// Makes size bytes at dst zero.
+RtlZeroMemory :: (dst: *u8, size: s64) { rt_zero(dst, size); }
+
+// Copies from the first byte up, so where the two overlap, dst must be
+// below src: joyc only closes gaps.
+RtlMoveMemory :: (dst: *u8, src: *u8, size: s64) { rt_copy(dst, src, size); }
+
+// --- Start ---
+
+stack_start: () -> s64;
+stack_result: s64;
+
+// The start of the thread of run_on_stack.
+stack_thread :: (param: *u8) -> *u8 #c_abi {
+    stack_result = stack_start();
+    return null;
+}
+
+// Runs start on a stack of size bytes, that of a new thread, and gives its
+// result: the main thread has 8 MB.
+run_on_stack :: (size: s64, start: () -> s64) -> s64 {
+    stack_start = start;
+    attr: [8]u64;               // a pthread_attr_t
+    thread: *u8;
+    sys_attr_init(*attr[0]);
+    if sys_attr_stack(*attr[0], size) != 0 || sys_thread_start(*thread, *attr[0], stack_thread, null) != 0 {
+        write_error("joy: error: cannot start a thread\n");
+        return EXIT_FILE_ERROR;
+    }
+    sys_thread_wait(thread, null);
+    return stack_result;
+}
+
+// The words of the command line (arg_words, arg_count), as dyld gives them.
+args_split :: () {
+    block := runtime_start();
+    arg_count = cast(s64) block[0];
+    arg_words = cast(**u8) cast(s64) block[1];
+}
+
+// The strings "<name>=<value>" of the environment, with a null after them.
+environment :: () -> **u8 { return cast(**u8) cast(s64) runtime_start()[2]; }
+
+// The value of variable name of the environment, or null.
+environment_value :: (name: *u8) -> *u8 {
+    list := environment();
+    n := cstr_len(name);
+    i := 0;
+    while list[i] != null {
+        k := 0;
+        while k < n && list[i][k] == name[k] { k += 1; }
+        if k == n && list[i][n] == #char "=" { return *list[i][n + 1]; }
+        i += 1;
+    }
+    return null;
+}
+
+// --- Paths and folders ---
+
+// The full path of path, with its "." and ".." parts worked out by their
+// text, as Windows does it (links are not followed), or null.
+path_full :: (path: *u8) -> *u8 {
+    here := arena_alloc(*misc, 4096);
+    whole := path;
+    if path[0] != #char "/" {
+        if sys_getcwd(here, 4096) == null { return null; }
+        whole = pkg_cat(pkg_cat(here, "/"), path);
+    }
+    full := arena_alloc(*misc, cstr_len(whole) + 2);
+    n := 0;                 // full[0 ..< n] is the path so far, no "/" at its end
+    i := 0;
+    while whole[i] != 0 {
+        while whole[i] == #char "/" { i += 1; }
+        size := 0;
+        while whole[i + size] != 0 && whole[i + size] != #char "/" { size += 1; }
+        if size == 2 && whole[i] == #char "." && whole[i + 1] == #char "." {
+            while n > 0 && full[n - 1] != #char "/" { n -= 1; }
+            if n > 0 { n -= 1; }
+        } else if size > 0 && !(size == 1 && whole[i] == #char ".") {
+            full[n] = #char "/";
+            for k in 0..<size { full[n + 1 + k] = whole[i + k]; }
+            n += size + 1;
+        }
+        i += size;
+    }
+    // A "/" at the end stays.
+    if n == 0 || whole[i - 1] == #char "/" {
+        full[n] = #char "/";
+        n += 1;
+    }
+    full[n] = 0;
+    return full;
+}
+
+// The path of the running joyc, with links followed, in new memory, or null.
+exe_path :: () -> *u8 {
+    path := arena_alloc(*misc, SYS_PATH);
+    size: u32 = SYS_PATH;
+    if sys_exe_path(path, *size) != 0 { return null; }
+    return sys_realpath(path, arena_alloc(*misc, SYS_PATH));
+}
+
+DIRENT_KIND :: 20;              // offsets in a struct dirent
+DIRENT_NAME :: 21;
+DIRENT_DIRECTORY :: 4;
+
+// The names of the files of folder dir, in any order, and their count; the
+// count is -1 if the folder cannot be read.
+folder_files :: (dir: *u8) -> **u8, s64 {
+    folder := sys_opendir(dir);
+    if folder == null { return null, -1; }
+    files := cast(**u8) arena_alloc(*misc, MAX_FOLDER_FILES * 8);
+    count := 0;
+    while true {
+        entry := sys_readdir(folder);
+        if entry == null { break; }
+        name := *entry[DIRENT_NAME];
+        if entry[DIRENT_KIND] != DIRENT_DIRECTORY && ends_in(name, ".joy") {
+            if count == MAX_FOLDER_FILES { too_many_files(); }
+            files[count] = pkg_cat(name, "");
+            count += 1;
+        }
+    }
+    sys_closedir(folder);
+    return files, count;
+}
+
+// The folder of the package store: JOY_STORE, or ~/.local/share/joy/store.
+// Stops when neither JOY_STORE nor HOME is set.
+pkg_store :: () -> *u8 {
+    value := environment_value("JOY_STORE");
+    if value != null && value[0] != 0 { return value; }
+    value = environment_value("HOME");
+    if value != null && value[0] != 0 { return pkg_cat(value, "/.local/share/joy/store"); }
+    write_error("joy: error: the package store needs JOY_STORE or HOME\n");
+    exit(EXIT_FILE_ERROR);
+    return null;
+}
+
+// --- Processes ---
+
+// Runs program exe with the count words (the first is its name), waits for
+// it, and returns its exit code, or 128 and the number of the signal that
+// ended it, or -1 if it cannot be started.
+process_run :: (exe: *u8, words: **u8, count: s64) -> s64 {
+    if sys_access(exe, 1) != 0 { return -1; }
+    list := cast(**u8) arena_alloc(*misc, (count + 1) * 8);
+    for i in 0..<count { list[i] = words[i]; }
+    pid := sys_fork();
+    if pid == 0 {
+        sys_execve(exe, list, environment());
+        sys_exit(127);
+    }
+    if pid < 0 { return -1; }
+    status: u32;
+    while true {
+        r := sys_wait4(pid, *status, 0, null);
+        if r >= 0 { break; }
+        if sys_error().* != SYS_EINTR { return -1; }
+    }
+    if (status & 0x7F) != 0 { return 128 + cast(s64) (status & 0x7F); }
+    return cast(s64) (status >> 8) & 0xFF;
+}
+
+// Makes the program at path, just written, one that can run, for those who
+// can read it.
+file_set_program :: (path: *u8) {
+    stat: SysStat;
+    if sys_lstat(path, *stat) != 0 { return; }
+    mode := stat.mode & 0xFFF;
+    sys_chmod(path, mode | ((mode & 0x124) >> 2));
+}

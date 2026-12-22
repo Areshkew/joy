@@ -1,0 +1,366 @@
+// hash: FNV-1a (a fast hash for tables), CRC-32, SHA-256 and SHA-1
+// (docs/research/standard-libraries.md, "Phased std plan"; D26, D38).
+// SHA-1 is broken for security; it is here for formats that name it,
+// such as git object names and WebSocket keys.
+
+// --- FNV-1a (http://www.isthe.com/chongo/tech/comp/fnv/) ---
+
+FNV64_OFFSET :: 0xCBF29CE484222325;
+FNV64_PRIME :: 0x100000001B3;
+FNV32_OFFSET :: 0x811C9DC5;
+FNV32_PRIME :: 0x01000193;
+
+// The 64-bit FNV-1a hash of data.
+fnv1a64 :: (data: []u8) -> u64 {
+    h: u64 = FNV64_OFFSET;
+    for b in data {
+        h = h ^ cast(u64) b;
+        h *= FNV64_PRIME;
+    }
+    return h;
+}
+
+// The 32-bit FNV-1a hash of data.
+fnv1a32 :: (data: []u8) -> u32 {
+    h: u32 = FNV32_OFFSET;
+    for b in data {
+        h = h ^ cast(u32) b;
+        h *= FNV32_PRIME;
+    }
+    return h;
+}
+
+// --- CRC-32 (the one of zip, gzip and PNG: polynomial 0xEDB88320,
+// reflected, start and end with all bits set) ---
+
+Crc32Table :: struct { t: [256]u32; }
+
+// The table of the CRC of each byte value, made at compile time.
+crc32_make_table :: () -> Crc32Table {
+    table: Crc32Table;
+    for i in 0..<256 {
+        c := cast(u32) i;
+        for k in 0..<8 {
+            if (c & 1) != 0 { c = 0xEDB88320 ^ (c >> 1); } else { c = c >> 1; }
+        }
+        table.t[i] = c;
+    }
+    return table;
+}
+
+CRC32_TABLE :: #run crc32_make_table();
+
+// The CRC-32 of data.
+crc32 :: (data: []u8) -> u32 {
+    return crc32_update(0, data);
+}
+
+// The CRC-32 of the bytes given so far, crc, followed by data; 0 before
+// the first bytes. crc32_update(crc32(a), b) is the CRC of a then b.
+crc32_update :: (crc: u32, data: []u8) -> u32 {
+    c := ~crc;
+    for b in data {
+        c = CRC32_TABLE.t[(c ^ cast(u32) b) & 0xFF] ^ (c >> 8);
+    }
+    return ~c;
+}
+
+// --- SHA-256 (FIPS 180-4) ---
+
+// A SHA-256 hash: 32 bytes.
+Digest :: struct { bytes: [32]u8; }
+
+// The state of a SHA-256 hash that is given its data in parts:
+// sha256_begin, then sha256_add any number of times, then sha256_end.
+Sha256 :: struct {
+    state: [8]u32;
+    block: [64]u8;      // the bytes of the block not yet full
+    used: s64;          // how many bytes of block are used
+    length: u64;        // the number of bytes given so far
+}
+
+Sha256Constants :: struct { k: [64]u32; }
+
+// The round constants of FIPS 180-4, section 4.2.2: the first 32 bits of
+// the fraction of the cube roots of the first 64 primes.
+sha256_make_constants :: () -> Sha256Constants {
+    c: Sha256Constants;
+    c.k[0] = 0x428A2F98; c.k[1] = 0x71374491; c.k[2] = 0xB5C0FBCF; c.k[3] = 0xE9B5DBA5;
+    c.k[4] = 0x3956C25B; c.k[5] = 0x59F111F1; c.k[6] = 0x923F82A4; c.k[7] = 0xAB1C5ED5;
+    c.k[8] = 0xD807AA98; c.k[9] = 0x12835B01; c.k[10] = 0x243185BE; c.k[11] = 0x550C7DC3;
+    c.k[12] = 0x72BE5D74; c.k[13] = 0x80DEB1FE; c.k[14] = 0x9BDC06A7; c.k[15] = 0xC19BF174;
+    c.k[16] = 0xE49B69C1; c.k[17] = 0xEFBE4786; c.k[18] = 0x0FC19DC6; c.k[19] = 0x240CA1CC;
+    c.k[20] = 0x2DE92C6F; c.k[21] = 0x4A7484AA; c.k[22] = 0x5CB0A9DC; c.k[23] = 0x76F988DA;
+    c.k[24] = 0x983E5152; c.k[25] = 0xA831C66D; c.k[26] = 0xB00327C8; c.k[27] = 0xBF597FC7;
+    c.k[28] = 0xC6E00BF3; c.k[29] = 0xD5A79147; c.k[30] = 0x06CA6351; c.k[31] = 0x14292967;
+    c.k[32] = 0x27B70A85; c.k[33] = 0x2E1B2138; c.k[34] = 0x4D2C6DFC; c.k[35] = 0x53380D13;
+    c.k[36] = 0x650A7354; c.k[37] = 0x766A0ABB; c.k[38] = 0x81C2C92E; c.k[39] = 0x92722C85;
+    c.k[40] = 0xA2BFE8A1; c.k[41] = 0xA81A664B; c.k[42] = 0xC24B8B70; c.k[43] = 0xC76C51A3;
+    c.k[44] = 0xD192E819; c.k[45] = 0xD6990624; c.k[46] = 0xF40E3585; c.k[47] = 0x106AA070;
+    c.k[48] = 0x19A4C116; c.k[49] = 0x1E376C08; c.k[50] = 0x2748774C; c.k[51] = 0x34B0BCB5;
+    c.k[52] = 0x391C0CB3; c.k[53] = 0x4ED8AA4A; c.k[54] = 0x5B9CCA4F; c.k[55] = 0x682E6FF3;
+    c.k[56] = 0x748F82EE; c.k[57] = 0x78A5636F; c.k[58] = 0x84C87814; c.k[59] = 0x8CC70208;
+    c.k[60] = 0x90BEFFFA; c.k[61] = 0xA4506CEB; c.k[62] = 0xBEF9A3F7; c.k[63] = 0xC67178F2;
+    return c;
+}
+
+SHA256_K :: #run sha256_make_constants();
+
+// Starts hash h: the initial state of FIPS 180-4, section 5.3.3.
+sha256_begin :: (h: *Sha256) {
+    h.state[0] = 0x6A09E667;
+    h.state[1] = 0xBB67AE85;
+    h.state[2] = 0x3C6EF372;
+    h.state[3] = 0xA54FF53A;
+    h.state[4] = 0x510E527F;
+    h.state[5] = 0x9B05688C;
+    h.state[6] = 0x1F83D9AB;
+    h.state[7] = 0x5BE0CD19;
+    h.used = 0;
+    h.length = 0;
+}
+
+// Adds data to hash h.
+sha256_add :: (h: *Sha256, data: []u8) {
+    h.length += cast(u64) data.count;
+    for b in data {
+        h.block[h.used] = b;
+        h.used += 1;
+        if h.used == 64 {
+            sha256_block(h);
+            h.used = 0;
+        }
+    }
+}
+
+// Ends hash h: pads the last block with a 1 bit, zeros and the length in
+// bits, and gives the hash.
+sha256_end :: (h: *Sha256) -> Digest {
+    bits := h.length * 8;
+    h.block[h.used] = 0x80;
+    h.used += 1;
+    if h.used > 56 {
+        while h.used < 64 {
+            h.block[h.used] = 0;
+            h.used += 1;
+        }
+        sha256_block(h);
+        h.used = 0;
+    }
+    while h.used < 56 {
+        h.block[h.used] = 0;
+        h.used += 1;
+    }
+    for i in 0..<8 { h.block[56 + i] = cast(u8) (bits >> cast(u64) (56 - 8 * i)); }
+    sha256_block(h);
+    d: Digest;
+    for i in 0..<8 {
+        for k in 0..<4 { d.bytes[4 * i + k] = cast(u8) (h.state[i] >> cast(u32) (24 - 8 * k)); }
+    }
+    return d;
+}
+
+// The SHA-256 hash of data.
+sha256 :: (data: []u8) -> Digest {
+    h: Sha256;
+    sha256_begin(*h);
+    sha256_add(*h, data);
+    return sha256_end(*h);
+}
+
+// x rotated right by n bits, 0 < n < 32.
+rotr :: (x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32 - n));
+}
+
+// Runs the compression function of FIPS 180-4, section 6.2.2, on the full
+// block of h.
+sha256_block :: (h: *Sha256) {
+    w: [64]u32;
+    for i in 0..<16 {
+        j := 4 * i;
+        w[i] = (cast(u32) h.block[j] << 24) | (cast(u32) h.block[j + 1] << 16)
+            | (cast(u32) h.block[j + 2] << 8) | cast(u32) h.block[j + 3];
+    }
+    for i in 16..<64 {
+        s0 := rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        s1 := rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a := h.state[0];
+    b := h.state[1];
+    c := h.state[2];
+    d := h.state[3];
+    e := h.state[4];
+    f := h.state[5];
+    g := h.state[6];
+    k := h.state[7];
+    for i in 0..<64 {
+        t1 := k + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA256_K.k[i] + w[i];
+        t2 := (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+        k = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+    h.state[0] += a;
+    h.state[1] += b;
+    h.state[2] += c;
+    h.state[3] += d;
+    h.state[4] += e;
+    h.state[5] += f;
+    h.state[6] += g;
+    h.state[7] += k;
+}
+
+// --- SHA-1 (FIPS 180-4) ---
+
+// A SHA-1 hash: 20 bytes.
+Sha1Digest :: struct { bytes: [20]u8; }
+
+// The state of a SHA-1 hash that is given its data in parts: sha1_begin,
+// then sha1_add any number of times, then sha1_end.
+Sha1 :: struct {
+    state: [5]u32;
+    block: [64]u8;      // the bytes of the block not yet full
+    used: s64;          // how many bytes of block are used
+    length: u64;        // the number of bytes given so far
+}
+
+// Starts hash h: the initial state of FIPS 180-4, section 5.3.1.
+sha1_begin :: (h: *Sha1) {
+    h.state[0] = 0x67452301;
+    h.state[1] = 0xEFCDAB89;
+    h.state[2] = 0x98BADCFE;
+    h.state[3] = 0x10325476;
+    h.state[4] = 0xC3D2E1F0;
+    h.used = 0;
+    h.length = 0;
+}
+
+// Adds data to hash h.
+sha1_add :: (h: *Sha1, data: []u8) {
+    h.length += cast(u64) data.count;
+    for b in data {
+        h.block[h.used] = b;
+        h.used += 1;
+        if h.used == 64 {
+            sha1_block(h);
+            h.used = 0;
+        }
+    }
+}
+
+// Ends hash h: pads the last block as SHA-256 does, and gives the hash.
+sha1_end :: (h: *Sha1) -> Sha1Digest {
+    bits := h.length * 8;
+    h.block[h.used] = 0x80;
+    h.used += 1;
+    if h.used > 56 {
+        while h.used < 64 {
+            h.block[h.used] = 0;
+            h.used += 1;
+        }
+        sha1_block(h);
+        h.used = 0;
+    }
+    while h.used < 56 {
+        h.block[h.used] = 0;
+        h.used += 1;
+    }
+    for i in 0..<8 { h.block[56 + i] = cast(u8) (bits >> cast(u64) (56 - 8 * i)); }
+    sha1_block(h);
+    d: Sha1Digest;
+    for i in 0..<5 {
+        for k in 0..<4 { d.bytes[4 * i + k] = cast(u8) (h.state[i] >> cast(u32) (24 - 8 * k)); }
+    }
+    return d;
+}
+
+// The SHA-1 hash of data.
+sha1 :: (data: []u8) -> Sha1Digest {
+    h: Sha1;
+    sha1_begin(*h);
+    sha1_add(*h, data);
+    return sha1_end(*h);
+}
+
+// x rotated left by n bits, 0 < n < 32.
+rotl :: (x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32 - n));
+}
+
+// Runs the compression function of FIPS 180-4, section 6.1.2, on the full
+// block of h.
+sha1_block :: (h: *Sha1) {
+    w: [80]u32;
+    for i in 0..<16 {
+        j := 4 * i;
+        w[i] = (cast(u32) h.block[j] << 24) | (cast(u32) h.block[j + 1] << 16)
+            | (cast(u32) h.block[j + 2] << 8) | cast(u32) h.block[j + 3];
+    }
+    for i in 16..<80 { w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1); }
+    a := h.state[0];
+    b := h.state[1];
+    c := h.state[2];
+    d := h.state[3];
+    e := h.state[4];
+    for i in 0..<80 {
+        f: u32 = 0;
+        k: u32 = 0;
+        if i < 20 {
+            f = (b & c) | (~b & d);
+            k = 0x5A827999;
+        } else if i < 40 {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1;
+        } else if i < 60 {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDC;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6;
+        }
+        t := rotl(a, 5) + f + e + k + w[i];
+        e = d;
+        d = c;
+        c = rotl(b, 30);
+        b = a;
+        a = t;
+    }
+    h.state[0] += a;
+    h.state[1] += b;
+    h.state[2] += c;
+    h.state[3] += d;
+    h.state[4] += e;
+}
+
+hex_digits: string = "0123456789abcdef";
+
+// The 64 lowercase hex digits of digest d, in memory from allocator.
+digest_hex :: (d: Digest, allocator: Allocator = context.allocator) -> string {
+    return hex_of(d.bytes, allocator);
+}
+
+// The 40 lowercase hex digits of SHA-1 digest d, in memory from
+// allocator.
+sha1_hex :: (d: Sha1Digest, allocator: Allocator = context.allocator) -> string {
+    return hex_of(d.bytes, allocator);
+}
+
+// Two lowercase hex digits for each byte of bytes, in memory from
+// allocator.
+hex_of :: (bytes: []u8, allocator: Allocator) -> string {
+    n := 2 * bytes.count;
+    p := allocator.proc(.ALLOCATE, n, 0, null, allocator.data);
+    if p == null { context.assert_handler("out of memory", "", 0); }
+    for b, i in bytes {
+        p[2 * i] = hex_digits[cast(s64) (b >> 4)];
+        p[2 * i + 1] = hex_digits[cast(s64) (b & 15)];
+    }
+    return string{p, n};
+}

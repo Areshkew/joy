@@ -1,0 +1,388 @@
+// ir_verify.joy: checks the IR of the procedure just built
+// ("joyc build --verify"): every block ends in a terminator to live
+// blocks, every phi has one operand per predecessor, every value is
+// defined before its use in dominance order, and the types of operands
+// fit their operations. Problems are written to standard error.
+
+ir_verify_errors: s64;
+ir_rpo: *u32;           // per block: its number in reverse post order, 0 for dead
+ir_rpo_list: *u32;      // the live blocks in reverse post order
+ir_rpo_count: s64;
+ir_idom: *u32;
+ir_vpos: *u32;          // per instruction: its position in its block (phis 0)
+
+// Counts a verifier error. The first 20 are written to standard
+// error with the procedure name, the text what and value v.
+ir_vfail :: (what: *u8, v: u32) {
+    ir_verify_errors += 1;
+    if ir_verify_errors > 20 { return; }
+    o: Out;
+    out_init(*o, STD_ERROR);
+    out_cstr(*o, "joy: IR verify: ");
+    nm := *names[ck_decls[ir_proc].name];
+    out_bytes(*o, []u8{nm.text, cast(s64) nm.len});
+    out_cstr(*o, ": ");
+    out_cstr(*o, what);
+    out_cstr(*o, " (%");
+    out_dec(*o, cast(s64) v);
+    out_cstr(*o, ")\n");
+    out_flush(*o);
+}
+
+// Post order numbers by a depth-first walk with an explicit stack.
+ir_number_blocks :: () {
+    n := ir_nblocks;
+    ir_rpo = cast(*u32) ir_tmp_alloc(n * 4);
+    ir_rpo_list = cast(*u32) ir_tmp_alloc(n * 4);
+    ir_idom = cast(*u32) ir_tmp_alloc(n * 4);
+    state := cast(*u8) ir_tmp_alloc(n);     // 0 new, 1 on the stack, 2 done
+    order := cast(*u32) ir_tmp_alloc(n * 4);
+    count := 0;
+    base := ir_nstk;
+    ir_stk_push(1);
+    state[1] = 1;
+    while ir_nstk > base {
+        b := ir_stk[ir_nstk - 1];
+        bb := *ir_blocks[b];
+        pushed := false;
+        if bb.term == .JMP || bb.term == .BR {
+            if state[bb.t1] == 0 {
+                state[bb.t1] = 1;
+                ir_stk_push(bb.t1);
+                pushed = true;
+            } else if bb.term == .BR && state[bb.t2] == 0 {
+                state[bb.t2] = 1;
+                ir_stk_push(bb.t2);
+                pushed = true;
+            }
+        }
+        if !pushed {
+            state[b] = 2;
+            order[count] = b;
+            count += 1;
+            ir_nstk -= 1;
+        }
+    }
+    ir_rpo_count = count;
+    for i in 0..<count {
+        b := order[count - 1 - i];
+        ir_rpo_list[i] = b;
+        ir_rpo[b] = cast(u32) (i + 1);
+    }
+}
+
+// Dominators by Cooper, Harvey and Kennedy, "A Simple, Fast Dominance
+// Algorithm" (2001).
+ir_dominators :: () {
+    ir_idom[1] = 1;
+    changed := true;
+    while changed {
+        changed = false;
+        for i in 1..<ir_rpo_count {
+            b := ir_rpo_list[i];
+            found: u32 = 0;
+            e := ir_blocks[b].pred;
+            while e != 0 {
+                p := ir_edges[e].from;
+                if ir_rpo[p] != 0 && ir_idom[p] != 0 {
+                    if found == 0 { found = p; } else { found = ir_intersect(p, found); }
+                }
+                e = ir_edges[e].next;
+            }
+            if found != ir_idom[b] {
+                ir_idom[b] = found;
+                changed = true;
+            }
+        }
+    }
+}
+
+// The nearest block that dominates both a and b, found by walking
+// up the immediate dominators in reverse post order.
+ir_intersect :: (a: u32, b: u32) -> u32 {
+    x := a;
+    y := b;
+    while x != y {
+        while ir_rpo[x] > ir_rpo[y] { x = ir_idom[x]; }
+        while ir_rpo[y] > ir_rpo[x] { y = ir_idom[y]; }
+    }
+    return x;
+}
+
+// Does block a dominate block b? Walks up the dominators of b.
+ir_dominates :: (a: u32, b: u32) -> bool {
+    x := b;
+    while ir_rpo[x] > ir_rpo[a] { x = ir_idom[x]; }
+    return x == a;
+}
+
+// Is value v defined before position pos of block blk (pos 0xFFFFFFFF:
+// the end of blk)?
+ir_check_def :: (v: u32, blk: u32, pos: u32, user: u32) -> bool {
+    if v == 0 || cast(s64) v >= ir_nins {
+        ir_vfail("an operand is not a value", user);
+        return false;
+    }
+    op := ir_ins[v].op;
+    if op == .NOP || op == .LINE || op == .STORE || op == .COPY || op == .ZERO || ir_ins[v].ty == .NONE || ir_alias(v) != 0 {
+        ir_vfail("an operand has no value", user);
+        return false;
+    }
+    db := ir_blk(v);
+    if ir_rpo[db] == 0 {
+        ir_vfail("an operand is defined in a dead block", user);
+        return false;
+    }
+    if db == blk {
+        if ir_vpos[v] >= pos {
+            ir_vfail("a value is used before it is defined", user);
+            return false;
+        }
+        return true;
+    }
+    if !ir_dominates(db, blk) {
+        ir_vfail("a definition does not dominate its use", user);
+        return false;
+    }
+    return true;
+}
+
+// The IR type of value v.
+ir_ty_of_val :: (v: u32) -> IrTy { return ir_ins[v].ty; }
+
+// Checks the IR of procedure ir_proc: blocks, phis, instructions and
+// terminators. Each problem is reported with ir_vfail.
+ir_verify :: () {
+    ir_number_blocks();
+    ir_dominators();
+    ir_vpos = cast(*u32) ir_tmp_alloc(ir_nins * 4);
+    for blk in 1..<ir_nblocks {
+        b := *ir_blocks[blk];
+        if b.dead != (ir_rpo[blk] == 0) { ir_vfail("a block is marked dead wrongly", cast(u32) blk); }
+        if !b.dead {
+            pos: u32 = 1;
+            i := b.first;
+            while i != 0 {
+                if ir_blk(i) != cast(u32) blk { ir_vfail("an instruction is in the wrong block", i); }
+                ir_vpos[i] = pos;
+                pos += 1;
+                i = ir_next(i);
+            }
+        }
+    }
+    for k in 0..<ir_rpo_count {
+        blk := ir_rpo_list[k];
+        ir_verify_phis(blk);
+        i := ir_blocks[blk].first;
+        while i != 0 {
+            ir_verify_ins(i, blk);
+            i = ir_next(i);
+        }
+        ir_verify_term(blk);
+    }
+}
+
+// Checks the phis of block blk: one operand per predecessor, each
+// defined there, of the phi's type.
+ir_verify_phis :: (blk: u32) {
+    b := *ir_blocks[blk];
+    p := b.phis;
+    while p != 0 {
+        x := *ir_ins[p];
+        if x.op != .PHI { ir_vfail("not a phi in the phi list", p); }
+        if x.b != b.npreds { ir_vfail("a phi has not one operand per predecessor", p); }
+        e := b.pred;
+        j := cast(s64) x.a;
+        while e != 0 && j < cast(s64) x.a + cast(s64) x.b {
+            v := ir_phiops[j];
+            if ir_check_def(v, ir_edges[e].from, 0xFFFFFFFF, p) && ir_ins[v].ty != x.ty {
+                ir_vfail("a phi operand has another type", p);
+            }
+            j += 1;
+            e = ir_edges[e].next;
+        }
+        p = ir_next(p);
+    }
+}
+
+// Checks the terminator of block blk: its targets are live, and its
+// value has the type it needs.
+ir_verify_term :: (blk: u32) {
+    b := *ir_blocks[blk];
+    if b.term == .NONE {
+        ir_vfail("a block has no terminator", blk);
+    } else if b.term == .JMP || b.term == .BR {
+        if b.t1 == 0 || ir_blocks[b.t1].dead { ir_vfail("a jump to a dead block", blk); }
+        if b.term == .BR {
+            if b.t2 == 0 || ir_blocks[b.t2].dead { ir_vfail("a branch to a dead block", blk); }
+            if ir_check_def(b.cond, blk, 0xFFFFFFFF, b.cond) && ir_ty_of_val(b.cond) != .I8 {
+                ir_vfail("a branch condition is not an i8", b.cond);
+            }
+        }
+    } else if b.term == .RET {
+        want := ir_ret_ty(ck_decls[ir_proc].ty);
+        if ir_ret_aux != 0 { want = .PTR; }
+        if b.cond == 0 {
+            if want != .NONE { ir_vfail("ret without a value", blk); }
+        } else if ir_check_def(b.cond, blk, 0xFFFFFFFF, b.cond) && ir_ty_of_val(b.cond) != want {
+            ir_vfail("ret of a wrong type", b.cond);
+        }
+    } else if b.term == .FAIL {
+        if ir_check_def(b.cond, blk, 0xFFFFFFFF, b.cond) && ir_ty_of_val(b.cond) != .I32 {
+            ir_vfail("fail needs an i32 position", b.cond);
+        }
+    }
+}
+
+// Checks instruction i of block blk: where it may be, that its operands
+// are defined before it, and their types.
+ir_verify_ins :: (i: u32, blk: u32) {
+    x := *ir_ins[i];
+    op := x.op;
+    pos := ir_vpos[i];
+    t := x.ty;
+    if op == .LINE {
+        if t != .NONE { ir_vfail("a line has a type", i); }
+        return;
+    }
+    if op == .CONST || op == .PARAM || op == .ALLOC {
+        if blk != 1 { ir_vfail("const, param and alloc belong in the entry block", i); }
+        return;
+    }
+    if op == .GLOBAL || op == .STR || op == .FUNC {
+        if t != .PTR { ir_vfail("an address is not a ptr", i); }
+        return;
+    }
+    if op == .PHI || op == .NOP {
+        ir_vfail("a phi or nop among the instructions", i);
+        return;
+    }
+    if op == .CALL || op == .CALLI {
+        if op == .CALLI && ir_check_def(x.a, blk, pos, i) && ir_ty_of_val(x.a) != .PTR {
+            ir_vfail("calli of a value that is not a ptr", i);
+        }
+        for j in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c {
+            ir_check_def(ir_args[j], blk, pos, i);
+        }
+        if op == .CALL { ir_verify_call(i); }
+        return;
+    }
+    u := ir_uses(op);
+    if (u & 1) != 0 && !ir_check_def(x.a, blk, pos, i) { return; }
+    if (u & 2) != 0 && !ir_check_def(x.b, blk, pos, i) { return; }
+    ta := IrTy.NONE;
+    tb := IrTy.NONE;
+    if (u & 1) != 0 { ta = ir_ty_of_val(x.a); }
+    if (u & 2) != 0 { tb = ir_ty_of_val(x.b); }
+    if !ir_types_fit(i, ta, tb) { ir_vfail("operand types do not fit the operation", i); }
+}
+
+// Whether instruction i, of operands of types ta and tb, has operand and
+// result types that fit its operation.
+ir_types_fit :: (i: u32, ta: IrTy, tb: IrTy) -> bool {
+    x := *ir_ins[i];
+    op := x.op;
+    t := x.ty;
+    ok := true;
+    if op == .ADD || op == .SUB {
+        ok = (ir_is_int_ty(t) && ta == t && tb == t) || (op == .ADD && t == .PTR && ta == .PTR && tb == .I64);
+    } else if op >= .MUL && op <= .XOR {
+        ok = ir_is_int_ty(t) && ta == t && tb == t;
+    } else if op == .SHL || op == .SHRS || op == .SHRU {
+        ok = ir_is_int_ty(t) && ta == t && ir_is_int_ty(tb);
+    } else if op == .NEG || op == .NOT {
+        ok = ir_is_int_ty(t) && ta == t;
+    } else if op == .OUT_OF_FRAME {
+        ok = t == .I8 && ta == .PTR;
+    } else if op >= .FADD && op <= .FDIV {
+        ok = ir_is_float_ty(t) && ta == t && tb == t;
+    } else if op == .FNEG {
+        ok = ir_is_float_ty(t) && ta == t;
+    } else if op == .EQ || op == .NE {
+        ok = t == .I8 && ta == tb && (ir_is_int_ty(ta) || ta == .PTR);
+    } else if op >= .LTS && op <= .GEU {
+        ok = t == .I8 && ta == tb && ir_is_int_ty(ta);
+    } else if op >= .FEQ && op <= .FGE {
+        ok = t == .I8 && ta == tb && ir_is_float_ty(ta);
+    } else if op == .SEXT || op == .ZEXT {
+        ok = ir_is_int_ty(t) && ir_is_int_ty(ta) && ir_size_of_ty(ta) < ir_size_of_ty(t);
+    } else if op == .TRUNC {
+        ok = ir_is_int_ty(t) && ir_is_int_ty(ta) && ir_size_of_ty(ta) > ir_size_of_ty(t);
+    } else if op == .FEXT {
+        ok = t == .F64 && ta == .F32;
+    } else if op == .FTRUNC {
+        ok = t == .F32 && ta == .F64;
+    } else if op == .STOF || op == .UTOF {
+        ok = ir_is_float_ty(t) && ir_is_int_ty(ta);
+    } else if op == .FTOS || op == .FTOU {
+        ok = t == .I64 && ir_is_float_ty(ta);
+    } else if op == .BITS {
+        ok = (t == .PTR && ta == .I64) || (t == .I64 && ta == .PTR);
+    } else if op == .LOAD {
+        ok = t != .NONE && ta == .PTR;
+    } else if op == .STORE {
+        ok = t == .NONE && ta == .PTR && tb != .NONE;
+    } else if op == .COPY {
+        ok = ta == .PTR && tb == .PTR && x.c > 0;
+    } else if op == .ZERO {
+        ok = ta == .PTR && x.c > 0;
+    } else {
+        ok = false;
+    }
+    return ok;
+}
+
+// A direct call: the arguments and the result fit the callee.
+ir_verify_call :: (i: u32) {
+    x := *ir_ins[i];
+    pt := ck_decls[x.a].ty;
+    if ck_decls[x.a].kind != .PROC && ck_decls[x.a].kind != .FOREIGN {
+        ir_vfail("call of a declaration that is not a procedure", i);
+        return;
+    }
+    if x.ty != ir_ret_ty(pt) { ir_vfail("call result of a wrong type", i); }
+    j := cast(s64) x.b;
+    stop := j + cast(s64) x.c;
+    if !ty_table[pt].c_abi {
+        if j == stop || ir_ty_of_val(ir_args[j]) != .PTR { ir_vfail("call of a Joy procedure without the context", i); }
+        j += 1;
+    }
+    if ir_ret_mode(pt) == IR_RET_HIDDEN {
+        if j == stop || ir_ty_of_val(ir_args[j]) != .PTR { ir_vfail("call without its hidden pointer", i); }
+        j += 1;
+    }
+    if ir_ret_mode(pt) == IR_RET_PAIR {
+        stop -= 1;
+        if x.aux == 0 || stop < j || ir_ins[ir_args[stop]].op != .ALLOC { ir_vfail("call without the place of its pair", i); }
+    }
+    if ir_apple_c(pt) {
+        apple_verify(i, j, stop);
+        return;
+    }
+    ir_c_start(ir_ret_mode(pt));
+    // The last parameter of a procedure with C varargs stands for any number
+    // of values, of any type (ir_c_varargs).
+    varargs := ck_c_varargs(x.a);
+    f := ty_table[pt].fields;
+    while f != 0 && j < stop && !(varargs && ty_fields[f].next == 0) {
+        t := ty_fields[f].ty;
+        want := ir_param_ty(t);
+        if is_aggregate(t) && ir_unix_c(pt) {
+            n, p0, p1 := ir_c_place(t);
+            want = p0;
+            if n == 0 { want = .PTR; }
+            if n == 2 && ir_ty_of_val(ir_args[j]) == p0 && j + 1 < stop {
+                j += 1;
+                want = p1;
+            }
+        } else {
+            ir_c_count(want);
+            if ir_unix_c(pt) && (want == .I8 || want == .I16) { want = .I32; }
+        }
+        if ir_ty_of_val(ir_args[j]) != want { ir_vfail("call argument of a wrong type", i); }
+        j += 1;
+        f = ty_fields[f].next;
+    }
+    if varargs && f != 0 && ty_fields[f].next == 0 { return; }
+    if f != 0 || j != stop { ir_vfail("call with a wrong argument count", i); }
+}

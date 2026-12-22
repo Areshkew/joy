@@ -1,0 +1,518 @@
+// check.joy: names, types and constants of the top-level declarations.
+// Rules: docs/language/joy0.md sections 4 to 7 and docs/language/joy1.md.
+//
+// Order: every declaration of every module is checked first (struct
+// layouts, enums, constants, globals, signatures), then every procedure
+// body. Top-level names may be used before they are declared, so struct
+// layouts, constants and enums are worked out when first needed. While
+// that happens the checker switches to the module of the declaration and
+// hides the locals of the procedure being checked.
+
+MAX_FRAME :: 4096;      // bytes of locals in one procedure (joy0.md, 6)
+MAX_TYPE :: 0x7FFFFFFF; // bytes of one type (joy0.md, 5)
+
+ck_module: *Module;     // the module whose names are visible
+ck_proc: *Decl;         // the procedure being checked, or null
+ck_locals: *Decl;       // visible locals and parameters, newest first
+ck_locals_end: s64;     // bytes of locals used so far
+ck_loops: s64;          // loops around the current statement
+ck_defer: s64;          // defers around it
+ck_defer_loops: s64;    // ck_loops when the innermost defer started
+
+// Finds a name: locals and parameters first, then the module.
+lookup :: (name: *Name) -> *Decl {
+    d := ck_locals;
+    while d != null {
+        if d.name == name { return d; }
+        d = d.next;
+    }
+    return lookup_in(ck_module, name);
+}
+
+lookup_in :: (m: *Module, name: *Name) -> *Decl {
+    return cast(*Decl) table_get(*m.scope, name.text, name.len);
+}
+
+// The module named by expression or type node e (a NAME), or null.
+module_of :: (e: *Node) -> *Module {
+    if e.kind != N_NAME && e.kind != T_NAME { return null; }
+    d := lookup(e.name);
+    if d == null || d.kind != DK_MODULE { return null; }
+    return d.target;
+}
+
+// The declaration of "m.name", or an error.
+qualified :: (m: *Module, base: *Node, name: *Name, pos: s64) -> *Decl {
+    d := lookup_in(m, name);
+    if d == null {
+        err_start(pos);
+        err_text("module '");
+        err_name(base.name);
+        err_text("' has no '");
+        err_name(name);
+        err_text("'");
+        err_end();
+    }
+    return d;
+}
+
+// --- Types ---
+
+// The type declared by a struct or enum declaration. Its layout may not
+// be done yet.
+decl_type :: (d: *Decl) -> *Type {
+    if d.ty == null {
+        n := d.node;
+        kind := TY_STRUCT;
+        if n.kind == D_ENUM { kind = TY_ENUM; }
+        t := new_type(kind, 0, 1);
+        t.state = 0;
+        t.name = d.name;
+        t.decl = d;
+        d.ty = t;
+    }
+    return d.ty;
+}
+
+// The type named by declaration d, used at pos.
+type_from_decl :: (d: *Decl, name: *Name, pos: s64) -> *Type {
+    if d == null { fail_name(pos, "unknown type '", name, "'"); }
+    if d.kind != DK_TYPE { fail_name(pos, "'", name, "' is not a type"); }
+    return decl_type(d);
+}
+
+// Turns type syntax into a type. Struct layouts are not done here.
+resolve_type :: (n: *Node) -> *Type {
+    k := n.kind;
+    if k == T_NAME || k == N_NAME {
+        if n.name.builtin != null { return n.name.builtin; }
+        return type_from_decl(lookup(n.name), n.name, n.pos);
+    }
+    if k == T_QUALIFIED || k == N_FIELD {
+        m := module_of(n.a);
+        if m == null { fail(n.a.pos, "expected a module name before '.'"); }
+        return type_from_decl(qualified(m, n.a, n.name, n.pos), n.name, n.pos);
+    }
+    if k == T_POINTER { return pointer_to(resolve_type(n.a)); }
+    if k == T_SLICE { return slice_of(resolve_type(n.a)); }
+    if k == T_ARRAY {
+        fold_constant(n.b);
+        if cv_neg || cv_mag <= 0 || cv_mag > 0x7FFFFFFF {
+            fail(n.b.pos, "an array size must be a positive constant");
+        }
+        count := cv_mag;
+        elem := resolve_type(n.a);
+        complete_type(elem, n.pos);
+        if elem.size > MAX_TYPE / count { fail(n.pos, "the type is too big: more than 2147483647 bytes"); }
+        return array_of(elem, count);
+    }
+    if k == T_PROC {
+        params: *Field;
+        last: *Field;
+        p := n.list;
+        while p != null {
+            f := new_field(null, resolve_type(p), p.pos);
+            check_value_type(f.ty, p.pos, "a parameter");
+            if params == null { params = f; } else { last.next = f; }
+            last = f;
+            p = p.next;
+        }
+        ret: *Type;
+        if n.a != null {
+            ret = resolve_type(n.a);
+            check_value_type(ret, n.a.pos, "a return value");
+        }
+        return proc_type(params, ret);
+    }
+    fail(n.pos, "expected a type");
+    return null;
+}
+
+// Parameters and return values cannot be fixed arrays.
+check_value_type :: (t: *Type, pos: s64, what: *u8) {
+    if t.kind == TY_ARRAY {
+        err_start(pos);
+        err_text(what);
+        err_text(" cannot be a fixed array; use a slice or a pointer");
+        err_end();
+    }
+}
+
+// Makes sure the size of t is known: lays out structs and enums.
+complete_type :: (t: *Type, pos: s64) {
+    if t.state == 2 { return; }
+    saved_module := ck_module;
+    saved_locals := ck_locals;
+    ck_module = t.decl.module;
+    ck_locals = null;
+    if t.kind == TY_STRUCT {
+        complete_struct(t, pos);
+    } else {
+        complete_enum(t, pos);
+    }
+    ck_module = saved_module;
+    ck_locals = saved_locals;
+}
+
+// C layout (joy0.md section 5).
+complete_struct :: (t: *Type, pos: s64) {
+    if t.state == 1 { fail_name(pos, "struct '", t.name, "' contains itself"); }
+    t.state = 1;
+    n := t.decl.node;
+    if n.list == null { fail_name(n.pos, "struct '", t.name, "' needs at least one member"); }
+    offset: s64 = 0;
+    align: s64 = 1;
+    last: *Field;
+    m := n.list;
+    while m != null {
+        check_not_reserved(m.name, m.pos);
+        if find_field(t.fields, m.name) != null {
+            err_start(m.pos);
+            err_text("struct '");
+            err_name(t.name);
+            err_text("' already has a member '");
+            err_name(m.name);
+            err_text("'");
+            err_end();
+        }
+        mt := resolve_type(m.b);
+        complete_type(mt, m.pos);
+        f := new_field(m.name, mt, m.pos);
+        offset = round_up(offset, mt.align);
+        f.offset = offset;
+        offset = offset + mt.size;
+        if offset > MAX_TYPE { fail(m.pos, "the type is too big: more than 2147483647 bytes"); }
+        if mt.align > align { align = mt.align; }
+        if t.fields == null { t.fields = f; } else { last.next = f; }
+        last = f;
+        m = m.next;
+    }
+    t.size = round_up(offset, align);
+    if t.size > MAX_TYPE { fail(n.pos, "the type is too big: more than 2147483647 bytes"); }
+    t.align = align;
+    t.state = 2;
+}
+
+find_field :: (f: *Field, name: *Name) -> *Field {
+    while f != null {
+        if f.name == name { return f; }
+        f = f.next;
+    }
+    return null;
+}
+
+find_enum_value :: (v: *EnumValue, name: *Name) -> *EnumValue {
+    while v != null {
+        if v.name == name { return v; }
+        v = v.next;
+    }
+    return null;
+}
+
+// Kind :: enum u8 { A; B :: 10; C; } (joy1.md section 7). A value with
+// no "::" is the previous one plus 1; the first is 0.
+complete_enum :: (t: *Type, pos: s64) {
+    if t.state == 1 { fail_name(pos, "enum '", t.name, "' depends on itself"); }
+    t.state = 1;
+    n := t.decl.node;
+    base := ty_s64;
+    if n.b != null { base = resolve_type(n.b); }
+    if base.kind != TY_INT { fail(n.b.pos, "the base type of an enum must be an integer type"); }
+    t.elem = base;
+    t.size = base.size;
+    t.align = base.align;
+    t.signed = base.signed;
+    neg := false;
+    mag: s64 = 0;
+    first := true;
+    last: *EnumValue;
+    v := n.list;
+    while v != null {
+        if find_enum_value(t.values, v.name) != null {
+            err_start(v.pos);
+            err_text("enum '");
+            err_name(t.name);
+            err_text("' already has a value '");
+            err_name(v.name);
+            err_text("'");
+            err_end();
+        }
+        if v.a != null {
+            fold_constant(v.a);
+            neg = cv_neg;
+            mag = cv_mag;
+        } else if !first {
+            const_add(neg, mag, false, 1, v.pos);
+            neg = cv_neg;
+            mag = cv_mag;
+        }
+        first = false;
+        if !const_fits(neg, mag, base) { fail_no_fit(v.pos, neg, mag, base); }
+        e := cast(*EnumValue) mem_alloc(size_of(EnumValue));
+        e.name = v.name;
+        e.neg = neg;
+        e.mag = mag;
+        e.pos = v.pos;
+        if t.values == null { t.values = e; } else { last.next = e; }
+        last = e;
+        v = v.next;
+    }
+    t.state = 2;
+}
+
+// "<value> does not fit in <type>".
+fail_no_fit :: (pos: s64, neg: bool, mag: s64, t: *Type) {
+    err_start(pos);
+    err_const(neg, mag);
+    err_text(" does not fit in ");
+    err_type(t);
+    err_end();
+}
+
+// --- Constants ---
+
+// The value of a constant declaration, worked out once.
+const_value :: (d: *Decl, pos: s64) {
+    if d.state == 1 { fail_name(pos, "constant '", d.name, "' depends on itself"); }
+    if d.state == 0 {
+        d.state = 1;
+        saved_module := ck_module;
+        saved_locals := ck_locals;
+        ck_module = d.module;
+        ck_locals = null;
+        fold_constant(d.node.a);
+        ck_module = saved_module;
+        ck_locals = saved_locals;
+        d.neg = cv_neg;
+        d.mag = cv_mag;
+        d.state = 2;
+    }
+    const_set(d.neg, d.mag);
+}
+
+// The constant declaration that e names (NAME or module.NAME), or null.
+const_decl_of :: (e: *Node) -> *Decl {
+    d: *Decl;
+    if e.kind == N_NAME {
+        d = lookup(e.name);
+    } else if e.kind == N_FIELD {
+        m := module_of(e.a);
+        if m == null { return null; }
+        d = lookup_in(m, e.name);
+    }
+    if d != null && d.kind == DK_CONST { return d; }
+    return null;
+}
+
+is_const_op :: (op: s64) -> bool {
+    return op == #char "+" || op == #char "-" || op == #char "*" || op == #char "/"
+        || op == #char "%" || op == #char "&" || op == #char "|" || op == #char "^"
+        || op == P_SHL || op == P_SHR;
+}
+
+// Is e an integer constant (joy0.md section 5, "Constants")?
+is_constant :: (e: *Node) -> bool {
+    k := e.kind;
+    if k == N_INT || k == N_SIZE_OF { return true; }
+    if k == N_NAME || k == N_FIELD { return const_decl_of(e) != null; }
+    if k == N_UNARY { return (e.op == #char "-" || e.op == #char "~") && is_constant(e.a); }
+    if k == N_BINARY { return is_const_op(e.op) && is_constant(e.a) && is_constant(e.b); }
+    return false;
+}
+
+// Computes the integer constant e into cv_neg and cv_mag.
+fold_constant :: (e: *Node) {
+    k := e.kind;
+    if k == N_INT {
+        const_set(false, e.ival);
+        return;
+    }
+    if k == N_NAME || k == N_FIELD {
+        d := const_decl_of(e);
+        if d == null {
+            if k == N_NAME && lookup(e.name) == null { fail_name(e.pos, "unknown name '", e.name, "'"); }
+            fail_name(e.pos, "'", e.name, "' is not an integer constant");
+        }
+        const_value(d, e.pos);
+        return;
+    }
+    if k == N_SIZE_OF {
+        t := resolve_type(e.b);
+        complete_type(t, e.pos);
+        const_set(false, t.size);
+        return;
+    }
+    if k == N_UNARY && (e.op == #char "-" || e.op == #char "~") {
+        fold_constant(e.a);
+        if e.op == #char "-" {
+            const_add(false, 0, !cv_neg, cv_mag, e.pos);
+        } else {
+            const_bitwise(#char "~", cv_neg, cv_mag, false, 0, e.pos);
+        }
+        return;
+    }
+    if k == N_BINARY && is_const_op(e.op) {
+        fold_constant(e.a);
+        an := cv_neg;
+        am := cv_mag;
+        fold_constant(e.b);
+        bn := cv_neg;
+        bm := cv_mag;
+        op := e.op;
+        if op == #char "+" { const_add(an, am, bn, bm, e.pos); }
+        else if op == #char "-" { const_add(an, am, !bn, bm, e.pos); }
+        else if op == #char "*" { const_mul(an, am, bn, bm, e.pos); }
+        else if op == #char "/" { const_div(an, am, bn, bm, false, e.pos); }
+        else if op == #char "%" { const_div(an, am, bn, bm, true, e.pos); }
+        else if op == P_SHL { const_shift(an, am, bn, bm, true, e.pos); }
+        else if op == P_SHR { const_shift(an, am, bn, bm, false, e.pos); }
+        else { const_bitwise(op, an, am, bn, bm, e.pos); }
+        return;
+    }
+    fail(e.pos, "not a constant expression");
+}
+
+// --- Declarations ---
+
+check_program :: () {
+    i: s64 = 0;
+    while i < modules.count {
+        m := cast(*Module) modules.items[i];
+        j: s64 = 0;
+        while j < m.decls.count {
+            check_declaration(cast(*Decl) m.decls.items[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < modules.count {
+        m := cast(*Module) modules.items[i];
+        j: s64 = 0;
+        while j < m.decls.count {
+            d := cast(*Decl) m.decls.items[j];
+            if d.kind == DK_PROC { check_body(d); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    check_main();
+}
+
+check_declaration :: (d: *Decl) {
+    ck_module = d.module;
+    ck_locals = null;
+    ck_proc = null;
+    k := d.kind;
+    if k == DK_TYPE {
+        complete_type(decl_type(d), d.node.pos);
+    } else if k == DK_CONST {
+        const_value(d, d.node.pos);
+    } else if k == DK_GLOBAL {
+        check_global(d);
+    } else if k == DK_PROC || k == DK_FOREIGN {
+        check_signature(d);
+    }
+}
+
+// "main :: () -> s64" in the program's own module (joy0.md section 4).
+check_main :: () {
+    m := cast(*Module) modules.items[0];
+    d := lookup_in(m, intern_cstr("main"));
+    if d == null {
+        f := cast(*SrcFile) src_files.items[0];
+        fail(f.first_pos, "the program has no 'main :: () -> s64'");
+    }
+    if d.kind != DK_PROC || d.ty != proc_type(null, ty_s64) {
+        fail(d.node.pos, "main must be declared as 'main :: () -> s64'");
+    }
+}
+
+// A global and its initial value: a constant, true, false, null, a
+// STRING or an enum value (joy0.md section 7).
+check_global :: (d: *Decl) {
+    n := d.node;
+    t: *Type;
+    if n.b != null {
+        t = resolve_type(n.b);
+        complete_type(t, n.pos);
+    }
+    if n.a != null {
+        if t != null && is_aggregate(t) && t != ty_string {
+            fail(n.a.pos, "a struct, array or slice global cannot have an initial value");
+        }
+        got := check_value(n.a, t);
+        k := n.a.kind;
+        if k != N_CONST && k != N_STRING && k != N_BOOL && k != N_NULL {
+            fail(n.a.pos, "the initial value of a global must be a constant");
+        }
+        if t == null { t = got; }
+        expect_type(n.a, got, t);
+    }
+    d.ty = t;
+    d.state = 2;
+}
+
+// Parameter types, return types and the library of a foreign procedure.
+check_signature :: (d: *Decl) {
+    if d.state == 2 { return; }
+    n := d.node;
+    params: *Field;
+    last: *Field;
+    p := n.list;
+    while p != null {
+        check_not_reserved(p.name, p.pos);
+        if find_field(params, p.name) != null {
+            fail_name(p.pos, "two parameters are named '", p.name, "'");
+        }
+        t := resolve_type(p.b);
+        complete_type(t, p.pos);
+        check_value_type(t, p.b.pos, "a parameter");
+        f := new_field(p.name, t, p.pos);
+        if params == null { params = f; } else { last.next = f; }
+        last = f;
+        pd := new_decl(DK_PARAM, p.name, p, d.module);
+        pd.ty = t;
+        p.decl = pd;
+        p = p.next;
+    }
+    // Procedure types compare parameter types only, so they get fields
+    // without names.
+    types: *Field;
+    tlast: *Field;
+    f := params;
+    while f != null {
+        g := new_field(null, f.ty, f.pos);
+        if types == null { types = g; } else { tlast.next = g; }
+        tlast = g;
+        f = f.next;
+    }
+    ret: *Type;
+    if n.c != null {
+        values: *Field;
+        vlast: *Field;
+        count: s64 = 0;
+        r := n.c;
+        while r != null {
+            t := resolve_type(r);
+            complete_type(t, r.pos);
+            check_value_type(t, r.pos, "a return value");
+            v := new_field(null, t, r.pos);
+            if values == null { values = v; } else { vlast.next = v; }
+            vlast = v;
+            count = count + 1;
+            r = r.next;
+        }
+        ret = values.ty;
+        if count > 1 { ret = tuple_type(values); }
+    }
+    d.ty = proc_type(types, ret);
+    if d.kind == DK_FOREIGN {
+        lib := lookup(n.b.name);
+        if lib == null || lib.kind != DK_LIBRARY {
+            fail_name(n.b.pos, "'", n.b.name, "' is not a #library");
+        }
+        n.b.decl = lib;
+    }
+    d.state = 2;
+}

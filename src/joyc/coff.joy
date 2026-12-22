@@ -1,0 +1,266 @@
+// coff.joy: the COFF .obj writer of joyc (docs/plan/joyc-abi-debug.md,
+// ".obj output"; docs/specs/pe-coff.md). With out_kind OUT_OBJ, joyc build
+// puts the code and data it would put in an .exe into an object file that
+// a C program links:
+//
+//   sections: 1 .text, 2 .rdata (constants, then the UNWIND_INFO
+//   records), 3 .data, 4 .bss (the zero tail), 5 .pdata (the
+//   RUNTIME_FUNCTION table); the numbers of the first four are those of
+//   X64_SECT_*
+//   symbols: one per section (static, with its auxiliary record), then
+//   "__imp_<name>" per foreign procedure (external and undefined: the C
+//   side's linker takes it from the DLL's import library), then each
+//   #export procedure (external, in .text)
+//   relocations: REL32 for a rip-relative field to data or to an import,
+//   ADDR64 for an address in .rdata or .data, ADDR32NB in .pdata
+//
+// Joy's own procedures and data are reached through the section symbols,
+// so only the exports can collide with a C name. The time stamp is 0.
+
+COFF_ADDR64 :: 1;
+COFF_ADDR32NB :: 3;
+COFF_REL32 :: 4;
+COFF_SECTIONS :: 5;
+COFF_PDATA :: 5;
+
+coff_relocs: [6]Arena;          // per section: its 10-byte relocation records
+coff_nrelocs: [6]s64;
+
+// A relocation of type t at offset pos of section s, to symbol sym.
+coff_reloc :: (s: s64, pos: s64, sym: s64, t: s64) {
+    obj_append(*coff_relocs[s], pos, 4);
+    obj_append(*coff_relocs[s], sym, 4);
+    obj_append(*coff_relocs[s], t, 2);
+    coff_nrelocs[s] += 1;
+}
+
+// The symbol of label and the offset to add to it: its section's symbol
+// and its offset there, or its import's symbol (import_sym). -1 if the
+// label is not placed.
+coff_target :: (label: s64, import_sym: *s64) -> s64, s64 {
+    l := *obj_labels()[label];
+    if l.sect != SECT_NONE { return 2 * (l.sect - 1), l.pos; }
+    return import_sym[label], 0;
+}
+
+// An 18-byte symbol record: its name is prefix and name, in the record
+// when it fits in 8 bytes, else in the string table strs.
+coff_symbol :: (out: *Arena, strs: *Arena, prefix: string, name: string, value: s64, sect: s64, type: s64, class: s64, aux: s64) {
+    n := prefix.count + name.count;
+    dst := out;
+    if n > 8 {
+        obj_append(out, 0, 4);
+        obj_append(out, strs.used, 4);
+        dst = strs;
+    }
+    for c in prefix { obj_append(dst, cast(s64) c, 1); }
+    for c in name { obj_append(dst, cast(s64) c, 1); }
+    if n > 8 {
+        obj_append(strs, 0, 1);
+    } else {
+        obj_append(out, 0, 8 - n);
+    }
+    obj_append(out, value, 4);
+    obj_append(out, sect, 2);
+    obj_append(out, type, 2);
+    obj_append(out, class, 1);
+    obj_append(out, aux, 1);
+}
+
+// Fills in the relocations, makes the COFF relocations and the symbols, and writes
+// the .obj to path. false (after a message on standard error) if a label
+// is not placed or the file cannot be written.
+coff_write :: (path: *u8) -> bool {
+    if !obj_jumps_placed("coff") { return false; }
+    import_sym := coff_import_symbols();
+    pdata: Arena;
+    arena_init(*pdata);
+    if !coff_relocate(import_sym, *pdata) { return false; }
+    l: COFF_Layout;
+    coff_layout(*l, *pdata);
+    out: Arena;
+    arena_init(*out);
+    coff_headers(*out, *l);
+    coff_section_bytes(*out, *l);
+    coff_symbols(*out, *l);
+    if !pe_write_file(path, out.base, out.used) {
+        write_error("joy: coff: cannot write the output file\n");
+        return false;
+    }
+    return true;
+}
+
+// The sections of an .obj (1 to COFF_SECTIONS), and where their bytes and
+// relocations go in the file (0: none).
+COFF_Layout :: struct {
+    names: [6]string;
+    base: [6]*u8;
+    size: [6]s64;
+    flags: [6]s64;
+    raw_pos: [6]s64;
+    reloc_pos: [6]s64;
+    symbols: s64;       // the place of the symbol table
+}
+
+// Per label, the symbol of the #foreign procedure whose slot it is, or
+// -1. Also starts the relocations of each section.
+coff_import_symbols :: () -> *s64 {
+    imports := cast(*ObjImport) obj_import_arena.base;
+    import_sym := cast(*s64) arena_alloc(*misc, (obj_label_count + 1) * 8);
+    for i in 0..<obj_label_count { import_sym[i] = -1; }
+    for i in 0..<obj_import_count { import_sym[imports[i].label] = 2 * COFF_SECTIONS + i; }
+    for s in 1..<COFF_SECTIONS + 1 {
+        arena_init(*coff_relocs[s]);
+        coff_nrelocs[s] = 0;
+    }
+    return import_sym;
+}
+
+// The unwind data into pdata with its relocations, then the relocations
+// of obj.joy: one to a label in its own section is filled in, any other
+// gets a COFF relocation. false (after a message) if a label is not placed.
+coff_relocate :: (import_sym: *s64, pdata: *Arena) -> bool {
+    if x64_unwind_count > 0 { pe_write_unwind(0, 0, pdata); }
+    for i in 0..<x64_unwind_count {
+        coff_reloc(COFF_PDATA, 12 * i, 0, COFF_ADDR32NB);
+        coff_reloc(COFF_PDATA, 12 * i + 4, 0, COFF_ADDR32NB);
+        coff_reloc(COFF_PDATA, 12 * i + 8, 2, COFF_ADDR32NB);
+    }
+    relocs := obj_relocs();
+    for i in 0..<obj_reloc_count {
+        r := *relocs[i];
+        sym, off := coff_target(r.label, import_sym);
+        if sym < 0 {
+            write_error("joy: coff: a relocation to a label that is not placed\n");
+            return false;
+        }
+        if r.kind == RELOC_ABS64 {
+            obj_set(obj_sect_base(r.sect), r.pos, off + r.addend, 8);
+            coff_reloc(r.sect, r.pos, sym, COFF_ADDR64);
+        } else if sym == 2 * (r.sect - 1) {
+            // In its own section: no relocation.
+            obj_set(obj_sect_base(r.sect), r.pos, off + r.addend - r.pos, 4);
+        } else {
+            // REL32 gives symbol + field - (field's address + 4).
+            obj_set(obj_sect_base(r.sect), r.pos, off + r.addend + 4, 4);
+            coff_reloc(r.sect, r.pos, sym, COFF_REL32);
+        }
+    }
+    return true;
+}
+
+// The five sections, and where everything goes: the headers, then per
+// section its bytes and its relocations, then the symbols and the
+// strings. Past 65535 relocations, the first record holds the count
+// (with itself).
+coff_layout :: (l: *COFF_Layout, pdata: *Arena) {
+    l.names[1] = ".text";
+    l.base[1] = obj_code.base;
+    l.size[1] = obj_code.used;
+    l.flags[1] = 0x60500020;        // code, align 16, execute, read
+    l.names[2] = ".rdata";
+    l.base[2] = obj_rdata.base;
+    l.size[2] = obj_rdata.used;
+    l.flags[2] = 0x40500040;        // initialized data, align 16, read
+    l.names[3] = ".data";
+    l.base[3] = obj_data.base;
+    l.size[3] = obj_data.used;
+    l.flags[3] = 0xC0500040;        // initialized data, align 16, read, write
+    l.names[4] = ".bss";
+    l.base[4] = null;
+    l.size[4] = obj_bss_size;
+    l.flags[4] = 0xC0500080;        // uninitialized data, align 16, read, write
+    l.names[5] = ".pdata";
+    l.base[5] = pdata.base;
+    l.size[5] = pdata.used;
+    l.flags[5] = 0x40300040;        // initialized data, align 4, read
+    pos := 20 + 40 * COFF_SECTIONS;
+    for s in 1..<COFF_SECTIONS + 1 {
+        l.raw_pos[s] = 0;
+        if l.base[s] != null && l.size[s] > 0 {
+            l.raw_pos[s] = pos;
+            pos += l.size[s];
+        }
+        l.reloc_pos[s] = 0;
+        n := coff_nrelocs[s];
+        if n > 0xFFFF { n += 1; }
+        if n > 0 {
+            l.reloc_pos[s] = pos;
+            pos += 10 * n;
+        }
+    }
+    l.symbols = pos;
+}
+
+// The COFF file header and the section headers.
+coff_headers :: (out: *Arena, l: *COFF_Layout) {
+    nsyms := 2 * COFF_SECTIONS + obj_import_count + obj_export_count;
+    obj_append(out, 0x8664, 2);                 // machine: x64
+    obj_append(out, COFF_SECTIONS, 2);
+    obj_append(out, 0, 4);                      // time stamp
+    obj_append(out, l.symbols, 4);              // the symbol table
+    obj_append(out, nsyms, 4);
+    obj_append(out, 0, 4);                      // no optional header, no flags
+    for s in 1..<COFF_SECTIONS + 1 {
+        name := l.names[s];
+        for c in name { obj_append(out, cast(s64) c, 1); }
+        obj_append(out, 0, 8 - name.count);
+        obj_append(out, 0, 8);                  // virtual size and address
+        obj_append(out, l.size[s], 4);
+        obj_append(out, l.raw_pos[s], 4);
+        obj_append(out, l.reloc_pos[s], 4);
+        obj_append(out, 0, 4);                  // no line numbers
+        f := l.flags[s];
+        if coff_nrelocs[s] > 0xFFFF {
+            obj_append(out, 0xFFFF, 2);
+            f = f | 0x01000000;                     // IMAGE_SCN_LNK_NRELOC_OVFL
+        } else {
+            obj_append(out, coff_nrelocs[s], 2);
+        }
+        obj_append(out, 0, 2);
+        obj_append(out, f, 4);
+    }
+}
+
+// Per section its bytes, if it has any in the file, and its relocations.
+coff_section_bytes :: (out: *Arena, l: *COFF_Layout) {
+    for s in 1..<COFF_SECTIONS + 1 {
+        if l.raw_pos[s] != 0 {
+            for i in 0..<l.size[s] { obj_append(out, cast(s64) l.base[s][i], 1); }
+        }
+        if coff_nrelocs[s] > 0xFFFF {
+            obj_append(out, coff_nrelocs[s] + 1, 4);
+            obj_append(out, 0, 6);
+        }
+        r := *coff_relocs[s];
+        for i in 0..<r.used { obj_append(out, cast(s64) r.base[i], 1); }
+    }
+}
+
+// The symbol table: per section its symbol and auxiliary record, then
+// "__imp_" and the name of each #foreign procedure, then the #export
+// procedures; then the string table.
+coff_symbols :: (out: *Arena, l: *COFF_Layout) {
+    labels := obj_labels();
+    imports := cast(*ObjImport) obj_import_arena.base;
+    exports := cast(*ObjExport) obj_export_arena.base;
+    strs: Arena;
+    arena_init(*strs);
+    obj_append(*strs, 0, 4);                    // its size, below
+    for s in 1..<COFF_SECTIONS + 1 {
+        coff_symbol(out, *strs, "", l.names[s], 0, s, 0, 3, 1);
+        n := coff_nrelocs[s];
+        if n > 0xFFFF { n = 0xFFFF; }
+        obj_append(out, l.size[s], 4);
+        obj_append(out, n, 2);
+        obj_append(out, 0, 12);                 // line numbers, checksum, number, selection, unused
+    }
+    for i in 0..<obj_import_count {
+        coff_symbol(out, *strs, "__imp_", imports[i].name, 0, 0, 0, 2, 0);
+    }
+    for i in 0..<obj_export_count {
+        coff_symbol(out, *strs, "", exports[i].name, labels[exports[i].label].pos, 1, 0x20, 2, 0);
+    }
+    obj_set(strs.base, 0, strs.used, 4);
+    for i in 0..<strs.used { obj_append(out, cast(s64) strs.base[i], 1); }
+}

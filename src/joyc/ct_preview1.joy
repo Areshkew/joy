@@ -1,0 +1,193 @@
+// ct_preview1.joy: compile-time code in a build for wasm32-wasi (ct.joy,
+// ir_ct_foreign): the WASI calls that a #run may make, by the same rules and
+// limits as the kernel32 calls of the host-call table (docs/language/spec.md,
+// 22.8 and 22.9), and a heap whose addresses fit the 4-byte pointers.
+
+CT_WASI :: 39;          // the host-call kind of a call of WASI
+
+WS_BADF :: 8;           // errno values of WASI preview1
+WS_NOENT :: 44;
+WS_FOLDER :: 3;         // the number of the only open folder, named "."
+WS_FIRST_FILE :: 4;     // file number: the handle of joyc and this
+WS_NOT_READ :: 9;       // oflags to make or empty a file
+WS_DIRECTORY :: 2;      // oflags to open a folder
+WS_RIGHT_WRITE :: 0x40;
+WS_STAT_SIZE :: 64;     // bytes of a filestat
+
+// Call d of WASI or of the library "wasm" by compile-time code, with the n
+// arguments v.
+ws_call :: (d: u32, v: *u64, n: s64) -> u64 {
+    dll, name := ir_foreign_names(d);
+    want := ws_arity(name);
+    if want < 0 { ir_ct_deny_kind(d, ws_deny_kind(name)); }
+    if n != want { ir_ct_deny_here(d, ": it is not declared with the parameters WASI gives it, so compile-time code may not call it"); }
+    if same_cstr(name, "joy_heap") { return lx_heap(d, v); }
+    if same_cstr(name, "fd_write") || same_cstr(name, "fd_read") { return ws_transfer(d, v, same_cstr(name, "fd_write")); }
+    if same_cstr(name, "path_open") { return ws_open(d, v); }
+    if same_cstr(name, "fd_filestat_get") { return ws_size(d, v); }
+    if same_cstr(name, "fd_close") {
+        ir_ct_drop_file(d, v[0] - WS_FIRST_FILE);
+        CloseHandle(cast(*u8) cast(s64) (v[0] - WS_FIRST_FILE));
+        return 0;
+    }
+    if same_cstr(name, "proc_exit") { ir_ct_exited(d, v[0]); }
+    return ws_start(d, v, name);
+}
+
+// The number of parameters of call name, if compile-time code may make it;
+// otherwise -1.
+ws_arity :: (name: *u8) -> s64 {
+    if same_cstr(name, "proc_exit") || same_cstr(name, "fd_close") { return 1; }
+    if same_cstr(name, "args_sizes_get") || same_cstr(name, "args_get") || same_cstr(name, "environ_sizes_get") || same_cstr(name, "environ_get") { return 2; }
+    if same_cstr(name, "fd_filestat_get") || same_cstr(name, "fd_prestat_get") { return 2; }
+    if same_cstr(name, "fd_prestat_dir_name") || same_cstr(name, "joy_heap") { return 3; }
+    if same_cstr(name, "fd_write") || same_cstr(name, "fd_read") { return 4; }
+    if same_cstr(name, "path_open") { return 9; }
+    return -1;
+}
+
+// The reason why compile-time code may not make call name.
+ws_deny_kind :: (name: *u8) -> s64 {
+    if same_cstr(name, "path_create_directory") || same_cstr(name, "path_remove_directory") || same_cstr(name, "path_unlink_file") || same_cstr(name, "path_rename") || same_cstr(name, "fd_filestat_set_size") { return CT_DENY_WRITE; }
+    if same_cstr(name, "clock_time_get") || same_cstr(name, "poll_oneoff") { return CT_DENY_CLOCK; }
+    if same_cstr(name, "random_get") { return CT_DENY_RANDOM; }
+    return CT_DENY_OTHER;
+}
+
+// Puts the 4 bytes x at address addr, which call d gave.
+ws_put :: (d: u32, addr: u64, x: u64) {
+    ir_ct_host_access(d, addr, 4, true);
+    ir_poke(addr, x, .I32);
+}
+
+// fd_write and fd_read(file, parts, count, done). Standard output and
+// standard error both go to the compile log; standard input is at its end.
+ws_transfer :: (d: u32, v: *u64, write: bool) -> u64 {
+    if write && v[0] != 1 && v[0] != 2 { ir_ct_deny_here(d, ": compile-time code may write only to standard output and standard error, not to files"); }
+    if !write && v[0] != 0 { ir_ct_own_file(d, v[0] - WS_FIRST_FILE); }
+    ir_ct_host_access(d, v[1], cast(s64) v[2] * 8, false);
+    total: u64 = 0;
+    for i in 0..<cast(s64) v[2] {
+        part := v[1] + cast(u64) i * 8;
+        data := ir_peek(part, .I32);
+        size := ir_peek(part + 4, .I32);
+        ir_ct_host_access(d, data, cast(s64) size, !write);
+        done: u32;
+        if write {
+            WriteFile(ir_ct_stdout, cast(*u8) cast(s64) data, cast(u32) size, *done, null);
+        } else if v[0] != 0 {
+            ReadFile(cast(*u8) cast(s64) (v[0] - WS_FIRST_FILE), cast(*u8) cast(s64) data, cast(u32) size, *done, null);
+        }
+        total += cast(u64) done;
+    }
+    ws_put(d, v[3], total);
+    return 0;
+}
+
+// path_open(folder, lookup, path, size, oflags, rights, inheriting, fdflags,
+// file): to read a file, as CreateFileA.
+ws_open :: (d: u32, v: *u64) -> u64 {
+    if (v[4] & WS_NOT_READ) != 0 || (v[5] & WS_RIGHT_WRITE) != 0 { ir_ct_deny_kind(d, CT_DENY_WRITE); }
+    if (v[4] & WS_DIRECTORY) != 0 { ir_ct_deny_kind(d, CT_DENY_OTHER); }
+    if v[0] != WS_FOLDER { return WS_BADF; }
+    // The path with a zero after it, where compile-time code may read it.
+    n := cast(s64) v[3];
+    ir_ct_host_access(d, v[2], n, false);
+    path := arena_alloc(*str_bytes, n + 1);
+    ir_copy_bytes(cast(u64) cast(s64) path, v[2], n);
+    w: [7]u64;
+    w[0] = cast(u64) cast(s64) path;
+    w[1] = CT_GENERIC_READ;
+    w[2] = 1;
+    w[4] = CT_OPEN_EXISTING;
+    h := ir_ct_create_file(d, *w[0]);
+    if h == ~cast(u64) 0 { return WS_NOENT; }
+    ws_put(d, v[8], h + WS_FIRST_FILE);
+    return 0;
+}
+
+// fd_filestat_get(file, stat): only the size, at 32, for a file that the
+// #run opened; the rest is 0.
+ws_size :: (d: u32, v: *u64) -> u64 {
+    h := v[0] - WS_FIRST_FILE;
+    ir_ct_own_file(d, h);
+    ir_ct_host_access(d, v[1], WS_STAT_SIZE, true);
+    ir_zero_bytes(v[1], WS_STAT_SIZE);
+    GetFileSizeEx(cast(*u8) cast(s64) h, cast(*s64) cast(s64) (v[1] + 32));
+    return 0;
+}
+
+// What a program asks at its start, call name: one argument, the main source
+// file; no environment; and one open folder, the one joyc runs in.
+ws_start :: (d: u32, v: *u64, name: *u8) -> u64 {
+    path := src_files[0].path;
+    size := cast(u64) cstr_len(path) + 1;
+    if same_cstr(name, "args_sizes_get") {
+        ws_put(d, v[0], 1);
+        ws_put(d, v[1], size);
+    } else if same_cstr(name, "args_get") {
+        ws_put(d, v[0], v[1]);
+        ir_ct_host_access(d, v[1], cast(s64) size, true);
+        ir_copy_bytes(v[1], cast(u64) cast(s64) path, cast(s64) size);
+    } else if same_cstr(name, "environ_sizes_get") {
+        ws_put(d, v[0], 0);
+        ws_put(d, v[1], 0);
+    } else if same_cstr(name, "fd_prestat_get") {
+        if v[0] != WS_FOLDER { return WS_BADF; }
+        ws_put(d, v[1], 0);
+        ws_put(d, v[1] + 4, 1);
+    } else if same_cstr(name, "fd_prestat_dir_name") {
+        ir_ct_host_access(d, v[1], 1, true);
+        ir_poke(v[1], #char ".", .I8);
+    }
+    return 0;
+}
+
+// --- The heap ---
+//
+// A block has 16 bytes before it, of which 8 hold its class: class k has
+// room for 32 << k bytes with them. A free block waits in the list of its
+// class, with the next one in its first bytes.
+
+WS_HEAP_SIZE :: 0x40000000;     // 1 GB
+ws_heap: Arena;
+ws_free: [32]*u8;
+
+// HeapAlloc of compile-time code: size bytes that are zero, or null.
+ct_heap_new :: (flags: u32, size: u64) -> *u8 {
+    if target_ptr == 8 { return HeapAlloc(ir_ct_proc_heap, flags, size); }
+    if size + 16 > WS_HEAP_SIZE { return null; }
+    if ws_heap.base == null { arena_init_low(*ws_heap, WS_HEAP_SIZE); }
+    k := 0;
+    while (cast(u64) 32 << cast(u64) k) < size + 16 { k += 1; }
+    p := ws_free[k];
+    if p != null {
+        ws_free[k] = (cast(**u8) p).*;
+        ir_zero_bytes(cast(u64) cast(s64) p, cast(s64) size);
+        return p;
+    }
+    if ws_heap.used + (32 << k) > WS_HEAP_SIZE { return null; }
+    p = *arena_alloc(*ws_heap, 32 << k)[16];
+    (cast(*s64) *p[-16]).* = k;
+    return p;
+}
+
+// HeapFree of compile-time code.
+ct_heap_free :: (flags: u32, p: *u8) -> s32 {
+    if target_ptr == 8 { return HeapFree(ir_ct_proc_heap, flags, p); }
+    if p == null { return 1; }
+    k := (cast(*s64) *p[-16]).*;
+    (cast(**u8) p).* = ws_free[k];
+    ws_free[k] = p;
+    return 1;
+}
+
+// HeapReAlloc of compile-time code: block p, of old bytes, with size bytes.
+ct_heap_resize :: (flags: u32, p: *u8, old: u64, size: u64) -> *u8 {
+    if target_ptr == 8 { return HeapReAlloc(ir_ct_proc_heap, flags, p, size); }
+    q := ct_heap_new(flags, size);
+    if q == null { return null; }
+    ir_copy_bytes(cast(u64) cast(s64) q, cast(u64) cast(s64) p, cast(s64) ir_ct_min(old, size));
+    ct_heap_free(flags, p);
+    return q;
+}

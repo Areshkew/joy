@@ -1,0 +1,336 @@
+// dwarf.joy: the debug information of a Linux or macOS program (docs/specs/elf.md,
+// "Debug information"): DWARF version 4 with one compile unit, which names
+// every procedure of dbg_list; the line table, from the same records as the
+// trace table (dbg.joy); and the frame information, from x64_unwind.joy or,
+// on arm64, from the code.
+// Paths are those of dbg_path, so they do not depend on where the project
+// is, and the unit names no folder: the debugger finds the files from the folder
+// it runs in.
+
+dwarf_abbrev: Arena;
+dwarf_info: Arena;
+dwarf_line: Arena;
+dwarf_frame: Arena;
+
+// Makes the four sections, for code at address text.
+dwarf_make :: (text: s64) {
+    arena_init(*dwarf_abbrev);
+    arena_init(*dwarf_info);
+    arena_init(*dwarf_line);
+    arena_init(*dwarf_frame);
+    dwarf_abbrevs();
+    dwarf_procs(text);
+    dwarf_lines(text);
+    dwarf_frames(text);
+}
+
+// Appends the bytes of s and a zero byte to out.
+dwarf_text :: (out: *Arena, s: string) {
+    for c in s { obj_append(out, cast(s64) c, 1); }
+    obj_append(out, 0, 1);
+}
+
+// Stores the length of the unit that starts at pos of out: the bytes
+// after the 4 of the length.
+dwarf_close :: (out: *Arena, pos: s64) { obj_set(out.base, pos, out.used - pos - 4, 4); }
+
+// The abbreviations: 1 the compile unit, 2 a procedure with a place in
+// the source, 3 one without.
+dwarf_abbrevs :: () {
+    o := *dwarf_abbrev;
+    // 1: DW_TAG_compile_unit with children: producer, language, name,
+    // low_pc, high_pc, stmt_list.
+    obj_append(o, 0x011101, 3);
+    obj_append(o, 0x0825, 2);
+    obj_append(o, 0x0513, 2);
+    obj_append(o, 0x0803, 2);
+    obj_append(o, 0x0111, 2);
+    obj_append(o, 0x0712, 2);
+    obj_append(o, 0x1710, 2);
+    obj_append(o, 0, 2);
+    // 2: DW_TAG_subprogram: name, low_pc, high_pc, decl_file, decl_line.
+    obj_append(o, 0x002E02, 3);
+    obj_append(o, 0x0803, 2);
+    obj_append(o, 0x0111, 2);
+    obj_append(o, 0x0712, 2);
+    obj_append(o, 0x0F3A, 2);
+    obj_append(o, 0x0F3B, 2);
+    obj_append(o, 0, 2);
+    // 3: DW_TAG_subprogram: name, low_pc, high_pc.
+    obj_append(o, 0x002E03, 3);
+    obj_append(o, 0x0803, 2);
+    obj_append(o, 0x0111, 2);
+    obj_append(o, 0x0712, 2);
+    obj_append(o, 0, 2);
+    obj_append(o, 0, 1);
+}
+
+// The compile unit and its procedures. The language is C, whose names and
+// expressions gdb knows.
+dwarf_procs :: (text: s64) {
+    o := *dwarf_info;
+    obj_append(o, 0, 4);
+    obj_append(o, 4, 2);
+    obj_append(o, 0, 4);                        // its abbreviations
+    obj_append(o, 8, 1);
+    obj_append(o, 1, 1);
+    dwarf_text(o, "joyc");
+    obj_append(o, 2, 2);                        // DW_LANG_C
+    path := dbg_path(0);
+    dwarf_text(o, []u8{path, cstr_len(path)});
+    obj_append(o, text, 8);
+    obj_append(o, obj_code.used, 8);
+    obj_append(o, 0, 4);                        // its line table
+    for i in 0..<dbg_nlist {
+        p := *dbg_list[i];
+        name, n := dbg_proc_name(p);
+        if p.routine == 0 { obj_append(o, 2, 1); } else { obj_append(o, 3, 1); }
+        dwarf_text(o, []u8{name, n});
+        obj_append(o, text + cast(s64) p.begin, 8);
+        obj_append(o, cast(s64) p.end - cast(s64) p.begin, 8);
+        if p.routine == 0 {
+            file, line := dbg_line_of(cast(s64) ck_tok(ck_decls[p.decl].node));
+            obj_leb(o, cast(u64) (file + 1));
+            obj_leb(o, cast(u64) line);
+        }
+    }
+    obj_append(o, 0, 1);
+    dwarf_close(o, 0);
+}
+
+// The line table: its files, then a sequence of rows per procedure, from
+// the line of its declaration at its first byte.
+dwarf_lines :: (text: s64) {
+    o := *dwarf_line;
+    obj_append(o, 0, 4);
+    obj_append(o, 4, 2);
+    obj_append(o, 0, 4);
+    obj_append(o, 0x0EFB010101, 5);             // instructions of 1 byte, is_stmt, line_base -5, line_range 14
+    obj_append(o, 13, 1);                       // opcode_base, then the operands of opcodes 1 to 12
+    obj_append(o, 0x0000000101010100, 8);
+    obj_append(o, 0x01000001, 4);
+    obj_append(o, 0, 1);                        // no folders
+    for f in 0..<src_count {
+        path := dbg_path(f);
+        dwarf_text(o, []u8{path, cstr_len(path)});
+        obj_append(o, 0, 3);
+    }
+    obj_append(o, 0, 1);
+    obj_set(o.base, 6, o.used - 10, 4);
+    for i in 0..<dbg_nlist {
+        if dbg_list[i].routine == 0 { dwarf_proc_lines(*dbg_list[i], text); }
+    }
+    dwarf_close(o, 0);
+}
+
+// The rows of procedure p.
+dwarf_proc_lines :: (p: *DbgProc, text: s64) {
+    o := *dwarf_line;
+    file, line := dbg_line_of(cast(s64) ck_tok(ck_decls[p.decl].node));
+    obj_append(o, 0x020900, 3);                 // DW_LNE_set_address
+    obj_append(o, text + cast(s64) p.begin, 8);
+    dwarf_file(file);
+    dwarf_row(0, line - 1);
+    recs := cast(*DbgLine) dbg_lines.base;
+    off := cast(s64) p.begin;
+    for k in 0..<cast(s64) p.count {
+        r := *recs[cast(s64) p.first + k];
+        f, l := dbg_line_of(cast(s64) r.tok);
+        if f != file { dwarf_file(f); }
+        dwarf_row(cast(s64) r.offset - off, l - line);
+        file = f;
+        line = l;
+        off = cast(s64) r.offset;
+    }
+    obj_append(o, 2, 1);                        // DW_LNS_advance_pc
+    obj_leb(o, cast(u64) (cast(s64) p.end - off));
+    obj_append(o, 0x010100, 3);                 // DW_LNE_end_sequence
+}
+
+// The next rows are in source file f.
+dwarf_file :: (f: s64) {
+    obj_append(*dwarf_line, 4, 1);              // DW_LNS_set_file
+    obj_leb(*dwarf_line, cast(u64) (f + 1));
+}
+
+// A row bytes of code and lines after the one before: one special opcode
+// when it fits, else the two advances and DW_LNS_copy.
+dwarf_row :: (bytes: s64, lines: s64) {
+    o := *dwarf_line;
+    if lines >= -5 && lines <= 8 {
+        op := (lines + 5) + 14 * bytes + 13;
+        if op <= 255 {
+            obj_append(o, op, 1);
+            return;
+        }
+    }
+    obj_append(o, 2, 1);                        // DW_LNS_advance_pc
+    obj_leb(o, cast(u64) bytes);
+    obj_append(o, 3, 1);                        // DW_LNS_advance_line, signed LEB128
+    v := lines;
+    while v < -64 || v > 63 {
+        obj_append(o, (v & 127) + 128, 1);
+        v = v >> 7;
+    }
+    obj_append(o, v & 127, 1);
+    obj_append(o, 1, 1);
+}
+
+// The frame information: a CIE, whose rules hold at the first byte of
+// every procedure, then an FDE per record of x64_unwind.joy.
+dwarf_frames :: (text: s64) {
+    o := *dwarf_frame;
+    if target_arch == TARGET_ARM64 {
+        dwarf_frames_arm64(text);
+        return;
+    }
+    obj_append(o, 0, 4);
+    obj_append(o, 0xFFFFFFFF, 4);
+    obj_append(o, 0x78010001, 4);               // version 1, "", code factor 1, data factor -8
+    obj_append(o, 16, 1);                       // the return address is register 16
+    obj_append(o, 0x08070C, 3);                 // DW_CFA_def_cfa rsp + 8
+    obj_append(o, 0x0190, 2);                   // the return address is at CFA - 8
+    dwarf_frame_end(0);
+    units := cast(*X64_Unwind) x64_unwind_arena.base;
+    for i in 0..<x64_unwind_count {
+        start := o.used;
+        obj_append(o, 0, 8);                    // its length, and the CIE at offset 0
+        obj_append(o, text + units[i].begin, 8);
+        obj_append(o, units[i].end - units[i].begin, 8);
+        dwarf_frame_steps(*units[i], i == 0);
+        dwarf_frame_end(start);
+    }
+}
+
+// The same for arm64: an FDE per procedure of dbg_list.
+dwarf_frames_arm64 :: (text: s64) {
+    o := *dwarf_frame;
+    obj_append(o, 0, 4);
+    obj_append(o, 0xFFFFFFFF, 4);
+    obj_append(o, 0x78010001, 4);               // version 1, "", code factor 1, data factor -8
+    obj_append(o, 30, 1);                       // the return address is in x30
+    obj_append(o, 0x001F0C, 3);                 // DW_CFA_def_cfa sp + 0
+    dwarf_frame_end(0);
+    for i in 0..<dbg_nlist {
+        p := *dbg_list[i];
+        start := o.used;
+        obj_append(o, 0, 8);                    // its length, and the CIE at offset 0
+        obj_append(o, text + cast(s64) p.begin, 8);
+        obj_append(o, cast(s64) (p.end - p.begin), 8);
+        if i == 0 { obj_append(o, 0x1E07, 2); } else { dwarf_steps_arm64(p); }      // DW_CFA_undefined: the start code has no caller
+        dwarf_frame_end(start);
+    }
+}
+
+// The steps of procedure p: after "stp x29, x30, [sp, #-16]!" and "mov x29,
+// sp" the frame is found from x29, but not at a ret. A procedure without
+// these two (apple_routine) keeps the rules of the CIE.
+dwarf_steps_arm64 :: (p: *DbgProc) {
+    o := *dwarf_frame;
+    code := cast(*u32) *obj_code.base[p.begin];
+    if code[0] != 0xA9BF7BFD { return; }
+    dwarf_advance(4);
+    dwarf_cfa(16);
+    obj_append(o, 0x019E029D, 4);               // DW_CFA_offset: x29 at CFA - 16, x30 at CFA - 8
+    dwarf_advance(4);
+    obj_append(o, 0x1D0D, 2);                   // DW_CFA_def_cfa_register x29
+    pos := 2;
+    for k in 2..<cast(s64) (p.end - p.begin) / 4 {
+        if code[k] != 0xD65F03C0 { continue; }
+        dwarf_advance((k - pos) * 4);
+        obj_append(o, 0x001F0C0A, 4);           // DW_CFA_remember_state, DW_CFA_def_cfa sp + 0
+        obj_append(o, 0xDEDD, 2);               // DW_CFA_restore x29 and x30
+        dwarf_advance(4);
+        obj_append(o, 0x0B, 1);                 // DW_CFA_restore_state
+        pos = k + 1;
+    }
+}
+
+// Ends the frame entry that starts at start: DW_CFA_nop up to a multiple
+// of 8, and its length.
+dwarf_frame_end :: (start: s64) {
+    o := *dwarf_frame;
+    while (o.used - start) % 8 != 0 { obj_append(o, 0, 1); }
+    dwarf_close(o, start);
+}
+
+// The steps of the prologue of u, then those of its epilogue, after which
+// the rules of the body hold again for the code behind it. The start code
+// has no caller.
+dwarf_frame_steps :: (u: *X64_Unwind, start_code: bool) {
+    o := *dwarf_frame;
+    if start_code {
+        obj_append(o, 0x1007, 2);               // DW_CFA_undefined: no return address
+        return;
+    }
+    ops := cast(*X64_UnwindOp) x64_unwind_op_arena.base;
+    cfa := 8;
+    pos := 0;
+    for k in 0..<u.count {
+        op := *ops[u.first + k];
+        dwarf_advance(op.end - pos);
+        pos = op.end;
+        if op.kind == X64_UW_PUSH { cfa += 8; } else { cfa += op.value; }
+        dwarf_cfa(cfa);
+        if op.kind == X64_UW_PUSH {
+            obj_append(o, 0x80 + dwarf_reg(op.value), 1);   // DW_CFA_offset
+            obj_leb(o, cast(u64) (cfa / 8));
+        }
+    }
+    if u.epilogue == 0 || u.count == 0 { return; }
+    dwarf_advance(u.epilogue - u.begin - pos);
+    pos = u.epilogue - u.begin;
+    obj_append(o, 0x0A, 1);                     // DW_CFA_remember_state
+    k := u.count - 1;
+    while k >= 0 {
+        op := *ops[u.first + k];
+        size := 1;
+        if op.kind != X64_UW_PUSH {
+            size = 4;
+            if op.value > 127 { size = 7; }
+            cfa -= op.value;
+        } else {
+            if op.value >= 8 { size = 2; }
+            cfa -= 8;
+        }
+        dwarf_advance(size);
+        pos += size;
+        dwarf_cfa(cfa);
+        if op.kind == X64_UW_PUSH { obj_append(o, 0xC0 + dwarf_reg(op.value), 1); }     // DW_CFA_restore
+        k -= 1;
+    }
+    if u.begin + pos + 1 < u.end {
+        dwarf_advance(1);
+        obj_append(o, 0x0B, 1);                 // DW_CFA_restore_state
+    }
+}
+
+// The next rules hold n bytes of code later.
+dwarf_advance :: (n: s64) {
+    o := *dwarf_frame;
+    if n == 0 { return; }
+    if n < 64 {
+        obj_append(o, 0x40 + n, 1);
+    } else {
+        obj_append(o, 4, 1);                    // DW_CFA_advance_loc4
+        obj_append(o, n, 4);
+    }
+}
+
+// DW_CFA_def_cfa_offset: the caller's rsp is rsp + n.
+dwarf_cfa :: (n: s64) {
+    obj_append(*dwarf_frame, 0x0E, 1);
+    obj_leb(*dwarf_frame, cast(u64) n);
+}
+
+// The DWARF number of register r: those of rdx, rcx, rsi, rdi, rbp and
+// rsp differ (docs/specs/sysv-amd64-abi.md, 3.6.2).
+dwarf_reg :: (r: s64) -> s64 {
+    if r == X64_RDX { return 1; }
+    if r == X64_RCX { return 2; }
+    if r == X64_RSI { return 4; }
+    if r == X64_RDI { return 5; }
+    if r == X64_RBP { return 6; }
+    if r == X64_RSP { return 7; }
+    return r;
+}

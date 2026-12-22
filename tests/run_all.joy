@@ -1,0 +1,260 @@
+// Runs the checks of Joy (milestone 2.8): the self-build first, then the
+// suites, several at a time, and one summary with each suite's time.
+//
+// The self-build is tests/joyc/selfhost.joy without --full, run by
+// build/joyc/joyc.exe: joyc-b.exe and joyc-c.exe must be the same bytes,
+// or nothing else runs. Each suite is then run by that joyc-b.exe and
+// given it with --joyc, so the suites check the compiler just built. The
+// ten checks of selfhost --full are suites of their own here, with the
+// same arguments and work folders under build/selfhost.
+//
+// The suites with "linux" in the name build for Linux x64 and run the
+// programs in WSL (docs/plan/phase3.md, 3.2), those with "macos" build for
+// macOS arm64 and run them in the loader of tests/macos (3.8).
+// run_wasm builds for wasm32-wasi and needs Node and the wasm tools in
+// joy-tools (docs/plan/phase3.md, 3.6).
+//
+// On Linux the suites of WINDOWS_SUITES are left out, and so are those with
+// "macos" in the name, and those with "linux" that run without it: they
+// build for the host. On macOS it is the same with the two names exchanged,
+// and those of LINUX_SUITES are left out too.
+//
+// With no option all suites run but check_same_output: for the end of a
+// step. --quick runs only run_joy2 and the suites named after the
+// options (for example run_std check_cli): for a small change. --refactor
+// adds check_same_output, against the joyc in build/same/refjoyc: for a step
+// that changes how the compiler is written but not what it does. --code
+// adds check_same_output --code: for a step that changes the code joyc
+// makes but not what the programs do.
+// --jobs N runs at most N suites at a time (4 when not given); --jobs 1
+// runs them one after another.
+//
+// Usage: joy run tests/run_all.joy [-- --quick] [--refactor] [--code] [--jobs N] [suite ...]
+
+kit :: #import "kit";
+os :: #import "std/os";
+str :: #import "std/str";
+time :: #import "std/time";
+fmt :: #import "std/fmt";
+
+ROOT: string;
+
+// The suites that need Windows: the programs they build import kernel32, or
+// they check the files that joyc writes for Windows. check_encoder checks
+// bytes that do not depend on the system, and so does check_arm64.
+WINDOWS_SUITES :: "check_encoder,check_arm64,cg_check,Joy-0 suite,Joy-1 suite,check_unwind,check_dll,check_obj,run_wasm,run_wasm release";
+
+// The suites that start from the seed or run joy1, which macOS does not have.
+LINUX_SUITES :: "check_chain,compare_trees,check_corpus";
+
+// A suite: its name and the command that runs it, in directory.
+Suite :: struct {
+    name: string;
+    words: [..]string;
+    directory: string;
+}
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    o := kit.options();
+    quick := kit.flag(*o, "--quick");
+    refactor := kit.flag(*o, "--refactor");
+    code := kit.flag(*o, "--code");
+    jobs := kit.int_option(*o, "--jobs", 4);
+    named := kit.rest(*o);
+
+    work := kit.path(ROOT, "build", "selfhost");
+    jb := kit.path(work, kit.exe_name("joyc-b"));
+    all := suites(jb, work);
+    if !kit.on_windows() { all = unix_suites(all); }
+
+    chosen: [..]Suite;
+    for s in all {
+        take := !quick && !str.equal(s.name, "check_same_output");
+        if quick && str.equal(s.name, "run_joy2") { take = true; }
+        if (refactor || code) && str.equal(s.name, "check_same_output") { take = true; }
+        if code && str.equal(s.name, "check_same_output") { array_add(*s.words, "--code"); }
+        for n in named { if str.equal(s.name, n) { take = true; } }
+        if take { array_add(*chosen, s); }
+    }
+    for n in named {
+        found := false;
+        for s in all { if str.equal(s.name, n) { found = true; } }
+        if !found {
+            print("run_all: no suite named %; the suites are:\n", n);
+            for s in all { print("  %\n", s.name); }
+            return 1;
+        }
+    }
+
+    start := time.monotonic_ns();
+    sh := kit.run(kit.words(kit.path(ROOT, "build", "joyc", kit.exe_name("joyc")), "run", kit.path(ROOT, "tests", "joyc", "selfhost.joy"), "--", "--work", work), ROOT);
+    print("% % %\n", pad("selfhost", 20), pad(result_text(sh.exit_code), 6), right(seconds(sh.wall_ns), 8));
+    if sh.exit_code != 0 {
+        print("%\n%\n", tail(sh.output, 2000), tail(sh.errors, 2000));
+        print("run_all: the self-build failed; no suite was run\n");
+        return 1;
+    }
+
+    commands: [..]os.Command;
+    for s in chosen {
+        c: os.Command;
+        c.words = s.words;
+        c.directory = s.directory;
+        array_add(*commands, c);
+    }
+    results := os.run_processes(commands, jobs);
+
+    failed := 0;
+    sum := sh.wall_ns;
+    for r, i in results {
+        sum += r.wall_ns;
+        if r.exit_code != 0 { failed += 1; }
+        print("% % % %\n", pad(chosen[i].name, 20), pad(result_text(r.exit_code), 6), right(seconds(r.wall_ns), 8), last_line(r.output, r.errors));
+    }
+    for r, i in results {
+        if r.exit_code == 0 { continue; }
+        print("\n--- % (exit %)\n%\n%\n", chosen[i].name, r.exit_code, tail(r.output, 3000), tail(r.errors, 2000));
+    }
+    wall := time.monotonic_ns() - start;
+    print("\nrun_all: % of % suites passed, with the self-build; % at % at a time (the suites' times add up to %)\n",
+        results.count - failed, results.count, seconds(wall), jobs, seconds(sum));
+    if failed == 0 && !str.equal(kit.read(jb), kit.read(kit.path(ROOT, "build", "joyc", kit.exe_name("joyc")))) {
+        name := kit.exe_name("joyc");
+        print("run_all: build/joyc/% is not %; copy build/selfhost/b/% there to use the new compiler\n", name, kit.exe_name("joyc-b"), name);
+    }
+    if failed > 0 { return 1; }
+    return 0;
+}
+
+// All suites, the longest first (by their times in 2.8), so that the
+// last to start are short.
+suites :: (jb: string, work: string) -> [..]Suite {
+    s: [..]Suite;
+    add(*s, "check_same_output", jb, ROOT, kit.words("tests", "joyc", "check_same_output.joy"), kit.words("--new", jb, "--ref", kit.path(ROOT, "build", "same", "refjoyc", kit.exe_name("joyc"))));
+    add(*s, "run_joy2 linux", jb, ROOT, kit.words("tests", "joyc", "run_joy2.joy"), kit.words("--joyc", jb, "--target", "linux-x64"));
+    add(*s, "run_joy2 macos", jb, ROOT, kit.words("tests", "joyc", "run_joy2.joy"), kit.words("--joyc", jb, "--target", "macos-arm64"));
+    add(*s, "run_std linux", jb, ROOT, kit.words("tests", "std", "run_std.joy"), kit.words("--joyc", jb, "--target", "linux-x64"));
+    add(*s, "run_std macos", jb, ROOT, kit.words("tests", "std", "run_std.joy"), kit.words("--joyc", jb, "--target", "macos-arm64"));
+    add(*s, "run_ports linux", jb, ROOT, kit.words("tests", "ports", "run_ports.joy"), kit.words("--joyc", jb, "--target", "linux-x64"));
+    add(*s, "run_ports macos", jb, ROOT, kit.words("tests", "ports", "run_ports.joy"), kit.words("--joyc", jb, "--target", "macos-arm64"));
+    add(*s, "compare_trees", jb, work, kit.words("tests", "joyc", "compare_trees.joy"), kit.words("--joyc", jb));
+    add(*s, "run_std", jb, ROOT, kit.words("tests", "std", "run_std.joy"), kit.words("--joyc", jb));
+    add(*s, "shuffle", jb, ROOT, kit.words("tests", "joyc", "shuffle.joy"), kit.words("--joyc", jb));
+    add(*s, "check_packages", jb, ROOT, kit.words("tests", "joyc", "check_packages.joy"), kit.words("--joyc", jb));
+    add(*s, "run_ports", jb, ROOT, kit.words("tests", "ports", "run_ports.joy"), kit.words("--joyc", jb));
+    add(*s, "check_grammar", jb, ROOT, kit.words("tests", "editor", "check_grammar.joy"), kit.words("--joyc", jb));
+    add(*s, "check_error_pages", jb, work, kit.words("tests", "check_error_pages.joy"), kit.words("--joyc", jb, "--work", kit.path(work, "error_pages")));
+    add(*s, "run_abi", jb, ROOT, kit.words("tests", "abi", "run_abi.joy"), kit.words("--joyc", jb));
+    add(*s, "run_abi linux", jb, ROOT, kit.words("tests", "abi", "run_abi.joy"), kit.words("--joyc", jb, "--target", "linux-x64"));
+    add(*s, "run_abi macos", jb, ROOT, kit.words("tests", "abi", "run_abi.joy"), kit.words("--joyc", jb, "--target", "macos-arm64"));
+    add(*s, "check_so linux", jb, ROOT, kit.words("tests", "abi", "check_so.joy"), kit.words("--joyc", jb, "--target", "linux-x64"));
+    add(*s, "check_so macos", jb, ROOT, kit.words("tests", "abi", "check_so.joy"), kit.words("--joyc", jb, "--target", "macos-arm64"));
+    add(*s, "check_encoder", jb, work, kit.words("tests", "joyc", "check_encoder.joy"), kit.words());
+    add(*s, "check_arm64", jb, ROOT, kit.words("tests", "joyc", "check_arm64.joy"), kit.words());
+    add(*s, "check_repro", jb, ROOT, kit.words("tests", "joyc", "check_repro.joy"), kit.words("--joyc", jb));
+    add(*s, "ir_check", jb, work, kit.words("tests", "joyc", "ir_check.joy"), kit.words("--joyc", jb, "--work", kit.path(work, "ir_check")));
+    add(*s, "cg_check", jb, work, kit.words("tests", "joyc", "cg_check.joy"), kit.words("--joyc", jb, "--work", kit.path(work, "cg_check")));
+    add(*s, "check_chain", jb, ROOT, kit.words("tests", "joyc", "check_chain.joy"), kit.words());
+    add(*s, "meta_fuzz", jb, ROOT, kit.words("tests", "joyc", "meta_fuzz.joy"), kit.words("--joyc", jb));
+    add(*s, "run_wasm", jb, ROOT, kit.words("tests", "wasm", "run_wasm.joy"), kit.words("--joyc", jb));
+    add(*s, "run_wasm release", jb, ROOT, kit.words("tests", "wasm", "run_wasm.joy"), kit.words("--joyc", jb, "--no-debug"));
+    add(*s, "run_joy2", jb, ROOT, kit.words("tests", "joyc", "run_joy2.joy"), kit.words("--joyc", jb));
+    add(*s, "check_obj", jb, ROOT, kit.words("tests", "abi", "check_obj.joy"), kit.words("--joyc", jb));
+    add(*s, "check_dll", jb, ROOT, kit.words("tests", "abi", "check_dll.joy"), kit.words("--joyc", jb));
+    add(*s, "check_problems", jb, ROOT, kit.words("tests", "editor", "check_problems.joy"), kit.words("--joyc", jb));
+    add(*s, "check_corpus", jb, work, kit.words("tests", "joyc", "check_corpus.joy"), kit.words("--joyc", jb, "--work", kit.path(work, "check_corpus")));
+    add(*s, "check_regex", jb, ROOT, kit.words("tests", "regex", "check_regex.joy"), kit.words());
+    add(*s, "Joy-0 suite", jb, work, kit.words("tests", "joyc", "run_suites.joy"), kit.words("--joyc", jb, "--joy1"));
+    add(*s, "run_recovery", jb, work, kit.words("tests", "joyc", "run_recovery.joy"), kit.words("--joyc", jb));
+    add(*s, "run_dbg", jb, ROOT, kit.words("tests", "dbg", "run_dbg.joy"), kit.words("--joyc", jb));
+    add(*s, "check_unwind", jb, work, kit.words("tests", "joyc", "check_unwind.joy"), kit.words(jb));
+    add(*s, "check_spec", jb, ROOT, kit.words("tests", "check_spec.joy"), kit.words());
+    add(*s, "Joy-1 suite", jb, work, kit.words("tests", "joyc", "run_suites.joy"), kit.words("--joyc", jb, "--tests", kit.path(ROOT, "tests", "joy1")));
+    add(*s, "check_build", jb, ROOT, kit.words("tests", "joyc", "check_build.joy"), kit.words("--joyc", jb));
+    add(*s, "check_cli", jb, ROOT, kit.words("tests", "cli", "check_cli.joy"), kit.words("--joyc", jb));
+    add(*s, "check_names", jb, ROOT, kit.words("tests", "cli", "check_names.joy"), kit.words("--joyc", jb));
+    add(*s, "check_read4", jb, ROOT, kit.words("tests", "joyc", "check_read4.joy"), kit.words());
+    add(*s, "check_mem1", jb, ROOT, kit.words("tests", "check_mem1.joy"), kit.words("--joyc", jb));
+    add(*s, "run_mem", jb, ROOT, kit.words("tests", "mem", "run_mem.joy"), kit.words("--joyc", jb));
+    add(*s, "run_dbg linux", jb, ROOT, kit.words("tests", "dbg", "run_dbg.joy"), kit.words("--joyc", jb, "--target", "linux-x64"));
+    add(*s, "run_mem linux", jb, ROOT, kit.words("tests", "mem", "run_mem.joy"), kit.words("--joyc", jb, "--target", "linux-x64"));
+    add(*s, "run_mem macos", jb, ROOT, kit.words("tests", "mem", "run_mem.joy"), kit.words("--joyc", jb, "--target", "macos-arm64"));
+    add(*s, "check_real linux", jb, ROOT, kit.words("tests", "real", "check_real.joy"), kit.words("--joyc", jb, "--target", "linux-x64"));
+    add(*s, "check_real macos", jb, ROOT, kit.words("tests", "real", "check_real.joy"), kit.words("--joyc", jb, "--target", "macos-arm64"));
+    add(*s, "check_lines", jb, ROOT, kit.words("tests", "joyc", "check_lines.joy"), kit.words());
+    add(*s, "check_docs", jb, ROOT, kit.words("tests", "docs", "check_docs.joy"), kit.words());
+    return s;
+}
+
+// The suites of all that run on Linux or macOS.
+unix_suites :: (all: []Suite) -> [..]Suite {
+    own := "linux";
+    other := " macos";
+    if !kit.on_linux() {
+        own = "macos";
+        other = " linux";
+    }
+    s: [..]Suite;
+    for x in all {
+        keep := !str.ends_with(x.name, other);
+        for y in all { if str.equal(x.name, fmt.sprint("% %", y.name, own)) { keep = false; } }
+        for w in str.split(WINDOWS_SUITES, ",") { if str.equal(w, x.name) { keep = false; } }
+        for w in str.split(LINUX_SUITES, ",") { if !kit.on_linux() && str.equal(w, x.name) { keep = false; } }
+        if keep { array_add(*s, x); }
+    }
+    return s;
+}
+
+// A suite: joyc runs the runner (a path under ROOT, in parts) with the
+// arguments after "--".
+add :: (s: *[..]Suite, name: string, joyc: string, directory: string, runner: []string, arguments: []string) {
+    x: Suite;
+    x.name = name;
+    x.directory = directory;
+    p := ROOT;
+    for part in runner { p = os.join(p, part); }
+    array_add(*x.words, joyc);
+    array_add(*x.words, "run");
+    array_add(*x.words, p);
+    array_add(*x.words, "--");
+    for a in arguments { array_add(*x.words, a); }
+    array_add(s, x);
+}
+
+result_text :: (exit_code: s64) -> string {
+    if exit_code == 0 { return "ok"; }
+    return "FAIL";
+}
+
+// ns as seconds with one decimal, such as "41.2 s".
+seconds :: (ns: s64) -> string {
+    tenths := ns / 100000000;
+    return fmt.sprint("%.% s", tenths / 10, tenths % 10);
+}
+
+// s with spaces before it, to width.
+right :: (s: string, width: s64) -> string {
+    t := s;
+    while t.count < width { t = fmt.sprint(" %", t); }
+    return t;
+}
+
+pad :: (s: string, width: s64) -> string {
+    t := s;
+    while t.count < width { t = fmt.sprint("% ", t); }
+    return t;
+}
+
+// The last line of output, or of errors when output is empty.
+last_line :: (output: string, errors: string) -> string {
+    out := kit.lines(str.trim(output));
+    if out.count == 0 { out = kit.lines(str.trim(errors)); }
+    if out.count == 0 { return ""; }
+    return out[out.count - 1];
+}
+
+tail :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[s.count - n..<s.count];
+}

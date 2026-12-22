@@ -1,0 +1,243 @@
+// pkg: the package tool of joy (docs/plan/packages-and-builds.md, D28,
+// D40). joy.exe runs it in its interpreter for these commands, in the
+// folder of a project:
+//
+//     joy get
+//         makes joy.lock and the store match joy.pkg: picks one version
+//         of each package by minimal version selection, starting from
+//         the versions joy.lock already has, fetches each with Git into
+//         the store, keyed by the SHA-256 of its content, and writes
+//         joy.lock. A pinned version whose content changed, or one that
+//         its author retracted, stops it, unless joy.pkg replaces it.
+//     joy update [--accept] [--min-age <days>] [<package> ...]
+//         for each package of joy.lock (or the ones named), the newest
+//         version that is not retracted and at least 7 days old (--min-age
+//         sets the days for the packages named, or all): shows the source
+//         diff, its new dependencies and the new rights it needs. Writes
+//         joy.lock only with --accept.
+//     joy vendor
+//         copies each package of joy.lock into vendor/<name>/, checking
+//         its content against joy.lock, and writes its SHA-256 to
+//         vendor/<name>.sha; a build then uses that copy, and stops when
+//         joy.lock has another version.
+//
+// Getting a package runs none of its code: the tool reads joy.pkg, Git
+// history and Git objects as data (git cat-file: no .gitattributes, no
+// filters).
+// Formats (manifest.joy): joy.pkg, written by people, and joy.lock,
+// written here and read by joyc (src/joyc/load.joy).
+
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+hash :: #import "std/hash";
+sort :: #import "std/sort";
+time :: #import "std/time";
+
+DEFAULT_MIN_AGE_DAYS :: 7;
+
+main :: () -> s64 {
+    words := os.args();
+    if words.count < 2 { usage(); }
+    command := words[1];
+    if str.equal(command, "get") {
+        if words.count != 2 { usage(); }
+        return command_get();
+    }
+    if str.equal(command, "vendor") {
+        if words.count != 2 { usage(); }
+        return command_vendor();
+    }
+    if str.equal(command, "update") {
+        accept := false;
+        min_age := -1;
+        names: [..]string;
+        i := 2;
+        while i < words.count {
+            w := words[i];
+            if str.equal(w, "--accept") {
+                accept = true;
+            } else if str.equal(w, "--min-age") && i + 1 < words.count {
+                n, ok := str.to_int(words[i + 1]);
+                if !ok || n < 0 { usage(); }
+                min_age = n;
+                i += 1;
+            } else if str.starts_with(w, "-") {
+                usage();
+            } else {
+                array_add(*names, w);
+            }
+            i += 1;
+        }
+        return command_update(accept, min_age, names);
+    }
+    usage();
+    return 2;
+}
+
+usage :: () {
+    print("usage: joy get\n       joy update [--accept] [--min-age <days>] [<package> ...]\n       joy vendor\n");
+    os.exit(2);
+}
+
+// Stops the tool with a message and exit code 1.
+fail :: (format: string, args: ..Any) {
+    print("joy: error: %\n", fmt.sprint(format, ..args));
+    os.exit(1);
+}
+
+// --- get ---
+
+command_get :: () -> s64 {
+    project := read_project();
+    lock := read_lock("joy.lock");
+    minimums: [..]Require;
+    chosen := resolve(project, lock, minimums);
+    check_retracted(project, chosen);
+    new_lock := store_all(project, chosen, lock);
+    report(chosen, lock, project);
+    write_lock("joy.lock", new_lock, project);
+    return 0;
+}
+
+// Prints one line per chosen package: new, the same, or changed, and the
+// replacements of joy.pkg.
+report :: (chosen: []Choice, lock: Lock, project: Manifest) {
+    for c in chosen {
+        old, was := locked(lock, c.name);
+        state := "new";
+        if was && str.equal(old.version, c.version) && str.equal(old.commit, c.commit) { state = "locked"; }
+        if was && !str.equal(old.version, c.version) { state = fmt.sprint("was %", old.version); }
+        print("% % % % (%)\n", c.name, c.version, c.commit[0..<12], c.sha[0..<16], state);
+    }
+    for r in project.replaces { print("replace % %: from joy.pkg\n", r.name, r.version); }
+}
+
+// Stops when a chosen version is retracted by its author, unless joy.pkg
+// replaces that package (the project's override).
+check_retracted :: (project: Manifest, chosen: []Choice) {
+    for c in chosen {
+        if replaced(project, c.name) { continue; }
+        why, is := retracted(c.url, c.version);
+        if is { fail("% % is retracted (%); pick another version with joy update, or replace it in joy.pkg", c.name, c.version, why); }
+    }
+}
+
+// --- update ---
+
+command_update :: (accept: bool, min_age: s64, names: []string) -> s64 {
+    project := read_project();
+    lock := read_lock("joy.lock");
+    if lock.packages.count == 0 { fail("no joy.lock here; run joy get first"); }
+    for n in names {
+        old, was := locked(lock, n);
+        if !was { fail("% is not in joy.lock", n); }
+    }
+    now := time.now_ns() / 1000000000;
+    minimums: [..]Require;
+    for old in lock.packages {
+        if names.count > 0 && !contains(names, old.name) { continue; }
+        days := DEFAULT_MIN_AGE_DAYS;
+        if min_age >= 0 { days = min_age; }
+        next, found, note := newest_version(old, days, now);
+        if !found {
+            print("% %: no newer version%\n", old.name, old.version, note);
+            continue;
+        }
+        show_update(old, next, now);
+        r: Require;
+        r.name = old.name;
+        r.url = old.url;
+        r.version = next;
+        array_add(*minimums, r);
+    }
+    if minimums.count == 0 { return 0; }
+    if !accept {
+        print("joy.lock not changed; run joy update --accept to take these versions\n");
+        return 0;
+    }
+    chosen := resolve(project, lock, minimums);
+    check_retracted(project, chosen);
+    new_lock := store_all(project, chosen, lock);
+    report(chosen, lock, project);
+    write_lock("joy.lock", new_lock, project);
+    print("joy.lock written\n");
+    return 0;
+}
+
+// The newest version of the package of old that is newer than old, not
+// retracted, and at least days days old; or false, with a note on the
+// versions it passed over.
+newest_version :: (old: Locked, days: s64, now: s64) -> string, bool, string {
+    repo := fetch(old.url);
+    notes: [..]string;
+    for v in versions(repo) {
+        if !version_less(old.version, v) { break; }
+        why, is := retracted(old.url, v);
+        if is {
+            array_add(*notes, fmt.sprint("% is retracted (%)", v, why));
+            continue;
+        }
+        age := now - commit_time(repo, commit_of(repo, v));
+        if age < days * 86400 {
+            array_add(*notes, fmt.sprint("% is % days old, under the minimum of %", v, age / 86400, days));
+            continue;
+        }
+        return v, true, "";
+    }
+    if notes.count == 0 { return "", false, ""; }
+    b: str.Builder;
+    str.append(*b, " (");
+    for n, i in notes {
+        if i > 0 { str.append(*b, "; "); }
+        str.append(*b, n);
+    }
+    str.append(*b, ")");
+    return "", false, str.to_string(*b);
+}
+
+// Shows what an update brings: its age, the source diff, the new
+// dependencies and the new rights it needs at compile time.
+show_update :: (old: Locked, next: string, now: s64) {
+    repo := fetch(old.url);
+    commit := commit_of(repo, next);
+    print("update % % -> % (published % days ago)\n", old.name, old.version, next, (now - commit_time(repo, commit)) / 86400);
+    print("%", git(repo, "diff", "--stat", "--patch", old.commit, commit));
+    before := manifest_at(repo, old.commit);
+    after := manifest_at(repo, commit);
+    for r in after.requires {
+        if !has_require(before, r.name) { print("new dependency: % % %\n", r.name, r.version, r.url); }
+    }
+    for n in after.needs {
+        if !contains(before.needs, n) { print("new right needed at compile time: % (joy.pkg must grant it)\n", n); }
+    }
+}
+
+has_require :: (m: Manifest, name: string) -> bool {
+    for r in m.requires { if str.equal(r.name, name) { return true; } }
+    return false;
+}
+
+contains :: (xs: []string, x: string) -> bool {
+    for y in xs { if str.equal(x, y) { return true; } }
+    return false;
+}
+
+// --- vendor ---
+
+command_vendor :: () -> s64 {
+    lock := read_lock("joy.lock");
+    if lock.packages.count == 0 { fail("no joy.lock here; run joy get first"); }
+    for p in lock.packages {
+        from := os.join(store_dir(), p.sha);
+        if !os.exists(fmt.sprint("%.ok", from)) { fail("% % is not in the store; run joy get", p.name, p.version); }
+        to := os.join("vendor", p.name);
+        remove_tree(to);
+        copy_tree(from, to);
+        got := folder_hash(to);
+        if !str.equal(got, p.sha) { fail("vendor/% does not match joy.lock (% against %)", p.name, got[0..<16], p.sha[0..<16]); }
+        if !os.write_file(fmt.sprint("%.sha", to), fmt.sprint("%\n", p.sha)) { fail("cannot write %.sha", to); }
+        print("vendor/% % %\n", p.name, p.version, p.sha[0..<16]);
+    }
+    return 0;
+}

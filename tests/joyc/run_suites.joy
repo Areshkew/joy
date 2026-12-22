@@ -1,0 +1,346 @@
+// run_suites: runs the Joy-0 or Joy-1 test suite against joyc, without a
+// Python adapter: in mode build each test is built with "joyc build" and
+// the .exe is run, and in mode run each test is run by "joyc run" (the
+// work of the Python adapters build_run.py and run_ir.py, removed in
+// 2.6.9). A compile error is passed on with "error E0123:" written as
+// "error: E0123:", the form the test runner looks for. Each test runs in
+// its own folder under tests/work/, several at a time, and the lines are
+// printed as tests/run_joy0_tests.py prints them.
+//
+// Usage: joy run tests/joyc/run_suites.joy [-- --joyc <exe>] [--mode build|run] [--tests <folder>] [--joy1]
+// --joyc is build/joyc/joyc.exe unless it is given. --tests is tests/joy0
+// unless it is given. --joy1 skips the tests whose second line is
+// "// Joy-0 only: <reason>".
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+
+ERROR_LINE: kit.Regex;
+ERROR_FIX: kit.Regex;
+HEADER_RE: kit.Regex;
+
+TestInfo :: struct {
+    name: string;
+    path: string;
+    work: string;
+    exe: string;
+    kind: string;
+    value: s64;
+    input: string;
+    want_out: string;
+}
+
+SimpleResult :: struct {
+    code: s64;
+    output: string;
+    errors: string;
+    timed_out: bool;
+    started: bool;
+}
+
+absolute_path :: (p: string) -> string {
+    if kit.is_absolute(p) { return p; }
+    return os.join(os.current_directory(), p);
+}
+
+normalize_dir :: (p: string) -> string {
+    q := p;
+    while q.count > 3 && os.is_separator(q[q.count - 1]) { q = q[0..<q.count - 1]; }
+    return q;
+}
+
+join_two :: (a: string, b: string) -> string {
+    text: str.Builder;
+    str.append(*text, a);
+    str.append(*text, b);
+    return str.to_string(*text);
+}
+
+py_bool :: (v: bool) -> string {
+    if v { return "True"; }
+    return "False";
+}
+
+head :: (s: string, n: s64) -> string {
+    if n < s.count { return s[0..<n]; }
+    return s;
+}
+
+slice_20 :: (s: string, at: s64) -> string {
+    if at >= s.count { return ""; }
+    end := at + 20;
+    if end > s.count { end = s.count; }
+    return s[at..<end];
+}
+
+without_extension :: (p: string) -> string {
+    ext := os.extension(p);
+    if ext.count == 0 { return p; }
+    return p[0..<p.count - ext.count];
+}
+
+read_optional :: (p: string) -> string {
+    if !os.exists(p) { return ""; }
+    data, ok := os.read_file(p);
+    if !ok { return ""; }
+    return data;
+}
+
+read_header :: (p: string) -> string, s64 {
+    data, ok := os.read_file(p);
+    if !ok { return "", 0; }
+    end_idx := str.find_byte(data, #char "\n");
+    line := data;
+    if end_idx >= 0 { line = data[0..<end_idx]; }
+    while line.count > 0 && (line[line.count - 1] == #char "\r" || line[line.count - 1] == #char "\n") {
+        line = line[0..<line.count - 1];
+    }
+    found := kit.full_match(HEADER_RE, line);
+    if !found.ok { return "", 0; }
+    kind_name := kit.group(found, line, 1);
+    digits := kit.group(found, line, 2);
+    num, num_ok := str.to_int(digits);
+    if !num_ok { return "", 0; }
+    return kind_name, num;
+}
+
+joy0_only :: (p: string) -> bool {
+    data, ok := os.read_file(p);
+    if !ok { return false; }
+    first_end := str.find_byte(data, #char "\n");
+    if first_end < 0 { return false; }
+    rest_start := first_end + 1;
+    second_end := str.find_from(data, "\n", rest_start);
+    second := data[rest_start..<data.count];
+    if second_end >= 0 { second = data[rest_start..<second_end]; }
+    return str.starts_with(second, "// Joy-0 only:");
+}
+
+first_line :: (data: string) -> string {
+    text := str.trim(data);
+    if text.count == 0 { return "(nothing)"; }
+    i := 0;
+    while i < text.count && text[i] != 10 && text[i] != 13 { i += 1; }
+    return text[0..<i];
+}
+
+py_bytes_repr :: (s: string) -> string {
+    has_single := false;
+    has_double := false;
+    for c in s {
+        if c == #char "'" { has_single = true; }
+        if c == #char "\"" { has_double = true; }
+    }
+    use_double := has_single && !has_double;
+    quote: u8 = #char "'";
+    if use_double { quote = #char "\""; }
+    out: str.Builder;
+    str.append(*out, "b");
+    str.append_byte(*out, quote);
+    digits := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" {
+            str.append(*out, "\\\\");
+        } else if c == quote {
+            str.append_byte(*out, #char "\\");
+            str.append_byte(*out, quote);
+        } else if c == 9 {
+            str.append(*out, "\\t");
+        } else if c == 10 {
+            str.append(*out, "\\n");
+        } else if c == 13 {
+            str.append(*out, "\\r");
+        } else if c >= 32 && c < 127 {
+            str.append_byte(*out, c);
+        } else {
+            str.append(*out, "\\x");
+            str.append_byte(*out, digits[c >> 4]);
+            str.append_byte(*out, digits[c & 15]);
+        }
+    }
+    str.append_byte(*out, quote);
+    return str.to_string(*out);
+}
+
+describe_diff :: (got: string, want: string) -> string {
+    i := 0;
+    while i < got.count && i < want.count && got[i] == want[i] { i += 1; }
+    return fmt.sprint("stdout differs at byte %: got %, want %", i,
+        py_bytes_repr(slice_20(got, i)), py_bytes_repr(slice_20(want, i)));
+}
+
+evaluate :: (info: TestInfo, proc: SimpleResult, timeout_s: s64) -> bool, string {
+    if info.kind.count == 0 {
+        return false, "first line is not '// exit: N' or '// error: N'";
+    }
+    if proc.timed_out {
+        return false, fmt.sprint("timed out after % s", timeout_s);
+    }
+    if !proc.started {
+        return false, "could not start the command: cannot start joyc";
+    }
+    if str.equal(info.kind, "error") {
+        if proc.code != 1 {
+            return false, fmt.sprint("exit %, want 1 (compile error); stderr: %", proc.code, first_line(proc.errors));
+        }
+        found := kit.search(ERROR_LINE, proc.errors);
+        if !found.ok {
+            return false, fmt.sprint("no '<file>:<line>:<column>: error:' line in stderr: %", first_line(proc.errors));
+        }
+        line_text := kit.group(found, proc.errors, 1);
+        line_num, num_ok := str.to_int(line_text);
+        if !num_ok || line_num != info.value {
+            return false, fmt.sprint("error on line %, want line %: %", line_text, info.value, first_line(proc.errors));
+        }
+        return true, "";
+    }
+    if proc.code != info.value {
+        return false, fmt.sprint("exit %, want %; stderr: %", proc.code, info.value, first_line(proc.errors));
+    }
+    if !str.equal(proc.output, info.want_out) {
+        return false, describe_diff(proc.output, info.want_out);
+    }
+    return true, "";
+}
+
+main :: () -> s64 {
+    ERROR_LINE = kit.regex(":(\\d+):(\\d+): error:");
+    ERROR_FIX = kit.regex(": error (E\\d+):");
+    HEADER_RE = kit.regex("// (exit|error): (\\d+)");
+    opts := kit.options();
+    joyc_arg := kit.option(*opts, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc")));
+    mode_name := kit.option(*opts, "--mode", "build");
+    tests_arg := kit.option(*opts, "--tests", kit.path(kit.root(), "tests", "joy0"));
+    only_joy1 := kit.flag(*opts, "--joy1");
+    kit.rest(*opts);
+    if !str.equal(mode_name, "build") && !str.equal(mode_name, "run") {
+        fmt.eprint("run_suites: --mode needs build or run, not %\n", mode_name);
+        return 2;
+    }
+    joyc := absolute_path(joyc_arg);
+    test_dir := normalize_dir(absolute_path(tests_arg));
+    work_base := kit.path(kit.root(), "tests", "work", os.base_name(test_dir));
+    timeout_s := 60;
+    timeout_ms := timeout_s * 1000;
+
+    all_names := kit.names(test_dir, ".joy");
+    skipped_names: [..]string;
+    selected_names: [..]string;
+    for entry_name in all_names {
+        entry_path := kit.path(test_dir, entry_name);
+        if only_joy1 && joy0_only(entry_path) {
+            array_add(*skipped_names, entry_name);
+        } else {
+            array_add(*selected_names, entry_name);
+        }
+    }
+    kit.make_dirs(work_base);
+    infos: [..]TestInfo;
+    for entry_name in selected_names {
+        test_path := kit.path(test_dir, entry_name);
+        stem := entry_name[0..<entry_name.count - 4];
+        test_work := kit.path(work_base, stem);
+        kit.remove_tree(test_work);
+        kit.make_dirs(test_work);
+        kind_name, expected := read_header(test_path);
+        base_path := without_extension(test_path);
+        info: TestInfo;
+        info.name = entry_name;
+        info.path = test_path;
+        info.work = test_work;
+        info.exe = kit.path(test_work, join_two(stem, ".exe"));
+        info.kind = kind_name;
+        info.value = expected;
+        info.input = read_optional(join_two(base_path, ".in"));
+        info.want_out = read_optional(join_two(base_path, ".out"));
+        array_add(*infos, info);
+    }
+
+    procs: [..]SimpleResult;
+    if str.equal(mode_name, "build") {
+        build_cmds: [..]os.Command;
+        for info in infos {
+            cmd: os.Command;
+            cmd.words = kit.words(joyc, "build", "-o", info.exe, info.path);
+            cmd.input = info.input;
+            cmd.directory = info.work;
+            cmd.timeout_ms = timeout_ms;
+            array_add(*build_cmds, cmd);
+        }
+        build_results := os.run_processes(build_cmds, kit.cpu_count());
+        exe_cmds: [..]os.Command;
+        exe_which: [..]s64;
+        for br, idx in build_results {
+            simple: SimpleResult;
+            simple.code = br.exit_code;
+            simple.output = br.output;
+            simple.errors = kit.replace_all(ERROR_FIX, br.errors, ": error: \\1:");
+            simple.timed_out = br.timed_out;
+            simple.started = br.started;
+            array_add(*procs, simple);
+            if br.started && !br.timed_out && br.exit_code == 0 {
+                exe_cmd: os.Command;
+                exe_cmd.words = kit.words(infos[idx].exe);
+                exe_cmd.input = infos[idx].input;
+                exe_cmd.directory = infos[idx].work;
+                exe_cmd.timeout_ms = timeout_ms;
+                array_add(*exe_cmds, exe_cmd);
+                array_add(*exe_which, idx);
+            }
+        }
+        exe_results := os.run_processes(exe_cmds, kit.cpu_count());
+        for er, eidx in exe_results {
+            target := exe_which[eidx];
+            if !er.started {
+                procs[target].started = false;
+                procs[target].errors = join_two(procs[target].errors, er.errors);
+            } else {
+                procs[target].output = join_two(procs[target].output, er.output);
+                procs[target].errors = join_two(procs[target].errors, er.errors);
+                procs[target].code = er.exit_code;
+                if er.timed_out { procs[target].timed_out = true; }
+            }
+        }
+    } else {
+        run_cmds: [..]os.Command;
+        for info in infos {
+            cmd: os.Command;
+            cmd.words = kit.words(joyc, "run", info.path);
+            cmd.input = info.input;
+            cmd.directory = info.work;
+            cmd.timeout_ms = timeout_ms;
+            array_add(*run_cmds, cmd);
+        }
+        run_results := os.run_processes(run_cmds, kit.cpu_count());
+        for rr in run_results {
+            simple: SimpleResult;
+            simple.code = rr.exit_code;
+            simple.output = rr.output;
+            simple.errors = kit.replace_all(ERROR_FIX, rr.errors, ": error: \\1:");
+            simple.timed_out = rr.timed_out;
+            simple.started = rr.started;
+            array_add(*procs, simple);
+        }
+    }
+
+    for skip_name in skipped_names {
+        print("SKIP % (Joy-0 only)\n", skip_name);
+    }
+    failed_count := 0;
+    for info, i in infos {
+        verdict, reason := evaluate(info, procs[i], timeout_s);
+        if verdict {
+            print("PASS %\n", info.name);
+        } else {
+            print("FAIL %: %\n", info.name, reason);
+            failed_count += 1;
+        }
+    }
+    passed_count := infos.count - failed_count;
+    total_count := infos.count + skipped_names.count;
+    print("% passed, % failed, % skipped, % total\n", passed_count, failed_count, skipped_names.count, total_count);
+    if failed_count == 0 && infos.count > 0 { return 0; }
+    return 1;
+}

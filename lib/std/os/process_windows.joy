@@ -1,0 +1,195 @@
+// How process.joy starts, reads and ends a process, on Windows.
+
+// A process that start_running started, while its output is read.
+Running :: struct {
+    process: *u8;
+    job: *u8;
+    out: *u8;
+    err: *u8;
+    out_open: bool;
+    err_open: bool;
+    output: str.Builder;
+    errors: str.Builder;
+    buffer: *u8;
+    started: bool;
+    timed_out: bool;
+    timeout_ms: s64;
+    start_ticks: u64;
+    start_count: s64;
+    end_count: s64;     // when the process was seen to end; 0 before
+}
+
+// Waits up to 1 ms for one of the n processes that has not ended yet to
+// end (WaitForMultipleObjects returns at once when one does); sleeps when
+// none is left to wait on, or when there are more than it can wait on.
+wait_any :: (r: *Running, n: s64) {
+    handles: [64]*u8;
+    count := 0;
+    for i in 0..<n {
+        if r[i].started && r[i].end_count == 0 && count < 64 {
+            handles[count] = r[i].process;
+            count += 1;
+        }
+    }
+    if count == 0 || n > 64 {
+        win.Sleep(1);
+        return;
+    }
+    win.WaitForMultipleObjects(cast(u32) count, *handles[0], 0, 1);
+}
+
+// Starts a process as run_process says, suspended, in a new job object,
+// then lets it run. A process that cannot start gives a Running with
+// started false and both pipes closed.
+start_running :: (words: []string, input: string, directory: string, timeout_ms: s64, allocator: Allocator) -> Running {
+    r: Running;
+    r.output.bytes.allocator = allocator;
+    r.errors.bytes.allocator = allocator;
+    r.timeout_ms = timeout_ms;
+    security: win.SecurityAttributes;
+    security.length = size_of(win.SecurityAttributes);
+    security.inherit = 1;
+    in_read: *u8;
+    in_write: *u8;
+    out_write: *u8;
+    err_write: *u8;
+    // The input pipe has room for all of the input, so writing it all
+    // before reading any output does not wait for the process.
+    win.CreatePipe(*in_read, *in_write, *security, cast(u32) (input.count + 4096));
+    win.CreatePipe(*r.out, *out_write, *security, 0);
+    win.CreatePipe(*r.err, *err_write, *security, 0);
+    win.SetHandleInformation(in_write, win.HANDLE_FLAG_INHERIT, 0);
+    win.SetHandleInformation(r.out, win.HANDLE_FLAG_INHERIT, 0);
+    win.SetHandleInformation(r.err, win.HANDLE_FLAG_INHERIT, 0);
+    startup: win.StartupInfo;
+    startup.cb = size_of(win.StartupInfo);
+    startup.flags = win.STARTF_USESTDHANDLES;
+    startup.std_input = in_read;
+    startup.std_output = out_write;
+    startup.std_error = err_write;
+    info: win.ProcessInformation;
+    line := command_line(words);
+    wide_line := to_wide(line);
+    wide_directory: *u16 = null;
+    if directory.count > 0 { wide_directory = to_wide(directory); }
+    win.QueryPerformanceCounter(*r.start_count);
+    r.started = win.CreateProcessW(null, wide_line, null, null, 1, win.CREATE_SUSPENDED, null, wide_directory, *startup, *info) != 0;
+    free(line.data);
+    free(cast(*u8) wide_line);
+    if wide_directory != null { free(cast(*u8) wide_directory); }
+    win.CloseHandle(in_read);
+    win.CloseHandle(out_write);
+    win.CloseHandle(err_write);
+    if !r.started {
+        win.CloseHandle(in_write);
+        win.CloseHandle(r.out);
+        win.CloseHandle(r.err);
+        return r;
+    }
+    r.job = win.CreateJobObjectW(null, null);
+    limits: win.JobExtendedLimits;
+    limits.basic.flags = win.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    win.SetInformationJobObject(r.job, win.JOB_EXTENDED_LIMITS, cast(*u8) *limits, size_of(win.JobExtendedLimits));
+    win.AssignProcessToJobObject(r.job, info.process);
+    win.ResumeThread(info.thread);
+    win.CloseHandle(info.thread);
+    r.process = info.process;
+    r.start_ticks = win.GetTickCount64();
+    r.out_open = true;
+    r.err_open = true;
+    r.buffer = alloc(PIPE_BUFFER);
+    write_handle(in_write, input);
+    win.CloseHandle(in_write);
+    return r;
+}
+
+// Reads what the pipes of r have now; ends the processes of its job when
+// r runs past its timeout. Gives whether it read some bytes.
+poll_running :: (r: *Running) -> bool {
+    moved := false;
+    if r.out_open && pump(r.out, *r.output, *r.out_open, r.buffer) { moved = true; }
+    if r.err_open && pump(r.err, *r.errors, *r.err_open, r.buffer) { moved = true; }
+    if r.started && r.end_count == 0 && win.WaitForSingleObject(r.process, 0) == 0 {
+        win.QueryPerformanceCounter(*r.end_count);
+    }
+    // Checked at every poll, also while the process writes all the time.
+    if r.started && r.timeout_ms >= 0 && !r.timed_out &&
+            cast(s64) (win.GetTickCount64() - r.start_ticks) > r.timeout_ms {
+        win.TerminateJobObject(r.job, 1);
+        r.timed_out = true;
+    }
+    return moved;
+}
+
+// Waits for the process of r, whose pipes are closed, and gives its result.
+finish_running :: (r: *Running) -> ProcessResult {
+    result: ProcessResult;
+    result.started = r.started;
+    result.timed_out = r.timed_out;
+    str.append_byte(*r.output, 0);
+    r.output.bytes.count -= 1;
+    str.append_byte(*r.errors, 0);
+    r.errors.bytes.count -= 1;
+    result.output = str.to_string(*r.output);
+    result.errors = str.to_string(*r.errors);
+    if !r.started { return result; }
+    // A process that closed its pipes may still run: wait for it until the
+    // time left, then end it.
+    if r.timeout_ms >= 0 && !r.timed_out {
+        left := r.timeout_ms - cast(s64) (win.GetTickCount64() - r.start_ticks);
+        if left < 0 { left = 0; }
+        if win.WaitForSingleObject(r.process, cast(u32) left) == win.WAIT_TIMEOUT {
+            win.TerminateJobObject(r.job, 1);
+            r.timed_out = true;
+            result.timed_out = true;
+            r.end_count = 0;
+        }
+    }
+    win.WaitForSingleObject(r.process, win.INFINITE);
+    if r.end_count == 0 { win.QueryPerformanceCounter(*r.end_count); }
+    frequency: s64;
+    win.QueryPerformanceFrequency(*frequency);
+    result.wall_ns = cast(s64) (cast(f64) (r.end_count - r.start_count) * 1000000000.0 / cast(f64) frequency);
+    code: u32;
+    win.GetExitCodeProcess(r.process, *code);
+    result.exit_code = cast(s64) code;
+    accounting: win.JobAccounting;
+    win.QueryInformationJobObject(r.job, win.JOB_BASIC_ACCOUNTING, cast(*u8) *accounting, size_of(win.JobAccounting), null);
+    result.cpu_ns = (accounting.total_user_time + accounting.total_kernel_time) * 100;
+    limits: win.JobExtendedLimits;
+    win.QueryInformationJobObject(r.job, win.JOB_EXTENDED_LIMITS, cast(*u8) *limits, size_of(win.JobExtendedLimits), null);
+    result.peak_memory = cast(s64) limits.peak_job_memory;
+    counters: win.ProcessMemoryCounters;
+    counters.cb = size_of(win.ProcessMemoryCounters);
+    win.K32GetProcessMemoryInfo(r.process, *counters, size_of(win.ProcessMemoryCounters));
+    result.peak_working_set = cast(s64) counters.peak_working_set;
+    win.CloseHandle(r.process);
+    win.CloseHandle(r.job);
+    win.CloseHandle(r.out);
+    win.CloseHandle(r.err);
+    free(r.buffer);
+    return result;
+}
+
+PIPE_BUFFER :: 65536;
+
+// Reads what pipe h has now, if anything, into b, through buffer; gives
+// whether it read some bytes. Sets open.* to false when the pipe is
+// closed and empty.
+pump :: (h: *u8, b: *str.Builder, open: *bool, buffer: *u8) -> bool {
+    available: u32;
+    if win.PeekNamedPipe(h, null, 0, null, *available, null) == 0 {
+        open.* = false;
+        return false;
+    }
+    if available == 0 { return false; }
+    n := available;
+    if n > PIPE_BUFFER { n = PIPE_BUFFER; }
+    done: u32;
+    if win.ReadFile(h, buffer, n, *done, null) == 0 {
+        open.* = false;
+        return false;
+    }
+    str.append(b, string{buffer, cast(s64) done});
+    return true;
+}

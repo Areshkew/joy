@@ -1,0 +1,3 @@
+# Joy-0 tests
+
+These are the Joy-0 test programs. The first line of each `.joy` file is `// exit: N` (expected exit code) or `// error: L` (expected compile error on line `L`), `name.out` holds the exact standard output bytes, and `name.in` is given as standard input. Tests 001 to 057 are programs that run; tests 101 to 150 each have one compile error. Run all tests from the repository root with `py tests/run_joy0_tests.py --interp "py bootstrap/joy0i/joy0i.py"`. The runner gives each test its own working folder under `tests/work/`, prints PASS or FAIL for each test and exits with 0 only when all tests pass.

@@ -1,0 +1,141 @@
+// elf_obj.joy: the ELF .o writer of joyc (docs/specs/elf.md, "Object
+// files"), as coff.joy is for Windows. With out_kind OUT_OBJ, joyc build
+// puts the code and data it would put in an executable into an object file
+// that a C program links with gcc or ld:
+//
+//   sections: 1 .text, 2 .data.rel.ro (.rdata: it has addresses in it), 3
+//   .data, 4 .bss: the numbers are those of SECT_*; then .init_array, with
+//   the address of the start code, the .rela section of each that has
+//   relocations, .note.GNU-stack (the stack is not executable), .symtab
+//   and .strtab
+//   symbols: one per section 1 to 4 (local), then each import (global and
+//   undefined), then each #export procedure (global, in .text)
+//   relocations: R_X86_64_PC32 for a rip-relative field to data,
+//   R_X86_64_GOTPCREL for one to the slot of an import, which the linker
+//   makes, and R_X86_64_64 for an address
+//
+// Joy's own procedures and data are reached through the section symbols,
+// so only the exports can collide with a C name.
+
+ELF_OBJ_IMPORTS :: 5;           // the first symbol of an import
+
+elf_obj_relas: [4]Arena;        // the relocations of sections 1 to 3
+
+// Writes the .o to path; start is the code label of the start code. false
+// (after a message on standard error) if a label is not placed or the file
+// cannot be written.
+elf_write_obj :: (path: *u8, start: s64) -> bool {
+    if !obj_jumps_placed("elf") { return false; }
+    for s in SECT_TEXT..<SECT_BSS { arena_init(*elf_obj_relas[s]); }
+    if !elf_obj_relocate() { return false; }
+    arena_init(*elf_out);
+    elf_nphdrs = 0;
+    elf_header(1, 0);                           // ET_REL
+    elf_sections_start();
+    elf_obj_section(".text", 1, 6, *obj_code);
+    elf_obj_section(".data.rel.ro", 1, 3, *obj_rdata);
+    elf_obj_section(".data", 1, 3, *obj_data);
+    elf_section(".bss", 8, 3, 0, elf_out.used, obj_bss_size);
+    init: Arena;
+    init_rela: Arena;
+    arena_init(*init);
+    arena_init(*init_rela);
+    obj_append(*init, 0, 8);
+    elf_obj_rela(*init_rela, 0, SECT_TEXT, 1, obj_labels()[start].pos);
+    elf_obj_section(".init_array", 14, 3, *init);
+    elf_section_table(14, 0, 0, 8, 8);
+    // Four .rela sections, .note.GNU-stack, then .symtab at 11.
+    elf_obj_rela_section(".rela.text", SECT_TEXT, *elf_obj_relas[SECT_TEXT]);
+    elf_obj_rela_section(".rela.data.rel.ro", SECT_RDATA, *elf_obj_relas[SECT_RDATA]);
+    elf_obj_rela_section(".rela.data", SECT_DATA, *elf_obj_relas[SECT_DATA]);
+    elf_obj_rela_section(".rela.init_array", 5, *init_rela);
+    elf_section(".note.GNU-stack", 1, 0, 0, elf_out.used, 0);
+    symbols: Arena;
+    texts: Arena;
+    arena_init(*symbols);
+    arena_init(*texts);
+    elf_obj_symbols(*symbols, *texts);
+    elf_obj_section(".symtab", 2, 0, *symbols);
+    elf_section_table(2, 12, ELF_OBJ_IMPORTS, 24, 8);
+    elf_obj_section(".strtab", 3, 0, *texts);
+    elf_sections_end();
+    return elf_save(path);
+}
+
+// Appends the bytes of a to the file, at a multiple of 16, as a section.
+elf_obj_section :: (name: string, kind: s64, flags: s64, a: *Arena) {
+    obj_append(*elf_out, 0, obj_align_up(elf_out.used, 16) - elf_out.used);
+    elf_section(name, kind, flags, 0, elf_out.used, a.used);
+    elf_bytes(elf_out.used, a);
+}
+
+// The section of the relocations a of section sect.
+elf_obj_rela_section :: (name: string, sect: s64, a: *Arena) {
+    elf_obj_section(name, 4, 0, a);
+    elf_section_table(4, 11, sect, 24, 8);
+}
+
+// Appends a relocation to a: a field at offset pos, symbol, type and addend.
+elf_obj_rela :: (a: *Arena, pos: s64, symbol: s64, type: s64, addend: s64) {
+    obj_append(a, pos, 8);
+    obj_append(a, type, 4);
+    obj_append(a, symbol, 4);
+    obj_append(a, addend, 8);
+}
+
+// The relocations of obj.joy: one to a label in its own section is filled
+// in, any other gets an ELF relocation. false (after a message) if a label
+// is not placed.
+elf_obj_relocate :: () -> bool {
+    imports := cast(*ObjImport) obj_import_arena.base;
+    import_symbol := cast(*s64) arena_alloc(*misc, (obj_label_count + 1) * 8);
+    for i in 0..<obj_label_count { import_symbol[i] = 0; }
+    for i in 0..<obj_import_count { import_symbol[imports[i].label] = ELF_OBJ_IMPORTS + i; }
+    for i in 0..<obj_reloc_count {
+        r := *obj_relocs()[i];
+        l := *obj_labels()[r.label];
+        a := *elf_obj_relas[r.sect];
+        if l.sect == SECT_NONE && import_symbol[r.label] == 0 {
+            write_error("joy: elf: a relocation to a label that is not placed\n");
+            return false;
+        }
+        if l.sect == SECT_NONE {
+            elf_obj_rela(a, r.pos, import_symbol[r.label], 9, r.addend);        // GOTPCREL
+        } else if r.kind == RELOC_ABS64 {
+            elf_obj_rela(a, r.pos, l.sect, 1, l.pos + r.addend);
+        } else if l.sect == r.sect {
+            obj_set(obj_sect_base(r.sect), r.pos, l.pos + r.addend - r.pos, 4);
+        } else {
+            elf_obj_rela(a, r.pos, l.sect, 2, l.pos + r.addend);
+        }
+    }
+    return true;
+}
+
+// The symbols, with their names in texts.
+elf_obj_symbols :: (symbols: *Arena, texts: *Arena) {
+    obj_append(texts, 0, 1);
+    obj_append(symbols, 0, 24);
+    for s in SECT_TEXT..<SECT_BSS + 1 {
+        obj_append(symbols, 0, 4);
+        obj_append(symbols, 3, 2);              // STB_LOCAL, STT_SECTION
+        obj_append(symbols, s, 2);
+        obj_append(symbols, 0, 16);
+    }
+    imports := cast(*ObjImport) obj_import_arena.base;
+    for i in 0..<obj_import_count {
+        obj_append(symbols, texts.used, 4);
+        obj_append(symbols, 0x10, 4);           // STB_GLOBAL, SHN_UNDEF
+        obj_append(symbols, 0, 16);
+        dwarf_text(texts, imports[i].name);
+    }
+    exports := cast(*ObjExport) obj_export_arena.base;
+    for i in 0..<obj_export_count {
+        obj_append(symbols, texts.used, 4);
+        obj_append(symbols, 0x12, 2);           // STB_GLOBAL, STT_FUNC
+        obj_append(symbols, SECT_TEXT, 2);
+        obj_append(symbols, obj_labels()[exports[i].label].pos, 8);
+        obj_append(symbols, 0, 8);
+        dwarf_text(texts, exports[i].name);
+    }
+}

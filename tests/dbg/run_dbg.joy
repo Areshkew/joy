@@ -1,0 +1,415 @@
+// DBG-2: the PDB in a debugger (milestone 2.4.8, docs/plan/joyc-abi-debug.md).
+//
+// For each program NNN_name.joy of tests/dbg/, builds it with joyc (a debug
+// build, from tests/dbg/, so its paths are as written there) into
+// tests/work/dbg/, then
+//
+//   - runs llvm-pdbutil dump -all on its PDB, which must exit with code 0 and
+//     print no error;
+//   - runs cdbX64.exe with the commands of NNN_name.steps and compares, after
+//     each command, the frames of the program in "k" with the expected ones.
+//
+// A .steps file has one command per line; "#" starts a comment.
+//
+//   bp FILE:LINE          a breakpoint by source line
+//   CMD FRAME...          a cdb command (g, p, t, gu) and the frames of the
+//                         program in "k" after it, top first: name:line when
+//                         the line is in the program's own file,
+//                         name:file:line (file without folders) when it is in
+//                         another one, name alone when the frame has no line.
+//
+// With --target linux-x64 it checks the DWARF of a program for Linux x64 in
+// place of the PDB: gdb in WSL (kit.joy) runs NNN_name.gdb, a .steps file
+// with the commands of gdb (its next goes on to the start of a line after a
+// return, where p of cdb stops). readelf must read the DWARF with no warning.
+// On macOS lldb runs NNN_name.lldb, and dwarfdump --verify reads the DWARF.
+//
+// Usage: joy run tests/dbg/run_dbg.joy [--joyc build/joyc/joyc.exe] [--target linux-x64] [--show]
+// --show prints the frames found after each command, in the .steps format,
+// instead of comparing them.
+// Needs WinDbg (cdbX64.exe) and LLVM (llvm-pdbutil); for Linux, gdb and
+// binutils in WSL; for macOS a Mac with Xcode's tools.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+
+
+PDBUTIL :: "C:\\Program Files\\LLVM\\bin\\llvm-pdbutil.exe";
+FRAME_PATTERN :: "^[0-9a-f]{8}`[0-9a-f]{8} [0-9a-f]{8}`[0-9a-f]{8}\\s+(\\w+)!([^\\s+\\[]+)(?:\\+0x[0-9a-f`]+)?(?: \\[(.+) @ (\\d+)\\])?\\s*$";
+
+LLDB_FRAME_PATTERN :: "^[ *]*frame #\\d+: 0x[0-9a-f]+ [^`]+`([^\\s(]+)(?:\\(.*\\))? at ([^:]+):(\\d+)";
+GDB_FRAME_PATTERN :: "^#\\d+\\s+(?:0x[0-9a-f]+ in )?(\\S+) \\(.*\\) at (.+):(\\d+)$";
+
+Step :: struct {
+    cmd: string;
+    want: [..]string;
+}
+
+Steps :: struct {
+    bps: [..]string;
+    steps: [..]Step;
+}
+
+concat :: (a: string, b: string) -> string {
+    sb: str.Builder;
+    str.append(*sb, a);
+    str.append(*sb, b);
+    return str.to_string(*sb);
+}
+
+concat3 :: (a: string, b: string, c: string) -> string {
+    return concat(concat(a, b), c);
+}
+
+chars_head :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[0..<n];
+}
+
+utf8_replace :: (s: string) -> string {
+    if str.valid(s) { return s; }
+    b: str.Builder;
+    i := 0;
+    while i < s.count {
+        r, n := str.decode(s, i);
+        str.append_rune(*b, r);
+        i += n;
+    }
+    return str.to_string(*b);
+}
+
+text_of :: (s: string) -> string {
+    return kit.unix_lines(utf8_replace(s));
+}
+
+split_ws :: (line: string) -> [..]string {
+    out: [..]string;
+    i := 0;
+    while i < line.count {
+        while i < line.count && str.is_space(line[i]) { i += 1; }
+        if i >= line.count { break; }
+        start := i;
+        while i < line.count && !str.is_space(line[i]) { i += 1; }
+        array_add(*out, line[start..<i]);
+    }
+    return out;
+}
+
+tail_words :: (words: []string) -> [..]string {
+    out: [..]string;
+    for i in 1..<words.count { array_add(*out, words[i]); }
+    return out;
+}
+
+read_steps :: (path: string) -> Steps {
+    st: Steps;
+    content := kit.unix_lines(kit.read(path));
+    for line in kit.lines(content) {
+        cut := line;
+        hash_at := str.find_byte(cut, #char "#");
+        if hash_at >= 0 { cut = cut[0..<hash_at]; }
+        words := split_ws(cut);
+        if words.count == 0 { continue; }
+        if str.equal(words[0], "bp") {
+            array_add(*st.bps, words[1]);
+        } else {
+            item: Step;
+            item.cmd = words[0];
+            item.want = tail_words(words);
+            array_add(*st.steps, item);
+        }
+    }
+    return st;
+}
+
+frames :: (out: string, stem: string, source: string) -> [..]string {
+    re := kit.regex(FRAME_PATTERN);
+    got: [..]string;
+    for line in kit.lines(out) {
+        trimmed := str.trim(line);
+        m := kit.match(re, trimmed);
+        if !m.ok || !str.equal(kit.lower(kit.group(m, trimmed, 1)), kit.lower(stem)) { continue; }
+        name := kit.group(m, trimmed, 2);
+        if !kit.has_group(m, 3) {
+            array_add(*got, name);
+        } else {
+            file := kit.group(m, trimmed, 3);
+            line_no := kit.group(m, trimmed, 4);
+            base := os.base_name(kit.replace(file, "/", "\\"));
+            if str.equal(base, source) {
+                array_add(*got, concat3(name, ":", line_no));
+            } else {
+                array_add(*got, concat3(name, ":", concat3(base, ":", line_no)));
+            }
+        }
+    }
+    return got;
+}
+
+same_words :: (a: []string, b: []string) -> bool {
+    if a.count != b.count { return false; }
+    for i in 0..<a.count {
+        if !str.equal(a[i], b[i]) { return false; }
+    }
+    return true;
+}
+
+pad6 :: (s: string) -> string {
+    if s.count >= 6 { return s; }
+    sb: str.Builder;
+    str.append(*sb, s);
+    for i in s.count..<6 { str.append_byte(*sb, #char " "); }
+    return str.to_string(*sb);
+}
+
+check :: (joyc: string, cdb: string, src: string, show: bool) -> [..]string {
+    base := os.base_name(src);
+    stem := base[0..<base.count - 4];
+    work := kit.path(kit.root(), "tests", "work", "dbg");
+    work = os.join(work, stem);
+    kit.make_dirs(work);
+    exe := os.join(work, concat(stem, ".exe"));
+    cases := kit.path(kit.root(), "tests", "dbg");
+    p := kit.run(kit.words(joyc, "build", "-o", exe, base), cases);
+    if p.exit_code != 0 {
+        return kit.words(fmt.sprint("joyc exit %: %", p.exit_code, chars_head(text_of(concat(p.output, p.errors)), 500)));
+    }
+    problems: [..]string;
+    pdb := os.join(work, concat(stem, ".pdb"));
+    p = kit.run(kit.words(PDBUTIL, "dump", "-all", pdb));
+    out := text_of(concat(p.output, p.errors));
+    error_re := kit.regex("error", kit.IGNORECASE);
+    if p.exit_code != 0 || kit.search(error_re, out).ok {
+        bad: [..]string;
+        for l in kit.lines(out) {
+            if kit.search(error_re, l).ok { array_add(*bad, l); }
+        }
+        joined := "";
+        for i in 0..<bad.count {
+            if i == 3 { break; }
+            if i > 0 { joined = concat(joined, " | "); }
+            joined = concat(joined, bad[i]);
+        }
+        array_add(*problems, fmt.sprint("llvm-pdbutil exit %: %", p.exit_code, joined));
+    }
+    steps_path := os.join(os.dir_name(src), concat(stem, ".steps"));
+    st := read_steps(steps_path);
+    cmds: [..]string;
+    array_add(*cmds, concat("ld ", stem));
+    for b in st.bps { array_add(*cmds, concat3("bp `", b, "`")); }
+    for i in 0..<st.steps.count {
+        array_add(*cmds, st.steps[i].cmd);
+        array_add(*cmds, fmt.sprint(".echo ==STOP %", i));
+        array_add(*cmds, "k");
+    }
+    array_add(*cmds, ".echo ==END");
+    array_add(*cmds, "q");
+    command := concat("l+t; l-s; ", kit.join(cmds, "; "));
+    p = kit.run(kit.words(cdb, "-y", work, "-lines", "-c", command, exe), work, "", 120000);
+    out = text_of(concat(p.output, p.errors));
+    kit.write(os.join(work, "cdb.txt"), kit.replace(out, "\n", "\r\n"));
+    before := out;
+    end_pos := str.find(out, "\n==END\n");
+    if end_pos >= 0 { before = out[0..<end_pos]; }
+    stop_re := kit.regex("^==STOP \\d+$", kit.MULTILINE);
+    segments := kit.split_by(stop_re, before);
+    for i in 0..<st.steps.count {
+        got: [..]string;
+        if i + 1 < segments.count { got = frames(segments[i + 1], stem, base); }
+        cmd := st.steps[i].cmd;
+        if show {
+            print("% %\n", pad6(cmd), kit.join(got, " "));
+        } else if !same_words(got, st.steps[i].want) {
+            array_add(*problems, fmt.sprint("after command % (%): got [%], want [%]", i + 1, cmd, kit.join(got, " "), kit.join(st.steps[i].want, " ")));
+        }
+    }
+    return problems;
+}
+
+// The frames that bt of gdb or lldb wrote in out, in the .steps format.
+bt_frames :: (out: string, source: string, pattern: string) -> [..]string {
+    re := kit.regex(pattern);
+    got: [..]string;
+    for line in kit.lines(out) {
+        m := kit.match(re, line);
+        if !m.ok { continue; }
+        name := kit.group(m, line, 1);
+        file := os.base_name(kit.group(m, line, 2));
+        if str.equal(file, source) {
+            array_add(*got, concat3(name, ":", kit.group(m, line, 3)));
+        } else {
+            array_add(*got, concat3(name, ":", concat3(file, ":", kit.group(m, line, 3))));
+        }
+    }
+    return got;
+}
+
+// What is wrong with the frames after each step, which are in segments from
+// the second on; with show it prints them.
+compare_frames :: (st: *Steps, segments: []string, source: string, pattern: string, show: bool) -> [..]string {
+    problems: [..]string;
+    for i in 0..<st.steps.count {
+        got: [..]string;
+        if i + 1 < segments.count { got = bt_frames(segments[i + 1], source, pattern); }
+        want := st.steps[i].want;
+        if show {
+            print("% %\n", pad6(st.steps[i].cmd), kit.join(got, " "));
+        } else if !same_words(got, want) {
+            array_add(*problems, fmt.sprint("after command % (%): got [%], want [%]", i + 1, st.steps[i].cmd, kit.join(got, " "), kit.join(want, " ")));
+        }
+    }
+    return problems;
+}
+
+check_macos :: (joyc: string, src: string, show: bool) -> [..]string {
+    base := os.base_name(src);
+    stem := base[0..<base.count - 4];
+    work := kit.path(kit.root(), "tests", "work", "dbg-macos", stem);
+    kit.make_dirs(work);
+    exe := os.join(work, stem);
+    cases := kit.path(kit.root(), "tests", "dbg");
+    p := kit.run(kit.words(joyc, "build", "-o", exe, base), cases);
+    if p.exit_code != 0 { return kit.words(fmt.sprint("joyc exit %: %", p.exit_code, chars_head(p.errors, 500))); }
+    problems: [..]string;
+    p = kit.run(kit.words("xcrun", "dwarfdump", "--verify", exe));
+    if p.exit_code != 0 {
+        array_add(*problems, fmt.sprint("dwarfdump exit %: %", p.exit_code, chars_head(concat(p.output, p.errors), 600)));
+    }
+    st := read_steps(os.join(cases, concat(stem, ".lldb")));
+    words := kit.words("xcrun", "lldb", "--no-lldbinit", "--batch");
+    for b in st.bps {
+        at := str.find_byte(b, #char ":");
+        array_add(*words, "-o");
+        array_add(*words, fmt.sprint("breakpoint set --file % --line %", b[0..<at], b[at + 1..<b.count]));
+    }
+    for s in st.steps {
+        array_add(*words, "-o");
+        if str.equal(s.cmd, "delete") { array_add(*words, "breakpoint delete --force"); } else { array_add(*words, s.cmd); }
+        array_add(*words, "-o");
+        array_add(*words, "bt");
+    }
+    array_add(*words, exe);
+    p = kit.run(words, cases, "", 120000);
+    out := concat(p.output, p.errors);
+    kit.write(os.join(work, "lldb.txt"), out);
+    segments := kit.split_by(kit.regex("^\\(lldb\\) bt$", kit.MULTILINE), out);
+    for x in compare_frames(*st, segments, base, LLDB_FRAME_PATTERN, show) { array_add(*problems, x); }
+    return problems;
+}
+
+check_linux :: (joyc: string, src: string, show: bool) -> [..]string {
+    base := os.base_name(src);
+    stem := base[0..<base.count - 4];
+    work := kit.path(kit.root(), "tests", "work", "dbg-linux", stem);
+    kit.make_dirs(work);
+    exe := os.join(work, stem);
+    cases := kit.path(kit.root(), "tests", "dbg");
+    p := kit.run(kit.words(joyc, "build", "--target", "linux-x64", "-o", exe, base), cases);
+    if p.exit_code != 0 {
+        return kit.words(fmt.sprint("joyc exit %: %", p.exit_code, chars_head(text_of(concat(p.output, p.errors)), 500)));
+    }
+    problems: [..]string;
+    p = kit.run(kit.wsl(kit.words("readelf", "-W", "--debug-dump=abbrev,info,decodedline,frames", kit.linux_path(exe))));
+    if p.exit_code != 0 || p.errors.count > 0 || str.contains(p.output, "Warning") {
+        array_add(*problems, fmt.sprint("readelf exit %: %", p.exit_code, chars_head(text_of(p.errors), 300)));
+    }
+    st := read_steps(os.join(os.dir_name(src), concat(stem, ".gdb")));
+    words := kit.wsl(kit.words("gdb", "-nx", "-q", "-batch"));
+    for b in st.bps {
+        array_add(*words, "-ex");
+        array_add(*words, concat("break ", b));
+    }
+    for i in 0..<st.steps.count {
+        array_add(*words, "-ex");
+        array_add(*words, st.steps[i].cmd);
+        array_add(*words, "-ex");
+        array_add(*words, fmt.sprint("echo \\n==STOP %\\n", i));
+        array_add(*words, "-ex");
+        array_add(*words, "bt");
+    }
+    array_add(*words, kit.linux_path(exe));
+    p = kit.run(words, cases, "", 120000);
+    out := text_of(concat(p.output, p.errors));
+    kit.write(os.join(work, "gdb.txt"), out);
+    segments := kit.split_by(kit.regex("^==STOP \\d+$", kit.MULTILINE), out);
+    for x in compare_frames(*st, segments, base, GDB_FRAME_PATTERN, show) { array_add(*problems, x); }
+    return problems;
+}
+
+strip_quotes :: (s: string) -> string {
+    if s.count >= 2 && s[0] == #char "\"" && s[s.count - 1] == #char "\"" {
+        return s[1..<s.count - 1];
+    }
+    return s;
+}
+
+find_on_path :: (name: string) -> string {
+    path_value, ok := os.get_env("PATH");
+    if !ok { return ""; }
+    dirs := str.split(path_value, ";");
+    for d in dirs {
+        dir := strip_quotes(d);
+        if dir.count == 0 { dir = "."; }
+        candidate := os.join(dir, name);
+        if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+        if str.find_byte(name, #char ".") < 0 {
+            for ext in kit.words(".exe", ".bat", ".cmd", ".com") {
+                candidate = os.join(dir, concat(name, ext));
+                if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+            }
+        }
+    }
+    return "";
+}
+
+is_case_name :: (name: string) -> bool {
+    if name.count < 8 { return false; }
+    for i in 0..<3 {
+        if name[i] < #char "0" || name[i] > #char "9" { return false; }
+    }
+    return name[3] == #char "_" && str.ends_with(name, ".joy");
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    def_joyc := kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"));
+    joyc := kit.absolute(kit.option(*o, "--joyc", def_joyc));
+    show := kit.flag(*o, "--show");
+    system := kit.target_option(*o);
+    kit.rest(*o);
+    cdb := find_on_path("cdbX64.exe");
+    if str.equal(cdb, "") && system == .WINDOWS {
+        fmt.eprint("run_dbg: cdbX64.exe not found (install WinDbg)\n");
+        os.exit(1);
+    }
+    cases := kit.path(kit.root(), "tests", "dbg");
+    if system == .WINDOWS { kit.remove_tree(kit.path(kit.root(), "tests", "work", "dbg")); }
+    failed := 0;
+    for name in kit.names(cases, ".joy") {
+        if !is_case_name(name) { continue; }
+        src := os.join(cases, name);
+        if show { print("== %\n", name); }
+        problems: [..]string;
+        if system == .WINDOWS {
+            problems = check(joyc, cdb, src, show);
+        } else if system == .LINUX {
+            problems = check_linux(joyc, src, show);
+        } else {
+            problems = check_macos(joyc, src, show);
+        }
+        if !show || problems.count > 0 {
+            if problems.count > 0 {
+                print("FAIL %\n", name);
+            } else {
+                print("PASS %\n", name);
+            }
+        }
+        for x in problems { print("  %\n", x); }
+        if problems.count > 0 { failed += 1; }
+    }
+    print("run_dbg: % failed\n", failed);
+    if failed > 0 { return 1; }
+    return 0;
+}

@@ -1,0 +1,167 @@
+// io: buffered reading and writing on a handle: a file (os.open_file,
+// os.create_file), a pipe or the console. A Writer keeps its bytes until
+// it is full or flushed, so many small writes make few system calls; a
+// Reader reads big blocks and gives lines from them. The system calls are
+// in io_windows.joy, io_linux.joy, io_macos.joy and io_wasi.joy.
+
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+
+BUFFER_SIZE :: 65536;
+
+// --- Writer ---
+
+Writer :: struct {
+    handle: *u8;
+    buffer: str.Builder;
+    failed: bool;       // a write to the handle failed; the bytes are lost
+}
+
+// A writer to handle h. Its buffer comes from the context's allocator at
+// the first write, or from the one set in w.buffer.bytes.allocator.
+writer :: (h: *u8) -> Writer {
+    w: Writer;
+    w.handle = h;
+    return w;
+}
+
+// Adds s to w's bytes; writes them out when there are BUFFER_SIZE.
+write :: (w: *Writer, s: string) {
+    if w.buffer.bytes.count + s.count > BUFFER_SIZE { flush(w); }
+    if s.count >= BUFFER_SIZE {
+        write_out(w, s);
+        return;
+    }
+    str.append(*w.buffer, s);
+}
+
+// Adds the byte c to w's bytes.
+write_byte :: (w: *Writer, c: u8) {
+    if w.buffer.bytes.count >= BUFFER_SIZE { flush(w); }
+    str.append_byte(*w.buffer, c);
+}
+
+// Adds format with its arguments to w's bytes, as print writes them.
+print :: (w: *Writer, format: string, args: ..Any) {
+    fmt.bprint(*w.buffer, format, ..args);
+    if w.buffer.bytes.count >= BUFFER_SIZE { flush(w); }
+}
+
+// Writes w's bytes to its handle; gives false when this or an earlier
+// write failed.
+flush :: (w: *Writer) -> bool {
+    write_out(w, str.to_string(*w.buffer));
+    str.reset(*w.buffer);
+    return !w.failed;
+}
+
+// Flushes w and gives its memory back. It does not close the handle.
+free_writer :: (w: *Writer) -> bool {
+    ok := flush(w);
+    str.free_builder(*w.buffer);
+    return ok;
+}
+
+// Writes s to w's handle; sets w.failed if that fails.
+write_out :: (w: *Writer, s: string) {
+    at := 0;
+    while at < s.count {
+        done := write_block(w.handle, *s[at], s.count - at);
+        if done < 0 {
+            w.failed = true;
+            return;
+        }
+        at += done;
+    }
+}
+
+// --- Reader ---
+
+Reader :: struct {
+    handle: *u8;
+    bytes: [..]u8;      // read from the handle; bytes before start are used
+    start: s64;
+    done: bool;         // the handle has no more bytes (or failed)
+}
+
+// A reader from handle h. Its memory comes from the context's allocator
+// at the first read, or from the one set in r.bytes.allocator.
+reader :: (h: *u8) -> Reader {
+    r: Reader;
+    r.handle = h;
+    return r;
+}
+
+// Reads one more block from the handle, after the bytes not used yet;
+// gives false when there was none.
+fill :: (r: *Reader) -> bool {
+    if r.done { return false; }
+    // The bytes not used yet move to the front only when the used ones are
+    // at least half, so a long line or read_all copies each byte a few times.
+    if r.start > 0 && r.start * 2 >= r.bytes.count {
+        left := r.bytes.count - r.start;
+        for i in 0..<left { r.bytes.data[i] = r.bytes.data[r.start + i]; }
+        r.bytes.count = left;
+        r.start = 0;
+    }
+    array_reserve(*r.bytes, r.bytes.count + BUFFER_SIZE);
+    done := read_block(r.handle, *r.bytes.data[r.bytes.count], BUFFER_SIZE);
+    if done == 0 {
+        r.done = true;      // the end of a file, or a closed pipe
+        return false;
+    }
+    r.bytes.count += done;
+    return true;
+}
+
+// The next line of r, without its "\n" or "\r\n", and true; or false at
+// the end. The last line need not end with "\n". The line is r's own
+// memory: it is valid until the next read from r.
+read_line :: (r: *Reader) -> string, bool {
+    scanned := r.start;
+    while true {
+        for i in scanned..<r.bytes.count {
+            if r.bytes.data[i] == #char "\n" {
+                end := i;
+                if end > r.start && r.bytes.data[end - 1] == #char "\r" { end -= 1; }
+                line := string{*r.bytes.data[r.start], end - r.start};
+                r.start = i + 1;
+                return line, true;
+            }
+        }
+        offset := r.bytes.count - r.start;
+        if !fill(r) { break; }
+        scanned = r.start + offset;
+    }
+    if r.start == r.bytes.count { return "", false; }
+    line := string{*r.bytes.data[r.start], r.bytes.count - r.start};
+    r.start = r.bytes.count;
+    return line, true;
+}
+
+// Reads up to n bytes of r into p; gives how many (0 at the end).
+read :: (r: *Reader, p: *u8, n: s64) -> s64 {
+    if r.start == r.bytes.count && !fill(r) { return 0; }
+    k := r.bytes.count - r.start;
+    if k > n { k = n; }
+    for i in 0..<k { p[i] = r.bytes.data[r.start + i]; }
+    r.start += k;
+    return k;
+}
+
+// All the bytes left in r, in new memory from allocator.
+read_all :: (r: *Reader, allocator: Allocator = context.allocator) -> string {
+    while fill(r) { }
+    b: str.Builder;
+    b.bytes.allocator = allocator;
+    str.append(*b, string{*r.bytes.data[r.start], r.bytes.count - r.start});
+    str.append_byte(*b, 0);
+    b.bytes.count -= 1;
+    r.start = r.bytes.count;
+    return str.to_string(*b);
+}
+
+// Gives r's memory back. It does not close the handle.
+free_reader :: (r: *Reader) {
+    array_free(*r.bytes);
+}

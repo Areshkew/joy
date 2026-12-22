@@ -1,0 +1,702 @@
+// check_encoder: checks the x64 encoder (src/joyc/x64.joy) against fasm,
+// and the PE writer (src/joyc/pe.joy) end to end.
+//
+// 1. Builds tests/joyc/x64_test.joy with sys.joy, obj.joy, x64.joy, pe.joy and
+//    pe_alone.joy (the few other names pe.joy uses; by joy1 and fasm) and
+//    runs it. It encodes every instruction form for every
+//    register and size the encoder supports and lists them. This script
+//    writes the same instructions as fasm text (use64, format binary),
+//    assembles them, and compares the bytes of every instruction. It also
+//    checks that a jump to a placed label that is near uses the short form,
+//    and that every other jump uses rel32.
+// 2. Builds tests/joyc/pe_test.joy the same way. It makes a small .exe with
+//    the encoder and the PE writer (kernel32 and ntdll imports, .rdata, .data
+//    and its zero tail, loops and calls). This script runs that .exe and
+//    checks its output and exit code, and makes it twice to check that the
+//    two files are byte for byte the same.
+//
+// Usage: joy run tests/joyc/check_encoder.joy
+// Work files go to build/joyc-e/.
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+
+ROOT: string;
+WORK: string;
+JOY1: string;
+FASM: string;
+SRC: string;
+TESTS: string;
+R64: [16]string;
+R32: [16]string;
+R16: [16]string;
+R8: [16]string;
+
+k32 :: #library "kernel32";
+GetCurrentProcessId :: () -> u32 #foreign k32;
+
+Case :: struct {
+    form: string;
+    nums: [..]s64;
+    start: s64;
+    end: s64;
+}
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    WORK = kit.path(ROOT, "build", "joyc-e");
+    JOY1 = kit.path(ROOT, "build", "joy1.exe");
+    FASM = kit.path(os.dir_name(ROOT), "joy-tools", "fasm", "FASM.EXE");
+    SRC = kit.path(ROOT, "src", "joyc");
+    TESTS = kit.path(ROOT, "tests", "joyc");
+    init_regs();
+    kit.make_dirs(WORK);
+    enc_ok := check_encoder();
+    pe_ok := check_pe();
+    ok := pe_ok && enc_ok;
+    if ok {
+        print("PASS\n");
+        return 0;
+    }
+    print("FAIL\n");
+    return 1;
+}
+
+init_regs :: () {
+    R64[0] = "rax"; R64[1] = "rcx"; R64[2] = "rdx"; R64[3] = "rbx";
+    R64[4] = "rsp"; R64[5] = "rbp"; R64[6] = "rsi"; R64[7] = "rdi";
+    R32[0] = "eax"; R32[1] = "ecx"; R32[2] = "edx"; R32[3] = "ebx";
+    R32[4] = "esp"; R32[5] = "ebp"; R32[6] = "esi"; R32[7] = "edi";
+    R16[0] = "ax"; R16[1] = "cx"; R16[2] = "dx"; R16[3] = "bx";
+    R16[4] = "sp"; R16[5] = "bp"; R16[6] = "si"; R16[7] = "di";
+    R8[0] = "al"; R8[1] = "cl"; R8[2] = "dl"; R8[3] = "bl";
+    R8[4] = "spl"; R8[5] = "bpl"; R8[6] = "sil"; R8[7] = "dil";
+    for i in 0..<8 {
+        n := 8 + i;
+        R64[n] = fmt.sprint("r%", n);
+        R32[n] = fmt.sprint("r%d", n);
+        R16[n] = fmt.sprint("r%w", n);
+        R8[n] = fmt.sprint("r%b", n);
+    }
+}
+
+reg_name :: (sz: s64, r: s64) -> string {
+    switch sz {
+    case 1: return R8[r];
+    case 2: return R16[r];
+    case 4: return R32[r];
+    case 8: return R64[r];
+    case: return "";
+    }
+    return "";
+}
+
+size_name :: (sz: s64) -> string {
+    if sz == 1 { return "byte"; }
+    if sz == 2 { return "word"; }
+    if sz == 4 { return "dword"; }
+    if sz == 8 { return "qword"; }
+    return "";
+}
+
+alu_name :: (i: s64) -> string {
+    switch i {
+    case 0: return "add";
+    case 1: return "or";
+    case 2: return "adc";
+    case 3: return "sbb";
+    case 4: return "and";
+    case 5: return "sub";
+    case 6: return "xor";
+    case 7: return "cmp";
+    case: return "";
+    }
+    return "";
+}
+
+unary_name :: (i: s64) -> string {
+    if i == 2 { return "not"; }
+    if i == 3 { return "neg"; }
+    if i == 4 { return "mul"; }
+    if i == 6 { return "div"; }
+    if i == 7 { return "idiv"; }
+    return "";
+}
+
+shift_name :: (i: s64) -> string {
+    if i == 0 { return "rol"; }
+    if i == 1 { return "ror"; }
+    if i == 4 { return "shl"; }
+    if i == 5 { return "shr"; }
+    if i == 7 { return "sar"; }
+    return "";
+}
+
+cc_name :: (i: s64) -> string {
+    switch i {
+    case 0: return "o";
+    case 1: return "no";
+    case 2: return "b";
+    case 3: return "ae";
+    case 4: return "e";
+    case 5: return "ne";
+    case 6: return "be";
+    case 7: return "a";
+    case 8: return "s";
+    case 9: return "ns";
+    case 10: return "p";
+    case 11: return "np";
+    case 12: return "l";
+    case 13: return "ge";
+    case 14: return "le";
+    case 15: return "g";
+    case: return "";
+    }
+    return "";
+}
+
+fop_name :: (op: s64) -> string {
+    if op == 0x51 { return "sqrt"; }
+    if op == 0x58 { return "add"; }
+    if op == 0x59 { return "mul"; }
+    if op == 0x5C { return "sub"; }
+    if op == 0x5E { return "div"; }
+    return "";
+}
+
+tag :: (name: string) -> string {
+    return kit.path(WORK, fmt.sprint("%_%", name, GetCurrentProcessId()));
+}
+
+build :: (name: string, files: []string) -> string {
+    asm := fmt.sprint("%.asm", tag(name));
+    exe := fmt.sprint("%.exe", tag(name));
+    w: [..]string;
+    array_add(*w, JOY1);
+    array_add(*w, asm);
+    for f in files { array_add(*w, f); }
+    r := kit.run(w);
+    if r.exit_code != 0 {
+        if r.output.count > 0 { fmt.eprint("%", r.output); }
+        if r.errors.count > 0 { fmt.eprint("%", r.errors); }
+        fmt.eprint("joy1 failed with exit code %\n", r.exit_code);
+        os.exit(1);
+    }
+    fr := kit.run(kit.words(FASM, asm, exe));
+    if fr.exit_code != 0 {
+        if fr.errors.count > 0 { fmt.eprint("%", fr.errors); }
+        fmt.eprint("fasm failed with exit code %\n", fr.exit_code);
+        os.exit(1);
+    }
+    return exe;
+}
+
+signed_plus :: (n: s64) -> string {
+    if n >= 0 { return fmt.sprint("+%", n); }
+    return fmt.sprint("%", n);
+}
+
+mem_at :: (a: []s64, at: s64) -> string {
+    base := a[at];
+    index := a[at + 1];
+    scale := a[at + 2];
+    disp := a[at + 3];
+    if base == 16 {
+        return fmt.sprint("[X0%]", signed_plus(disp));
+    }
+    b: str.Builder;
+    str.append(*b, "[");
+    str.append(*b, R64[base]);
+    if index != -1 {
+        str.append(*b, "+");
+        str.append(*b, R64[index]);
+        str.append(*b, "*");
+        str.append_int(*b, scale);
+    }
+    if disp != 0 {
+        str.append(*b, signed_plus(disp));
+    }
+    str.append(*b, "]");
+    return str.to_string(*b);
+}
+
+xmm_name :: (r: s64) -> string {
+    return fmt.sprint("xmm%", r);
+}
+
+fsuffix :: (f: s64) -> string {
+    if f == 4 { return "ss"; }
+    return "sd";
+}
+
+fasm_text :: (form: string, a: []s64, length: s64) -> string {
+    if str.equal(form, "mov_rr") {
+        return fmt.sprint("mov %, %", reg_name(a[0], a[1]), reg_name(a[0], a[2]));
+    }
+    if str.equal(form, "mov_rm") {
+        return fmt.sprint("mov %, % %", reg_name(a[0], a[1]), size_name(a[0]), mem_at(a, 2));
+    }
+    if str.equal(form, "mov_mr") {
+        return fmt.sprint("mov % %, %", size_name(a[0]), mem_at(a, 1), reg_name(a[0], a[5]));
+    }
+    if str.equal(form, "mov_ri") {
+        return fmt.sprint("mov %, %", reg_name(a[0], a[1]), a[2]);
+    }
+    if str.equal(form, "mov_mi") {
+        return fmt.sprint("mov % %, %", size_name(a[0]), mem_at(a, 1), a[5]);
+    }
+    if str.equal(form, "movzx_rr") || str.equal(form, "movsx_rr") {
+        prefix := "movzx";
+        if str.equal(form, "movsx_rr") { prefix = "movsx"; }
+        return fmt.sprint("% %, %", prefix, reg_name(a[0], a[2]), reg_name(a[1], a[3]));
+    }
+    if str.equal(form, "movzx_rm") || str.equal(form, "movsx_rm") {
+        prefix := "movzx";
+        if str.equal(form, "movsx_rm") { prefix = "movsx"; }
+        return fmt.sprint("% %, % %", prefix, reg_name(a[0], a[2]), size_name(a[1]), mem_at(a, 3));
+    }
+    if str.equal(form, "movsxd_rr") {
+        return fmt.sprint("movsxd %, %", R64[a[0]], R32[a[1]]);
+    }
+    if str.equal(form, "movsxd_rm") {
+        return fmt.sprint("movsxd %, dword %", R64[a[0]], mem_at(a, 1));
+    }
+    if str.equal(form, "lea") {
+        return fmt.sprint("lea %, %", reg_name(a[0], a[1]), mem_at(a, 2));
+    }
+    if str.equal(form, "push") || str.equal(form, "pop") {
+        return fmt.sprint("% %", form, R64[a[0]]);
+    }
+    if str.equal(form, "alu_rr") {
+        return fmt.sprint("% %, %", alu_name(a[0]), reg_name(a[1], a[2]), reg_name(a[1], a[3]));
+    }
+    if str.equal(form, "alu_rm") {
+        return fmt.sprint("% %, % %", alu_name(a[0]), reg_name(a[1], a[2]), size_name(a[1]), mem_at(a, 3));
+    }
+    if str.equal(form, "alu_mr") {
+        return fmt.sprint("% % %, %", alu_name(a[0]), size_name(a[1]), mem_at(a, 2), reg_name(a[1], a[6]));
+    }
+    if str.equal(form, "alu_ri") {
+        return fmt.sprint("% %, %", alu_name(a[0]), reg_name(a[1], a[2]), a[3]);
+    }
+    if str.equal(form, "alu_mi") {
+        return fmt.sprint("% % %, %", alu_name(a[0]), size_name(a[1]), mem_at(a, 2), a[6]);
+    }
+    if str.equal(form, "test_rr") {
+        return fmt.sprint("test %, %", reg_name(a[0], a[1]), reg_name(a[0], a[2]));
+    }
+    if str.equal(form, "test_mr") {
+        return fmt.sprint("test % %, %", size_name(a[0]), mem_at(a, 1), reg_name(a[0], a[5]));
+    }
+    if str.equal(form, "test_ri") {
+        return fmt.sprint("test %, %", reg_name(a[0], a[1]), a[2]);
+    }
+    if str.equal(form, "test_mi") {
+        return fmt.sprint("test % %, %", size_name(a[0]), mem_at(a, 1), a[5]);
+    }
+    if str.equal(form, "imul_rr") {
+        return fmt.sprint("imul %, %", reg_name(a[0], a[1]), reg_name(a[0], a[2]));
+    }
+    if str.equal(form, "imul_rm") {
+        return fmt.sprint("imul %, % %", reg_name(a[0], a[1]), size_name(a[0]), mem_at(a, 2));
+    }
+    if str.equal(form, "imul_rri") {
+        return fmt.sprint("imul %, %, %", reg_name(a[0], a[1]), reg_name(a[0], a[2]), a[3]);
+    }
+    if str.equal(form, "unary_r") {
+        return fmt.sprint("% %", unary_name(a[0]), reg_name(a[1], a[2]));
+    }
+    if str.equal(form, "unary_m") {
+        return fmt.sprint("% % %", unary_name(a[0]), size_name(a[1]), mem_at(a, 2));
+    }
+    if str.equal(form, "shift_cl") {
+        return fmt.sprint("% %, cl", shift_name(a[0]), reg_name(a[1], a[2]));
+    }
+    if str.equal(form, "shift_ri") {
+        return fmt.sprint("% %, %", shift_name(a[0]), reg_name(a[1], a[2]), a[3]);
+    }
+    if str.equal(form, "shift_m_cl") {
+        return fmt.sprint("% % %, cl", shift_name(a[0]), size_name(a[1]), mem_at(a, 2));
+    }
+    if str.equal(form, "shift_mi") {
+        return fmt.sprint("% % %, %", shift_name(a[0]), size_name(a[1]), mem_at(a, 2), a[6]);
+    }
+    if str.equal(form, "cqo") || str.equal(form, "cdq") || str.equal(form, "ret") {
+        return form;
+    }
+    if str.equal(form, "rep_movsb") { return "rep movsb"; }
+    if str.equal(form, "rep_stosb") { return "rep stosb"; }
+    if str.equal(form, "setcc_r") {
+        return fmt.sprint("set% %", cc_name(a[0]), R8[a[1]]);
+    }
+    if str.equal(form, "setcc_m") {
+        return fmt.sprint("set% byte %", cc_name(a[0]), mem_at(a, 1));
+    }
+    if str.equal(form, "jmp") {
+        dir := "near";
+        if length == 2 { dir = "short"; }
+        return fmt.sprint("jmp % X%", dir, a[0]);
+    }
+    if str.equal(form, "jcc") {
+        dir := "near";
+        if length == 2 { dir = "short"; }
+        return fmt.sprint("j% % X%", cc_name(a[0]), dir, a[1]);
+    }
+    if str.equal(form, "call") {
+        return fmt.sprint("call X%", a[0]);
+    }
+    if str.equal(form, "call_m") {
+        return fmt.sprint("call qword %", mem_at(a, 0));
+    }
+    if str.equal(form, "jmp_m") {
+        return fmt.sprint("jmp qword %", mem_at(a, 0));
+    }
+    if str.equal(form, "call_r") {
+        return fmt.sprint("call %", R64[a[0]]);
+    }
+    if str.equal(form, "movs_rr") {
+        return fmt.sprint("mov% %, %", fsuffix(a[0]), xmm_name(a[1]), xmm_name(a[2]));
+    }
+    if str.equal(form, "movs_rm") {
+        return fmt.sprint("mov% %, % %", fsuffix(a[0]), xmm_name(a[1]), size_name(a[0]), mem_at(a, 2));
+    }
+    if str.equal(form, "movs_mr") {
+        return fmt.sprint("mov% % %, %", fsuffix(a[0]), size_name(a[0]), mem_at(a, 1), xmm_name(a[5]));
+    }
+    if str.equal(form, "movq_xr") {
+        suffix := "q";
+        if a[0] == 4 { suffix = "d"; }
+        return fmt.sprint("mov% %, %", suffix, xmm_name(a[1]), reg_name(a[0], a[2]));
+    }
+    if str.equal(form, "movq_rx") {
+        suffix := "q";
+        if a[0] == 4 { suffix = "d"; }
+        return fmt.sprint("mov% %, %", suffix, reg_name(a[0], a[1]), xmm_name(a[2]));
+    }
+    if str.equal(form, "fop_rr") || str.equal(form, "fop_rm") {
+        op := a[0];
+        f := a[1];
+        name := "";
+        if op == 0x5A {
+            if f == 4 { name = "cvtss2sd"; } else { name = "cvtsd2ss"; }
+        } else {
+            nb: str.Builder;
+            str.append(*nb, fop_name(op));
+            str.append(*nb, fsuffix(f));
+            name = str.to_string(*nb);
+        }
+        src := xmm_name(a[3]);
+        if str.equal(form, "fop_rm") {
+            src = fmt.sprint("% %", size_name(f), mem_at(a, 3));
+        }
+        return fmt.sprint("% %, %", name, xmm_name(a[2]), src);
+    }
+    if str.equal(form, "ucomi_rr") {
+        return fmt.sprint("ucomi% %, %", fsuffix(a[0]), xmm_name(a[1]), xmm_name(a[2]));
+    }
+    if str.equal(form, "ucomi_rm") {
+        return fmt.sprint("ucomi% %, % %", fsuffix(a[0]), xmm_name(a[1]), size_name(a[0]), mem_at(a, 2));
+    }
+    if str.equal(form, "xorp_rr") {
+        suffix := "d";
+        if a[0] == 4 { suffix = "s"; }
+        return fmt.sprint("xorp% %, %", suffix, xmm_name(a[1]), xmm_name(a[2]));
+    }
+    if str.equal(form, "xorp_rm") {
+        suffix := "d";
+        if a[0] == 4 { suffix = "s"; }
+        return fmt.sprint("xorp% %, dqword %", suffix, xmm_name(a[1]), mem_at(a, 2));
+    }
+    if str.equal(form, "cvtsi2s_rr") {
+        return fmt.sprint("cvtsi2% %, %", fsuffix(a[0]), xmm_name(a[2]), reg_name(a[1], a[3]));
+    }
+    if str.equal(form, "cvtsi2s_rm") {
+        return fmt.sprint("cvtsi2% %, % %", fsuffix(a[0]), xmm_name(a[2]), size_name(a[1]), mem_at(a, 3));
+    }
+    if str.equal(form, "cvtts2si_rr") {
+        return fmt.sprint("cvtt%2si %, %", fsuffix(a[1]), reg_name(a[0], a[2]), xmm_name(a[3]));
+    }
+    if str.equal(form, "cvtts2si_rm") {
+        return fmt.sprint("cvtt%2si %, % %", fsuffix(a[1]), reg_name(a[0], a[2]), size_name(a[1]), mem_at(a, 3));
+    }
+    fmt.eprint("unknown form in x64_test output: %\n", form);
+    os.exit(1);
+    return "";
+}
+
+split_ws :: (s: string) -> [..]string {
+    out: [..]string;
+    i := 0;
+    while i < s.count {
+        while i < s.count && str.is_space(s[i]) { i += 1; }
+        if i >= s.count { break; }
+        start := i;
+        while i < s.count && !str.is_space(s[i]) { i += 1; }
+        array_add(*out, s[start..<i]);
+    }
+    return out;
+}
+
+u32_at :: (data: string, off: s64) -> s64 {
+    return cast(s64) data[off] + cast(s64) data[off + 1] * 256 + cast(s64) data[off + 2] * 65536 +
+           cast(s64) data[off + 3] * 16777216;
+}
+
+hex_bytes :: (s: string) -> string {
+    b: str.Builder;
+    digits := "0123456789abcdef";
+    for c, i in s {
+        if i > 0 { str.append_byte(*b, #char " "); }
+        str.append_byte(*b, digits[c >> 4]);
+        str.append_byte(*b, digits[c & 15]);
+    }
+    return str.to_string(*b);
+}
+
+bool_text :: (b: bool) -> string {
+    if b { return "True"; }
+    return "False";
+}
+
+int_list :: (xs: []s64) -> string {
+    b: str.Builder;
+    str.append(*b, "[");
+    for x, i in xs {
+        if i > 0 { str.append(*b, ", "); }
+        str.append_int(*b, x);
+    }
+    str.append(*b, "]");
+    return str.to_string(*b);
+}
+
+bytes_repr :: (s: string) -> string {
+    b: str.Builder;
+    str.append(*b, "b'");
+    digits := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" {
+            str.append(*b, "\\\\");
+        } else if c == #char "'" {
+            str.append(*b, "\\'");
+        } else if c == #char "\n" {
+            str.append(*b, "\\n");
+        } else if c == #char "\r" {
+            str.append(*b, "\\r");
+        } else if c == #char "\t" {
+            str.append(*b, "\\t");
+        } else if c >= 32 && c < 127 {
+            str.append_byte(*b, c);
+        } else {
+            str.append(*b, "\\x");
+            str.append_byte(*b, digits[c >> 4]);
+            str.append_byte(*b, digits[c & 15]);
+        }
+    }
+    str.append(*b, "'");
+    return str.to_string(*b);
+}
+
+has_str :: (xs: []string, x: string) -> bool {
+    for s in xs {
+        if str.equal(s, x) { return true; }
+    }
+    return false;
+}
+
+add_unique :: (xs: *[..]string, x: string) {
+    if !has_str(xs.*, x) { array_add(xs, x); }
+}
+
+remove_str :: (xs: *[..]string, x: string) {
+    for s, i in xs.* {
+        if str.equal(s, x) {
+            for j in i..<xs.*.count - 1 { xs.*[j] = xs.*[j + 1]; }
+            xs.*.count -= 1;
+            return;
+        }
+    }
+}
+
+add_placed :: (labels: *[..]s64, offsets: *[..]s64, label: s64, off: s64) {
+    for l, i in labels.* {
+        if l == label {
+            offsets.*[i] = off;
+            return;
+        }
+    }
+    array_add(labels, label);
+    array_add(offsets, off);
+}
+
+placed_get :: (labels: []s64, offsets: []s64, label: s64) -> s64 {
+    for l, i in labels {
+        if l == label { return offsets[i]; }
+    }
+    return 0;
+}
+
+check_encoder :: () -> bool {
+    exe := build("x64_test", kit.words(kit.path(SRC, "sys.joy"), kit.path(SRC, "sys_windows.joy"), kit.path(SRC, "obj.joy"), kit.path(SRC, "x64.joy"),
+                                      kit.path(SRC, "x64_unwind.joy"), kit.path(SRC, "pe.joy"), kit.path(TESTS, "pe_alone.joy"), kit.path(TESTS, "x64_test.joy")));
+    code_file := fmt.sprint("%.bin", tag("x64_code"));
+    run := kit.run(kit.words(exe, code_file));
+    if run.exit_code != 0 {
+        fmt.eprint("x64_test failed (%): %\n", run.exit_code, run.errors);
+        os.exit(1);
+    }
+    code := kit.read(code_file);
+    cases: [..]Case;
+    placed_labels: [..]s64;
+    placed_offsets: [..]s64;
+    for line in kit.lines(run.output) {
+        parts := str.split(line, " @ ");
+        head := parts[0];
+        where := parts[1];
+        words := split_ws(head);
+        ww := split_ws(where);
+        start, ok_start := str.to_int(ww[0]);
+        end, ok_end := str.to_int(ww[1]);
+        nums: [..]s64;
+        for i in 1..<words.count {
+            v, ok := str.to_int(words[i]);
+            if ok { array_add(*nums, v); }
+        }
+        c: Case;
+        c.form = words[0];
+        c.nums = nums;
+        c.start = start;
+        c.end = end;
+        array_add(*cases, c);
+        if str.equal(c.form, "label") {
+            add_placed(*placed_labels, *placed_offsets, nums[0], start);
+        }
+    }
+    if cases.count == 0 || cases[cases.count - 1].end != code.count {
+        fmt.eprint("x64_test: the listed instructions do not cover the code file\n");
+        os.exit(1);
+    }
+    lines: [..]string;
+    array_add(*lines, "use64");
+    jump_errors: [..]string;
+    seen: [..]string;
+    for c, k in cases {
+        array_add(*lines, fmt.sprint("I%:", k));
+        if str.equal(c.form, "label") {
+            array_add(*lines, fmt.sprint("X%:", c.nums[0]));
+            add_unique(*seen, fmt.sprint("%", c.nums[0]));
+            continue;
+        }
+        if str.equal(c.form, "jmp") || str.equal(c.form, "jcc") {
+            label := c.nums[c.nums.count - 1];
+            seen_label := has_str(seen, fmt.sprint("%", label));
+            short_fits := false;
+            if seen_label {
+                diff := placed_get(placed_labels, placed_offsets, label) - (c.start + 2);
+                if diff >= -128 && diff <= 127 { short_fits = true; }
+            }
+            is_short := c.end - c.start == 2;
+            if is_short != short_fits {
+                array_add(*jump_errors, fmt.sprint("% % at %: length %, short form expected: %",
+                                                    c.form, int_list(c.nums), c.start, c.end - c.start, bool_text(short_fits)));
+            }
+        }
+        array_add(*lines, fasm_text(c.form, c.nums, c.end - c.start));
+    }
+    array_add(*lines, fmt.sprint("I%:", cases.count));
+    k0 := 0;
+    while k0 < cases.count + 1 {
+        endk := k0 + 32;
+        if endk > cases.count + 1 { endk = cases.count + 1; }
+        b: str.Builder;
+        str.append(*b, "dd ");
+        for k in k0..<endk {
+            if k > k0 { str.append(*b, ", "); }
+            str.append(*b, fmt.sprint("I%", k));
+        }
+        array_add(*lines, str.to_string(*b));
+        k0 += 32;
+    }
+    asm := fmt.sprint("%.asm", tag("x64_fasm"));
+    out := fmt.sprint("%.bin", tag("x64_fasm"));
+    kit.write(asm, fmt.sprint("%\n", kit.join(lines, "\n")));
+    r := kit.run(kit.words(FASM, asm, out));
+    if r.exit_code != 0 {
+        fmt.eprint("fasm failed:\n");
+        if r.output.count > 0 { fmt.eprint("%", r.output); }
+        if r.errors.count > 0 { fmt.eprint("%", r.errors); }
+        fmt.eprint("\n");
+        os.exit(1);
+    }
+    want := kit.read(out);
+    n := cases.count + 1;
+    table_start := want.count - 4 * n;
+    offsets: [..]s64;
+    for i in 0..<n {
+        array_add(*offsets, u32_at(want, table_start + 4 * i));
+    }
+    bad: [..]string;
+    forms: [..]string;
+    for c, k in cases {
+        add_unique(*forms, c.form);
+        mine := code[c.start..<c.end];
+        theirs := want[offsets[k]..<offsets[k + 1]];
+        if !str.equal(mine, theirs) {
+            text := "label";
+            if !str.equal(c.form, "label") {
+                text = fasm_text(c.form, c.nums, c.end - c.start);
+            }
+            array_add(*bad, fmt.sprint("%: joyc %, fasm %", text, hex_bytes(mine), hex_bytes(theirs)));
+        }
+    }
+    instructions := 0;
+    for c in cases {
+        if !str.equal(c.form, "label") { instructions += 1; }
+    }
+    remove_str(*forms, "label");
+    print("encoder: % instructions in % forms, % bytes; % equal to fasm, % different; jump form errors: %\n",
+          instructions, forms.count, code.count, instructions - bad.count, bad.count, jump_errors.count);
+    lim := bad.count;
+    if lim > 20 { lim = 20; }
+    for i in 0..<lim {
+        print("  DIFF %\n", bad[i]);
+    }
+    lim = jump_errors.count;
+    if lim > 20 { lim = 20; }
+    for i in 0..<lim {
+        print("  JUMP %\n", jump_errors[i]);
+    }
+    code_ok := false;
+    if want.count >= code.count {
+        code_ok = str.equal(code, want[0..<code.count]);
+    }
+    return bad.count == 0 && jump_errors.count == 0 && code_ok;
+}
+
+check_pe :: () -> bool {
+    exe := build("pe_test", kit.words(kit.path(SRC, "sys.joy"), kit.path(SRC, "sys_windows.joy"), kit.path(SRC, "obj.joy"), kit.path(SRC, "x64.joy"),
+                                     kit.path(SRC, "x64_unwind.joy"), kit.path(SRC, "pe.joy"), kit.path(TESTS, "pe_alone.joy"), kit.path(TESTS, "pe_test.joy")));
+    outs: [..]string;
+    for i in 1..2 {
+        made := fmt.sprint("%.exe", tag(fmt.sprint("hello%", i)));
+        r := kit.run(kit.words(exe, made));
+        if r.exit_code != 0 {
+            fmt.eprint("pe_test failed (%): %\n", r.exit_code, r.errors);
+            os.exit(1);
+        }
+        array_add(*outs, made);
+    }
+    same := str.equal(kit.read(outs[0]), kit.read(outs[1]));
+    r := kit.run(kit.words(outs[0]));
+    want_out := "hello from joyc 0\r\nhello from joyc 1\r\nhello from joyc 2\r\n";
+    want_code := 100 + 3 + 55;
+    output_ok := str.equal(r.output, want_out);
+    ok := same && output_ok && r.exit_code == want_code;
+    size := kit.read(outs[0]).count;
+    output_text := "as expected";
+    if !output_ok { output_text = bytes_repr(r.output); }
+    print("pe: % bytes, two builds identical: %, output %, exit code % (expected %)\n",
+          size, bool_text(same), output_text, r.exit_code, want_code);
+    return ok;
+}

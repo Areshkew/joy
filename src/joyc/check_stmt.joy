@@ -1,0 +1,669 @@
+// check_stmt.joy: procedure bodies and statements.
+//
+// Each local gets its own bytes below rbp, at the next offset that is a
+// multiple of its alignment; space is never shared between blocks. Only
+// locals count toward the 4096-byte limit (joy0.md section 6). The
+// offset of a local is the distance from rbp to its first byte.
+//
+// The first error in a body makes the rest of it silent: the statement
+// loops stop.
+
+// What checking a body changes; a body checked on demand (ct.joy), in
+// the middle of another body or declaration, saves and restores it.
+CkBodyState :: struct {
+    proc: u32;
+    module: u32;
+    cur: u32;
+    inst: u32;
+    silent: bool;
+    local_count: s64;
+    local_base: s64;
+    locals_end: s64;
+    loops: s64;
+    defers: s64;
+    defer_loops: s64;
+}
+
+// Checks the body of procedure node n once; a #run may have checked it
+// already. ck_decls[d].body says how it went.
+ck_check_body :: (n: u32) {
+    if nodes[n].kind != .D_PROC || ck_flag(n, F_FOREIGN) { return; }
+    d := node_ref[n];
+    if ck_decls[d].kind != .PROC || ck_decls[d].state != 2 || ck_decls[d].body != 0 { return; }
+    s := CkBodyState{ck_proc, ck_module, ck_cur, ck_inst_cur, ck_silent, ck_local_count, ck_local_base, ck_locals_end, ck_loops, ck_defer, ck_defer_loops};
+    ck_local_base = ck_local_count;
+    ck_check_body_now(n, d);
+    ck_decls[d].body = 1;
+    if ck_silent { ck_decls[d].body = 2; }
+    ck_proc = s.proc;
+    ck_module = s.module;
+    ck_cur = s.cur;
+    ck_inst_cur = s.inst;
+    ck_silent = s.silent;
+    ck_local_count = s.local_count;
+    ck_local_base = s.local_base;
+    ck_locals_end = s.locals_end;
+    ck_loops = s.loops;
+    ck_defer = s.defers;
+    ck_defer_loops = s.defer_loops;
+}
+
+// Checks the body of procedure node n (declaration d) now: resets the
+// local and loop state, pushes the parameters as locals (E0404 if a name
+// is declared; E0426 for a bad 'using'), checks the block, and requires a
+// final return (E0601) if it has a return type.
+ck_check_body_now :: (n: u32, d: u32) {
+    ck_proc = d;
+    ck_module = ck_decls[d].module;
+    ck_inst_cur = ck_inst_of(d);
+    ck_cur = 0;
+    ck_silent = false;
+    ck_locals_end = 0;
+    ck_loops = 0;
+    ck_defer = 0;
+    ck_defer_loops = 0;
+    // The parameters differ from each other (ck_signature_now), so only
+    // the module's names need a look.
+    p := nodes[n].a;
+    while p != 0 {
+        if !ck_flag(p, F_CT_PARAM) {
+            if ck_lookup_in(ck_module, ck_nm(p)) != 0 {
+                ck_fail_name(ck_tok(p), 404, "'", ck_nm(p), "' is already declared; Joy-1 has no shadowing");
+                return;
+            }
+            if ck_flag(p, F_USING) {
+                // "using p: T" (Joy-2): T is a struct or a pointer to one.
+                pt := ck_decls[node_ref[p]].ty;
+                ut := pt;
+                if ty_table[ut].kind == .POINTER { ut = ty_table[ut].elem; }
+                if ty_table[ut].kind != .STRUCT {
+                    ck_fail_type(ck_tok(p), 426, "'using' needs a struct or a pointer to a struct, got ", pt, "");
+                    return;
+                }
+            }
+            ck_push_local(node_ref[p]);
+        }
+        p = nodes[p].next;
+    }
+    body := nodes[n].c;
+    ck_block(body);
+    if ck_silent { return; }
+    if ty_table[ck_decls[d].ty].ret != 0 {
+        s := nodes[body].a;
+        while s != 0 && nodes[s].next != 0 { s = nodes[s].next; }
+        if s == 0 || nodes[s].kind != .S_RETURN {
+            ck_fail_name(cast(s64) nodes[body].b, 601, "'", ck_decls[d].name, "' must end with a return statement");
+        }
+    }
+}
+
+// Adds local declaration d to ck_locals. Exits with an error if there
+// are CK_MAX_LOCALS.
+ck_push_local :: (d: u32) {
+    if ck_local_count == CK_MAX_LOCALS {
+        write_error("joy: error: too many locals in one procedure\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    ck_locals[ck_local_count] = d;
+    ck_local_count += 1;
+}
+
+// Adds a local variable to the current scope and gives it frame space.
+// Returns its declaration, or 0 after an error.
+ck_declare_local :: (name: u32, t: s64, ty: u32) -> u32 {
+    if !ck_not_reserved(name, t) { return 0; }
+    if ck_defer > 0 {
+        // Anywhere inside a deferred statement, also in a block, an if or
+        // a for (joy1.md section 9).
+        ck_fail(t, 605, "defer cannot declare a variable");
+        return 0;
+    }
+    if ck_lookup_own(name) != 0 {
+        ck_fail_name(t, 404, "'", name, "' is already declared; Joy-1 has no shadowing");
+        return 0;
+    }
+    if !ck_complete(ty, t) { return 0; }
+    end := round_up(ck_locals_end, ty_table[ty].align) + ty_table[ty].size;
+    if end > CK_MAX_FRAME {
+        ck_fail_name(t, 421, "the locals of '", ck_decls[ck_proc].name, "' use more than 4096 bytes");
+        return 0;
+    }
+    ck_locals_end = end;
+    d := ck_new_decl(.LOCAL, name, 0, ck_module);
+    ck_decls[d].ty = ty;
+    ck_decls[d].offset = end;
+    ck_push_local(d);
+    return d;
+}
+
+// Checks the statements of block b in order, stopping after an error.
+// The locals of the block go out of scope at its end.
+ck_block :: (b: u32) {
+    saved := ck_local_count;
+    s := nodes[b].a;
+    while s != 0 && !ck_silent {
+        ck_statement(s);
+        s = nodes[s].next;
+    }
+    ck_local_count = saved;
+}
+
+// Checks statement s.
+ck_statement :: (s: u32) {
+    k := nodes[s].kind;
+    a := nodes[s].a;
+    if k == .S_VAR {
+        ck_var_statement(s);
+    } else if k == .S_ASSIGN {
+        ck_assign(s);
+    } else if k == .S_MULTI {
+        ck_multi(s);
+    } else if k == .S_EXPR {
+        ck_expr_statement(s);
+    } else if k == .S_IF {
+        if !ck_expect(a, ty_bool) { return; }
+        ck_block(nodes[s].b);
+        c := nodes[s].c;
+        if c != 0 && !ck_silent {
+            if nodes[c].kind == .S_BLOCK { ck_block(c); } else { ck_statement(c); }
+        }
+    } else if k == .S_WHILE {
+        if !ck_expect(a, ty_bool) { return; }
+        if !ck_push_loop(s) { return; }
+        ck_block(nodes[s].b);
+        ck_pop_loop();
+    } else if k == .S_FOR {
+        ck_for(s);
+    } else if k == .S_BREAK || k == .S_CONTINUE {
+        ck_break(s);
+    } else if k == .S_RETURN {
+        ck_return(s);
+    } else if k == .S_BLOCK {
+        ck_block(s);
+    } else if k == .S_DEFER {
+        ck_defer_statement(s);
+    } else if k == .S_SWITCH {
+        ck_switch(s);
+    } else if k == .S_WITH {
+        ck_with(s);
+    } else if k == .S_STATIC_IF {
+        ck_static_if(s);
+    } else if k == .S_INSERT {
+        ck_insert_stmt(s);
+    }
+}
+
+// "name: T = value;", "name: T;" or "name := value;": declares the local.
+ck_var_statement :: (s: u32) {
+    t := ck_tok(s);
+    a := nodes[s].a;
+    ty := ty_err;
+    if nodes[s].b != 0 {
+        ty = ck_resolve_type(nodes[s].b);
+        if !ck_complete(ty, t) { return; }
+        // No value: the default values of the type (Joy-2); "---":
+        // none at all.
+        if a == 0 { ck_default_image(ty); }
+        if a != 0 && nodes[a].kind != .UNINIT && !ck_expect(a, ty) { return; }
+    } else {
+        ty = ck_value(a, 0);
+        if ty == ty_err { return; }
+    }
+    node_ref[s] = ck_declare_local(ck_nm(s), t, ty);
+}
+
+// An expression statement: it must be a call, and not of a #must_use
+// procedure (Joy-2).
+ck_expr_statement :: (s: u32) {
+    t := ck_tok(s);
+    a := nodes[s].a;
+    if nodes[a].kind != .CALL {
+        ck_fail(t, 602, "an expression statement must be a call");
+        return;
+    }
+    if ck_expr(a, 0) == ty_err { return; }
+    callee := nodes[a].a;
+    ck_kind := nodes[callee].kind;
+    if ck_kind == .NAME || (ck_kind == .FIELD && ck_flag(callee, F_CK_MODULE)) {
+        d := node_ref[callee];
+        if d != 0 && (ck_decls[d].kind == .PROC || ck_decls[d].kind == .FOREIGN) && ck_flag(ck_decls[d].node, F_MUST_USE) {
+            ck_fail_name(t, 623, "the result of '", ck_decls[d].name, "' is #must_use; keep it in a variable or use it");
+        }
+    }
+}
+
+// "break;" or "continue;", with a label or not: it must be in a loop, and
+// may not leave a deferred statement.
+ck_break :: (s: u32) {
+    t := ck_tok(s);
+    word: *u8 = "'break'";
+    if nodes[s].kind == .S_CONTINUE { word = "'continue'"; }
+    if ck_loops == 0 {
+        ck_begin(t, 603);
+        err_text(word);
+        err_text(" is not inside a loop");
+        err_finish();
+        return;
+    }
+    // The loop it leaves, counted from the outermost loop of the body as
+    // 1. "break name;" names a loop by its label (Joy-2); node_ref is the
+    // number of loops inside that one, 0 for the innermost.
+    depth := ck_loops;
+    node_ref[s] = 0;
+    if ck_flag(s, F_LABEL) {
+        name := tokens[t + 1].val;
+        j := 0;
+        while j < ck_loops && ck_label_stack[ck_label_top - 1 - j] != name { j += 1; }
+        if j == ck_loops {
+            ck_fail_name(t + 1, 624, "no loop around this statement has the label '", name, "'");
+            return;
+        }
+        node_ref[s] = cast(u32) j;
+        depth = ck_loops - j;
+    }
+    if ck_defer > 0 && depth <= ck_defer_loops {
+        ck_begin(t, 604);
+        err_text("a deferred statement may not contain ");
+        err_text(word);
+        err_finish();
+    }
+}
+
+// "defer statement": the statement may not declare a variable, nor be an
+// #if or #insert alone.
+ck_defer_statement :: (s: u32) {
+    a := nodes[s].a;
+    ak := nodes[a].kind;
+    if ak == .S_VAR || (ak == .S_MULTI && nodes[a].op == .DEFINE) {
+        ck_fail(ck_tok(a), 605, "defer cannot declare a variable");
+        return;
+    }
+    if ak == .S_STATIC_IF || ak == .S_INSERT {
+        ck_fail(ck_tok(a), 811, "#if and #insert cannot be deferred alone; put them in a block: defer { ... }");
+        return;
+    }
+    saved := ck_defer_loops;
+    ck_defer += 1;
+    ck_defer_loops = ck_loops;
+    ck_statement(a);
+    ck_defer -= 1;
+    ck_defer_loops = saved;
+}
+
+// with_context { member = value; ... } { body }: each NAMED gets its
+// Context member in node_ref.
+ck_with :: (s: u32) {
+    ct := ck_context_type(ck_tok(s));
+    if ct == ty_err { return; }
+    m := nodes[s].a;
+    while m != 0 {
+        name := ck_nm(m);
+        f := ck_find_field(ty_table[ct].fields, name);
+        if f == 0 {
+            ck_fail_name(ck_tok(m), 512, "struct 'Context' has no member '", name, "'");
+            return;
+        }
+        w := nodes[s].a;
+        while w != m {
+            if ck_nm(w) == name {
+                ck_fail_name(ck_tok(m), 529, "member '", name, "' is given twice");
+                return;
+            }
+            w = nodes[w].next;
+        }
+        if !ck_expect(nodes[m].a, ty_fields[f].ty) { return; }
+        node_ref[m] = f;
+        m = nodes[m].next;
+    }
+    ck_block(nodes[s].b);
+}
+
+// Checks assignment statement s: the target must not be a constant
+// (E0606) and must be a place (E0607); a compound operator needs an
+// integer or float (E0608). The value must have the target's type.
+ck_assign :: (s: u32) {
+    target := nodes[s].a;
+    if ck_const_decl_of(target) != 0 {
+        ck_fail_name(ck_tok(target), 606, "'", ck_nm(target), "' is a constant; it cannot be assigned");
+        return;
+    }
+    ty := ck_value(target, 0);
+    if ty == ty_err { return; }
+    if !ck_is_place(target) {
+        ck_fail(ck_tok(target), 607, "the left side of '=' must be a variable, field, array element or dereference");
+        return;
+    }
+    op := nodes[s].op;
+    if op != .EOF && !is_int(ty) && !is_float(ty) {
+        ck_begin(ck_tok(s), 608);
+        err_text("'");
+        err_bytes(tk_spelling(op));
+        err_text("=' needs integers or floats, got ");
+        ck_type(ty);
+        err_finish();
+        return;
+    }
+    ck_expect(nodes[s].b, ty);
+}
+
+// a, b := f(); or a, b = f(); (joy1.md section 8)
+ck_multi :: (s: u32) {
+    call := nodes[s].a;
+    if nodes[call].kind != .CALL {
+        ck_fail(ck_tok(call), 609, "several values can only come from a call");
+        return;
+    }
+    ty := ck_expr(call, 0);
+    if ty == ty_err { return; }
+    wanted := 0;
+    v := nodes[s].b;
+    while v != 0 {
+        wanted += 1;
+        v = nodes[v].next;
+    }
+    got := 0;
+    if ty != 0 {
+        got = 1;
+        if ty_table[ty].kind == .TUPLE { got = cast(s64) ty_table[ty].count; }
+    }
+    if got != wanted || got < 2 {
+        ck_begin(ck_tok(call), 610);
+        err_text("the call returns ");
+        err_dec(got);
+        err_text(" values, not ");
+        err_dec(wanted);
+        err_finish();
+        return;
+    }
+    f := ty_table[ty].fields;
+    v = nodes[s].b;
+    while v != 0 {
+        if nodes[s].op == .DEFINE {
+            node_ref[v] = ck_declare_local(ck_nm(v), ck_tok(v), ty_fields[f].ty);
+            if ck_silent { return; }
+            node_type[v] = ty_fields[f].ty;
+        } else {
+            tv := ck_value(v, 0);
+            if tv == ty_err { return; }
+            if !ck_is_place(v) {
+                ck_fail(ck_tok(v), 607, "the left side of '=' must be a variable, field, array element or dereference");
+                return;
+            }
+            if tv != ty_fields[f].ty {
+                ck_fail_expected(ck_tok(v), tv, ty_fields[f].ty);
+                return;
+            }
+        }
+        f = ty_fields[f].next;
+        v = nodes[v].next;
+    }
+}
+
+// Checks return statement s against the return type of ck_proc: not
+// in a deferred statement (E0604); the values must match the return
+// type in count and type (E0611, E0612).
+ck_return :: (s: u32) {
+    t := ck_tok(s);
+    if ck_defer > 0 {
+        ck_fail(t, 604, "a deferred statement may not contain 'return'");
+        return;
+    }
+    ret := ty_table[ck_decls[ck_proc].ty].ret;
+    values := nodes[s].a;
+    if ret == 0 {
+        if values != 0 {
+            ck_fail_name(t, 611, "'", ck_decls[ck_proc].name, "' has no return type, so return takes no value");
+        }
+        return;
+    }
+    if values == 0 {
+        ck_fail_type(t, 612, "return needs a value of type ", ret, "");
+        return;
+    }
+    if ty_table[ret].kind != .TUPLE {
+        if nodes[values].next != 0 {
+            ck_fail_type(t, 612, "return needs one value of type ", ret, "");
+            return;
+        }
+        if ck_expect(values, ret) && ck_return_any(values) { ck_return_escape(values, ret); }
+        return;
+    }
+    f := ty_table[ret].fields;
+    v := values;
+    if nodes[v].next == 0 && nodes[v].kind == .CALL {
+        // "return f();" returns all the values of f when they are the
+        // values of this procedure (spec.md, 16.2).
+        got := ck_expr(v, 0);
+        if got == ret || got == ty_err { return; }
+        if got != 0 && ty_table[got].kind == .TUPLE {
+            ck_fail_expected(ck_tok(v), ret, got);
+            return;
+        }
+        v = 0;
+    }
+    while v != 0 && f != 0 {
+        if !ck_expect(v, ty_fields[f].ty) { return; }
+        if !ck_return_any(v) || !ck_return_escape(v, ty_fields[f].ty) { return; }
+        v = nodes[v].next;
+        f = ty_fields[f].next;
+    }
+    if v != 0 || f != 0 {
+        ck_begin(t, 612);
+        err_text("return needs ");
+        err_dec(cast(s64) ty_table[ret].count);
+        err_text(" values");
+        err_finish();
+    }
+}
+
+// A returned value v that becomes an Any here (F_CK_ANY) must not point
+// into the procedure's own frame, which is gone after the return: a
+// local, a parameter, a member or element of one, or a copy of a value
+// that is not a place (spec.md, 26.4). E0549; false after it.
+ck_return_any :: (v: u32) -> bool {
+    if !ck_flag(v, F_CK_ANY) || !ck_any_in_frame(v) { return true; }
+    ck_fail_name(ck_tok(v), 549, "this Any would point into the frame of '", ck_decls[ck_proc].name, "', which is gone after it returns; return an Any of a global or of a value behind a pointer");
+    return false;
+}
+
+// A returned value v of type ret must not point into the procedure's
+// own frame where that is clear from v alone (spec.md, 8.9): '*x', a
+// slice x[a..<b] of a fixed array x, or a fixed array x where ret is a
+// slice, when x is in the frame as ck_any_in_frame says (a local, a
+// parameter, a member or element of one, or a temporary). E0554; false
+// after it.
+ck_return_escape :: (v: u32, ret: u32) -> bool {
+    k := nodes[v].kind;
+    x: u32 = 0;
+    if k == .UNARY && nodes[v].op == .STAR && ty_table[node_type[v]].kind == .POINTER {
+        x = nodes[v].a;
+    } else if k == .SLICING && ty_table[node_type[nodes[v].a]].kind == .ARRAY {
+        x = nodes[v].a;
+    } else if ty_table[ret].kind == .SLICE && ty_table[node_type[v]].kind == .ARRAY {
+        x = v;
+    }
+    if x == 0 || !ck_any_in_frame(x) { return true; }
+    ck_fail_name(ck_tok(v), 554, "this value points into the frame of '", ck_decls[ck_proc].name, "', which is gone after it returns; return a pointer to a global or to allocated memory, or the value itself");
+    return false;
+}
+
+// Would the Any made from e (ir_make_any) point into the current
+// procedure's frame?
+ck_any_in_frame :: (e: u32) -> bool {
+    if ck_flag(e, F_CK_BLOB) { return false; }
+    if ck_flag(e, F_CK_CONST) { return true; }
+    k := nodes[e].kind;
+    if k == .NAME || (k == .FIELD && ck_flag(e, F_CK_MODULE)) {
+        if ck_flag(e, F_CK_CONTEXT) { return false; }
+        dk := ck_decls[node_ref[e]].kind;
+        if dk == .GLOBAL { return false; }
+        return true;
+    }
+    if k == .FIELD {
+        if ck_flag(e, F_CK_DEREF) { return false; }
+        bt := node_type[nodes[e].a];
+        if ty_table[bt].kind == .POINTER { return false; }
+        return ck_any_in_frame(nodes[e].a);
+    }
+    if k == .INDEX {
+        bt := node_type[nodes[e].a];
+        if ty_table[bt].kind == .ARRAY { return ck_any_in_frame(nodes[e].a); }
+        return false;
+    }
+    if k == .DEREF { return false; }
+    return true;
+}
+
+// Labels of the loops being checked (Joy-2), innermost last: the name of
+// the label, or 0. The loops of the body being checked are the top
+// ck_loops entries; a body checked on demand pushes above them.
+ck_label_arena: Arena;
+ck_label_stack: *u32;
+ck_label_top: s64;
+
+// Enters loop s: its label must differ from the labels of the loops
+// around it in the body.
+ck_push_loop :: (s: u32) -> bool {
+    label: u32 = 0;
+    if ck_flag(s, F_LABEL) {
+        label = tokens[ck_tok(s) - 2].val;
+        for j in 0..<ck_loops {
+            if ck_label_stack[ck_label_top - 1 - j] == label {
+                ck_fail_name(ck_tok(s) - 2, 626, "a loop around this one already has the label '", label, "'");
+                return false;
+            }
+        }
+    }
+    if ck_label_arena.base == null {
+        arena_init(*ck_label_arena);
+        ck_label_stack = cast(*u32) ck_label_arena.base;
+    }
+    ir_room(*ck_label_arena, ck_label_top, 4);
+    ck_label_stack[ck_label_top] = label;
+    ck_label_top += 1;
+    ck_loops += 1;
+    return true;
+}
+
+// Leaves a loop: drops one from ck_loops and one label from the label
+// stack.
+ck_pop_loop :: () {
+    ck_loops -= 1;
+    ck_label_top -= 1;
+}
+
+// for i in a..<b, for i in a..b, for x in s, for x, i in s
+// (joy1.md section 11). The loop variables are new locals of the loop:
+// the loop variable is token for_var_tok(s), the index variable the
+// token two after it. Joy-2: "for <" runs backward, and "for *x" makes x
+// a pointer to the element.
+ck_for :: (s: u32) {
+    saved := ck_local_count;
+    var_tok := for_var_tok(s);
+    a := nodes[s].a;
+    if nodes[s].op != .EOF {
+        if ck_flag(s, F_INDEX) {
+            ck_fail(var_tok + 2, 613, "a range loop has only one variable");
+            return;
+        }
+        if ck_flag(s, F_FOR_PTR) {
+            ck_fail(var_tok - 1, 625, "a range loop has no '*': its variable is a number, not an element");
+            return;
+        }
+        ty := ck_pair(a, nodes[s].b, 0);
+        if ty == ty_err { return; }
+        if !is_int(ty) {
+            ck_fail_type(ck_tok(a), 614, "a range needs integers, got ", ty, "");
+            return;
+        }
+        node_ref[s] = ck_declare_local(tokens[var_tok].val, var_tok, ty);
+    } else {
+        ty := ck_value(a, 0);
+        if ty == ty_err { return; }
+        if ty_table[ty].kind == .ARRAY {
+            if !ck_is_place(a) {
+                ck_fail(ck_tok(a), 615, "a for loop over an array needs a variable, field or element");
+                return;
+            }
+        } else if ty_table[ty].kind != .SLICE && ty_table[ty].kind != .RESIZABLE {
+            ck_fail_type(ck_tok(a), 616, "for needs a slice, an array or a range, got ", ty, "");
+            return;
+        }
+        elem := ty_table[ty].elem;
+        if ck_flag(s, F_FOR_PTR) { elem = pointer_to(elem); }
+        node_ref[s] = ck_declare_local(tokens[var_tok].val, var_tok, elem);
+        if ck_silent { return; }
+        if ck_flag(s, F_INDEX) { ck_declare_local(tokens[var_tok + 2].val, var_tok + 2, ty_s64); }
+    }
+    if ck_silent { return; }
+    if !ck_push_loop(s) { return; }
+    ck_block(nodes[s].c);
+    ck_pop_loop();
+    ck_local_count = saved;
+}
+
+// Has some case before value stop a value equal to (neg, mag)? With stop
+// 0: any case.
+ck_case_used :: (cases: u32, stop: u32, neg: bool, mag: u64) -> bool {
+    c := cases;
+    while c != 0 {
+        v := nodes[c].a;
+        while v != 0 && v != stop {
+            k := *ck_consts[node_ref[v]];
+            if k.neg == neg && k.bits == mag { return true; }
+            v = nodes[v].next;
+        }
+        if v == stop && stop != 0 { return false; }
+        c = nodes[c].next;
+    }
+    return false;
+}
+
+// switch (joy1.md section 7).
+ck_switch :: (s: u32) {
+    ty := ck_value(nodes[s].a, 0);
+    if ty == ty_err { return; }
+    if !is_int(ty) && !is_enum(ty) {
+        ck_fail_type(ck_tok(nodes[s].a), 622, "switch needs an integer or an enum, got ", ty, "");
+        return;
+    }
+    cases := nodes[s].b;
+    c := cases;
+    while c != 0 {
+        if nodes[c].a == 0 && nodes[c].next != 0 {
+            ck_fail(ck_tok(c), 617, "'case:' with no values must be the last case");
+            return;
+        }
+        v := nodes[c].a;
+        while v != 0 {
+            if !ck_expect(v, ty) { return; }
+            if !ck_is_marked_const(v) {
+                ck_fail(ck_tok(v), 618, "a case value must be a constant");
+                return;
+            }
+            k := *ck_consts[node_ref[v]];
+            if ck_case_used(cases, v, k.neg, k.bits) {
+                ck_fail(ck_tok(v), 619, "this value already has a case");
+                return;
+            }
+            v = nodes[v].next;
+        }
+        ck_block(nodes[c].b);
+        if ck_silent { return; }
+        c = nodes[c].next;
+    }
+    if ck_flag(s, F_ALL_CASES) {
+        if !is_enum(ty) {
+            ck_fail(ck_tok(s), 620, "#all_cases needs a switch on an enum");
+            return;
+        }
+        e := ty_table[ty].fields;
+        while e != 0 {
+            if !ck_case_used(cases, 0, ty_values[e].neg, ty_values[e].mag) {
+                ck_fail_name(ck_tok(s), 621, "the switch has no case for '", ty_values[e].name, "'");
+                return;
+            }
+            e = ty_values[e].next;
+        }
+    }
+}

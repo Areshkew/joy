@@ -1,0 +1,342 @@
+# Joy standard library
+
+Each module is imported with a name, then its names are used through that name:
+
+```
+str :: #import "std/str";
+```
+
+`Maybe` and `some` are in the runtime and need no import. The `windows`, `linux`, `macos` and `wasi` modules hold internal bindings and are not listed here. The names below are the same on Windows, Linux, macOS and WASI, unless the table says otherwise. A file named `*_windows.joy`, `*_linux.joy`, `*_macos.joy` or `*_wasi.joy` has the part for that system. Examples assume the variables they use exist, as shown by the call itself.
+
+## fmt
+
+Formats values as text, into a builder, a new string, or standard error.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `bprint` | Adds formatted text to a builder. | `fmt.bprint(*b, "%", 1)` |
+| `sprint` | Gives formatted text as a new string. | `fmt.sprint("%", 1)` |
+| `eprint` | Writes formatted text to standard error. | `fmt.eprint("%", 1)` |
+| `format_int` | Formats an integer in a base with a width and fill. | `fmt.format_int(255, 16, 4, #char "0")` |
+| `magnitude` | Gives the absolute value of an s64 as a u64. | `fmt.magnitude(-5)` |
+| `pad_left` | Pads text on the left to a width. | `fmt.pad_left("ab", 4)` |
+| `pad_right` | Pads text on the right to a width. | `fmt.pad_right("ab", 4, #char ".")` |
+| `append_any` | Adds a value as print writes it, by its type. | `fmt.append_any(*b, 42)` |
+| `append_pointer` | Adds a pointer as null or hex. | `fmt.append_pointer(*b, 0)` |
+| `append_enum` | Adds an enum value by its name. | `fmt.append_enum(*b, info, cast(*u8) *c)` |
+| `append_list` | Adds items as a bracketed list. | `fmt.append_list(*b, s64, cast(*u8) *arr[0], 3)` |
+| `load_int` | Loads an integer of a given size and sign. | `fmt.load_int(p, 8, true)` |
+| `append_f64` | Adds a float as print writes it. | `fmt.append_f64(*b, 1.5)` |
+
+## hash
+
+Utilities for hashing with FNV-1a, CRC-32, SHA-256 and SHA-1.
+
+Constants: `FNV64_OFFSET`, `FNV64_PRIME`, `FNV32_OFFSET`, `FNV32_PRIME`, `CRC32_TABLE`, `SHA256_K`.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `fnv1a64` | Gives the 64-bit FNV-1a hash of bytes. | `hash.fnv1a64("abc")` |
+| `fnv1a32` | Gives the 32-bit FNV-1a hash of bytes. | `hash.fnv1a32("abc")` |
+| `Crc32Table` | Holds the CRC-32 table. | `ct: hash.Crc32Table;` |
+| `crc32_make_table` | Makes the CRC-32 table. | `hash.crc32_make_table()` |
+| `crc32` | Gives the CRC-32 of bytes. | `hash.crc32("abc")` |
+| `crc32_update` | Continues a CRC-32 with more bytes. | `hash.crc32_update(hash.crc32("ab"), "c")` |
+| `Digest` | A SHA-256 hash, 32 bytes. | `dg: hash.Digest;` |
+| `Sha256` | The state of a SHA-256 hash given in parts. | `h: hash.Sha256;` |
+| `Sha256Constants` | Holds the SHA-256 round constants. | `sc: hash.Sha256Constants;` |
+| `sha256_make_constants` | Makes the SHA-256 round constants. | `hash.sha256_make_constants()` |
+| `sha256_begin` | Starts a SHA-256 hash. | `hash.sha256_begin(*h)` |
+| `sha256_add` | Adds data to a SHA-256 hash. | `hash.sha256_add(*h, "abc")` |
+| `sha256_end` | Ends a SHA-256 hash and gives its digest. | `hash.sha256_end(*h)` |
+| `sha256` | Gives the SHA-256 hash of data. | `hash.sha256("abc")` |
+| `rotr` | Rotates a u32 right by n bits. | `hash.rotr(1, 1)` |
+| `sha256_block` | Runs the SHA-256 compression function on a block. | `hash.sha256_block(*h)` |
+| `Sha1Digest` | A SHA-1 hash, 20 bytes. | `sd: hash.Sha1Digest;` |
+| `Sha1` | The state of a SHA-1 hash given in parts. | `sh: hash.Sha1;` |
+| `sha1_begin` | Starts a SHA-1 hash. | `hash.sha1_begin(*sh)` |
+| `sha1_add` | Adds data to a SHA-1 hash. | `hash.sha1_add(*sh, "abc")` |
+| `sha1_end` | Ends a SHA-1 hash and gives its digest. | `hash.sha1_end(*sh)` |
+| `sha1` | Gives the SHA-1 hash of data. | `hash.sha1("abc")` |
+| `rotl` | Rotates a u32 left by n bits. | `hash.rotl(1, 1)` |
+| `sha1_block` | Runs the SHA-1 compression function on a block. | `hash.sha1_block(*sh)` |
+| `digest_hex` | Gives a SHA-256 digest as 64 hex digits. | `hash.digest_hex(hash.sha256("abc"))` |
+| `sha1_hex` | Gives a SHA-1 digest as 40 hex digits. | `hash.sha1_hex(hash.sha1("abc"))` |
+| `hex_of` | Gives bytes as lowercase hex digits. | `hash.hex_of("ab", context.allocator)` |
+
+## io
+
+Reads and writes on a handle with buffering, through a Writer or a Reader.
+
+Constants: `BUFFER_SIZE`.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `standard_input` | Gives the handle of standard input. | `io.standard_input()` |
+| `standard_output` | Gives the handle of standard output. | `io.standard_output()` |
+| `standard_error` | Gives the handle of standard error. | `io.standard_error()` |
+| `Writer` | A buffered writer on a handle. | `wr: io.Writer;` |
+| `writer` | Makes a writer for a handle. | `io.writer(h_out)` |
+| `write` | Adds a string to a writer. | `io.write(*w, "x")` |
+| `write_byte` | Adds one byte to a writer. | `io.write_byte(*w, #char "x")` |
+| `print` | Adds formatted text to a writer. | `io.print(*w, "%", 1)` |
+| `flush` | Writes a writer's bytes out. | `io.flush(*w)` |
+| `free_writer` | Flushes a writer and frees its memory. | `io.free_writer(*w)` |
+| `write_out` | Writes a string directly to a writer's handle. | `io.write_out(*w, "x")` |
+| `Reader` | A buffered reader on a handle. | `rd: io.Reader;` |
+| `reader` | Makes a reader for a handle. | `io.reader(h_in)` |
+| `fill` | Reads one more block into a reader. | `io.fill(*r)` |
+| `read_line` | Reads the next line and whether there was one. | `io.read_line(*r)` |
+| `read` | Reads up to n bytes into memory. | `io.read(*r, buf, 8)` |
+| `read_all` | Reads all remaining bytes as a string. | `io.read_all(*r)` |
+| `free_reader` | Frees a reader's memory. | `io.free_reader(*r)` |
+
+## json
+
+Reads JSON text into a tree of values and writes a tree as text.
+
+Constant: `MAX_DEPTH` (256).
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `Kind` | The kind of a JSON value: NULL, BOOL, NUMBER, STRING, ARRAY or OBJECT. | `k: json.Kind = .NULL;` |
+| `Value` | A JSON value; a zero Value is null. | `v: json.Value;` |
+| `parse` | Parses text into a value and a bool. | `json.parse("{\"a\":1}")` |
+| `write` | Writes a value as JSON text, with optional indent. | `json.write(v)` |
+| `free_value` | Frees the memory of a tree of values. | `json.free_value(*v)` |
+| `get` | Gives an object member's value, or null. | `json.get(v, "a")` |
+| `has` | Says whether an object has a member. | `json.has(v, "a")` |
+| `as_int` | Gives a number as an s64 and a bool. | `json.as_int(json.from_int(1))` |
+| `from_bool` | Makes a JSON bool value. | `json.from_bool(true)` |
+| `from_int` | Makes a JSON number from an s64. | `json.from_int(1)` |
+| `from_f64` | Makes a JSON number from an f64. | `json.from_f64(1.5)` |
+| `from_string` | Makes a JSON string value. | `json.from_string("x")` |
+| `new_array` | Makes an empty JSON array. | `json.new_array()` |
+| `new_object` | Makes an empty JSON object. | `json.new_object()` |
+| `add` | Adds an item to a JSON array. | `json.add(*arr, json.from_int(1))` |
+| `set` | Sets a member of a JSON object. | `json.set(*obj, "k", json.from_int(1))` |
+
+## map
+
+A hash table from keys to values that keeps the order keys were added.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `Map` | A hash table from keys of one type to values of another. | `m: map.Map(string, s64);` |
+| `put` | Sets the value of a key. | `map.put(*m, "a", 1)` |
+| `get` | Gives a key's value and whether it is there. | `map.get(*m, "a")` |
+| `find` | Gives the index of a key's entry, or -1. | `map.find(*m, "a")` |
+| `has` | Says whether a key is in the map. | `map.has(*m, "a")` |
+| `remove` | Removes a key and says whether it was there. | `map.remove(*m, "a")` |
+| `reset` | Makes a map empty, keeping its memory. | `map.reset(*m)` |
+| `free_map` | Frees a map's memory. | `map.free_map(*m)` |
+| `key_hash` (string) | Hashes a string key with FNV-1a. | `map.key_hash("x")` |
+| `key_hash` (other) | Hashes another key by its bytes with FNV-1a. | `map.key_hash(42)` |
+| `key_equal` (string) | Compares string keys by their bytes. | `map.key_equal("x", "x")` |
+| `key_equal` (other) | Compares other keys with ==. | `map.key_equal(1, 1)` |
+| `index_find` | Finds a key's entry and slot in an index. | `map.index_find(*m2.slots, m2.keys, "x")` |
+| `index_add` | Adds the last key's entry to an index. | `map.index_add(*m2.slots, m2.keys, 0)` |
+| `index_rebuild` | Rebuilds an index for its keys. | `map.index_rebuild(*m2.slots, m2.keys)` |
+
+## math
+
+Integer helpers, bit operations, and exact float functions.
+
+Constants: `PI`, `E`, `INF`, `NAN`, `SIGN_BIT`, `ABS_MASK`, `EXP_MASK`, `FRAC_MASK`.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `min` | Gives the smaller of two values. | `math.min(3, 4)` |
+| `max` | Gives the larger of two values. | `math.max(3, 4)` |
+| `clamp` | Keeps a value between lo and hi. | `math.clamp(5, 0, 4)` |
+| `abs` (s64) | Gives the absolute value of an s64. | `math.abs(-5)` |
+| `abs` (f64) | Gives the absolute value of an f64. | `math.abs(-1.5)` |
+| `count_ones` | Counts the 1 bits of a u64. | `math.count_ones(7)` |
+| `leading_zeros` | Counts the 0 bits above the highest 1 bit. | `math.leading_zeros(1)` |
+| `trailing_zeros` | Counts the 0 bits below the lowest 1 bit. | `math.trailing_zeros(8)` |
+| `is_power_of_two` | Says whether a u64 is a power of two. | `math.is_power_of_two(8)` |
+| `F64Bits` | A union of an f64 and its u64 bits. | `fb: math.F64Bits;` |
+| `to_bits` | Gives the bits of an f64. | `math.to_bits(1.5)` |
+| `from_bits` | Gives the f64 with the given bits. | `math.from_bits(0x3FF0000000000000)` |
+| `is_nan` | Says whether an f64 is NaN. | `math.is_nan(math.NAN)` |
+| `is_inf` | Says whether an f64 is infinite. | `math.is_inf(math.INF)` |
+| `trunc` | Drops the fraction of an f64. | `math.trunc(1.7)` |
+| `floor` | Gives the largest whole number not above an f64. | `math.floor(1.7)` |
+| `ceil` | Gives the smallest whole number not below an f64. | `math.ceil(1.2)` |
+| `round` | Rounds an f64 to the nearest whole number. | `math.round(1.5)` |
+| `sqrt` | Gives the square root of an f64, rounded to nearest. | `math.sqrt(2.0)` |
+
+## os
+
+Operating system calls for files, directories, paths, arguments, environment, processes and exit.
+
+Constants: `CHUNK` (Windows only), `PIPE_BUFFER` (not on WASI).
+
+On WASI a program reaches files only through the folders that the host opened for it. A relative path starts at the folder `.`. An absolute path starts at the folder with the longest name that fits. In a browser there are no folders.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `exit` | Ends the program with an exit code; Linux keeps its low 8 bits, and a WASI host may refuse codes from 126 up. | `os.exit(0)` |
+| `args` | Gives the words of the command line. | `os.args()` |
+| `arg_word` | Reads one word from a command line. | `os.arg_word("a b", 0, *wb)` |
+| `command_line` | Joins words into a command line. | `os.command_line(w)` |
+| `get_env` | Gives an environment variable's value and a bool. | `os.get_env("PATH")` |
+| `set_env` | Sets an environment variable. | `os.set_env("JOY_README", "1")` |
+| `read_file` | Reads a file's bytes and a bool. | `os.read_file("a.txt")` |
+| `write_file` | Writes a string to a file. | `os.write_file("a.txt", "x")` |
+| `write_handle` | Writes a string to a handle. | `os.write_handle(oh2, "x")` |
+| `open_file` | Opens a file for reading. | `os.open_file("a.txt")` |
+| `create_file` | Creates or empties a file for writing. | `os.create_file("a.txt")` |
+| `close_file` | Closes a file handle. | `os.close_file(oh1)` |
+| `FileInfo` | A file's size, change time, and whether it is a folder or read-only (never on WASI). | `fi: os.FileInfo;` |
+| `file_info` | Gives a file's FileInfo and a bool. | `os.file_info("a.txt")` |
+| `make_writable` | Clears a file's read-only mark; always false on WASI. | `os.make_writable("a.txt")` |
+| `make_read_only` | Sets a file's read-only mark; always false on WASI. | `os.make_read_only("a.txt")` |
+| `exists` | Says whether a path exists. | `os.exists("a.txt")` |
+| `is_directory` | Says whether a path is a directory. | `os.is_directory("a.txt")` |
+| `attributes` | Gives a path's Windows attributes; on Linux, the same bits for a folder, a link and a read-only file; on WASI, for a folder and a link. | `os.attributes("a.txt")` |
+| `delete_file` | Deletes a file. | `os.delete_file("a.txt")` |
+| `make_directory` | Makes a directory. | `os.make_directory("d")` |
+| `remove_directory` | Removes an empty directory. | `os.remove_directory("d")` |
+| `list_directory` | Lists a directory's names and a bool. | `os.list_directory("d")` |
+| `current_directory` | Gives the current directory; always empty on WASI. | `os.current_directory()` |
+| `is_separator` | Says whether a byte is a path separator: `\` or `/` on Windows, `/` on Linux and WASI. | `os.is_separator(#char "\\")` |
+| `drive_length` | Gives the length of a drive prefix, 2 or 0; 0 on Linux and WASI. | `os.drive_length("C:\\a")` |
+| `name_start` | Gives where the last name of a path starts. | `os.name_start("C:\\a\\b")` |
+| `base_name` | Gives the last name of a path. | `os.base_name("C:\\a\\b.txt")` |
+| `dir_name` | Gives a path without its last name. | `os.dir_name("C:\\a\\b.txt")` |
+| `extension` | Gives a path's extension with its dot. | `os.extension("a.txt")` |
+| `join` | Joins two path parts. | `os.join("a", "b")` |
+| `same_drive` | Compares two drives without regard to case. | `os.same_drive("C:", "c:")` |
+| `lower` | Gives an ASCII letter in lowercase. | `os.lower(#char "A")` |
+| `ProcessResult` | A process's exit code, timeout flag, output, errors, times and peak memory. | `pr: os.ProcessResult;` |
+| `Command` | One process for `run_processes`: words, input, directory, timeout. | `cmd: os.Command;` |
+| `run_process` | Runs a program and gives its result and a bool. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. | `os.run_process(words2)` |
+| `run_processes` | Runs several programs, some at a time, and gives their results in order. On WASI none starts. | `os.run_processes(cmds, 4)` |
+| `to_wide` | Converts UTF-8 to zero-terminated UTF-16. | `os.to_wide("a")` |
+| `from_wide` | Converts UTF-16 to UTF-8. | `os.from_wide(wide, 1)` |
+| `wide_count` | Counts UTF-16 units before the zero. | `os.wide_count(wide)` |
+
+## random
+
+Pseudo-random numbers: Mersenne Twister, seeded as Python's `random.Random(seed)` and giving the same numbers.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `Random` | A generator's state. | `rg: random.Random;` |
+| `make` | Gives a generator seeded with a number. | `random.make(7)` |
+| `set_seed` | Seeds a generator again. | `random.set_seed(*rg, 7)` |
+| `next_u32` | Gives the next 32 random bits. | `random.next_u32(*rg)` |
+| `bits` | Gives 0 to 64 random bits, as Python's `getrandbits`. | `random.bits(*rg, 40)` |
+| `below` | Gives a number from 0 to n - 1. | `random.below(*rg, 10)` |
+| `range` | Gives a number from start to stop - 1, as `randrange`. | `random.range(*rg, 5, 10)` |
+| `int_between` | Gives a number from a to b, both included, as `randint`. | `random.int_between(*rg, 1, 6)` |
+| `next_f64` | Gives a float from 0 to 1, as `random()`. | `random.next_f64(*rg)` |
+| `choice` | Gives one item of a slice. | `random.choice(*rg, words2)` |
+| `shuffle` | Puts a slice's items in a random order. | `random.shuffle(*rg, words2)` |
+| `free_random` | Gives a generator's state memory back. | `random.free_random(*rg)` |
+
+## set
+
+A set of items that keeps the order they were added.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `Set` | A set of items of one type. | `s: set.Set(string);` |
+| `add` | Adds an item and says whether it was new. | `set.add(*s, "x")` |
+| `has` | Says whether an item is in the set. | `set.has(*s, "x")` |
+| `find` | Gives an item's index, or -1. | `set.find(*s, "x")` |
+| `remove` | Removes an item and says whether it was there. | `set.remove(*s, "x")` |
+| `reset` | Makes a set empty, keeping its memory. | `set.reset(*s)` |
+| `free_set` | Frees a set's memory. | `set.free_set(*s)` |
+
+## sort
+
+A stable sort for slices and arrays, and binary search.
+
+Constant: `RUN`.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `sort` | Sorts in the default order. | `sort.sort(arr)` |
+| `sort` (with less) | Sorts in the order of a less procedure. | `sort.sort(arr, greater)` |
+| `before` (default) | Says whether a goes before b by value or bytes. | `sort.before(1, 2)` |
+| `before` (string) | Says whether a string goes before b by bytes. | `sort.before("a", "b")` |
+| `ordered` | Compares by less or by before. | `sort.ordered(1, 2, greater, false)` |
+| `sort_core` | The merge sort behind sort. | `sort.sort_core(arr, greater, false)` |
+| `insertion_sort` | Sorts a short slice by insertion. | `sort.insertion_sort(arr, greater, false)` |
+| `merge` | Merges two sorted parts of a slice. | `sort.merge(*arr[0], *to[0], 0, 1, 2, greater, false)` |
+| `search` | Binary search in the default order; gives index and bool. | `sort.search(arr, 2)` |
+| `search` (with less) | Binary search in the order of less. | `sort.search(arr, 2, greater)` |
+| `search_core` | The binary search behind search. | `sort.search_core(arr, 2, greater, false)` |
+
+## str
+
+Works on text as UTF-8 bytes: searching, splitting, builders, numbers and UTF-8.
+
+Constants: `RUNE_ERROR`, `RUNE_MAX`.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `equal` | Says whether two strings have the same bytes. | `str.equal("a", "a")` |
+| `compare` | Compares two strings by bytes: -1, 0 or 1. | `str.compare("a", "b")` |
+| `starts_with` | Says whether a string starts with a prefix. | `str.starts_with("abc", "a")` |
+| `ends_with` | Says whether a string ends with a suffix. | `str.ends_with("abc", "c")` |
+| `find` | Gives the first index of sub, or -1. | `str.find("abc", "b")` |
+| `find_from` | Gives the first index of sub at or after start. | `str.find_from("abab", "a", 1)` |
+| `find_last` | Gives the last index of sub, or -1. | `str.find_last("abc", "c")` |
+| `find_byte` | Gives the first index of a byte, or -1. | `str.find_byte("abc", #char "b")` |
+| `contains` | Says whether sub is in a string. | `str.contains("abc", "b")` |
+| `split` | Splits a string between places of a separator. | `str.split("a,b", ",")` |
+| `is_space` | Says whether a byte is a space character. | `str.is_space(#char " ")` |
+| `trim` | Removes spaces from both ends. | `str.trim(" a ")` |
+| `trim_left` | Removes spaces from the start. | `str.trim_left(" a ")` |
+| `trim_right` | Removes spaces from the end. | `str.trim_right(" a ")` |
+| `copy` | Copies a string into new memory. | `str.copy("a")` |
+| `allocate` | Allocates zeroed memory with an allocator. | `str.allocate(context.allocator, 8)` |
+| `Builder` | A string made in parts. | `b: str.Builder;` |
+| `append` | Adds a string to a builder. | `str.append(*b, "x")` |
+| `append_byte` | Adds a byte to a builder. | `str.append_byte(*b, #char "x")` |
+| `append_rune` | Adds a rune as UTF-8 to a builder. | `str.append_rune(*b, 0x41)` |
+| `append_int` | Adds an s64 in a base to a builder. | `str.append_int(*b, -5)` |
+| `append_u64` | Adds a u64 in a base to a builder. | `str.append_u64(*b, 5)` |
+| `to_string` | Gives a builder's bytes as a string. | `str.to_string(*b)` |
+| `reset` | Makes a builder empty, keeping its memory. | `str.reset(*b)` |
+| `free_builder` | Frees a builder's memory. | `str.free_builder(*b)` |
+| `to_f64` | Parses decimal text as an f64 and a bool. | `str.to_f64("1.5")` |
+| `from_f64` | Writes an f64 as Python's repr writes it. | `str.from_f64(1.5)` |
+| `append_f64` | Adds an f64 to a builder as from_f64 writes it. | `str.append_f64(*b, 1.5)` |
+| `digit_char` | Gives a digit character for 0 to 35. | `str.digit_char(10)` |
+| `digit_value` | Gives a character's digit value, or 99. | `str.digit_value(#char "a")` |
+| `to_u64` | Parses unsigned text in a base and a bool. | `str.to_u64("10")` |
+| `to_int` | Parses signed text in a base and a bool. | `str.to_int("-10")` |
+| `from_int` | Writes an s64 in a base as a string. | `str.from_int(42)` |
+| `from_u64` | Writes a u64 in a base as a string. | `str.from_u64(42)` |
+| `decode` | Decodes a rune at a byte index and its size. | `str.decode("a", 0)` |
+| `decode_checked` | Decodes a rune and says whether it was valid. | `str.decode_checked("a", 0)` |
+| `rune_size` | Gives a rune's size in UTF-8 bytes. | `str.rune_size(65)` |
+| `encode` | Writes a rune as UTF-8 at a pointer. | `str.encode(65, p)` |
+| `valid` | Says whether a string is valid UTF-8. | `str.valid("a")` |
+| `rune_count` | Counts the runes in a string. | `str.rune_count("a")` |
+
+## time
+
+A monotonic clock, the wall clock, and UTC dates.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `monotonic_ns` | Gives nanoseconds on a clock that never goes back. | `time.monotonic_ns()` |
+| `now_ns` | Gives nanoseconds since the Unix epoch by the wall clock. | `time.now_ns()` |
+| `sleep_ms` | Waits a number of milliseconds. | `time.sleep_ms(1)` |
+| `Date` | A UTC date and time. | `d: time.Date;` |
+| `date_utc` | Gives the UTC date of nanoseconds since the epoch. | `time.date_utc(0)` |
+| `floor_div` | Divides rounding down, with a positive divisor. | `time.floor_div(-7, 2)` |
+
+## Runtime
+
+Available to every program without an import.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `Maybe` | A value that may be missing, with value and ok. | `m: Maybe(s64);` |
+| `some` | Makes a Maybe that has a value. | `some(1)` |

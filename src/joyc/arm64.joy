@@ -1,0 +1,463 @@
+// arm64.joy: the arm64 encoder of joyc (docs/plan/joyc-backend.md, "arm64
+// encoder"). One procedure per instruction form; each writes one
+// instruction, 4 bytes, at the end of the code buffer obj_code (obj.joy).
+// The encodings are those of the Arm Architecture Reference Manual, and
+// tests/joyc/check_arm64.joy compares them with LLVM's disassembler.
+//
+// Integer registers are numbers 0 to 30, and 31, which is sp or the zero
+// register, as the instruction says. Float registers are A64_V0 + 0 to 31.
+// A size is in bytes: 4 (w registers) or 8 (x registers) for integers, 4
+// (s) or 8 (d) for floats; loads and stores also take 1, 2 and 16 (q).
+//
+// A jump to a code label that is not placed yet gets a field that obj_place
+// fills in. The address of a label is an adrp (its page of 4096 bytes) and
+// the low 12 bits in the next instruction: two relocations (obj.joy).
+
+A64_FP :: 29;
+A64_LR :: 30;
+A64_SP :: 31;
+A64_ZR :: 31;
+A64_V0 :: 32;       // v0 as a register number
+
+// Condition codes. With bit 0 changed it is the opposite one.
+A64_CC_EQ :: 0;
+A64_CC_NE :: 1;
+A64_CC_HS :: 2;     // unsigned >=
+A64_CC_LO :: 3;     // unsigned <
+A64_CC_MI :: 4;     // <, after a float compare
+A64_CC_HI :: 8;     // unsigned >
+A64_CC_LS :: 9;     // unsigned <=
+A64_CC_GE :: 10;    // signed
+A64_CC_LT :: 11;
+A64_CC_GT :: 12;
+A64_CC_LE :: 13;
+
+// Operations of a64_rrr, with the bits of the 32-bit form.
+A64_ADD :: 0x0B000000;
+A64_SUB :: 0x4B000000;
+A64_SUBS :: 0x6B000000;
+A64_AND :: 0x0A000000;
+A64_ORR :: 0x2A000000;
+A64_EOR :: 0x4A000000;
+A64_UDIV :: 0x1AC00800;
+A64_SDIV :: 0x1AC00C00;
+A64_LSLV :: 0x1AC02000;
+A64_LSRV :: 0x1AC02400;
+A64_ASRV :: 0x1AC02800;
+
+// Operations of a64_logic_imm.
+A64_ANDI :: 0x12000000;
+A64_ORRI :: 0x32000000;
+A64_EORI :: 0x52000000;
+A64_ANDSI :: 0x72000000;
+
+// Operations of a64_bits (bit field moves): zero and sign extension.
+A64_UBFM :: 0x53000000;
+A64_SBFM :: 0x13000000;
+
+// Operations of a64_fop.
+A64_FMUL :: 0x1E200800;
+A64_FDIV :: 0x1E201800;
+A64_FADD :: 0x1E202800;
+A64_FSUB :: 0x1E203800;
+
+// Operations of a64_fcvt, between an integer and a float.
+A64_SCVTF :: 0x1E220000;
+A64_UCVTF :: 0x1E230000;
+A64_FMOV_TO_INT :: 0x1E260000;
+A64_FMOV_TO_FLOAT :: 0x1E270000;
+A64_FCVTZS :: 0x1E380000;
+A64_FCVTZU :: 0x1E390000;
+
+// Reports an encoder error with message and exits with EXIT_COMPILE_ERROR.
+a64_bad :: (message: *u8) {
+    write_error("joy: arm64 encoder: ");
+    write_error(message);
+    write_error("\n");
+    exit(EXIT_COMPILE_ERROR);
+}
+
+// The instruction with the bits v.
+a64_word :: (v: s64) { obj_imm(4, v); }
+
+// The bit that makes a form of size 4 one of size 8 (sf).
+a64_sf :: (size: s64) -> s64 {
+    if size == 8 { return 0x80000000; }
+    return 0;
+}
+
+// --- Integers ---
+
+// op dst, a, b (A64_ADD to A64_ASRV).
+a64_rrr :: (op: s64, size: s64, dst: s64, a: s64, b: s64) {
+    a64_word(op | a64_sf(size) | b << 16 | a << 5 | dst);
+}
+
+// add dst, a, b, all 64 bits, where dst and a may be sp.
+a64_add_sp :: (dst: s64, a: s64, b: s64) { a64_word(0x8B206000 | b << 16 | a << 5 | dst); }
+
+// sub sp, sp, b.
+a64_sub_sp :: (b: s64) { a64_word(0xCB206000 | b << 16 | A64_SP << 5 | A64_SP); }
+
+// cmp a, b, with b extended first from its low bsize bytes (1 or 2), signed
+// or not; 32 bits.
+a64_cmp_ext :: (a: s64, b: s64, bsize: s64, signed: bool) {
+    option := bsize - 1;
+    if signed { option += 4; }
+    a64_word(0x6B200000 | b << 16 | option << 13 | a << 5 | A64_ZR);
+}
+
+// Is v an immediate of add and sub: 12 bits, or 12 bits above 12 zeros?
+a64_fits12 :: (v: s64) -> bool { return (v & 0xFFF) == v || (v & 0xFFF000) == v; }
+
+// add dst, a, imm for imm from 0 up that a64_fits12, sub for one below 0;
+// with flags adds and subs. Register 31 is sp, but as dst of a form with
+// flags the zero register.
+a64_add_ri :: (size: s64, dst: s64, a: s64, imm: s64, flags: bool) {
+    op := 0x11000000;
+    v := imm;
+    if v < 0 {
+        op = 0x51000000;
+        v = -v;
+    }
+    if flags { op = op | 0x20000000; }
+    if !a64_fits12(v) { a64_bad("a constant to add is too large"); }
+    if v > 0xFFF {
+        op = op | 0x400000;
+        v = v >> 12;
+    }
+    a64_word(op | a64_sf(size) | v << 10 | a << 5 | dst);
+}
+
+// cmp a, imm, for imm or -imm that a64_fits12.
+a64_cmp_ri :: (size: s64, a: s64, imm: s64) {
+    // A compare with 0 is a subs, for the carry flag.
+    if imm == 0 {
+        a64_word(0x71000000 | a64_sf(size) | a << 5 | A64_ZR);
+        return;
+    }
+    a64_add_ri(size, A64_ZR, a, -imm, true);
+}
+
+// ccmp a, b, #flags, cc: the compare of a and b if cc holds, else the flags
+// N, Z, C, V are the bits of flags.
+a64_ccmp :: (a: s64, b: s64, flags: s64, cc: s64) {
+    a64_word(0xFA400000 | b << 16 | cc << 12 | a << 5 | flags);
+}
+
+// mov dst, src; not for sp.
+a64_mov :: (size: s64, dst: s64, src: s64) { a64_rrr(A64_ORR, size, dst, A64_ZR, src); }
+
+// mvn dst, src.
+a64_mvn :: (size: s64, dst: s64, src: s64) { a64_word(0x2A2003E0 | a64_sf(size) | src << 16 | dst); }
+
+// madd dst, a, b, c: c + a * b, or msub: c - a * b.
+a64_madd :: (size: s64, dst: s64, a: s64, b: s64, c: s64, minus: bool) {
+    op := 0x1B000000;
+    if minus { op = 0x1B008000; }
+    a64_word(op | a64_sf(size) | b << 16 | c << 10 | a << 5 | dst);
+}
+
+// ubfm or sbfm dst, a, #r, #s: with r <= s the bits r to s of a, at the
+// bottom of dst; else the bits 0 to s, with size * 8 - r zeros below.
+a64_bits :: (op: s64, size: s64, dst: s64, a: s64, r: s64, s: s64) {
+    n := 0;
+    if size == 8 { n = 0x80400000; }
+    a64_word(op | n | r << 16 | s << 10 | a << 5 | dst);
+}
+
+// Extends the low bsize bytes (1, 2 or 4) of a into the 64 bits of dst.
+a64_extend :: (dst: s64, a: s64, bsize: s64, signed: bool) {
+    if signed {
+        a64_bits(A64_SBFM, 8, dst, a, 0, bsize * 8 - 1);
+    } else if bsize == 4 {
+        a64_mov(4, dst, a);
+    } else {
+        a64_bits(A64_UBFM, 4, dst, a, 0, bsize * 8 - 1);
+    }
+}
+
+// lsl dst, a, #count.
+a64_lsl :: (dst: s64, a: s64, count: s64) { a64_bits(A64_UBFM, 8, dst, a, (64 - count) & 63, 63 - count); }
+
+// movz, movn or movk dst, #imm, lsl #shift: op is 0x52800000, 0x12800000 or
+// 0x72800000.
+a64_movw :: (op: s64, size: s64, dst: s64, imm: s64, shift: s64) {
+    a64_word(op | a64_sf(size) | (shift / 16) << 21 | (imm & 0xFFFF) << 5 | dst);
+}
+
+// dst = v: the fewest of movz, movn and movk, or one orr with a bit mask.
+// For size 4 the high half of dst is 0.
+a64_mov_ri :: (size: s64, dst: s64, imm: s64) {
+    v := imm;
+    if size == 4 { v = v & 0xFFFFFFFF; }
+    parts := size / 2;
+    zeros := 0;
+    ones := 0;
+    for k in 0..<parts {
+        part := (v >> (16 * k)) & 0xFFFF;
+        if part == 0 { zeros += 1; }
+        if part == 0xFFFF { ones += 1; }
+    }
+    if zeros < parts - 1 && ones < parts - 1 {
+        mask := a64_bit_mask(size, v);
+        if mask >= 0 {
+            a64_logic_imm(A64_ORRI, size, dst, A64_ZR, mask);
+            return;
+        }
+    }
+    skip := 0;
+    first := 0x52800000;
+    flip := 0;
+    if ones > zeros {
+        skip = 0xFFFF;
+        first = 0x12800000;
+        flip = 0xFFFF;
+    }
+    done := false;
+    for k in 0..<parts {
+        part := (v >> (16 * k)) & 0xFFFF;
+        if part == skip && (k > 0 || (zeros < parts && ones < parts)) { continue; }
+        if done { a64_movw(0x72800000, size, dst, part, 16 * k); } else { a64_movw(first, size, dst, part ^ flip, 16 * k); }
+        done = true;
+    }
+}
+
+// The fields N, immr and imms of v as an immediate of a logical operation,
+// or -1: v must be a run of ones in a field of 2, 4, 8, 16, 32 or 64 bits,
+// turned right by some bits, and that field again and again.
+a64_bit_mask :: (size: s64, imm: s64) -> s64 {
+    v := cast(u64) imm;
+    if size == 4 { v = (v & 0xFFFFFFFF) | v << 32; }
+    if v == 0 || ~v == 0 { return -1; }
+    // The smallest field that repeats.
+    width := 64;
+    while width > 2 && a64_turn(v, width / 2) == v { width = width / 2; }
+    // Turn left until the run starts at bit 0: bit 0 set, the top bit clear.
+    turn := 0;
+    while (v & 1) == 0 || (v >> 63) != 0 {
+        v = v << 1 | v >> 63;
+        turn += 1;
+    }
+    run := 0;
+    while run < width && ((v >> cast(u64) run) & 1) != 0 { run += 1; }
+    for k in run..<width {
+        if ((v >> cast(u64) k) & 1) != 0 { return -1; }
+    }
+    n := 0;
+    if width == 64 { n = 1; }
+    // imms: ones for the bits above the width, a zero, then the run - 1.
+    imms := (((-width) << 1) & 0x3F) | (run - 1);
+    return n << 12 | turn % width << 6 | imms;
+}
+
+// v turned right by n bits (1 to 63).
+a64_turn :: (v: u64, n: s64) -> u64 { return v >> cast(u64) n | v << cast(u64) (64 - n); }
+
+// and, orr, eor or ands dst, a, #mask, with the fields of a64_bit_mask. As
+// dst register 31 is sp, but for ands the zero register.
+a64_logic_imm :: (op: s64, size: s64, dst: s64, a: s64, mask: s64) {
+    a64_word(op | a64_sf(size) | mask << 10 | a << 5 | dst);
+}
+
+// cset dst, cc: 1 if cc holds, else 0.
+a64_cset :: (dst: s64, cc: s64) { a64_word(0x1A9F07E0 | (cc ^ 1) << 12 | dst); }
+
+// --- Loads and stores ---
+
+// The bits that say what a load or store moves: size bytes of register r.
+a64_ls_size :: (size: s64, r: s64) -> s64 {
+    if size == 16 { return 0x04800000 | r - A64_V0; }
+    bits := 0;
+    if size == 2 { bits = 0x40000000; }
+    if size == 4 { bits = 0x80000000; }
+    if size == 8 { bits = 0xC0000000; }
+    if r >= A64_V0 { return bits | 0x04000000 | r - A64_V0; }
+    return bits | r;
+}
+
+// Does a load or store of size bytes take offset off as its 12-bit field,
+// or else its signed 9-bit one?
+a64_ls_fits :: (size: s64, off: s64) -> bool {
+    return (off >= 0 && off % size == 0 && off / size < 4096) || (off >= -256 && off < 256);
+}
+
+// Loads register r from the size bytes at base + off, or stores it there; an
+// integer of 1, 2 or 4 bytes is loaded with zeros above it. base may be sp;
+// off must fit (a64_ls_fits).
+a64_ls :: (load: bool, size: s64, r: s64, base: s64, off: s64) {
+    op := a64_ls_size(size, r) | base << 5;
+    if load { op = op | 0x400000; }
+    if off >= 0 && off % size == 0 && off / size < 4096 {
+        a64_word(op | 0x39000000 | (off / size) << 10);
+    } else {
+        if off < -256 || off >= 256 { a64_bad("a load or store goes too far"); }
+        a64_word(op | 0x38000000 | (off & 0x1FF) << 12);
+    }
+}
+
+// The same at base + index, both 64 bits.
+a64_ls_index :: (load: bool, size: s64, r: s64, base: s64, index: s64) {
+    op := a64_ls_size(size, r) | base << 5;
+    if load { op = op | 0x400000; }
+    a64_word(op | 0x38206800 | index << 16);
+}
+
+// How a64_lsp goes on with its base register.
+A64_AT :: 0x01000000;       // the address is base + off
+A64_POST :: 0x00800000;     // the address is base; then base += off
+A64_PRE :: 0x01800000;      // base += off, then the address is base
+
+// Loads or stores two registers of size bytes (8, or 16 for q registers), r1
+// at the address and r2 above it. off is a multiple of size, from -64 to 63
+// times.
+a64_lsp :: (load: bool, size: s64, r1: s64, r2: s64, base: s64, off: s64, mode: s64) {
+    op := 0xA8000000;
+    if r1 >= A64_V0 {
+        op = 0x6C000000;
+        if size == 16 { op = 0xAC000000; }
+    }
+    if load { op = op | 0x400000; }
+    if off % size != 0 || off < -64 * size || off >= 64 * size { a64_bad("a load or store of two registers goes too far"); }
+    a64_word(op | mode | ((off / size) & 0x7F) << 15 | (r2 & 31) << 10 | base << 5 | (r1 & 31));
+}
+
+// --- Jumps ---
+
+// The jump field at code offset field, for a jump to code offset pos: the
+// instruction there says how many bits it has.
+a64_patch_rel :: (field: s64, pos: s64) {
+    p := cast(*u32) *obj_code.base[field];
+    v := cast(s64) p.*;
+    d := (pos - field) >> 2;
+    if (v & 0x7C000000) == 0x14000000 {
+        if d < -0x2000000 || d >= 0x2000000 { a64_bad("a call goes too far"); }
+        p.* = cast(u32) ((v & 0xFC000000) | (d & 0x3FFFFFF));
+    } else {
+        if d < -0x40000 || d >= 0x40000 { a64_bad("a branch goes too far"); }
+        p.* = cast(u32) ((v & 0xFF00001F) | (d & 0x7FFFF) << 5);
+    }
+}
+
+// The jump op to code label label.
+a64_jump :: (op: s64, label: s64) {
+    field := obj_pos();
+    placed := obj_ref(label);
+    a64_word(op);
+    if placed { a64_patch_rel(field, obj_labels()[label].pos); }
+}
+
+// b label.
+a64_b :: (label: s64) { a64_jump(0x14000000, label); }
+
+// bl label.
+a64_bl :: (label: s64) { a64_jump(0x94000000, label); }
+
+// b.cc label.
+a64_bcc :: (cc: s64, label: s64) { a64_jump(0x54000000 | cc, label); }
+
+// cbnz r, over the next n instructions.
+a64_skip_nz :: (size: s64, r: s64, n: s64) { a64_word(0x35000000 | a64_sf(size) | (n + 1) << 5 | r); }
+
+// br r.
+a64_br :: (r: s64) { a64_word(0xD61F0000 | r << 5); }
+
+// blr r.
+a64_blr :: (r: s64) { a64_word(0xD63F0000 | r << 5); }
+
+// ret.
+a64_ret :: () { a64_word(0xD65F03C0); }
+
+// brk #code: stops the program with a signal.
+a64_brk :: (code: s64) { a64_word(0xD4200000 | code << 5); }
+
+// adrp dst, the page of label + addend.
+a64_adrp :: (dst: s64, label: s64, addend: s64) {
+    obj_reloc(SECT_TEXT, obj_pos(), RELOC_PAGE21, label, addend);
+    a64_word(0x90000000 | dst);
+}
+
+// add dst, a, the low 12 bits of label + addend.
+a64_add_low :: (dst: s64, a: s64, label: s64, addend: s64) {
+    obj_reloc(SECT_TEXT, obj_pos(), RELOC_PAGEOFF12, label, addend);
+    a64_add_ri(8, dst, a, 0, false);
+}
+
+// a64_ls at base + the low 12 bits of label + addend, a multiple of size.
+a64_ls_low :: (load: bool, size: s64, r: s64, base: s64, label: s64, addend: s64) {
+    obj_reloc(SECT_TEXT, obj_pos(), RELOC_PAGEOFF12, label, addend);
+    a64_ls(load, size, r, base, 0);
+}
+
+// Fills in a relocation of kind RELOC_PAGE21 or RELOC_PAGEOFF12: the
+// instruction at code offset field, which is at address place, gets the
+// pages from its own to that of target, or the low 12 bits of target, in
+// units of what it moves.
+a64_relocate :: (kind: s64, field: s64, place: s64, target: s64) {
+    p := cast(*u32) *obj_code.base[field];
+    v := cast(s64) p.*;
+    if kind == RELOC_PAGE21 {
+        d := (target >> 12) - (place >> 12);
+        if d < -0x100000 || d >= 0x100000 { a64_bad("an address is too far"); }
+        p.* = cast(u32) (v | (d & 3) << 29 | ((d >> 2) & 0x7FFFF) << 5);
+        return;
+    }
+    shift := 0;
+    if (v & 0x3B000000) == 0x39000000 {
+        shift = (v >> 30) & 3;
+        if (v & 0x04800000) == 0x04800000 { shift = 4; }
+    }
+    low := target & 0xFFF;
+    if (low >> shift) << shift != low { a64_bad("an address is not aligned"); }
+    p.* = cast(u32) (v | (low >> shift) << 10);
+}
+
+// --- Floats ---
+
+// The bit of a double precision form.
+a64_double :: (fsize: s64) -> s64 {
+    if fsize == 8 { return 0x400000; }
+    return 0;
+}
+
+// fmov dst, src, between float registers.
+a64_fmov :: (fsize: s64, dst: s64, src: s64) {
+    a64_word(0x1E204000 | a64_double(fsize) | (src - A64_V0) << 5 | dst - A64_V0);
+}
+
+// fneg dst, src.
+a64_fneg :: (fsize: s64, dst: s64, src: s64) {
+    a64_word(0x1E214000 | a64_double(fsize) | (src - A64_V0) << 5 | dst - A64_V0);
+}
+
+// fcvt dst, src: from the size fsize to the other one.
+a64_fcvt_size :: (fsize: s64, dst: s64, src: s64) {
+    op := 0x1E22C000;
+    if fsize == 8 { op = 0x1E624000; }
+    a64_word(op | (src - A64_V0) << 5 | dst - A64_V0);
+}
+
+// fadd, fsub, fmul or fdiv dst, a, b.
+a64_fop :: (op: s64, fsize: s64, dst: s64, a: s64, b: s64) {
+    a64_word(op | a64_double(fsize) | (b - A64_V0) << 16 | (a - A64_V0) << 5 | dst - A64_V0);
+}
+
+// fcmp a, b.
+a64_fcmp :: (fsize: s64, a: s64, b: s64) {
+    a64_word(0x1E202000 | a64_double(fsize) | (b - A64_V0) << 16 | (a - A64_V0) << 5);
+}
+
+// A conversion or move between a float of fsize bytes and an integer of
+// isize bytes (A64_SCVTF to A64_FCVTZU).
+a64_fcvt :: (op: s64, fsize: s64, isize: s64, dst: s64, src: s64) {
+    a64_word(op | a64_double(fsize) | a64_sf(isize) | (src & 31) << 5 | (dst & 31));
+}
+
+// --- Atomic ---
+
+// ldaxr dst, [a]: loads 8 bytes and starts to watch them.
+a64_ldaxr :: (dst: s64, a: s64) { a64_word(0xC85FFC00 | a << 5 | dst); }
+
+// stlxr status, src, [a]: stores 8 bytes if no other processor stored there
+// since the ldaxr; status is 0 if it did.
+a64_stlxr :: (status: s64, src: s64, a: s64) { a64_word(0xC800FC00 | status << 16 | a << 5 | src); }

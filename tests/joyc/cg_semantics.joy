@@ -1,0 +1,247 @@
+// cg_semantics.joy: a program for tests/joyc/cg_check.joy. joyc's native
+// code, joyc's interpreter and joy1's native code must print the same
+// bytes and give the same exit code. It covers what the code generator
+// does with registers: floats and many arguments in registers and on the
+// stack, narrow types, division edge cases, aggregates by value, values
+// live across calls, phis that swap, deep recursion, and Joy
+// procedures called through procedure values and by foreign code.
+#load "../joy1/lib/print.joy";
+
+kernel32c :: #library "kernel32.dll";
+CreateThreadC :: (sec: *u8, stack: s64, start: (*u8) -> u32, param: *u8, flags: u32, id: *u32) -> *u8 #foreign kernel32c "CreateThread";
+WaitC :: (h: *u8, ms: u32) -> u32 #foreign kernel32c "WaitForSingleObject";
+
+show :: (label: string, v: s64) {
+    print(label);
+    print(" ");
+    println(v);
+}
+
+showu :: (label: string, v: u64) {
+    print(label);
+    print(" ");
+    print_u64(v);
+    print("\n");
+}
+
+f64_bits :: (f: f64) -> u64 {
+    x := f;
+    return (cast(*u64) *x).*;
+}
+
+f32_bits :: (f: f32) -> u64 {
+    x := f;
+    return cast(u64) (cast(*u32) *x).*;
+}
+
+// --- Many arguments, mixed classes ---
+
+mixed :: (a: s64, x: f64, b: s32, y: f32, c: u8, z: f64, d: s64, w: f32, e: s16, v: f64) -> f64 {
+    return cast(f64) a + x * 2.0 + cast(f64) b + cast(f64) y + cast(f64) c + z + cast(f64) d * 3.0
+        + cast(f64) w + cast(f64) e + v;
+}
+
+ints12 :: (a: s64, b: s64, c: s64, d: s64, e: s64, f: s64, g: s64, h: s64, i: s64, j: s64, k: s64, l: s64) -> s64 {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9 + j * 10 + k * 11 + l * 12;
+}
+
+fret :: (n: s64) -> f32 { return cast(f32) n / 4.0; }
+
+calls :: () {
+    showu("mixed", f64_bits(mixed(1, 0.5, -3, 0.25, 200, 1.0e10, -7, 1.5, -300, 0.125)));
+    show("ints12", ints12(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12));
+    // Arguments that are each other's registers.
+    show("rotate", ints12(ints12(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12));
+    showu("f32 result", f32_bits(fret(7)));
+    // Many values live across calls.
+    a := ints12(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1);
+    b := a * 3;
+    c := b - 5;
+    d := c ^ 0x55;
+    e := d << 3;
+    f := e | 1;
+    g := f + a;
+    h := g * b;
+    i := h - c;
+    j := i + d;
+    k := j ^ e;
+    l := k + f;
+    m := ints12(a, b, c, d, e, f, g, h, i, j, k, l);
+    n := ints12(l, k, j, i, h, g, f, e, d, c, b, a);
+    show("live across calls", a + b + c + d + e + f + g + h + i + j + k + l + m + n);
+    p := 1.5;
+    q := cast(f64) ints12(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+    r := p * q;
+    s := cast(f64) ints12(2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2);
+    showu("floats across calls", f64_bits(p + q + r + s));
+}
+
+// --- Narrow types and division ---
+
+narrow :: () {
+    a: s8 = -128;
+    b: s8 = -1;
+    show("s8 min / -1", cast(s64) (a / b));
+    show("s8 min % -1", cast(s64) (a % b));
+    c: s32 = -2147483648;
+    d: s32 = -1;
+    show("s32 min / -1", cast(s64) (c / d));
+    show("s32 min % -1", cast(s64) (c % d));
+    e: s64 = -9223372036854775807 - 1;
+    f: s64 = -1;
+    show("s64 min / -1", e / f);
+    show("s64 min % -1", e % f);
+    show("s64 min / const -1", e / -1);
+    g: u64 = 0xFFFFFFFFFFFFFFFF;
+    showu("u64 div", g / 7);
+    showu("u64 rem", g % 7);
+    h: u16 = 65535;
+    i: u16 = 255;
+    show("u16 div", cast(s64) (h / i));
+    j: u8 = 0x81;
+    show("u8 shr", cast(s64) (j >> 3));
+    k: s8 = -16;
+    show("s8 shr", cast(s64) (k >> 2));
+    show("s8 shl", cast(s64) (k << 3));
+    n := 3;
+    m: u32 = 0x80000001;
+    show("u32 shr var", cast(s64) (m >> cast(u32) n));
+    o: s32 = -1000;
+    show("s32 shr var", cast(s64) (o >> cast(s32) n));
+    q: s16 = 300;
+    show("s16 mul", cast(s64) (q * q));
+    show("s16 neg", cast(s64) -q);
+    r: u8 = 3;
+    show("u8 not", cast(s64) ~r);
+    big := 1;
+    for t in 0..<40 { big = big * 3 + t; }
+    show("s64 mul loop", big);
+    show("s64 div var", big / n);
+    show("s64 rem var", big % (n + 4));
+    show("compare chain", cast(s64) (cast(u8) 200 > cast(u8) 100) + cast(s64) (cast(s8) -56 < cast(s8) 100));
+}
+
+// --- Aggregates by value ---
+
+V3 :: struct { x: f64; y: f64; z: f64; }
+S2 :: struct { a: s32; b: s32; }
+Big :: struct { v: [40]s64; }
+
+add3 :: (p: V3, q: V3) -> V3 { return V3{p.x + q.x, p.y + q.y, p.z + q.z}; }
+
+swap2 :: (s: S2) -> S2 { return S2{s.b, s.a}; }
+
+big_sum :: (b: Big) -> s64 {
+    t := 0;
+    for i in 0..<40 { t += b.v[i]; }
+    b.v[0] = 1000;
+    return t;
+}
+
+aggregates :: () {
+    v := add3(V3{1.0, 2.0, 3.0}, V3{0.5, 0.25, 0.125});
+    showu("v3", f64_bits(v.x + v.y * 10.0 + v.z * 100.0));
+    s := swap2(S2{-4, 9});
+    show("s2", cast(s64) s.a * 100 + cast(s64) s.b);
+    b: Big;
+    for i in 0..<40 { b.v[i] = i * i; }
+    show("big by value", big_sum(b));
+    show("caller copy", b.v[0]);
+    c := b;
+    c.v[39] = 1;
+    show("copy", c.v[39] + b.v[39]);
+}
+
+// --- Loops with swapping phis ---
+
+fib_pair :: (n: s64) -> s64 {
+    a := 0;
+    b := 1;
+    for i in 0..<n {
+        t := a + b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+rotate3 :: (n: s64) -> s64 {
+    x := 1;
+    y := 2;
+    z := 3;
+    for i in 0..<n {
+        t := x;
+        x = y;
+        y = z;
+        z = t;
+    }
+    return x * 100 + y * 10 + z;
+}
+
+loops :: () {
+    show("fib 90", fib_pair(90));
+    show("rotate3 7", rotate3(7));
+    total := 0;
+    i := 0;
+    while i < 1000 {
+        j := i;
+        while j > 0 {
+            if j % 3 == 0 { total += j; } else if j % 5 == 0 { total -= 1; }
+            j = j / 2;
+        }
+        i += 7;
+    }
+    show("nested loops", total);
+}
+
+// --- Frames and recursion ---
+
+depth :: (n: s64) -> s64 {
+    if n == 0 { return 0; }
+    return depth(n - 1) + 1;
+}
+
+frames :: () {
+    show("recursion", depth(3000));
+}
+
+// --- Procedure values and callbacks ---
+
+addop :: (a: s64) -> s64 { return a + 5; }
+mulop :: (a: s64) -> s64 { return a * 3 + 1; }
+
+fold :: (f: (s64) -> s64, n: s64) -> s64 {
+    t := 1;
+    for i in 1..<n { t = f(t) - i; }
+    return t;
+}
+
+thread_result: s64;
+
+thread_body :: (param: *u8) -> u32 {
+    p := cast(*s64) param;
+    thread_result = p.* * 2 + fold(addop, 10);
+    return 7;
+}
+
+callbacks :: () {
+    ops: [2](s64) -> s64;
+    ops[0] = addop;
+    ops[1] = mulop;
+    show("fold add", fold(ops[0], 20));
+    show("fold mul", fold(ops[1], 15));
+    arg := 21;
+    h := CreateThreadC(null, 0, thread_body, cast(*u8) *arg, 0, null);
+    WaitC(h, 0xFFFFFFFF);
+    show("thread", thread_result);
+}
+
+main :: () -> s64 {
+    calls();
+    narrow();
+    aggregates();
+    loops();
+    frames();
+    callbacks();
+    return 17;
+}

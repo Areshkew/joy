@@ -1,0 +1,100 @@
+// PLAT-1 (docs/requirements.md; docs/plan/phase2-gaps.md, step 2.11.8):
+// the release folder works on a clean Windows with nothing else installed.
+//
+// Windows Sandbox starts a new copy of Windows with no MSVC, Windows SDK or
+// LLVM, and with no network. This program writes a sandbox file that maps
+// the release folder (build/release/joy, made by check_release.joy) read
+// only, and a folder for the results, build/fresh/out. In the sandbox a
+// command file copies a hello world to a folder of its own, runs
+// "joy build" and the .exe it made, and "joy run", writes what each
+// printed and its exit code, and shuts the sandbox down. This program
+// starts the sandbox, waits for the results (at most --wait seconds) and
+// checks them: both print "hello, world" and exit with 0.
+//
+// Windows Sandbox is a feature of Windows 10 and 11 Pro. It is off by
+// default: turn it on once (as administrator, then restart) with
+//     dism /online /enable-feature /featurename:Containers-DisposableClientVM /all
+//
+// Usage: joy run tests/release/check_fresh.joy [-- --wait 600]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+time :: #import "std/time";
+
+SANDBOX :: "C:\\Windows\\System32\\WindowsSandbox.exe";
+
+main :: () -> s64 {
+    o := kit.options();
+    wait := kit.int_option(*o, "--wait", 600);
+    kit.rest(*o);
+    root := kit.root();
+    rel := kit.path(root, "build", "release", "joy");
+    if !os.exists(kit.path(rel, "joy.exe")) {
+        print("check_fresh: no %; run tests/release/check_release.joy first\n", kit.path(rel, "joy.exe"));
+        return 2;
+    }
+    if !os.exists(SANDBOX) {
+        print("check_fresh: Windows Sandbox is not turned on (no %). As administrator:\n", SANDBOX);
+        print("    dism /online /enable-feature /featurename:Containers-DisposableClientVM /all\n");
+        print("then restart Windows and run this again.\n");
+        return 2;
+    }
+    work := kit.path(root, "build", "fresh");
+    out := kit.path(work, "out");
+    kit.remove_tree(work);
+    kit.make_dirs(out);
+    kit.copy_file(kit.path(root, "tests", "bench", "hello.joy"), kit.path(out, "hello.joy"));
+    kit.write(kit.path(out, "run.cmd"), kit.join(kit.words(
+        "@echo off\r\n",
+        "mkdir C:\\work\r\n",
+        "copy C:\\out\\hello.joy C:\\work\\hello.joy > nul\r\n",
+        "cd /d C:\\work\r\n",
+        "C:\\joy\\joy.exe build hello.joy > C:\\out\\build.txt 2>&1\r\n",
+        "echo %errorlevel% > C:\\out\\build_exit.txt\r\n",
+        "C:\\work\\hello.exe > C:\\out\\exe.txt 2>&1\r\n",
+        "echo %errorlevel% > C:\\out\\exe_exit.txt\r\n",
+        "C:\\joy\\joy.exe run hello.joy > C:\\out\\run.txt 2>&1\r\n",
+        "echo %errorlevel% > C:\\out\\run_exit.txt\r\n",
+        "echo done > C:\\out\\done.txt\r\n",
+        "shutdown /s /t 0\r\n"), ""));
+    wsb := kit.path(work, "fresh.wsb");
+    kit.write(wsb, kit.join(kit.words(
+        "<Configuration>\r\n",
+        "  <Networking>Disable</Networking>\r\n",
+        "  <MappedFolders>\r\n",
+        "    <MappedFolder><HostFolder>", rel, "</HostFolder><SandboxFolder>C:\\joy</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>\r\n",
+        "    <MappedFolder><HostFolder>", out, "</HostFolder><SandboxFolder>C:\\out</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder>\r\n",
+        "  </MappedFolders>\r\n",
+        "  <LogonCommand><Command>cmd.exe /c C:\\out\\run.cmd</Command></LogonCommand>\r\n",
+        "</Configuration>\r\n"), ""));
+    print("check_fresh: starting Windows Sandbox with %\n", wsb);
+    kit.run(kit.words("cmd.exe", "/c", "start", "", SANDBOX, wsb));
+    start := time.monotonic_ns();
+    while !os.exists(kit.path(out, "done.txt")) {
+        if time.monotonic_ns() - start > wait * 1000000000 {
+            print("check_fresh: no result after % s\n", wait);
+            return 1;
+        }
+        time.sleep_ms(2000);
+    }
+    time.sleep_ms(1000);
+    failed := 0;
+    for step in kit.words("build", "exe", "run") {
+        said := kit.read(kit.path(out, fmt.sprint("%.txt", step)));
+        code := str.trim(kit.read(kit.path(out, fmt.sprint("%_exit.txt", step))));
+        want_said := !str.equal(step, "build");
+        ok := str.equal(code, "0") && (!want_said || str.equal(kit.unix_lines(said), "hello, world\n"));
+        if !ok { failed += 1; }
+        verdict := "pass";
+        if !ok { verdict = "FAIL"; }
+        what := "joy build hello.joy";
+        if str.equal(step, "exe") { what = "hello.exe"; }
+        if str.equal(step, "run") { what = "joy run hello.joy"; }
+        print("%  % in the sandbox: exit %, printed '%'\n", verdict, what, code, str.trim(said));
+    }
+    if failed > 0 { return 1; }
+    print("check_fresh: PLAT-1 passed\n");
+    return 0;
+}

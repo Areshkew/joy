@@ -1,0 +1,533 @@
+// macho.joy: the Mach-O writer of joyc (docs/specs/macos.md): an arm64
+// executable or .dylib for macOS from the model of obj.joy. macho_sign.joy
+// signs it, and macho_obj.joy writes an .o.
+//
+// dyld, the dynamic linker of macOS, loads both at any address. It adds
+// the difference to every address in the data (a rebase), and stores the
+// address of each import in its slot (a bind), before the program starts.
+//
+// The image of an executable starts at address 0x100000000, after
+// __PAGEZERO, and that of a .dylib at 0. Each segment starts on a page of
+// its own, at the same offset in the file and in memory:
+//   __TEXT        the header, the load commands and __text
+//   __DATA_CONST  __const (.rdata); dyld makes it read only after the
+//                 rebases. Left out when it is empty
+//   __DATA        __data (.data, then the slots of the imports),
+//                 __mod_init_func in a .dylib (the address of what it runs
+//                 when it is loaded) and __bss. Left out when it is empty
+//   __DWARF       in a debug build, the sections of dwarf.joy
+//   __LINKEDIT    the tables for dyld (MACHO_REBASE and the ones after
+//                 it), then the signature
+//
+// A C name has an underscore before it in every table.
+
+MACHO_BASE :: 0x100000000;
+MACHO_PAGE :: 0x4000;
+
+MACHO_REBASE :: 0;              // the numbers of the tables, in macho_tab
+MACHO_BIND :: 1;
+MACHO_EXPORTS :: 2;
+MACHO_SYMBOLS :: 3;
+MACHO_STRINGS :: 4;
+MACHO_SIGNATURE :: 5;           // it has only a place
+
+macho_system: *u8 = "/usr/lib/libSystem.B.dylib";
+macho_base: s64;                // the address of the image
+macho_at: [5]s64;               // the address of each SECT_*
+macho_file: [5]s64;             // its offset in the file; of SECT_BSS, the end of __DATA there
+macho_end: s64;                 // the address of the page after __bss
+macho_dwarf: s64;               // the size of __DWARF
+macho_name: *u8;                // the name of the file, without its folder
+macho_commands: Arena;          // the load commands
+macho_ncommands: s64;
+macho_uuid: s64;                // where the UUID is in the file
+macho_tab: [5]Arena;            // the tables
+macho_place: [6]s64;            // their offsets in the file
+macho_nlocal: s64;              // the number of local symbols
+macho_out: Arena;               // the file
+
+// Lays out the program, fills in the relocations and writes it to path;
+// entry is the code label where it starts, or what a .dylib runs when it
+// is loaded. false (after a message on standard error) if a label is not
+// placed or the file cannot be written.
+macho_write :: (path: *u8, entry: s64) -> bool {
+    macho_base = MACHO_BASE;
+    if out_kind == OUT_DLL { macho_base = 0; }
+    macho_name = path;
+    for i in 0..<cstr_len(path) {
+        if path[i] == #char "/" || path[i] == #char "\\" || path[i] == #char ":" { macho_name = *path[i + 1]; }
+    }
+    macho_slots(entry);
+    arena_init(*macho_commands);
+    macho_make_commands(entry);                 // for their size
+    macho_layout();
+    if !obj_relocate("macho", *macho_at[0], 0) { return false; }
+    if dbg_on {
+        dbg_list_procs();
+        dwarf_make(macho_at[SECT_TEXT]);
+        macho_dwarf = obj_align_up(dwarf_abbrev.used + dwarf_info.used + dwarf_line.used + dwarf_frame.used, MACHO_PAGE);
+    }
+    macho_tables();
+    macho_make_commands(entry);
+
+    arena_init(*macho_out);
+    if out_kind == OUT_DLL { macho_header(6, 0x100085); } else { macho_header(2, 0x200085); }
+    macho_bytes(macho_file[SECT_TEXT], *obj_code);
+    macho_bytes(macho_file[SECT_RDATA], *obj_rdata);
+    macho_bytes(macho_file[SECT_DATA], *obj_data);
+    if dbg_on {
+        macho_bytes(macho_file[SECT_BSS], *dwarf_abbrev);
+        macho_bytes(macho_out.used, *dwarf_info);
+        macho_bytes(macho_out.used, *dwarf_line);
+        macho_bytes(macho_out.used, *dwarf_frame);
+    }
+    for i in 0..<5 { macho_bytes(macho_place[i], *macho_tab[i]); }
+    obj_append(*macho_out, 0, macho_place[MACHO_SIGNATURE] - macho_out.used);
+    sign_file(*macho_out, macho_uuid, cg_cstring(macho_name), macho_file[SECT_RDATA]);
+    return macho_save(path);
+}
+
+// Writes the file to path. false (after a message on standard error) if
+// it cannot be written.
+macho_save :: (path: *u8) -> bool {
+    if !pe_write_file(path, macho_out.base, macho_out.used) {
+        write_error("joy: macho: cannot write the output file\n");
+        return false;
+    }
+    if out_kind == OUT_EXE { file_set_program(path); }
+    return true;
+}
+
+// Places the slot of each import at the end of .data, then the address of
+// what a .dylib runs when it is loaded, start. libSystem, which every
+// program loads, is in the list of libraries after this.
+macho_slots :: (start: s64) {
+    imports := cast(*ObjImport) obj_import_arena.base;
+    if obj_import_count > 0 || out_kind == OUT_DLL { obj_align(SECT_DATA, 8); }
+    for i in 0..<obj_import_count {
+        slot := *obj_labels()[imports[i].label];
+        slot.sect = SECT_DATA;
+        slot.pos = obj_data.used;
+        obj_int(SECT_DATA, 0, 8);
+    }
+    if out_kind == OUT_DLL { obj_addr(SECT_DATA, start); }
+    libs := cast(*ObjLib) obj_lib_arena.base;
+    for i in 0..<obj_lib_count {
+        if same_text(libs[i].name, cg_cstring(macho_system)) { return; }
+    }
+    system := cast(*ObjLib) arena_alloc(*obj_lib_arena, size_of(ObjLib));
+    system.name = cg_cstring(macho_system);
+    obj_lib_count += 1;
+}
+
+// The places of the sections in the file and in memory. The load commands
+// have their final size.
+macho_layout :: () {
+    macho_file[SECT_TEXT] = obj_align_up(32 + macho_commands.used, 16);
+    macho_file[SECT_RDATA] = obj_align_up(macho_file[SECT_TEXT] + obj_code.used, MACHO_PAGE);
+    macho_file[SECT_DATA] = obj_align_up(macho_file[SECT_RDATA] + obj_rdata.used, MACHO_PAGE);
+    macho_file[SECT_BSS] = obj_align_up(macho_file[SECT_DATA] + obj_data.used, MACHO_PAGE);
+    for s in SECT_TEXT..<SECT_BSS { macho_at[s] = macho_base + macho_file[s]; }
+    macho_at[SECT_BSS] = obj_align_up(macho_at[SECT_DATA] + obj_data.used, 16);
+    macho_end = obj_align_up(macho_at[SECT_BSS] + obj_bss_size, MACHO_PAGE);
+    macho_dwarf = 0;
+}
+
+// Appends the bytes of arena a to the file, at offset pos.
+macho_bytes :: (pos: s64, a: *Arena) {
+    arena_commit(*macho_out, pos + a.used);
+    RtlMoveMemory(*macho_out.base[pos], a.base, a.used);
+    macho_out.used = pos + a.used;
+}
+
+// --- The header and the load commands ---
+
+// The header of a file of type kind, then the load commands.
+macho_header :: (kind: s64, flags: s64) {
+    o := *macho_out;
+    obj_append(o, 0xFEEDFACF, 4);               // MH_MAGIC_64
+    obj_append(o, 0x0100000C, 4);               // CPU_TYPE_ARM64
+    obj_append(o, 0, 4);                        // CPU_SUBTYPE_ARM64_ALL
+    obj_append(o, kind, 4);
+    obj_append(o, macho_ncommands, 4);
+    obj_append(o, macho_commands.used, 4);
+    obj_append(o, flags, 4);
+    obj_append(o, 0, 4);
+    macho_bytes(o.used, *macho_commands);
+}
+
+// Makes the load commands; entry is the code label where an executable
+// starts. Before the layout only their size is right.
+macho_make_commands :: (entry: s64) {
+    o := *macho_commands;
+    o.used = 0;
+    macho_ncommands = 0;
+    macho_segments();
+    macho_command(0x80000022, 48);              // LC_DYLD_INFO_ONLY
+    macho_table(MACHO_REBASE);
+    macho_table(MACHO_BIND);
+    obj_append(o, 0, 16);                       // no weak and no lazy binds
+    macho_table(MACHO_EXPORTS);
+    macho_symbol_commands();
+    if out_kind == OUT_DLL {
+        macho_text_command(0xD, cg_cstring(pkg_cat("@rpath/", macho_name)));    // LC_ID_DYLIB
+    } else {
+        macho_text_command(0xE, "/usr/lib/dyld");                   // LC_LOAD_DYLINKER
+    }
+    macho_command(0x1B, 24);                    // LC_UUID, which sign_file fills in
+    macho_uuid = 32 + o.used;
+    obj_append(o, 0, 16);
+    macho_version();
+    if out_kind == OUT_EXE {
+        macho_command(0x80000028, 24);          // LC_MAIN, and the default stack
+        obj_append(o, macho_file[SECT_TEXT] + obj_labels()[entry].pos, 8);
+        obj_append(o, 0, 8);
+    }
+    rpath := false;
+    libs := cast(*ObjLib) obj_lib_arena.base;
+    for i in 0..<obj_lib_count {
+        name := libs[i].name;
+        macho_text_command(0xC, name);          // LC_LOAD_DYLIB
+        if name.count > 7 && same_text(name[0..<7], "@rpath/") { rpath = true; }
+    }
+    if rpath {
+        macho_text_command(0x8000001C, "@loader_path");             // LC_RPATH
+        macho_text_command(0x8000001C, "/usr/local/lib");
+    }
+    macho_command(0x1D, 16);                    // LC_CODE_SIGNATURE
+    obj_append(o, macho_place[MACHO_SIGNATURE], 4);
+    obj_append(o, sign_size(macho_place[MACHO_SIGNATURE], cstr_len(macho_name)), 4);
+}
+
+// Starts a load command of type kind and size bytes.
+macho_command :: (kind: s64, size: s64) {
+    obj_append(*macho_commands, kind, 4);
+    obj_append(*macho_commands, size, 4);
+    macho_ncommands += 1;
+}
+
+// The offset and size of table k. A table that is empty has offset 0.
+macho_table :: (k: s64) {
+    size := macho_tab[k].used;
+    if size > 0 { obj_append(*macho_commands, macho_place[k], 4); } else { obj_append(*macho_commands, 0, 4); }
+    obj_append(*macho_commands, size, 4);
+}
+
+// A load command with a text. That of a library (LC_LOAD_DYLIB 0xC and
+// LC_ID_DYLIB 0xD) has three fields before it, a time and two versions:
+// 0, which asks for no version.
+macho_text_command :: (kind: s64, text: string) {
+    o := *macho_commands;
+    head := 12;
+    if kind == 0xC || kind == 0xD { head = 24; }
+    start := o.used;
+    size := obj_align_up(head + text.count + 1, 8);
+    macho_command(kind, size);
+    obj_append(o, head, 4);
+    obj_append(o, 0, head - 12);
+    dwarf_text(o, text);
+    obj_append(o, 0, start + size - o.used);
+}
+
+// LC_BUILD_VERSION: macOS, from version 11.0, made with SDK 11.0.
+macho_version :: () {
+    macho_command(0x32, 24);
+    obj_append(*macho_commands, 1, 4);
+    obj_append(*macho_commands, 0xB0000, 4);
+    obj_append(*macho_commands, 0xB0000, 4);
+    obj_append(*macho_commands, 0, 4);
+}
+
+// LC_SYMTAB and LC_DYSYMTAB: the local symbols, the exports, the imports.
+macho_symbol_commands :: () {
+    o := *macho_commands;
+    n := macho_tab[MACHO_SYMBOLS].used / 16;
+    macho_command(2, 24);
+    obj_append(o, macho_place[MACHO_SYMBOLS], 4);
+    obj_append(o, n, 4);
+    macho_table(MACHO_STRINGS);
+    macho_command(0xB, 80);
+    obj_append(o, 0, 4);
+    obj_append(o, macho_nlocal, 4);
+    obj_append(o, macho_nlocal, 4);
+    obj_append(o, n - macho_nlocal - obj_import_count, 4);
+    obj_append(o, n - obj_import_count, 4);
+    obj_append(o, obj_import_count, 4);
+    obj_append(o, 0, 48);
+}
+
+// The segments and their sections.
+macho_segments :: () {
+    text := macho_file[SECT_RDATA];
+    rdata := macho_file[SECT_DATA] - text;
+    data := macho_file[SECT_BSS] - macho_file[SECT_DATA];
+    if out_kind == OUT_EXE { macho_segment("__PAGEZERO", 0, MACHO_BASE, 0, 0, 0, 0, 0); }
+    macho_segment("__TEXT", macho_base, text, 0, text, 5, 1, 0);
+    macho_section("__text", "__TEXT", macho_at[SECT_TEXT], obj_code.used, macho_file[SECT_TEXT], 0x80000400);
+    if obj_rdata.used > 0 {
+        macho_segment("__DATA_CONST", macho_at[SECT_RDATA], rdata, text, rdata, 3, 1, 0x10);     // SG_READ_ONLY
+        macho_section("__const", "__DATA_CONST", macho_at[SECT_RDATA], obj_rdata.used, text, 0);
+    }
+    if obj_data.used + obj_bss_size > 0 {
+        init := 0;
+        if out_kind == OUT_DLL { init = 8; }
+        size := obj_data.used - init;
+        macho_segment("__DATA", macho_at[SECT_DATA], macho_end - macho_at[SECT_DATA], macho_file[SECT_DATA], data, 3, 2 + init / 8, 0);
+        macho_section("__data", "__DATA", macho_at[SECT_DATA], size, macho_file[SECT_DATA], 0);
+        if init > 0 { macho_section("__mod_init_func", "__DATA", macho_at[SECT_DATA] + size, 8, macho_file[SECT_DATA] + size, 9); }
+        macho_section("__bss", "__DATA", macho_at[SECT_BSS], obj_bss_size, 0, 1);
+    }
+    if dbg_on {
+        macho_segment("__DWARF", macho_end, macho_dwarf, macho_file[SECT_BSS], macho_dwarf, 1, 4, 0);
+        pos := macho_debug_section("__debug_abbrev", *dwarf_abbrev, 0);
+        pos = macho_debug_section("__debug_info", *dwarf_info, pos);
+        pos = macho_debug_section("__debug_line", *dwarf_line, pos);
+        macho_debug_section("__debug_frame", *dwarf_frame, pos);
+    }
+    start := macho_file[SECT_BSS] + macho_dwarf;
+    size := macho_place[MACHO_SIGNATURE] - start + sign_size(macho_place[MACHO_SIGNATURE], cstr_len(macho_name));
+    macho_segment("__LINKEDIT", macho_end + macho_dwarf, obj_align_up(size, MACHO_PAGE), start, size, 1, 0, 0);
+}
+
+// LC_SEGMENT_64: memory bytes at address addr, with size bytes from offset
+// pos of the file; prot is 1 read, 2 write and 4 execute. The headers of
+// its n sections follow.
+macho_segment :: (name: string, addr: s64, memory: s64, pos: s64, size: s64, prot: s64, n: s64, flags: s64) {
+    o := *macho_commands;
+    macho_command(0x19, 72 + 80 * n);
+    macho_text16(name);
+    obj_append(o, addr, 8);
+    obj_append(o, memory, 8);
+    obj_append(o, pos, 8);
+    obj_append(o, size, 8);
+    obj_append(o, prot, 4);                     // what it may get, and what it has
+    obj_append(o, prot, 4);
+    obj_append(o, n, 4);
+    obj_append(o, flags, 4);
+}
+
+// The header of a section of segment. The low byte of flags is its type:
+// 0 has bytes, 1 is zero (S_ZEROFILL) and 9 has addresses of procedures to
+// run (S_MOD_INIT_FUNC_POINTERS).
+macho_section :: (name: string, segment: string, addr: s64, size: s64, pos: s64, flags: s64) {
+    o := *macho_commands;
+    macho_text16(name);
+    macho_text16(segment);
+    obj_append(o, addr, 8);
+    obj_append(o, size, 8);
+    obj_append(o, pos, 4);
+    align := 4;                                 // 1 << 4
+    if flags == 9 { align = 3; }
+    if flags == 0x02000000 { align = 0; }
+    obj_append(o, align, 4);
+    obj_append(o, 0, 8);                        // the relocations (macho_obj.joy)
+    obj_append(o, flags, 4);
+    obj_append(o, 0, 12);
+}
+
+// The section of a, at offset pos of __DWARF (S_ATTR_DEBUG): the offset of
+// the next one.
+macho_debug_section :: (name: string, a: *Arena, pos: s64) -> s64 {
+    macho_section(name, "__DWARF", macho_end + pos, a.used, macho_file[SECT_BSS] + pos, 0x02000000);
+    return pos + a.used;
+}
+
+// Appends name to the load commands, in 16 bytes.
+macho_text16 :: (name: string) {
+    for c in name { obj_append(*macho_commands, cast(s64) c, 1); }
+    obj_append(*macho_commands, 0, 16 - name.count);
+}
+
+// --- The tables of __LINKEDIT ---
+
+// Makes the tables and their places, each at a multiple of 8.
+macho_tables :: () {
+    for i in 0..<5 { arena_init(*macho_tab[i]); }
+    macho_rebases();
+    macho_binds();
+    if out_kind == OUT_DLL && obj_export_count > 0 {
+        macho_sort_exports();
+        // The first node: no name ends here, and one edge, "_", goes to
+        // the node at offset 5.
+        obj_append(*macho_tab[MACHO_EXPORTS], 0x05005F0100, 5);
+        macho_trie(0, obj_export_count, 0);
+    }
+    macho_symbols();
+    macho_place_tables(MACHO_REBASE, macho_file[SECT_BSS] + macho_dwarf);
+}
+
+// The places of the tables from first on, from offset start of the file,
+// and of the signature.
+macho_place_tables :: (first: s64, start: s64) {
+    pos := start;
+    for i in first..<5 {
+        t := *macho_tab[i];
+        obj_append(t, 0, obj_align_up(t.used, 8) - t.used);
+        macho_place[i] = pos;
+        pos += t.used;
+    }
+    macho_place[MACHO_SIGNATURE] = obj_align_up(pos, 16);
+}
+
+// The number of the segment of section sect, from 0.
+macho_segment_of :: (sect: s64) -> s64 {
+    n := 1;                                     // after __TEXT
+    if out_kind == OUT_EXE { n += 1; }
+    if sect == SECT_DATA && obj_rdata.used > 0 { n += 1; }
+    return n;
+}
+
+// The places of the addresses in .rdata and .data, as opcodes: where the
+// first of a section is, then for each a rebase and the distance to the
+// next.
+macho_rebases :: () {
+    o := *macho_tab[MACHO_REBASE];
+    relocs := obj_relocs();
+    for s in SECT_RDATA..<SECT_BSS {
+        last := -1;
+        for i in 0..<obj_reloc_count {
+            if relocs[i].sect != s || relocs[i].kind != RELOC_ABS64 { continue; }
+            if last < 0 {
+                obj_append(o, 0x11, 1);         // REBASE_OPCODE_SET_TYPE_IMM: a pointer
+                obj_append(o, 0x20 + macho_segment_of(s), 1);       // REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
+                obj_leb(o, cast(u64) relocs[i].pos);
+            } else {
+                obj_append(o, 0x70, 1);         // REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB
+                obj_leb(o, cast(u64) (relocs[i].pos - last - 8));
+            }
+            last = relocs[i].pos;
+        }
+        if last >= 0 { obj_append(o, 0x51, 1); }        // REBASE_OPCODE_DO_REBASE_IMM_TIMES: 1
+    }
+    if o.used > 0 { obj_append(o, 0, 1); }      // REBASE_OPCODE_DONE
+}
+
+// The imports for the slots, which follow each other, as opcodes.
+macho_binds :: () {
+    if obj_import_count == 0 { return; }
+    o := *macho_tab[MACHO_BIND];
+    imports := cast(*ObjImport) obj_import_arena.base;
+    obj_append(o, 0x51, 1);                     // BIND_OPCODE_SET_TYPE_IMM: a pointer
+    obj_append(o, 0x70 + macho_segment_of(SECT_DATA), 1);           // BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
+    obj_leb(o, cast(u64) obj_labels()[imports[0].label].pos);
+    for i in 0..<obj_import_count {
+        obj_append(o, 0x20, 1);                 // BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB
+        obj_leb(o, cast(u64) (imports[i].lib + 1));
+        obj_append(o, 0x5F40, 2);               // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM, then its name
+        dwarf_text(o, imports[i].name);
+        obj_append(o, 0x90, 1);                 // BIND_OPCODE_DO_BIND, and on to the next slot
+    }
+    obj_append(o, 0, 1);                        // BIND_OPCODE_DONE
+}
+
+// Sorts the exports by name.
+macho_sort_exports :: () {
+    exports := cast(*ObjExport) obj_export_arena.base;
+    for i in 1..<obj_export_count {
+        e := exports[i];
+        j := i;
+        while j > 0 && pe_name_before(e.name, exports[j - 1].name) {
+            exports[j] = exports[j - 1];
+            j -= 1;
+        }
+        exports[j] = e;
+    }
+}
+
+// Appends the node of the exports lo ..< hi to the export trie: their names
+// have the first depth bytes in common. The nodes its edges go to follow
+// it.
+macho_trie :: (lo: s64, hi: s64, depth: s64) {
+    o := *macho_tab[MACHO_EXPORTS];
+    exports := cast(*ObjExport) obj_export_arena.base;
+    first := lo;
+    start := o.used;
+    obj_append(o, 0, 1);
+    if exports[lo].name.count == depth {        // a name ends here: its flags and its offset in the image
+        obj_append(o, 0, 1);
+        obj_leb(o, cast(u64) (macho_file[SECT_TEXT] + obj_labels()[exports[lo].label].pos));
+        o.base[start] = cast(u8) (o.used - start - 1);
+        first += 1;
+    }
+    edges := o.used;
+    obj_append(o, 0, 1);                        // the number of edges
+    i := first;
+    while i < hi {
+        j, n := macho_trie_edge(i, hi, depth);
+        dwarf_text(o, exports[i].name[depth..<n]);
+        obj_append(o, 0, 4);
+        o.base[edges] += 1;
+        i = j;
+    }
+    pos := edges + 1;
+    i = first;
+    while i < hi {
+        j, n := macho_trie_edge(i, hi, depth);
+        pos += n - depth + 1;
+        // The offset of the node, as LEB128 of always 4 bytes.
+        for k in 0..<3 { o.base[pos + k] = cast(u8) (((o.used >> (7 * k)) & 127) | 128); }
+        o.base[pos + 3] = cast(u8) (o.used >> 21);
+        pos += 4;
+        macho_trie(i, j, n);
+        i = j;
+    }
+}
+
+// The edge for export i in a node for exports up to hi and depth bytes:
+// the first export after those that share its next byte, and how many
+// bytes all of them have in common.
+macho_trie_edge :: (i: s64, hi: s64, depth: s64) -> s64, s64 {
+    exports := cast(*ObjExport) obj_export_arena.base;
+    a := exports[i].name;
+    j := i + 1;
+    while j < hi && exports[j].name[depth] == a[depth] { j += 1; }
+    b := exports[j - 1].name;
+    n := depth + 1;
+    while n < a.count && n < b.count && a[n] == b[n] { n += 1; }
+    return j, n;
+}
+
+// The symbols: in a debug build a local one for each procedure of
+// dbg_list, then those of macho_externals.
+macho_symbols :: () {
+    obj_append(*macho_tab[MACHO_STRINGS], 0, 1);
+    macho_nlocal = 0;
+    if dbg_on {
+        for i in 0..<dbg_nlist {
+            name, n := dbg_proc_name(*dbg_list[i]);
+            macho_symbol([]u8{name, n}, 0x10E, macho_at[SECT_TEXT] + cast(s64) dbg_list[i].begin);
+        }
+        macho_nlocal = dbg_nlist;
+    }
+    macho_externals();
+}
+
+// The symbols of the exports, which an executable does not have, and of
+// the imports, with the number of their library, which an .o does not have.
+macho_externals :: () {
+    exports := cast(*ObjExport) obj_export_arena.base;
+    imports := cast(*ObjImport) obj_import_arena.base;
+    if out_kind != OUT_EXE {
+        for i in 0..<obj_export_count {
+            macho_symbol(exports[i].name, 0x10F, macho_at[SECT_TEXT] + obj_labels()[exports[i].label].pos);
+        }
+    }
+    for i in 0..<obj_import_count {
+        kind := 1;
+        if out_kind != OUT_OBJ { kind += (imports[i].lib + 1) << 24; }
+        macho_symbol(imports[i].name, kind, 0);
+    }
+}
+
+// Appends a symbol. kind has its type in the low byte (0xE: in a section,
+// 1: external), then the number of its section (1: __text), and the number
+// of its library in the high byte.
+macho_symbol :: (name: string, kind: s64, value: s64) {
+    o := *macho_tab[MACHO_SYMBOLS];
+    texts := *macho_tab[MACHO_STRINGS];
+    obj_append(o, texts.used, 4);
+    obj_append(o, kind, 4);
+    obj_append(o, value, 8);
+    obj_append(texts, #char "_", 1);
+    dwarf_text(texts, name);
+}

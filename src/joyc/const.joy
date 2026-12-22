@@ -1,0 +1,435 @@
+// const.joy: exact integer constants and float literals, for the checker.
+// The same rules and messages as joy1 (src/joy1/const.joy).
+//
+// An integer constant is computed with exact integers, with no wrapping
+// (docs/language/joy0.md section 5, "Constants"). Every result must lie
+// in -2^63 to 2^64-1. A value is a sign and a 64-bit magnitude (neg, mag);
+// zero is never negative. Results go to cv_neg and cv_mag. A failed step
+// reports its error and leaves 0.
+//
+// A float literal is turned into the nearest f32 or f64, ties to even
+// (FLOAT-1), with big integers: value = N / M exactly, then the division
+// gives the bits.
+
+cv_neg: bool;
+cv_mag: u64;
+
+CV_S64_MIN :: 0x8000000000000000;
+
+// Sets the constant result cv_neg and cv_mag. Zero is never negative.
+cv_set :: (neg: bool, mag: u64) {
+    cv_neg = neg && mag != 0;
+    cv_mag = mag;
+}
+
+// Reports E0701 at token t (result outside -2^63 to 2^64-1) and sets
+// the result to 0.
+cv_outside :: (t: s64) {
+    ck_fail(t, 701, "the constant is outside -2^63 to 2^64-1");
+    cv_set(false, 0);
+}
+
+// Reports a result outside -2^63 to 2^64-1.
+cv_range :: (t: s64) {
+    if cv_neg && cv_mag > CV_S64_MIN { cv_outside(t); }
+}
+
+// Sets the result to a + b, each as sign (an, bn) and magnitude (am, bm).
+// Reports an error at token t if it is out of range.
+cv_add :: (an: bool, am: u64, bn: bool, bm: u64, t: s64) {
+    if an == bn {
+        m := am + bm;
+        if m < am {
+            cv_outside(t);
+            return;
+        }
+        cv_set(an, m);
+    } else if am >= bm {
+        cv_set(an, am - bm);
+    } else {
+        cv_set(bn, bm - am);
+    }
+    cv_range(t);
+}
+
+// Sets the result to a * b, each as sign and magnitude. Reports an error
+// at token t if it does not fit in 64 bits or is out of range.
+cv_mul :: (an: bool, am: u64, bn: bool, bm: u64, t: s64) {
+    mask: u64 = 0xFFFFFFFF;
+    ah := am >> 32;
+    al := am & mask;
+    bh := bm >> 32;
+    bl := bm & mask;
+    if ah != 0 && bh != 0 {
+        cv_outside(t);
+        return;
+    }
+    cross := ah * bl + al * bh;
+    if cross >> 32 != 0 {
+        cv_outside(t);
+        return;
+    }
+    low := al * bl;
+    m := low + (cross << 32);
+    if m < low {
+        cv_outside(t);
+        return;
+    }
+    cv_set(an != bn, m);
+    cv_range(t);
+}
+
+// / truncates toward zero; % has the sign of the left side.
+cv_div :: (an: bool, am: u64, bn: bool, bm: u64, remainder: bool, t: s64) {
+    if bm == 0 {
+        ck_fail(t, 702, "division by zero in a constant");
+        cv_set(false, 0);
+        return;
+    }
+    if remainder {
+        cv_set(an, am % bm);
+    } else {
+        cv_set(an != bn, am / bm);
+    }
+    cv_range(t);
+}
+
+// Sets the result to a shifted left (left) or right by b. Reports E0703
+// for a negative count and an error if a left shift overflows. A right
+// shift of a negative value rounds toward minus infinity.
+cv_shift :: (an: bool, am: u64, bn: bool, bm: u64, left: bool, t: s64) {
+    if bn {
+        ck_fail(t, 703, "negative shift count in a constant");
+        cv_set(false, 0);
+        return;
+    }
+    if am == 0 {
+        cv_set(false, 0);
+        return;
+    }
+    if left {
+        if bm > 63 || (am << bm) >> bm != am {
+            cv_outside(t);
+            return;
+        }
+        cv_set(an, am << bm);
+        cv_range(t);
+        return;
+    }
+    q: u64 = 0;
+    if bm < 64 { q = am >> bm; }
+    if an {
+        // Arithmetic shift rounds toward minus infinity.
+        if bm > 63 || (am & ((cast(u64) 1 << bm) - 1)) != 0 { q += 1; }
+    }
+    cv_set(an, q);
+}
+
+// & | ^ ~ work on the infinite two's complement form. In range values fit
+// in 65 bits: the low 64 bits and a sign bit. ~ does not use b.
+cv_bitwise :: (op: Tk, an: bool, am: u64, bn: bool, bm: u64, t: s64) {
+    a := am;
+    if an { a = 0 - am; }
+    b := bm;
+    if bn { b = 0 - bm; }
+    low: u64 = 0;
+    sign := false;
+    if op == .AMP {
+        low = a & b;
+        sign = an && bn;
+    } else if op == .PIPE {
+        low = a | b;
+        sign = an || bn;
+    } else if op == .CARET {
+        low = a ^ b;
+        sign = an != bn;
+    } else {
+        low = ~a;
+        sign = !an;
+    }
+    if sign {
+        if low < CV_S64_MIN {
+            cv_outside(t);
+            return;
+        }
+        cv_set(true, 0 - low);
+    } else {
+        cv_set(false, low);
+    }
+}
+
+// The 64 bits of a constant stored in an integer type.
+cv_bits :: (neg: bool, mag: u64) -> u64 {
+    if neg { return 0 - mag; }
+    return mag;
+}
+
+// Writes a constant into the current message.
+ck_const :: (neg: bool, mag: u64) {
+    if neg { err_text("-"); }
+    err_u64(mag);
+}
+
+// --- Big integers for float literals ---
+
+FlBig :: struct {
+    n: s64;                 // limbs in use; the top one is not 0
+    d: [128]u32;            // little endian
+}
+
+fl_num: FlBig;
+fl_den: FlBig;
+fl_a: FlBig;
+fl_b: FlBig;
+
+// Sets big number b to the 64-bit value v.
+big_set :: (b: *FlBig, v: u64) {
+    b.n = 0;
+    b.d[0] = cast(u32) (v & 0xFFFFFFFF);
+    b.d[1] = cast(u32) (v >> 32);
+    if b.d[1] != 0 { b.n = 2; }
+    else if b.d[0] != 0 { b.n = 1; }
+}
+
+// Copies big number src to dst.
+big_copy :: (dst: *FlBig, src: *FlBig) {
+    dst.n = src.n;
+    for i in 0..<src.n { dst.d[i] = src.d[i]; }
+}
+
+// b = b * m + add, with m and add below 2^32.
+big_mul_add :: (b: *FlBig, m: u64, add: u64) {
+    carry := add;
+    for i in 0..<b.n {
+        x := cast(u64) b.d[i] * m + carry;
+        b.d[i] = cast(u32) (x & 0xFFFFFFFF);
+        carry = x >> 32;
+    }
+    if carry != 0 {
+        b.d[b.n] = cast(u32) carry;
+        b.n += 1;
+    }
+}
+
+// The number of bits of big number b (0 for zero).
+big_bits :: (b: *FlBig) -> s64 {
+    if b.n == 0 { return 0; }
+    top := b.d[b.n - 1];
+    bits := (b.n - 1) * 32;
+    while top != 0 {
+        bits += 1;
+        top = top >> 1;
+    }
+    return bits;
+}
+
+// b = b << k.
+big_shl :: (b: *FlBig, k: s64) {
+    if b.n == 0 { return; }
+    words := k / 32;
+    bits := k % 32;
+    i := b.n - 1;
+    b.d[b.n + words] = 0;
+    while i >= 0 {
+        x := cast(u64) b.d[i] << cast(u64) bits;
+        b.d[i + words + 1] = b.d[i + words + 1] | cast(u32) (x >> 32);
+        b.d[i + words] = cast(u32) (x & 0xFFFFFFFF);
+        i -= 1;
+    }
+    for j in 0..<words { b.d[j] = 0; }
+    b.n = b.n + words + 1;
+    while b.n > 0 && b.d[b.n - 1] == 0 { b.n -= 1; }
+}
+
+// b = b >> 1.
+big_shr1 :: (b: *FlBig) {
+    for i in 0..<b.n {
+        x := b.d[i] >> 1;
+        if i + 1 < b.n { x = x | (b.d[i + 1] & 1) << 31; }
+        b.d[i] = x;
+    }
+    while b.n > 0 && b.d[b.n - 1] == 0 { b.n -= 1; }
+}
+
+// Compares big numbers a and b: -1 if a < b, 0 if equal, 1 if a > b.
+big_compare :: (a: *FlBig, b: *FlBig) -> s64 {
+    if a.n != b.n {
+        if a.n < b.n { return -1; }
+        return 1;
+    }
+    i := a.n - 1;
+    while i >= 0 {
+        if a.d[i] != b.d[i] {
+            if a.d[i] < b.d[i] { return -1; }
+            return 1;
+        }
+        i -= 1;
+    }
+    return 0;
+}
+
+// a = a - b, with a >= b.
+big_sub :: (a: *FlBig, b: *FlBig) {
+    borrow: s64 = 0;
+    for i in 0..<a.n {
+        y: s64 = 0;
+        if i < b.n { y = cast(s64) b.d[i]; }
+        x := cast(s64) a.d[i] - y - borrow;
+        borrow = 0;
+        if x < 0 {
+            x += 0x100000000;
+            borrow = 1;
+        }
+        a.d[i] = cast(u32) x;
+    }
+    while a.n > 0 && a.d[a.n - 1] == 0 { a.n -= 1; }
+}
+
+// q = floor(fl_num * 2^s / fl_den), below 2^57. The remainder is left in
+// fl_a and the divisor in fl_b.
+fl_divide :: (s: s64) -> s64 {
+    big_copy(*fl_a, *fl_num);
+    big_copy(*fl_b, *fl_den);
+    if s >= 0 {
+        big_shl(*fl_a, s);
+    } else {
+        big_shl(*fl_b, 0 - s);
+    }
+    big_shl(*fl_b, 56);
+    q: s64 = 0;
+    k: s64 = 56;
+    while k >= 0 {
+        if big_compare(*fl_a, *fl_b) >= 0 {
+            big_sub(*fl_a, *fl_b);
+            q = q | 1 << k;
+        }
+        if k > 0 { big_shr1(*fl_b); }
+        k -= 1;
+    }
+    return q;
+}
+
+// Reports E0707 at token t: the float literal is too big for f32
+// (single) or f64.
+fl_too_big :: (single: bool, t: s64) {
+    if single {
+        ck_fail(t, 707, "the float literal is too big for f32");
+    } else {
+        ck_fail(t, 707, "the float literal is too big for f64");
+    }
+}
+
+// The bits of the float nearest to fl_num / fl_den (both > 0), with sign
+// neg, as f32 (single) or f64.
+float_bits :: (neg: bool, single: bool, t: s64) -> u64 {
+    p: s64 = 53;            // bits of precision
+    emin: s64 = -1022;      // exponent of the smallest normal number
+    bias: s64 = 1023;
+    if single {
+        p = 24;
+        emin = -126;
+        bias = 127;
+    }
+    s := p - (big_bits(*fl_num) - big_bits(*fl_den));
+    q := fl_divide(s);
+    if q >= 1 << p {
+        s -= 1;
+        q = fl_divide(s);
+    }
+    e := p - 1 - s;         // the exponent of the leading bit
+    if e < emin {
+        s = p - 1 - emin;
+        q = fl_divide(s);
+        e = emin;
+    }
+    // Round to nearest, ties to even: compare 2 * remainder with divisor.
+    big_shl(*fl_a, 1);
+    c := big_compare(*fl_a, *fl_b);
+    if c > 0 || (c == 0 && (q & 1) == 1) { q += 1; }
+    if q == 1 << p {
+        q = q >> 1;
+        e += 1;
+    }
+    bits: u64 = 0;
+    if q >= 1 << (p - 1) {
+        if e + bias >= 2 * bias + 1 {
+            fl_too_big(single, t);
+            return 0;
+        }
+        bits = cast(u64) ((e + bias) << (p - 1) | (q - (1 << (p - 1))));
+    } else {
+        bits = cast(u64) q;  // a subnormal number, or zero
+    }
+    if neg {
+        if single { bits = bits | 0x80000000; }
+        else { bits = bits | CV_S64_MIN; }
+    }
+    return bits;
+}
+
+// The bits of the float nearest to the integer constant (neg, mag).
+float_from_int :: (neg: bool, mag: u64, single: bool, t: s64) -> u64 {
+    if mag == 0 { return 0; }
+    big_set(*fl_num, mag);
+    big_set(*fl_den, 1);
+    return float_bits(neg, single, t);
+}
+
+// The bits of a FLOAT literal (joy1.md section 2): digits, '.', digits,
+// then an optional exponent.
+float_from_text :: (text: *u8, n: s64, single: bool, t: s64) -> u64 {
+    big_set(*fl_num, 0);
+    digits: s64 = 0;
+    exp: s64 = 0;
+    i: s64 = 0;
+    after_dot := false;
+    while i < n && text[i] != #char "e" && text[i] != #char "E" {
+        c := text[i];
+        if c == #char "." {
+            after_dot = true;
+        } else {
+            if fl_num.n != 0 || c != #char "0" {
+                digits += 1;
+                if digits > 400 {
+                    ck_fail(t, 708, "a float literal may have at most 400 significant digits");
+                    return 0;
+                }
+                big_mul_add(*fl_num, 10, cast(u64) (c - #char "0"));
+            }
+            if after_dot { exp -= 1; }
+        }
+        i += 1;
+    }
+    if i < n {
+        i += 1;
+        minus := false;
+        if text[i] == #char "+" { i += 1; }
+        else if text[i] == #char "-" {
+            minus = true;
+            i += 1;
+        }
+        e: s64 = 0;
+        while i < n {
+            if e < 100000 { e = e * 10 + cast(s64) (text[i] - #char "0"); }
+            i += 1;
+        }
+        if minus { e = 0 - e; }
+        exp += e;
+    }
+    if fl_num.n == 0 { return 0; }
+    if exp + digits > 320 {
+        fl_too_big(single, t);
+        return 0;
+    }
+    if exp + digits < -345 { return 0; }
+    big_set(*fl_den, 1);
+    while exp > 0 {
+        big_mul_add(*fl_num, 10, 0);
+        exp -= 1;
+    }
+    while exp < 0 {
+        big_mul_add(*fl_den, 10, 0);
+        exp += 1;
+    }
+    return float_bits(false, single, t);
+}

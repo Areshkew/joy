@@ -1,0 +1,477 @@
+// Decimal text to f64, rounded to the nearest (D38). The same exact steps
+// as joyc's float literals (src/joyc/const.joy): the number is a fraction
+// of two big integers, divided to 57 bits and rounded once.
+
+// The f64 nearest to the decimal number s, ties to even, and true; or 0
+// and false when s is not such a number. s is an optional '+' or '-',
+// digits with an optional '.' (at least one digit: "1", "1.5", ".5",
+// "2."), then an optional exponent, 'e' or 'E', an optional sign and
+// digits. No space, '_', "inf" or "nan". A number too big for f64 gives
+// an infinity, one too small a zero, both with the sign.
+to_f64 :: (s: string) -> f64, bool {
+    i := 0;
+    neg := false;
+    if i < s.count && (s[i] == #char "+" || s[i] == #char "-") {
+        neg = s[i] == #char "-";
+        i += 1;
+    }
+    big_set(*fb_num, 0);
+    kept := 0;          // significant digits in fb_num
+    seen := 0;          // digits of any kind
+    exp := 0;
+    sticky := false;    // a digit that is not 0 was left out
+    after_dot := false;
+    while i < s.count {
+        c := s[i];
+        if c == #char "." && !after_dot {
+            after_dot = true;
+        } else if c >= #char "0" && c <= #char "9" {
+            seen += 1;
+            d := cast(u64) (c - #char "0");
+            if fb_num.n == 0 && d == 0 {
+                if after_dot { exp -= 1; }
+            } else if kept < FLOAT_DIGITS {
+                big_mul_add(*fb_num, 10, d);
+                kept += 1;
+                if after_dot { exp -= 1; }
+            } else {
+                if d != 0 { sticky = true; }
+                if !after_dot { exp += 1; }
+            }
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    if seen == 0 { return 0.0, false; }
+    if i < s.count {
+        if s[i] != #char "e" && s[i] != #char "E" { return 0.0, false; }
+        i += 1;
+        minus := false;
+        if i < s.count && (s[i] == #char "+" || s[i] == #char "-") {
+            minus = s[i] == #char "-";
+            i += 1;
+        }
+        if i == s.count { return 0.0, false; }
+        e := 0;
+        while i < s.count {
+            c := s[i];
+            if c < #char "0" || c > #char "9" { return 0.0, false; }
+            if e < 1000000000000 { e = e * 10 + cast(s64) (c - #char "0"); }
+            i += 1;
+        }
+        if minus { e = 0 - e; }
+        exp += e;
+    }
+    // Digits left out after the first FLOAT_DIGITS: one more digit 1
+    // stands for them. A halfway point between two f64 has at most 767
+    // significant digits, so this rounds as all the digits would.
+    if sticky {
+        big_mul_add(*fb_num, 10, 1);
+        kept += 1;
+        exp -= 1;
+    }
+    sign: u64 = 0;
+    if neg { sign = 0x8000000000000000; }
+    if fb_num.n == 0 || exp + kept < -345 { return f64_of_bits(sign), true; }
+    if exp + kept > 320 { return f64_of_bits(sign | 0x7FF0000000000000), true; }
+    big_set(*fb_den, 1);
+    while exp > 0 {
+        big_mul_add(*fb_num, 10, 0);
+        exp -= 1;
+    }
+    while exp < 0 {
+        big_mul_add(*fb_den, 10, 0);
+        exp += 1;
+    }
+    return f64_of_bits(sign | fb_bits()), true;
+}
+
+// x as Python's repr writes it, in new memory from allocator: the fewest
+// significant digits that to_f64 reads back as x, the nearest to x of
+// those; with an exponent when the point would be more than 16 digits
+// right or 4 left of the first digit. "1.5", "0.1", "100.0", "1e-05",
+// "1.5e+16", "-0.0", "inf", "-inf", "nan".
+from_f64 :: (x: f64, allocator: Allocator = context.allocator) -> string {
+    b: Builder;
+    b.bytes.allocator = allocator;
+    append_f64(*b, x);
+    return to_string(*b);
+}
+
+// Adds x to b as from_f64 writes it.
+append_f64 :: (b: *Builder, x: f64) {
+    u := f64_bits(x);
+    exponent := cast(s64) ((u >> 52) & 0x7FF);
+    mant := u & 0xFFFFFFFFFFFFF;
+    if exponent == 0x7FF && mant != 0 {
+        append(b, "nan");
+        return;
+    }
+    if (u >> 63) != 0 { append_byte(b, #char "-"); }
+    if exponent == 0x7FF {
+        append(b, "inf");
+        return;
+    }
+    if exponent == 0 && mant == 0 {
+        append(b, "0.0");
+        return;
+    }
+    // The exact digits: |x| = mant * 2^e2 = N / 10^point.
+    if exponent == 0 { exponent = 1; } else { mant = mant | 0x10000000000000; }
+    e2 := exponent - 1075;
+    point := 0;
+    big_set(*fb_num, mant);
+    if e2 >= 0 {
+        big_shl(*fb_num, e2);
+    } else {
+        for k in 0..<(0 - e2) { big_mul_add(*fb_num, 5, 0); }
+        point = 0 - e2;
+    }
+    all: [800]u8;
+    count := big_digits(*fb_num, *all);
+    // |x| = 0.d1d2... * 10^decpt; try 1 to 17 digits, the nearest first,
+    // then the other neighbor.
+    decpt := count - point;
+    digits: [20]u8;
+    for n in 1..18 {
+        up := round_up_at(*all, count, n);
+        for side in 0..<2 {
+            k, dp := neighbor(*all, count, n, up != (side == 1), decpt, *digits);
+            if f64_bits(digits_value(*digits, k, dp)) == (u & 0x7FFFFFFFFFFFFFFF) {
+                repr_digits(b, *digits, k, dp);
+                return;
+            }
+            if n >= count { break; }
+        }
+    }
+    assert(false, "str.from_f64: no digits read back");
+}
+
+#private
+
+FLOAT_DIGITS :: 800;    // significant digits kept
+
+F64OfBits :: union { f: f64; u: u64; }
+
+// The f64 whose bits are u.
+f64_of_bits :: (u: u64) -> f64 {
+    b: F64OfBits;
+    b.u = u;
+    return b.f;
+}
+
+// The bits of x.
+f64_bits :: (x: f64) -> u64 {
+    b: F64OfBits;
+    b.f = x;
+    return b.u;
+}
+
+// Writes the decimal digits of b, which is not 0, to all, the first one
+// first, and gives their count. b becomes 0.
+big_digits :: (b: *FloatBig, all: *[800]u8) -> s64 {
+    count := 0;
+    while b.n > 0 {
+        r := big_div_small(b, 10);
+        all.*[count] = cast(u8) r;
+        count += 1;
+    }
+    for i in 0..<count / 2 {
+        t := all.*[i];
+        all.*[i] = all.*[count - 1 - i];
+        all.*[count - 1 - i] = t;
+    }
+    return count;
+}
+
+// b = b / d, with d below 2^32; gives the remainder.
+big_div_small :: (b: *FloatBig, d: u64) -> u64 {
+    r: u64 = 0;
+    i := b.n - 1;
+    while i >= 0 {
+        x := (r << 32) | cast(u64) b.d[i];
+        b.d[i] = cast(u32) (x / d);
+        r = x % d;
+        i -= 1;
+    }
+    while b.n > 0 && b.d[b.n - 1] == 0 { b.n -= 1; }
+    return r;
+}
+
+// Is the nearest number of n significant digits to the count digits of
+// all above them (ties to even)? False when n >= count.
+round_up_at :: (all: *[800]u8, count: s64, n: s64) -> bool {
+    if n >= count { return false; }
+    d := all.*[n];
+    if d != 5 { return d > 5; }
+    for i in n + 1..<count {
+        if all.*[i] != 0 { return true; }
+    }
+    return (all.*[n - 1] & 1) == 1;
+}
+
+// The first n digits of all, plus one in the last place when up, without
+// the zeros at the end, into digits: their count and the decpt of the
+// number (decpt + 1 when a carry adds a digit in front).
+neighbor :: (all: *[800]u8, count: s64, n: s64, up: bool, decpt: s64, digits: *[20]u8) -> s64, s64 {
+    k := n;
+    if k > count { k = count; }
+    for i in 0..<k { digits.*[i] = all.*[i]; }
+    dp := decpt;
+    if up {
+        i := k - 1;
+        while i >= 0 && digits.*[i] == 9 {
+            digits.*[i] = 0;
+            i -= 1;
+        }
+        if i < 0 {
+            digits.*[0] = 1;
+            for j in 1..<k { digits.*[j] = 0; }
+            dp += 1;
+        } else {
+            digits.*[i] += 1;
+        }
+    }
+    while k > 1 && digits.*[k - 1] == 0 { k -= 1; }
+    return k, dp;
+}
+
+// The f64 nearest to 0.d1...dk * 10^dp.
+digits_value :: (digits: *[20]u8, k: s64, dp: s64) -> f64 {
+    text: [48]u8;
+    for i in 0..<k { text[i] = #char "0" + digits.*[i]; }
+    n := k;
+    text[n] = #char "e";
+    n += 1;
+    e := dp - k;
+    if e < 0 {
+        text[n] = #char "-";
+        n += 1;
+        e = 0 - e;
+    }
+    m := n;
+    while true {
+        text[n] = cast(u8) (#char "0" + e % 10);
+        n += 1;
+        e /= 10;
+        if e == 0 { break; }
+    }
+    i := m;
+    j := n - 1;
+    while i < j {
+        t := text[i];
+        text[i] = text[j];
+        text[j] = t;
+        i += 1;
+        j -= 1;
+    }
+    v, ok := to_f64(string{*text[0], n});
+    return v;
+}
+
+// Adds 0.d1...dk * 10^dp as Python's repr writes it (from_f64).
+repr_digits :: (b: *Builder, digits: *[20]u8, k: s64, dp: s64) {
+    if dp <= -4 || dp > 16 {
+        append_byte(b, #char "0" + digits.*[0]);
+        if k > 1 {
+            append_byte(b, #char ".");
+            for i in 1..<k { append_byte(b, #char "0" + digits.*[i]); }
+        }
+        e := dp - 1;
+        append_byte(b, #char "e");
+        if e < 0 {
+            append_byte(b, #char "-");
+            e = 0 - e;
+        } else {
+            append_byte(b, #char "+");
+        }
+        if e < 10 { append_byte(b, #char "0"); }
+        append_int(b, e);
+        return;
+    }
+    if dp <= 0 {
+        append(b, "0.");
+        for i in 0..<(0 - dp) { append_byte(b, #char "0"); }
+        for i in 0..<k { append_byte(b, #char "0" + digits.*[i]); }
+        return;
+    }
+    for i in 0..<k {
+        if i == dp { append_byte(b, #char "."); }
+        append_byte(b, #char "0" + digits.*[i]);
+    }
+    if dp >= k {
+        for i in k..<dp { append_byte(b, #char "0"); }
+        append(b, ".0");
+    }
+}
+
+// A big integer: 160 limbs of 32 bits, enough for FLOAT_DIGITS digits
+// over 10 to the 1,146 with the shifts of fb_divide.
+FloatBig :: struct {
+    n: s64;                 // limbs in use; the top one is not 0
+    d: [160]u32;            // little endian
+}
+
+fb_num: FloatBig;
+fb_den: FloatBig;
+fb_a: FloatBig;
+fb_b: FloatBig;
+
+// Sets big number b to the 64-bit value v.
+big_set :: (b: *FloatBig, v: u64) {
+    b.n = 0;
+    b.d[0] = cast(u32) (v & 0xFFFFFFFF);
+    b.d[1] = cast(u32) (v >> 32);
+    if b.d[1] != 0 { b.n = 2; }
+    else if b.d[0] != 0 { b.n = 1; }
+}
+
+// Copies big number src to dst.
+big_copy :: (dst: *FloatBig, src: *FloatBig) {
+    dst.n = src.n;
+    for i in 0..<src.n { dst.d[i] = src.d[i]; }
+}
+
+// b = b * m + add, with m and add below 2^32.
+big_mul_add :: (b: *FloatBig, m: u64, add: u64) {
+    carry := add;
+    for i in 0..<b.n {
+        x := cast(u64) b.d[i] * m + carry;
+        b.d[i] = cast(u32) (x & 0xFFFFFFFF);
+        carry = x >> 32;
+    }
+    if carry != 0 {
+        b.d[b.n] = cast(u32) carry;
+        b.n += 1;
+    }
+}
+
+// The number of bits of big number b (0 for zero).
+big_bits :: (b: *FloatBig) -> s64 {
+    if b.n == 0 { return 0; }
+    top := b.d[b.n - 1];
+    bits := (b.n - 1) * 32;
+    while top != 0 {
+        bits += 1;
+        top = top >> 1;
+    }
+    return bits;
+}
+
+// b = b << k.
+big_shl :: (b: *FloatBig, k: s64) {
+    if b.n == 0 { return; }
+    words := k / 32;
+    bits := k % 32;
+    i := b.n - 1;
+    b.d[b.n + words] = 0;
+    while i >= 0 {
+        x := cast(u64) b.d[i] << cast(u64) bits;
+        b.d[i + words + 1] = b.d[i + words + 1] | cast(u32) (x >> 32);
+        b.d[i + words] = cast(u32) (x & 0xFFFFFFFF);
+        i -= 1;
+    }
+    for j in 0..<words { b.d[j] = 0; }
+    b.n = b.n + words + 1;
+    while b.n > 0 && b.d[b.n - 1] == 0 { b.n -= 1; }
+}
+
+// b = b >> 1.
+big_shr1 :: (b: *FloatBig) {
+    for i in 0..<b.n {
+        x := b.d[i] >> 1;
+        if i + 1 < b.n { x = x | (b.d[i + 1] & 1) << 31; }
+        b.d[i] = x;
+    }
+    while b.n > 0 && b.d[b.n - 1] == 0 { b.n -= 1; }
+}
+
+// Compares big numbers a and b: -1 if a < b, 0 if equal, 1 if a > b.
+big_compare :: (a: *FloatBig, b: *FloatBig) -> s64 {
+    if a.n != b.n {
+        if a.n < b.n { return -1; }
+        return 1;
+    }
+    i := a.n - 1;
+    while i >= 0 {
+        if a.d[i] != b.d[i] {
+            if a.d[i] < b.d[i] { return -1; }
+            return 1;
+        }
+        i -= 1;
+    }
+    return 0;
+}
+
+// a = a - b, with a >= b.
+big_sub :: (a: *FloatBig, b: *FloatBig) {
+    borrow: s64 = 0;
+    for i in 0..<a.n {
+        y: s64 = 0;
+        if i < b.n { y = cast(s64) b.d[i]; }
+        x := cast(s64) a.d[i] - y - borrow;
+        borrow = 0;
+        if x < 0 {
+            x += 0x100000000;
+            borrow = 1;
+        }
+        a.d[i] = cast(u32) x;
+    }
+    while a.n > 0 && a.d[a.n - 1] == 0 { a.n -= 1; }
+}
+
+// q = floor(fb_num * 2^s / fb_den), below 2^57. The remainder is left in
+// fb_a and the divisor in fb_b.
+fb_divide :: (s: s64) -> s64 {
+    big_copy(*fb_a, *fb_num);
+    big_copy(*fb_b, *fb_den);
+    if s >= 0 {
+        big_shl(*fb_a, s);
+    } else {
+        big_shl(*fb_b, 0 - s);
+    }
+    big_shl(*fb_b, 56);
+    q: s64 = 0;
+    k: s64 = 56;
+    while k >= 0 {
+        if big_compare(*fb_a, *fb_b) >= 0 {
+            big_sub(*fb_a, *fb_b);
+            q = q | 1 << k;
+        }
+        if k > 0 { big_shr1(*fb_b); }
+        k -= 1;
+    }
+    return q;
+}
+
+// The bits of the f64 nearest to fb_num / fb_den (both > 0), without the
+// sign; an infinity when it is too big.
+fb_bits :: () -> u64 {
+    p: s64 = 53;            // bits of precision
+    emin: s64 = -1022;      // exponent of the smallest normal number
+    bias: s64 = 1023;
+    s := p - (big_bits(*fb_num) - big_bits(*fb_den));
+    q := fb_divide(s);
+    if q >= 1 << p {
+        s -= 1;
+        q = fb_divide(s);
+    }
+    e := p - 1 - s;         // the exponent of the leading bit
+    if e < emin {
+        s = p - 1 - emin;
+        q = fb_divide(s);
+        e = emin;
+    }
+    // Round to nearest, ties to even: compare 2 * remainder with divisor.
+    big_shl(*fb_a, 1);
+    c := big_compare(*fb_a, *fb_b);
+    if c > 0 || (c == 0 && (q & 1) == 1) { q += 1; }
+    if q == 1 << p {
+        q = q >> 1;
+        e += 1;
+    }
+    if q < 1 << (p - 1) { return cast(u64) q; }    // a subnormal number, or zero
+    if e + bias >= 2 * bias + 1 { return 0x7FF0000000000000; }
+    return cast(u64) ((e + bias) << (p - 1) | (q - (1 << (p - 1))));
+}

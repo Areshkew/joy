@@ -1,0 +1,407 @@
+// Checks the error pages docs/errors/E0xxx.md against joyc.
+//
+// Page format (docs/errors/E0412.md for code E0412):
+//
+//     # E0412: <title>
+//
+//     ```text
+//     <the message; <...> marks a part that changes>
+//     ```
+//
+//     <why the error happens, short>
+//
+//     ```joy file=<path>               (optional, any number: other files)
+//     ...
+//     ```
+//
+//     ```joy wrong line=<N> [file=<path>]
+//     <the wrong example>
+//     ```
+//
+//     ```joy fixed [file=<path>]
+//     <the fixed example>
+//     ```
+//
+// A code block's info string is "joy" followed by words. "file=<path>" is
+// the path of the block's file, relative to a new folder; the default is
+// main.joy. The script writes the "file=" blocks and the wrong block into one
+// new folder and runs "joyc check main.joy" there: it must exit 1, every
+// error must have the page's code, and the first error must be on line N of
+// the wrong block's file. The errors must go to standard error, and nothing
+// to standard output. Then it writes the "file=" blocks and the fixed
+// block into another new folder: "joyc check main.joy" must exit 0 with no
+// output. Each file is the block's text with a line feed at the end.
+//
+// The codes used: every number literal from 101 to 999 that is an argument
+// of a call to a procedure whose name contains "err", "fail" or "begin", in
+// src/joyc/*.joy (comments left out). Each must have a page, and each page
+// must be for a code that is used.
+//
+// Usage: joy run tests/check_error_pages.joy [--joyc EXE] [--only E01,E02,E03] [--work DIR]
+// Without --joyc it builds src/joyc/*.joy into build/joyc/joyc_front.exe.
+// --only checks only the codes that start with one of the given prefixes.
+// Work files: tests/work/error_pages/, or --work DIR.
+
+kit :: #import "kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+srt :: #import "std/sort";
+st :: #import "std/set";
+
+CeBlock :: struct {
+    kind: string;
+    path: string;
+    line: s64;
+    has_line: bool;
+    text: string;
+}
+
+ce_cat :: (a: string, b: string) -> string {
+    out: str.Builder;
+    str.append(*out, a);
+    str.append(*out, b);
+    return str.to_string(*out);
+}
+
+ce_cat3 :: (a: string, b: string, c: string) -> string {
+    out: str.Builder;
+    str.append(*out, a);
+    str.append(*out, b);
+    str.append(*out, c);
+    return str.to_string(*out);
+}
+
+// Python's decode("utf-8", "replace").
+ce_decode_utf8 :: (s: string) -> string {
+    out: str.Builder;
+    at := 0;
+    while at < s.count {
+        r, n, good := str.decode_checked(s, at);
+        if good {
+            str.append(*out, s[at..<at + n]);
+        } else {
+            str.append_byte(*out, 0xEF);
+            str.append_byte(*out, 0xBF);
+            str.append_byte(*out, 0xBD);
+        }
+        at += n;
+    }
+    return str.to_string(*out);
+}
+
+ce_read_text :: (p: string) -> string {
+    s := kit.read(p);
+    return kit.replace(kit.unix_lines(s), "\r", "\n");
+}
+
+ce_is_py_space :: (c: u8) -> bool {
+    return c == #char " " || (c >= 9 && c <= 13) || (c >= 28 && c <= 31);
+}
+
+ce_split_ws :: (s: string) -> [..]string {
+    out: [..]string;
+    at := 0;
+    while at < s.count {
+        while at < s.count && ce_is_py_space(s[at]) { at += 1; }
+        if at >= s.count { break; }
+        end := at;
+        while end < s.count && !ce_is_py_space(s[end]) { end += 1; }
+        array_add(*out, s[at..<end]);
+        at = end;
+    }
+    return out;
+}
+
+ce_with_suffix :: (p: string, ext: string) -> string {
+    start := os.name_start(p);
+    dot := p.count - 1;
+    while dot >= start && p[dot] != #char "." { dot -= 1; }
+    if dot < start || dot == start { return ce_cat(p, ext); }
+    return ce_cat(p[0..<dot], ext);
+}
+
+ce_pages_dir :: () -> string { return kit.path(kit.root(), "docs", "errors"); }
+
+ce_build :: (out: string, files: []string) {
+    asm := ce_with_suffix(out, ".asm");
+    joy1 := kit.path(kit.root(), "build", "joy1.exe");
+    fasm := kit.path(os.dir_name(kit.root()), "joy-tools", "fasm", "FASM.EXE");
+    w1: [..]string;
+    array_add(*w1, joy1);
+    array_add(*w1, asm);
+    for f in files { array_add(*w1, f); }
+    r1 := kit.run(w1);
+    if r1.exit_code != 0 {
+        fmt.eprint("joy1 failed: %\n", ce_decode_utf8(r1.errors));
+        os.exit(1);
+    }
+    w2: [..]string;
+    array_add(*w2, fasm);
+    array_add(*w2, asm);
+    array_add(*w2, out);
+    r2 := kit.run(w2);
+    if r2.exit_code != 0 {
+        fmt.eprint("fasm failed: %\n", ce_decode_utf8(r2.errors));
+        os.exit(1);
+    }
+}
+
+ce_has_prefix :: (code: string, prefixes: []string) -> bool {
+    for pre in prefixes {
+        if str.starts_with(code, pre) { return true; }
+    }
+    return false;
+}
+
+ce_used_codes :: () -> st.Set(string) {
+    codes: st.Set(string);
+    call_re := kit.regex("(\\w+)\\s*\\(");
+    arg_re := kit.regex("[(,]\\s*([1-9]\\d\\d)\\s*[,)]");
+    dir := kit.path(kit.root(), "src", "joyc");
+    for name in kit.names(dir, ".joy") {
+        text := ce_read_text(os.join(dir, name));
+        for line in kit.lines(text) {
+            code_line := str.split(line, "//")[0];
+            search_at := 0;
+            call_end := -1;
+            while search_at <= code_line.count {
+                cm := kit.search(call_re, code_line, search_at);
+                if !cm.ok { break; }
+                nm := kit.group(cm, code_line, 1);
+                if str.contains(nm, "err") || str.contains(nm, "fail") || str.contains(nm, "begin") {
+                    call_end = cm.end[0];
+                    break;
+                }
+                if cm.end[0] <= search_at { search_at += 1; } else { search_at = cm.end[0]; }
+            }
+            if call_end < 0 { continue; }
+            scan := call_end - 1;
+            while scan <= code_line.count {
+                am := kit.search(arg_re, code_line, scan);
+                if !am.ok { break; }
+                num, gok := str.to_int(kit.group(am, code_line, 1));
+                if gok {
+                    st.add(*codes, ce_cat("E0", str.from_int(num)));
+                }
+                if am.end[0] <= scan { scan += 1; } else { scan = am.end[0]; }
+            }
+        }
+    }
+    return codes;
+}
+
+ce_parse_page :: (text: string) -> [..]CeBlock {
+    blocks: [..]CeBlock;
+    block_re := kit.regex("```joy([^\\n]*)\\n(.*?)^```", kit.MULTILINE | kit.DOTALL);
+    for bm in kit.find_all(block_re, text) {
+        info := kit.group(bm, text, 1);
+        content := kit.group(bm, text, 2);
+        kind := "file";
+        path := "main.joy";
+        line := 0;
+        has_line := false;
+        for w in ce_split_ws(info) {
+            if str.equal(w, "wrong") || str.equal(w, "fixed") {
+                kind = w;
+            } else if str.starts_with(w, "file=") {
+                path = w[5..<w.count];
+            } else if str.starts_with(w, "line=") {
+                num, lok := str.to_int(w[5..<w.count]);
+                if lok { line = num; }
+                has_line = true;
+            }
+        }
+        bl: CeBlock;
+        bl.kind = kind;
+        bl.path = path;
+        bl.line = line;
+        bl.has_line = has_line;
+        bl.text = content;
+        array_add(*blocks, bl);
+    }
+    return blocks;
+}
+
+ce_run_example :: (jc: string, folder: string, files: []string, texts: []string) -> s64, string, string {
+    if os.exists(folder) { kit.remove_tree(folder); }
+    for p, i in files {
+        fp := os.join(folder, p);
+        kit.write(fp, texts[i]);
+    }
+    args: [..]string;
+    array_add(*args, jc);
+    array_add(*args, "check");
+    array_add(*args, "--target");       // what the examples are for
+    array_add(*args, "windows-x64");
+    array_add(*args, "main.joy");
+    r := kit.run(args, folder);
+    return r.exit_code, ce_decode_utf8(r.output), ce_decode_utf8(r.errors);
+}
+
+ce_check_page :: (jc: string, work: string, code: string, text: string) -> [..]string {
+    problems: [..]string;
+    blocks := ce_parse_page(text);
+    helper_files: [..]string;
+    helper_texts: [..]string;
+    wrong_blocks: [..]CeBlock;
+    fixed_blocks: [..]CeBlock;
+    for b in blocks {
+        if str.equal(b.kind, "file") {
+            array_add(*helper_files, b.path);
+            array_add(*helper_texts, b.text);
+        } else if str.equal(b.kind, "wrong") {
+            array_add(*wrong_blocks, b);
+        } else if str.equal(b.kind, "fixed") {
+            array_add(*fixed_blocks, b);
+        }
+    }
+    if wrong_blocks.count != 1 || fixed_blocks.count != 1 || !wrong_blocks[0].has_line {
+        array_add(*problems, "needs one 'joy wrong line=N' block and one 'joy fixed' block");
+        return problems;
+    }
+    if !str.starts_with(text, ce_cat3("# ", code, ": ")) {
+        array_add(*problems, ce_cat3("the first line must be '# ", code, ": <title>'"));
+        return problems;
+    }
+    wb := wrong_blocks[0];
+    wfiles: [..]string;
+    wtexts: [..]string;
+    for f in helper_files { array_add(*wfiles, f); }
+    for t in helper_texts { array_add(*wtexts, t); }
+    array_add(*wfiles, wb.path);
+    array_add(*wtexts, wb.text);
+    wfolder := os.join(os.join(work, code), "wrong");
+    wexit, wstdout, werr := ce_run_example(jc, wfolder, wfiles, wtexts);
+    err_re := kit.regex("^(.*?):(\\d+):(\\d+): error (E\\d{4}): ");
+    err_lines := kit.lines(werr);
+    any_bad := false;
+    err_count := 0;
+    other_code := false;
+    first_ok := false;
+    first_file := "";
+    first_line := "";
+    first_match: kit.Match;
+    for line in err_lines {
+        em := kit.match(err_re, line);
+        if !em.ok {
+            any_bad = true;
+            continue;
+        }
+        err_count += 1;
+        if !first_ok {
+            first_ok = true;
+            first_match = em;
+            first_file = kit.group(em, line, 1);
+            first_line = kit.group(em, line, 2);
+        }
+        if !str.equal(kit.group(em, line, 4), code) { other_code = true; }
+    }
+    if wstdout.count > 0 {
+        array_add(*problems, ce_cat("wrong: wrote to standard output:\n", wstdout));
+    } else if wexit != 1 || err_count == 0 || any_bad {
+        array_add(*problems, fmt.sprint("wrong: expected exit 1 and errors only, got exit %\n%", wexit, werr));
+    } else {
+        if other_code {
+            array_add(*problems, ce_cat("wrong: an error with another code\n", werr));
+        }
+        bad_first := !str.equal(kit.absolute(first_file), kit.absolute(wb.path));
+        if !bad_first {
+            fl, flok := str.to_int(first_line);
+            if !flok || fl != wb.line { bad_first = true; }
+        }
+        if bad_first {
+            array_add(*problems, fmt.sprint("wrong: expected the first error at % line %\n%", wb.path, wb.line, werr));
+        }
+    }
+    fb := fixed_blocks[0];
+    ffiles: [..]string;
+    ftexts: [..]string;
+    for f in helper_files { array_add(*ffiles, f); }
+    for t in helper_texts { array_add(*ftexts, t); }
+    array_add(*ffiles, fb.path);
+    array_add(*ftexts, fb.text);
+    ffolder := os.join(os.join(work, code), "fixed");
+    fexit, fstdout, ferr := ce_run_example(jc, ffolder, ffiles, ftexts);
+    fall := ce_cat(fstdout, ferr);
+    if fexit != 0 || fall.count > 0 {
+        array_add(*problems, fmt.sprint("fixed: expected exit 0 and no output, got exit %\n%", fexit, fall));
+    }
+    return problems;
+}
+
+ce_sorted_set :: (items: []string) -> [..]string {
+    out: [..]string;
+    for x in items { array_add(*out, x); }
+    srt.sort(out);
+    return out;
+}
+
+main :: () -> s64 {
+    opts := kit.options();
+    jc_opt := kit.option(*opts, "--joyc", "");
+    only_opt := kit.option(*opts, "--only", "");
+    work_opt := kit.option(*opts, "--work", "");
+    kit.rest(*opts);
+
+    jc := "";
+    if jc_opt.count > 0 {
+        jc = kit.absolute(jc_opt);
+    } else {
+        bd := kit.path(kit.root(), "build", "joyc");
+        kit.make_dirs(bd);
+        jc = os.join(bd, "joyc_front.exe");
+        files: [..]string;
+        src_dir := kit.path(kit.root(), "src", "joyc");
+        for fn in kit.joyc_files(src_dir) {
+            array_add(*files, os.join(src_dir, fn));
+        }
+        ce_build(jc, files);
+    }
+    work := kit.path(kit.root(), "tests", "work", "error_pages");
+    if work_opt.count > 0 { work = kit.absolute(work_opt); }
+    prefixes: [..]string;
+    if only_opt.count > 0 {
+        for piece in str.split(only_opt, ",") { array_add(*prefixes, piece); }
+    } else {
+        array_add(*prefixes, "E");
+    }
+
+    all_codes := ce_used_codes();
+    codes: st.Set(string);
+    for c in all_codes.items {
+        if ce_has_prefix(c, prefixes) { st.add(*codes, c); }
+    }
+    pages: st.Set(string);
+    pdir := ce_pages_dir();
+    for pn in kit.names(pdir, ".md") {
+        if !str.starts_with(pn, "E") { continue; }
+        stem := pn[0..<pn.count - 3];
+        if ce_has_prefix(stem, prefixes) { st.add(*pages, stem); }
+    }
+
+    failed: [..]string;
+    for c in ce_sorted_set(codes.items) {
+        if !st.has(*pages, c) {
+            array_add(*failed, ce_cat(c, ": used in src/joyc but has no page"));
+        }
+    }
+    for p in ce_sorted_set(pages.items) {
+        if !st.has(*codes, p) {
+            array_add(*failed, ce_cat(p, ": has a page but is not used in src/joyc"));
+        }
+    }
+    for c in ce_sorted_set(codes.items) {
+        if st.has(*pages, c) {
+            page_text := ce_read_text(os.join(pdir, ce_cat(c, ".md")));
+            problems := ce_check_page(jc, work, c, page_text);
+            for pr in problems {
+                array_add(*failed, fmt.sprint("%: %", c, pr));
+            }
+        }
+    }
+    for x in failed { print("%\n", x); }
+    print("% codes, % pages, % problems\n", codes.items.count, pages.items.count, failed.count);
+    if failed.count > 0 { return 1; }
+    return 0;
+}

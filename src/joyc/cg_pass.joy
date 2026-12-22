@@ -1,0 +1,173 @@
+// cg_pass.joy: joyc's code generator, the code pass that every target
+// shares (docs/plan/joyc-backend.md, "Code generator"): the blocks in
+// layout order, the closing of the gap left for the prologue, and the
+// failure blocks. cg.joy has the analysis and the registers.
+//
+// What the target does is in the procedures with the names tg_
+// (target.joy); cg_call.joy has the calls, the phi copies and the
+// terminators.
+
+cg_stub_labels: *s64;       // bounds-check stubs of the procedure
+cg_stub_tokens: *s64;
+cg_nstubs: s64;
+
+// Callback for cg_block_uses: releases x if p is its last use.
+cg_release_op :: (x: s64, p: s64, u: s64) { cg_release(x, p); }
+
+// --- The procedure ---
+
+// Makes the machine code of procedure ir_proc: the analysis, then the
+// blocks in layout order between the target's start and end of a
+// procedure (tg_proc_begin, tg_proc_end).
+cg_proc :: () {
+    label_mark := obj_label_count;
+    reloc_mark := obj_reloc_count;
+    obj_rel_arena.used = 0;
+    obj_rel_count = 0;
+    cg_analyze();
+    start := obj_pos();
+    dbg_proc_start();
+    cg_callee_used = 0;
+    cg_stub_labels = cg_words(ir_nedges + 1);
+    cg_stub_tokens = cg_words(ir_nedges + 1);
+    cg_nstubs = 0;
+    tg_proc_begin();
+    cg_blocks();
+    end := tg_proc_end(start, label_mark, reloc_mark);
+    dbg_proc_done(cast(u32) ir_proc, start, end);
+}
+
+// The code of the blocks in layout order, but the failure blocks; the
+// last of them falls into the epilogue.
+cg_blocks :: () {
+    cg_forget_all();
+    cg_callee_used = cg_callee_used | cg_home_used;
+    last := cg_nlay - 1;
+    while last > 0 && cg_is_fail(cg_order[last]) { last -= 1; }
+    for u in 0..<cg_nlay {
+        b := cg_order[u];
+        if !cg_is_fail(b) {
+            obj_place(cg_blabel[b]);
+            cg_cur_bterm = cg_bterm[b];
+            cg_reserved = cg_home_blk[u];
+            cg_lock = cg_reserved;
+            if b == 1 { cg_bind_params(); }
+            i := cast(s64) ir_blocks[b].first;
+            while i != 0 {
+                cg_lock = cg_reserved;
+                tg_ins(i);
+                cg_operands(i, cg_pos[i], 0, cg_release_op);
+                i = cast(s64) ir_meta[i * 3];      // ir_next, written out
+            }
+            cg_lock = cg_reserved;
+            cg_term(b, u, u == last);
+            cg_forget_all();
+        }
+        cg_free_block_slots(u);
+    }
+}
+
+// Takes the ncut cuts out of the code: cut c starts at cut_at[c], and
+// cut_sum[c] is the number of bytes cuts 0 to c take out. The code
+// between them moves down.
+cg_cut_code :: (cut_at: *s64, cut_sum: *s64, ncut: s64) {
+    code := obj_code.base;
+    end := obj_code.used;
+    w := cut_at[0];
+    removed := 0;
+    for c in 0..<ncut {
+        from := cut_at[c] + cut_sum[c] - removed;
+        removed = cut_sum[c];
+        to := end;
+        if c + 1 < ncut { to = cut_at[c + 1]; }
+        if to > from {
+            RtlMoveMemory(*code[w], *code[from], to - from);
+            w += to - from;
+        }
+    }
+    obj_code.used = w;
+}
+
+// After cg_close_gap moved the code: the labels made since label_mark and
+// placed in the code, the relocations in the code since reloc_mark, the rel32
+// fields that stayed rel32 and the line records of the procedure.
+cg_move_refs :: (label_mark: s64, reloc_mark: s64, short: *s64, cut_at: *s64, cut_sum: *s64, ncut: s64) {
+    n := obj_rel_count;
+    rels := cast(*ObjRel) obj_rel_arena.base;
+    labels := obj_labels();
+    for k in label_mark..<obj_label_count {
+        if labels[k].sect == SECT_TEXT { labels[k].pos = cg_moved(labels[k].pos, cut_at, cut_sum, ncut); }
+    }
+    relocs := obj_relocs();
+    for k in reloc_mark..<obj_reloc_count {
+        if relocs[k].sect == SECT_TEXT { relocs[k].pos = cg_moved(relocs[k].pos, cut_at, cut_sum, ncut); }
+    }
+    jumps := cast(*ObjJump) obj_jump_arena.base;
+    for k in 0..<n {
+        if short[k] == 0 {
+            field := cg_moved(rels[k].field, cut_at, cut_sum, ncut);
+            target := *labels[rels[k].label];
+            if target.sect == SECT_TEXT {
+                tg_patch_rel(field, target.pos);
+            } else {
+                jumps[rels[k].jump].field = field;
+            }
+        }
+    }
+    // cg_moved of each line record; they are in code order.
+    recs := cast(*DbgLine) dbg_lines.base;
+    c := 0;
+    for k in dbg_first..<dbg_nlines {
+        off := cast(s64) recs[k].offset;
+        while c < ncut && cut_at[c] < off { c += 1; }
+        if c > 0 { recs[k].offset = cast(u32) (off - cut_sum[c - 1]); }
+    }
+}
+
+// Where the code at offset p goes when the cuts (cg_cut_code) are taken
+// out (p is not inside a cut).
+cg_moved :: (p: s64, cut_at: *s64, cut_sum: *s64, ncut: s64) -> s64 {
+    lo := 0;
+    hi := ncut;
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        if cut_at[mid] < p { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo == 0 { return p; }
+    return p - cut_sum[lo - 1];
+}
+
+// --- Blocks ---
+
+// The label a jump from block b to block s goes to: a stub for the
+// bounds-check failure block.
+cg_target :: (b: s64, s: s64) -> s64 {
+    if !cg_is_fail(s) { return cg_blabel[s]; }
+    l := obj_label();
+    cg_stub_labels[cg_nstubs] = l;
+    cg_stub_tokens[cg_nstubs] = cg_fail_position(b, s);
+    cg_nstubs += 1;
+    return l;
+}
+
+// The position of the check that fails when block b goes to failure
+// block s.
+cg_fail_position :: (b: s64, s: s64) -> s64 {
+    c := cast(s64) ir_blocks[s].cond;
+    if ir_ins[c].op == .PHI && cast(s64) ir_blk(cast(u32) c) == s {
+        c = cast(s64) ir_phiops[cast(s64) ir_ins[c].a + cg_edge_index(b, s)];
+    }
+    if ir_ins[c].op != .CONST { cg_internal("bounds check position is not a constant"); }
+    return cg_const_bits(c);
+}
+
+// Does block s have phi instructions and is not a failure block?
+cg_has_phis :: (s: s64) -> bool { return ir_blocks[s].phis != 0 && !cg_is_fail(s); }
+
+// The block laid out after the one at layout index u, 0 if none.
+cg_next_block :: (u: s64) -> s64 {
+    k := u + 1;
+    while k < cg_nlay && cg_is_fail(cg_order[k]) { k += 1; }
+    if k < cg_nlay { return cg_order[k]; }
+    return 0;
+}

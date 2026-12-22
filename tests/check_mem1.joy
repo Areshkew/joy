@@ -1,0 +1,194 @@
+// check_mem1: check MEM-1 with "joyc build --map" (docs/plan/joyc-language.md,
+// "Tests").
+//
+// Usage: joy run tests/check_mem1.joy [-- [--joyc <exe>]]
+//
+// Builds every run test of tests/joy2/ctx/ with --map. The map lists each
+// procedure ("proc <name>"), its direct calls ("  call <name>") and the
+// procedures whose address it takes ("  addr <name>"). In every map:
+//
+// - the allocator procedures of the runtime module, runtime_heap_proc and
+//   runtime_temp_proc, have no direct callers, and only runtime_init (which
+//   fills the default context) takes their address;
+// - the tracking allocator of a debug build (milestone 2.9), runtime_track_proc,
+//   has no direct callers either, and only runtime_track_setup and
+//   runtime_guard_setup take its address; the tracking allocator's own
+//   procedures (is_tracker) are the only callers of runtime_heap_proc;
+// - the temporary allocator of a debug build (milestone 2.10),
+//   runtime_temp_check_proc, is set by the same two procedures, and is the
+//   only caller of runtime_temp_proc;
+// - HeapAlloc, HeapReAlloc and HeapFree, and the runtime's procedures for
+//   pages (is_pages), are called only from those two procedures, and from the
+//   pages of --guard (rt_track_get, rt_track_put); VirtualAlloc, VirtualFree
+//   and VirtualProtect only from the procedures for pages. On Linux
+//   rt_heap_get and rt_heap_put of the runtime stand for the Heap procedures.
+//
+// So every allocation of a program goes through the allocator of its context.
+// Work files go to tests/work/mem1/. Exit code 0 when every rule holds.
+
+kit :: #import "kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+
+INIT :: "runtime:runtime_init";
+TRACK :: "runtime:runtime_track_proc";
+TRACK_SETUP :: "runtime:runtime_track_setup";
+TEMP_CHECK :: "runtime:runtime_temp_check_proc";
+
+MapEdge :: struct {
+    proc: string;
+    kind: string;
+    name: string;
+}
+
+main :: () -> s64 {
+    root := kit.root();
+    o := kit.options();
+    joyc := kit.option(*o, "--joyc", kit.path(root, "build", "joyc", kit.exe_name("joyc")));
+    extra := kit.rest(*o);
+    if extra.count > 0 {
+        fmt.eprint("unrecognized arguments: %\n", kit.join(extra, " "));
+        return 2;
+    }
+    joyc = kit.absolute(joyc);
+    work := kit.path(root, "tests", "work", "mem1");
+    kit.make_dirs(work);
+    ctx := kit.path(root, "tests", "joy2", "ctx");
+    tests: [..]string;
+    if os.exists(ctx) {
+        for name in kit.names(ctx, ".joy") {
+            t := kit.path(ctx, name);
+            if os.is_directory(t) { continue; }
+            if str.starts_with(kit.read(t), "// exit:") {
+                array_add(*tests, t);
+            }
+        }
+    }
+    failed := 0;
+    for t in tests {
+        stem := os.base_name(t);
+        stem = stem[0..<stem.count - 4];
+        exe := kit.path(work, fmt.sprint("%.exe", stem));
+        map_path := kit.path(work, fmt.sprint("%.map", stem));
+        p := kit.run(kit.words(joyc, "build", "-o", exe, "--map", map_path, t));
+        problems: [..]string;
+        if p.exit_code != 0 {
+            array_add(*problems, fmt.sprint("joyc build exit %: %", p.exit_code, str.trim(p.errors)));
+        } else {
+            problems = check(read_map(map_path));
+        }
+        if problems.count > 0 {
+            failed += 1;
+            rel := t;
+            if t.count > root.count && str.equal(kit.lower(t[0..<root.count]), kit.lower(root)) {
+                rel = t[root.count + 1..<t.count];
+            }
+            print("FAIL %\n", rel);
+            for x in problems {
+                print("  %\n", x);
+            }
+        }
+    }
+    print("check_mem1: % programs, % failed\n", tests.count, failed);
+    if failed > 0 || tests.count == 0 { return 1; }
+    return 0;
+}
+
+read_map :: (path: string) -> [..]MapEdge {
+    out: [..]MapEdge;
+    proc := "None";
+    for line in kit.lines(kit.read(path)) {
+        if str.starts_with(line, "proc ") {
+            proc = line[5..<line.count];
+        } else if str.starts_with(line, "  call ") || str.starts_with(line, "  addr ") {
+            e: MapEdge;
+            e.proc = proc;
+            e.kind = line[2..<6];
+            e.name = line[7..<line.count];
+            array_add(*out, e);
+        }
+    }
+    return out;
+}
+
+check :: (edges: []MapEdge) -> [..]string {
+    problems: [..]string;
+    taken: [..]string;
+    for e in edges {
+        if is_allocator(e.name) {
+            setter := str.equal(e.proc, INIT);
+            if str.equal(e.name, TRACK) || str.equal(e.name, TEMP_CHECK) {
+                setter = str.equal(e.proc, TRACK_SETUP) || str.equal(e.proc, "runtime:runtime_guard_setup");
+            }
+            if str.equal(e.kind, "call") {
+                heap_call := is_tracker(e.proc) && str.equal(e.name, "runtime:runtime_heap_proc");
+                temp_call := str.equal(e.proc, TEMP_CHECK) && str.equal(e.name, "runtime:runtime_temp_proc");
+                if !heap_call && !temp_call {
+                    array_add(*problems, fmt.sprint("% calls %", e.proc, e.name));
+                }
+            } else if !setter {
+                array_add(*problems, fmt.sprint("% takes the address of %", e.proc, e.name));
+            } else {
+                if !has_str(taken, e.name) { array_add(*taken, e.name); }
+            }
+        }
+        if is_memory_call(e.name) && !is_allocator(e.proc) && !is_pages(e.proc) && !is_heap(e.proc) && !str.equal(e.proc, "runtime:rt_track_get") && !str.equal(e.proc, "runtime:rt_track_put") {
+            if str.equal(e.kind, "call") {
+                array_add(*problems, fmt.sprint("% calls %", e.proc, e.name));
+            } else {
+                array_add(*problems, fmt.sprint("% takes the address of %", e.proc, e.name));
+            }
+        }
+    }
+    if !has_str(taken, "runtime:runtime_heap_proc") {
+        array_add(*problems, fmt.sprint("% does not take the address of runtime:runtime_heap_proc", INIT));
+    }
+    if !has_str(taken, "runtime:runtime_temp_proc") {
+        array_add(*problems, fmt.sprint("% does not take the address of runtime:runtime_temp_proc", INIT));
+    }
+    if !has_str(taken, TRACK) {
+        array_add(*problems, fmt.sprint("% does not take the address of %", TRACK_SETUP, TRACK));
+    }
+    if !has_str(taken, TEMP_CHECK) {
+        array_add(*problems, fmt.sprint("% does not take the address of %", TRACK_SETUP, TEMP_CHECK));
+    }
+    return problems;
+}
+
+// The procedures of the tracking allocator, which call runtime_heap_proc.
+is_tracker :: (name: string) -> bool {
+    return str.equal(name, TRACK) || str.equal(name, "runtime:rt_track_grow") || str.equal(name, "runtime:rt_track_get") || str.equal(name, "runtime:rt_track_put");
+}
+
+is_allocator :: (name: string) -> bool {
+    return str.equal(name, "runtime:runtime_heap_proc") || str.equal(name, "runtime:runtime_temp_proc") || str.equal(name, TRACK) || str.equal(name, TEMP_CHECK);
+}
+
+// The procedures of runtime_windows.joy for whole pages.
+is_pages :: (name: string) -> bool {
+    return str.equal(name, "runtime:rt_pages_get") || str.equal(name, "runtime:rt_pages_free") || str.equal(name, "runtime:rt_pages_drop") || str.equal(name, "runtime:rt_page_guard");
+}
+
+// The heap of runtime_linux.joy.
+is_heap :: (name: string) -> bool {
+    return str.equal(name, "runtime:rt_heap_get") || str.equal(name, "runtime:rt_heap_put");
+}
+
+is_memory_call :: (name: string) -> bool {
+    if is_pages(name) || is_heap(name) { return true; }
+    if str.equal(name, "foreign:HeapAlloc") { return true; }
+    if str.equal(name, "foreign:HeapReAlloc") { return true; }
+    if str.equal(name, "foreign:HeapFree") { return true; }
+    if str.equal(name, "foreign:VirtualAlloc") { return true; }
+    if str.equal(name, "foreign:VirtualFree") { return true; }
+    if str.equal(name, "foreign:VirtualProtect") { return true; }
+    return false;
+}
+
+has_str :: (xs: []string, x: string) -> bool {
+    for s in xs {
+        if str.equal(s, x) { return true; }
+    }
+    return false;
+}

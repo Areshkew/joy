@@ -1,0 +1,299 @@
+// elf.joy: the ELF writer of joyc (docs/specs/elf.md): an x64 executable or
+// .so for Linux from the model of obj.joy. elf_obj.joy writes an .o.
+//
+// The kernel loads a static executable and starts it at its entry; there is
+// no libc and no dynamic linker. A program that calls C libraries, and a
+// .so, has the tables of elf_dyn.joy for the dynamic linker.
+//
+// The image of an executable: base 0x400000, a fixed address (ET_EXEC).
+// Program headers: the headers and .text (read and execute), .rodata
+// (read), .data and .bss (read and write), and the stack (not executable).
+// A segment starts at the address of its page that its offset in the file
+// asks for, so the file has no padding. A static executable with no debug
+// information ends there and has no section headers.
+//
+// A .so has base 0 and is loaded at any address (ET_DYN). The dynamic
+// linker fills in the addresses in its .rodata, which is then read only
+// (PT_GNU_RELRO).
+//
+// In a debug build (dbg_on) the sections of dwarf.joy, a symbol per
+// procedure and the section headers follow. The trace table (dbg.joy) has
+// the frame table, with which the runtime walks the stack.
+
+ELF_BASE :: 0x400000;
+ELF_PAGE :: 0x1000;
+
+elf_base: s64;                  // the address of the image
+elf_dynamic: bool;              // it has the tables of elf_dyn.joy
+elf_nphdrs: s64;                // the number of program headers
+elf_at: [5]s64;                 // the address of each SECT_*
+elf_file: [5]s64;               // its offset in the file
+elf_out: Arena;                 // the file
+elf_heads: Arena;               // the section headers
+elf_names: Arena;               // .shstrtab
+
+// Lays out the program, fills in the relocations and writes it to path;
+// entry is the code label where it starts. false (after a message on
+// standard error) if a label is not placed or the file cannot be written.
+elf_write :: (path: *u8, entry: s64) -> bool {
+    elf_base = ELF_BASE;
+    elf_nphdrs = 4;
+    elf_dynamic = out_kind == OUT_DLL || obj_import_count > 0;
+    if elf_dynamic {
+        elf_nphdrs = 6;
+        if out_kind == OUT_DLL { elf_base = 0; }
+        elf_dyn_tables(path, entry);
+    }
+    elf_layout();
+    if !obj_relocate("elf", *elf_at[0], 0) { return false; }
+    if elf_dynamic { elf_dyn_relocations(); }
+    arena_init(*elf_out);
+    if out_kind == OUT_DLL {
+        elf_header(3, 0);                       // ET_DYN
+    } else {
+        elf_header(2, elf_at[SECT_TEXT] + obj_labels()[entry].pos);    // ET_EXEC
+    }
+    elf_segments();
+    elf_bytes(elf_file[SECT_TEXT], *obj_code);
+    elf_bytes(elf_file[SECT_RDATA], *obj_rdata);
+    elf_bytes(elf_file[SECT_DATA], *obj_data);
+    if dbg_on || elf_dynamic { elf_sections(); }
+    return elf_save(path);
+}
+
+// Writes the file to path. false (after a message on standard error) if
+// it cannot be written.
+elf_save :: (path: *u8) -> bool {
+    if !pe_write_file(path, elf_out.base, elf_out.used) {
+        write_error("joy: elf: cannot write the output file\n");
+        return false;
+    }
+    if out_kind == OUT_EXE { file_set_program(path); }
+    return true;
+}
+
+// The places of the sections in the file, one after the other at
+// multiples of 16, and in memory, each segment on pages of its own.
+elf_layout :: () {
+    elf_file[SECT_TEXT] = 64 + 56 * elf_nphdrs;     // after the ELF header and the program headers
+    elf_file[SECT_RDATA] = obj_align_up(elf_file[SECT_TEXT] + obj_code.used, 16);
+    elf_file[SECT_DATA] = obj_align_up(elf_file[SECT_RDATA] + obj_rdata.used, 16);
+    elf_file[SECT_BSS] = elf_file[SECT_DATA] + obj_data.used;
+    elf_at[SECT_TEXT] = elf_base + elf_file[SECT_TEXT];
+    elf_at[SECT_RDATA] = elf_next(elf_at[SECT_TEXT] + obj_code.used, elf_file[SECT_RDATA]);
+    elf_at[SECT_DATA] = elf_next(elf_at[SECT_RDATA] + obj_rdata.used, elf_file[SECT_DATA]);
+    elf_at[SECT_BSS] = obj_align_up(elf_at[SECT_DATA] + obj_data.used, 16);
+}
+
+// The address, on the first page after address end, of the bytes at
+// offset pos of the file.
+elf_next :: (end: s64, pos: s64) -> s64 { return obj_align_up(end, ELF_PAGE) + pos % ELF_PAGE; }
+
+// Appends the bytes of arena a to the file, at offset pos.
+elf_bytes :: (pos: s64, a: *Arena) {
+    arena_commit(*elf_out, pos + a.used);
+    RtlMoveMemory(*elf_out.base[pos], a.base, a.used);
+    elf_out.used = pos + a.used;
+}
+
+// The ELF header, for a file of type kind that starts at address entry.
+elf_header :: (kind: s64, entry: s64) {
+    o := *elf_out;
+    obj_append(o, 0x464C457F, 4);               // 0x7F "ELF"
+    obj_append(o, 0x00010102, 4);               // 64-bit, little endian, version 1, System V
+    obj_append(o, 0, 8);
+    obj_append(o, kind, 2);
+    obj_append(o, 62, 2);                       // EM_X86_64
+    obj_append(o, 1, 4);
+    obj_append(o, entry, 8);
+    if elf_nphdrs > 0 { obj_append(o, 64, 8); } else { obj_append(o, 0, 8); }   // the program headers
+    obj_append(o, 0, 8);                        // the section headers (elf_sections)
+    obj_append(o, 0, 4);
+    obj_append(o, 64, 2);
+    obj_append(o, 56, 2);
+    obj_append(o, elf_nphdrs, 2);
+    obj_append(o, 64, 2);
+    obj_append(o, 0, 2);                        // their number, and the one with the names
+    obj_append(o, 0, 2);
+}
+
+// The program headers.
+elf_segments :: () {
+    text := elf_file[SECT_TEXT] + obj_code.used;
+    rdata_flags := 4;
+    if out_kind == OUT_DLL { rdata_flags = 6; }
+    if elf_dynamic && out_kind == OUT_EXE { elf_dyn_segment(3, 4, SECT_RDATA, ELF_INTERP); }    // PT_INTERP
+    elf_segment(1, 5, 0, elf_base, text, text);
+    elf_segment(1, rdata_flags, elf_file[SECT_RDATA], elf_at[SECT_RDATA], obj_rdata.used, obj_rdata.used);
+    elf_segment(1, 6, elf_file[SECT_DATA], elf_at[SECT_DATA], obj_data.used, elf_at[SECT_BSS] + obj_bss_size - elf_at[SECT_DATA]);
+    if elf_dynamic { elf_dyn_segment(2, 6, SECT_DATA, ELF_DYNAMIC); }       // PT_DYNAMIC
+    if out_kind == OUT_DLL {
+        // PT_GNU_RELRO: to the end of the last page of .rodata.
+        at_end := obj_align_up(elf_at[SECT_RDATA] + obj_rdata.used, ELF_PAGE);
+        elf_segment(0x6474E552, 4, elf_file[SECT_RDATA], elf_at[SECT_RDATA], obj_rdata.used, at_end - elf_at[SECT_RDATA]);
+    }
+    elf_segment(0x6474E551, 6, 0, 0, 0, 0);     // PT_GNU_STACK
+}
+
+// A program header: kind (1: PT_LOAD), flags (4 read, 2 write, 1
+// execute), its place in the file and in memory, and its size in each.
+elf_segment :: (kind: s64, flags: s64, pos: s64, addr: s64, size: s64, memory: s64) {
+    o := *elf_out;
+    obj_append(o, kind, 4);
+    obj_append(o, flags, 4);
+    obj_append(o, pos, 8);
+    obj_append(o, addr, 8);
+    obj_append(o, addr, 8);
+    obj_append(o, size, 8);
+    obj_append(o, memory, 8);
+    obj_append(o, ELF_PAGE, 8);
+}
+
+// --- Sections ---
+
+// The section headers, after the debug sections in a debug build.
+elf_sections :: () {
+    elf_sections_start();
+    rdata := obj_rdata.used;
+    data := obj_data.used;
+    if elf_dynamic {
+        rdata = elf_tab[0];
+        data = elf_tab[ELF_DYNAMIC];
+    }
+    elf_section(".text", 1, 6, elf_at[SECT_TEXT], elf_file[SECT_TEXT], obj_code.used);
+    elf_section(".rodata", 1, 2, elf_at[SECT_RDATA], elf_file[SECT_RDATA], rdata);
+    if elf_dynamic { elf_dyn_sections(); }
+    elf_section(".data", 1, 3, elf_at[SECT_DATA], elf_file[SECT_DATA], data);
+    if elf_dynamic {
+        elf_dyn_section(".dynamic", SECT_DATA, ELF_DYNAMIC);
+        elf_section_table(6, ELF_DYNSYM_SECTION + ELF_DYNSTR, 0, 16, 8);
+    }
+    elf_section(".bss", 8, 3, elf_at[SECT_BSS], elf_file[SECT_BSS], obj_bss_size);
+    if dbg_on { elf_debug_sections(); }
+    elf_sections_end();
+}
+
+// Starts the section headers: section 0.
+elf_sections_start :: () {
+    arena_init(*elf_heads);
+    arena_init(*elf_names);
+    obj_append(*elf_names, 0, 1);
+    obj_append(*elf_heads, 0, 64);
+}
+
+// .shstrtab, then the section headers, at the end of the file.
+elf_sections_end :: () {
+    // .shstrtab holds its own name too.
+    elf_section(".shstrtab", 3, 0, 0, elf_out.used, elf_names.used + 10);
+    elf_bytes(elf_out.used, *elf_names);
+    obj_append(*elf_out, 0, obj_align_up(elf_out.used, 8) - elf_out.used);
+    obj_set(elf_out.base, 40, elf_out.used, 8);
+    obj_set(elf_out.base, 60, elf_heads.used / 64, 2);
+    obj_set(elf_out.base, 62, elf_heads.used / 64 - 1, 2);
+    elf_bytes(elf_out.used, *elf_heads);
+}
+
+// The debug sections and the symbols.
+elf_debug_sections :: () {
+    dbg_list_procs();
+    dwarf_make(elf_at[SECT_TEXT]);
+    elf_debug_section(".debug_abbrev", *dwarf_abbrev);
+    elf_debug_section(".debug_info", *dwarf_info);
+    elf_debug_section(".debug_line", *dwarf_line);
+    elf_debug_section(".debug_frame", *dwarf_frame);
+    symbols: Arena;
+    texts: Arena;
+    arena_init(*symbols);
+    arena_init(*texts);
+    elf_symbols(*symbols, *texts);
+    elf_debug_section(".strtab", *texts);
+    elf_debug_section(".symtab", *symbols);
+    // The names are in the section before it; every symbol is local.
+    elf_section_table(2, elf_heads.used / 64 - 2, symbols.used / 24, 24, 8);
+}
+
+// Makes the last section a table of type kind (2: SHT_SYMTAB): its link and
+// info fields, the size of an entry, and its alignment.
+elf_section_table :: (kind: s64, link: s64, info: s64, entry: s64, align: s64) {
+    h := elf_heads.used - 64;
+    obj_set(elf_heads.base, h + 4, kind, 4);
+    obj_set(elf_heads.base, h + 40, link, 4);
+    obj_set(elf_heads.base, h + 44, info, 4);
+    obj_set(elf_heads.base, h + 48, align, 8);
+    obj_set(elf_heads.base, h + 56, entry, 8);
+}
+
+// Appends the bytes of a to the file, as a section with no address.
+elf_debug_section :: (name: string, a: *Arena) {
+    kind := 1;
+    if name[1] == #char "s" { kind = 3; }       // .strtab
+    elf_section(name, kind, 0, 0, elf_out.used, a.used);
+    elf_bytes(elf_out.used, a);
+}
+
+// A section header: kind 1 has bytes (SHT_PROGBITS), 3 is a string table
+// and 8 is .bss; flags are 1 write, 2 in memory and 4 execute.
+elf_section :: (name: string, kind: s64, flags: s64, addr: s64, pos: s64, size: s64) {
+    o := *elf_heads;
+    obj_append(o, elf_names.used, 4);
+    for c in name { obj_append(*elf_names, cast(s64) c, 1); }
+    obj_append(*elf_names, 0, 1);
+    obj_append(o, kind, 4);
+    obj_append(o, flags, 8);
+    obj_append(o, addr, 8);
+    obj_append(o, pos, 8);
+    obj_append(o, size, 8);
+    obj_append(o, 0, 8);                        // link and info
+    align := 1;
+    if flags != 0 { align = 16; }
+    obj_append(o, align, 8);
+    obj_append(o, 0, 8);
+}
+
+// A symbol (local, a procedure in section 1) for each procedure of
+// dbg_list, after symbol 0; the names go to texts.
+elf_symbols :: (symbols: *Arena, texts: *Arena) {
+    obj_append(symbols, 0, 24);
+    obj_append(texts, 0, 1);
+    for i in 0..<dbg_nlist {
+        p := *dbg_list[i];
+        name, n := dbg_proc_name(p);
+        obj_append(symbols, texts.used, 4);
+        obj_append(symbols, 2, 2);              // STB_LOCAL, STT_FUNC
+        obj_append(symbols, 1, 2);
+        obj_append(symbols, elf_at[SECT_TEXT] + cast(s64) p.begin, 8);
+        obj_append(symbols, cast(s64) p.end - cast(s64) p.begin, 8);
+        for k in 0..<n { obj_append(texts, cast(s64) name[k], 1); }
+        obj_append(texts, 0, 1);
+    }
+}
+
+// The frame table of the trace table that starts at offset table of
+// .rdata, at its end: an entry of 16 bytes for each record of
+// x64_unwind.joy, which covers all the code, in code order; the first is
+// the start code.
+//   0  u32  begin and 4 u32 end (code offsets)
+//   8  u32  the bytes the prologue takes with sub rsp, after its pushes
+//   12 u16  the registers it pushes (bit r for register r), lowest first
+//   14 u16  the size of the prologue
+elf_frame_table :: (table: s64) {
+    obj_align(SECT_RDATA, 4);
+    obj_set(obj_rdata.base, table + 24, x64_unwind_count, 4);
+    obj_set(obj_rdata.base, table + 28, obj_rdata.used - table, 4);
+    units := cast(*X64_Unwind) x64_unwind_arena.base;
+    ops := cast(*X64_UnwindOp) x64_unwind_op_arena.base;
+    for i in 0..<x64_unwind_count {
+        u := *units[i];
+        size := 0;
+        pushed := 0;
+        for k in 0..<u.count {
+            op := *ops[u.first + k];
+            if op.kind == X64_UW_PUSH { pushed = pushed | (1 << op.value); } else { size = op.value; }
+        }
+        obj_int(SECT_RDATA, u.begin, 4);
+        obj_int(SECT_RDATA, u.end, 4);
+        obj_int(SECT_RDATA, size, 4);
+        obj_int(SECT_RDATA, pushed, 2);
+        obj_int(SECT_RDATA, u.prolog, 2);
+    }
+}

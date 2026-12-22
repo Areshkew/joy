@@ -1,0 +1,152 @@
+// map: a hash table from keys to values that keeps the order in which
+// the keys were added (D26). The entries are two arrays, keys and values,
+// in that order, so a program goes over them with a for loop:
+//
+//     for k, i in m.keys { print("% = %\n", k, m.values[i]); }
+//
+// A small index of slots finds a key's entry, as in Python's compact
+// dict (CPython 3.6 and later). Keys are strings, integers, enums,
+// pointers or bools: a string by its bytes, any other key by the bytes of
+// its value. A string key is not copied: its bytes must stay as they are
+// while it is in the map. The memory comes from the context's allocator
+// at the first put, or from the allocators set in the arrays before it.
+
+hash :: #import "std/hash";
+
+Map :: struct (K: Type, V: Type) {
+    keys: [..]K;
+    values: [..]V;
+    slots: [..]u32;     // the index: 0 for a free slot, else 1 + an entry
+}
+
+// Sets the value of key in m. A new key is added at the end; a key that
+// is there keeps its place.
+put :: (m: *Map($K, $V), key: K, value: V) {
+    entry, slot := index_find(*m.slots, m.keys, key);
+    if entry >= 0 {
+        m.values[entry] = value;
+        return;
+    }
+    array_add(*m.keys, key);
+    array_add(*m.values, value);
+    index_add(*m.slots, m.keys, m.keys.count - 1);
+}
+
+// The value of key in m and true, or a zero value and false when key is
+// not in m.
+get :: (m: *Map($K, $V), key: K) -> V, bool {
+    entry, slot := index_find(*m.slots, m.keys, key);
+    nothing: V;
+    if entry < 0 { return nothing, false; }
+    return m.values[entry], true;
+}
+
+// The index of key's entry in m.keys and m.values, or -1.
+find :: (m: *Map($K, $V), key: K) -> s64 {
+    entry, slot := index_find(*m.slots, m.keys, key);
+    return entry;
+}
+
+// Is key in m?
+has :: (m: *Map($K, $V), key: K) -> bool {
+    return find(m, key) >= 0;
+}
+
+// Takes key and its value out of m, and gives whether it was there. The
+// entries after it move one place down, so the order stays; this takes
+// time in proportion to the number of entries.
+remove :: (m: *Map($K, $V), key: K) -> bool {
+    entry := find(m, key);
+    if entry < 0 { return false; }
+    for i in entry + 1..<m.keys.count {
+        m.keys[i - 1] = m.keys[i];
+        m.values[i - 1] = m.values[i];
+    }
+    m.keys.count -= 1;
+    m.values.count -= 1;
+    index_rebuild(*m.slots, m.keys);
+    return true;
+}
+
+// Makes m empty; it keeps its memory.
+reset :: (m: *Map($K, $V)) {
+    array_reset(*m.keys);
+    array_reset(*m.values);
+    for i in 0..<m.slots.count { m.slots[i] = 0; }
+}
+
+// Gives the memory of m back; m is empty again.
+free_map :: (m: *Map($K, $V)) {
+    array_free(*m.keys);
+    array_free(*m.values);
+    array_free(*m.slots);
+}
+
+// --- The index, also used by std/set ---
+
+// The hash of a string key: FNV-1a of its bytes.
+key_hash :: (key: string) -> u64 {
+    return hash.fnv1a64(key);
+}
+
+// The hash of any other key: FNV-1a of the bytes of its value.
+key_hash :: (key: $T) -> u64 {
+    return hash.fnv1a64([]u8{cast(*u8) *key, size_of(T)});
+}
+
+// Are the string keys a and b the same bytes?
+key_equal :: (a: string, b: string) -> bool {
+    if a.count != b.count { return false; }
+    for i in 0..<a.count {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+// Are the keys a and b equal?
+key_equal :: (a: $T, b: T) -> bool {
+    return a == b;
+}
+
+// The entry of key in keys, found through slots, or -1; and the slot that
+// holds it, or the free slot where it would go (-1 when slots is empty).
+index_find :: (slots: *[..]u32, keys: []$K, key: K) -> s64, s64 {
+    if slots.count == 0 { return -1, -1; }
+    mask := slots.count - 1;
+    i := cast(s64) (key_hash(key) & cast(u64) mask);
+    while true {
+        s := slots.data[i];
+        if s == 0 { return -1, i; }
+        entry := cast(s64) s - 1;
+        if key_equal(keys[entry], key) { return entry, i; }
+        i = (i + 1) & mask;
+    }
+    return -1, -1;
+}
+
+// Puts entry, the last of keys, in the index; grows the index first when
+// it would be more than 3/4 full.
+index_add :: (slots: *[..]u32, keys: []$K, entry: s64) {
+    if keys.count * 4 > slots.count * 3 {
+        index_rebuild(slots, keys);
+        return;
+    }
+    found, slot := index_find(slots, keys, keys[entry]);
+    slots.data[slot] = cast(u32) (entry + 1);
+}
+
+// Makes the index of keys again, with room for them at most 3/4 full (at
+// least 8 slots, a power of two).
+index_rebuild :: (slots: *[..]u32, keys: []$K) {
+    n := 8;
+    while keys.count * 4 > n * 3 { n *= 2; }
+    if n > slots.count { array_reserve(slots, n); }
+    slots.count = n;
+    for i in 0..<n { slots.data[i] = 0; }
+    mask := n - 1;
+    for key, entry in keys {
+        i := cast(s64) (key_hash(key) & cast(u64) mask);
+        while slots.data[i] != 0 { i = (i + 1) & mask; }
+        slots.data[i] = cast(u32) (entry + 1);
+    }
+}

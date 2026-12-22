@@ -1,0 +1,147 @@
+// x64_abi.joy: the calls of joyc's code generator for x64: the register
+// tables, which the calling rules of the target fill (win64.joy, sysv64.joy),
+// and which of the two files makes the start code. cg_call.joy places the
+// parameters and arguments; the instructions are x64_cg.joy's.
+
+// Fills the register tables of the code generator (cg.joy, cg_call.joy) for
+// the target.
+x64_init_regs :: () {
+    if target_os == TARGET_LINUX { sysv64_init_regs(); } else { win64_init_regs(); }
+    cg_callee_mask = 0;
+    for k in 0..<cg_ncallee { cg_callee_mask = cg_callee_mask | cg_bit(cg_callee_regs[k]); }
+    cg_float_mask = 0;
+    for k in 0..<cg_nfloat {
+        cg_float_regs[k] = CG_X0 + k;
+        cg_float_mask = cg_float_mask | cg_bit(CG_X0 + k);
+    }
+    cg_never_mask = cg_bit(X64_RSP) | cg_bit(CG_R10) | cg_bit(CG_R11);
+    cg_home_regs[0] = X64_RBX;
+    cg_home_regs[1] = X64_R14;
+    cg_home_regs[2] = X64_R15;
+    cg_home_regs[3] = X64_R12;
+    cg_home_regs[4] = X64_R13;
+    cg_home_regs[5] = X64_RBP;
+    cg_float_base = CG_X0;
+    cg_result_reg = X64_RAX;
+    cg_result_freg = CG_X0;
+    cg_call_reg = X64_RAX;
+    cg_temp_reg = CG_R11;
+    cg_phi_reg = CG_R10;
+}
+
+// Parameter i, which is off bytes above the return address, into register
+// r: its value, or its address with aux IR_AUX_STACK. The epilogue fills in
+// the displacement (cg_param_fields).
+x64_stack_param :: (i: s64, r: s64, off: s64) {
+    x := *ir_ins[i];
+    m := x64_mem(X64_RSP, 0x10000);
+    if x.aux == IR_AUX_STACK {
+        x64_lea(8, r, m);
+    } else if r >= CG_X0 {
+        x64_movs_rm(ir_size_of_ty(x.ty), r - CG_X0, m);
+    } else {
+        x64_mov_rm(8, r, m);
+    }
+    cg_param_fields[cg_nparam_fields] = obj_pos() - 4;
+    cg_param_disps[cg_nparam_fields] = 8 + off;
+    cg_nparam_fields += 1;
+}
+
+// What a C varargs procedure needs besides its n arguments, from ir_args[first]
+// up: on Windows a float in a register goes in its integer register too, where
+// va_arg reads it; on Linux al has the number of floats in registers.
+x64_c_varargs :: (first: s64, n: s64) {
+    if !cg_arg_by_place {
+        x64_mov_ri(4, X64_RAX, cg_place_floats);
+        return;
+    }
+    for k in 0..<n {
+        if k < cg_nint_args && cg_is_float(ir_ins[ir_args[first + k]].ty) { x64_movq_rx(8, cg_int_args[k], k); }
+    }
+}
+
+// The call of procedure d.
+x64_call_proc :: (d: s64) {
+    if ck_decls[d].kind == .FOREIGN && !tg_is_syscall(d) {
+        x64_call_m(x64_mem_rip(cg_import_of(d), 0));
+    } else {
+        x64_call(cg_proc_label(d));
+    }
+}
+
+// Copies size bytes, a multiple of 8, from [rsp + from] to [rsp + to]
+// through r11, with r10 as the counter of a loop for a large size. The two
+// do not overlap.
+x64_copy_stack :: (to: s64, from: s64, size: s64) {
+    if size <= 64 {
+        for i in 0..<size / 8 {
+            x64_mov_rm(8, CG_R11, x64_mem(X64_RSP, from + 8 * i));
+            x64_mov_mr(8, x64_mem(X64_RSP, to + 8 * i), CG_R11);
+        }
+        return;
+    }
+    x64_mov_ri(4, CG_R10, size);
+    again := obj_label();
+    obj_place(again);
+    x64_mov_rm(8, CG_R11, x64_mem_index(X64_RSP, CG_R10, 1, from - 8));
+    x64_mov_mr(8, x64_mem_index(X64_RSP, CG_R10, 1, to - 8), CG_R11);
+    x64_alu_ri(X64_SUB, 8, CG_R10, 8);
+    x64_jcc(X64_CC_NE, again);
+}
+
+// The two halves of a pair (aux of ir_pair_aux) between the registers that
+// return them and the frame object at [rsp + off]: stored there, or loaded.
+x64_pair :: (aux: s64, off: s64, store: bool) {
+    ints := X64_RAX;
+    floats := 0;
+    for k in 0..<2 {
+        m := x64_mem(X64_RSP, off + 8 * k);
+        if (aux & (IR_PAIR_FLOAT0 << k)) != 0 {
+            if store { x64_movs_mr(8, m, floats); } else { x64_movs_rm(8, floats, m); }
+            floats += 1;
+        } else {
+            if store { x64_mov_mr(8, m, ints); } else { x64_mov_rm(8, ints, m); }
+            ints = X64_RDX;
+        }
+    }
+}
+
+// The start code and the stack probe.
+x64_routines :: () {
+    if target_os == TARGET_LINUX { sysv64_start_code(); } else { win64_routines(); }
+    cg_probe();
+}
+
+// The middle of the start code: main with the default context, and its
+// result in eax. A debug build also calls runtime_track_setup (with
+// --guard runtime_guard_setup) before main and runtime_track_report,
+// which gives the exit code, after it (docs/plan/memory-checks.md), unless
+// the memory checks are off (--no-check memory).
+x64_start_main :: () {
+    track := dbg_on && (ir_checks_off & IR_CHECK_MEMORY) == 0;
+    if track && cg_guard {
+        x64_call(cg_proc_label(cast(s64) ck_rt_guard_setup));
+    } else if track {
+        x64_call(cg_proc_label(cast(s64) ck_rt_track_setup));
+    }
+    main_decl := cast(s64) ck_lookup_in(0, ck_name_main);
+    x64_lea(8, cg_int_args[0], x64_mem_rip(cg_global_labels[ck_rt_default] - 1, 0));
+    x64_call(cg_proc_label(main_decl));
+    if ty_table[ck_decls[main_decl].ty].ret == 0 { x64_mov_ri(4, X64_RAX, 0); }
+    if track {
+        x64_mov_rr(4, cg_int_args[0], X64_RAX);
+        x64_call(cg_proc_label(cast(s64) ck_rt_track_report));
+    }
+}
+
+// The call of the runtime's runtime_fail for a failed check, with the
+// message at label l, n bytes: it writes it and a stack trace, and ends
+// the program with exit code 124. The frame has the shadow space
+// (cg_args_area). The int3 after the call keeps its return address in the
+// procedure, so the unwinder finds the procedure's unwind data.
+x64_fail_call :: (l: s64, n: s64) {
+    x64_lea(8, cg_int_args[0], x64_mem_rip(l, 0));
+    x64_mov_ri(4, cg_int_args[1], n);
+    x64_call(cg_proc_label(cast(s64) ck_rt_fail));
+    obj_byte(0xCC);
+}

@@ -1,0 +1,230 @@
+// elf_dyn.joy: what the dynamic linker needs (docs/specs/elf.md, "Dynamic
+// linking"), in an executable that calls C libraries and in a .so.
+//
+// At the end of .rodata, each a section: .dynsym, a symbol per import, then
+// one per #export procedure of a .so; .rela.dyn, a relocation per import
+// and, in a .so, one per address in .rodata and .data; .hash, .dynstr, and
+// .interp in an executable, the path of the dynamic linker. At the end of
+// .data: the slot of each import, which .data has, then .dynamic.
+//
+// The dynamic linker fills in every slot before the program starts, so a
+// missing library or procedure stops it there, with its message. It looks
+// for a library in the folder of the file too, as Windows does. An
+// executable does not give its #export procedures to its libraries.
+
+ELF_DYNSYM :: 0;                // the numbers of the tables, in elf_tab
+ELF_RELA :: 1;
+ELF_HASH :: 2;
+ELF_DYNSTR :: 3;
+ELF_INTERP :: 4;
+ELF_DYNAMIC :: 6;
+ELF_DYNSYM_SECTION :: 3;        // the number of its section, after .text and .rodata; those of the others follow
+
+elf_tab: [8]s64;                // where each table starts in .rodata, and .dynamic in .data; the end is the next one's start
+elf_dyn_nrelocs: s64;           // the relocations before those in the tables
+elf_dyn_strs: Arena;            // .dynstr
+
+// Adds the tables to .rodata and .data, for the file path. start is the code
+// label of what a .so runs when it is loaded.
+elf_dyn_tables :: (path: *u8, start: s64) {
+    imports := cast(*ObjImport) obj_import_arena.base;
+    obj_align(SECT_DATA, 8);
+    for i in 0..<obj_import_count {
+        slot := *obj_labels()[imports[i].label];
+        slot.sect = SECT_DATA;
+        slot.pos = obj_data.used;
+        obj_int(SECT_DATA, 0, 8);
+    }
+    init := obj_data_label(SECT_DATA);
+    if out_kind == OUT_DLL { obj_addr(SECT_DATA, start); }
+    elf_dyn_nrelocs = obj_reloc_count;
+
+    arena_init(*elf_dyn_strs);
+    obj_append(*elf_dyn_strs, 0, 1);
+    elf_dyn_table(ELF_DYNSYM);
+    elf_dyn_symbols();
+    elf_dyn_table(ELF_RELA);
+    n := obj_import_count;
+    if out_kind == OUT_DLL {
+        relocs := obj_relocs();
+        for i in 0..<elf_dyn_nrelocs {
+            if relocs[i].kind == RELOC_ABS64 { n += 1; }
+        }
+    }
+    for i in 0..<3 * n { obj_int(SECT_RDATA, 0, 8); }
+    elf_dyn_table(ELF_HASH);
+    elf_dyn_hash();
+    elf_dyn_dynamic(path, init);
+    elf_dyn_table(ELF_DYNSTR);
+    obj_bytes(SECT_RDATA, []u8{elf_dyn_strs.base, elf_dyn_strs.used});
+    elf_dyn_table(ELF_INTERP);
+    if out_kind == OUT_EXE { obj_bytes(SECT_RDATA, cg_cstring("/lib64/ld-linux-x86-64.so.2")); obj_int(SECT_RDATA, 0, 1); }
+    elf_tab[ELF_INTERP + 1] = obj_rdata.used;
+    // Labels hold where a table is: those of .dynamic to .dynstr.
+    obj_labels()[elf_dyn_str_label].pos = elf_tab[ELF_DYNSTR];
+}
+
+elf_dyn_str_label: s64;         // of .dynstr, whose place is known after .dynamic is made
+
+// Table k starts here in .rodata. Only the first needs an alignment: the
+// sizes of the others keep it.
+elf_dyn_table :: (k: s64) {
+    if k == ELF_DYNSYM { obj_align(SECT_RDATA, 16); }
+    elf_tab[k] = obj_rdata.used;
+}
+
+// Adds s to .dynstr: its offset there.
+elf_dyn_name :: (s: string) -> s64 {
+    pos := elf_dyn_strs.used;
+    dwarf_text(*elf_dyn_strs, s);
+    return pos;
+}
+
+// .dynsym: symbol 0, an undefined one per import, and one per #export
+// procedure of a .so.
+elf_dyn_symbols :: () {
+    for i in 0..<3 { obj_int(SECT_RDATA, 0, 8); }
+    imports := cast(*ObjImport) obj_import_arena.base;
+    for i in 0..<obj_import_count {
+        obj_int(SECT_RDATA, elf_dyn_name(imports[i].name), 4);
+        obj_int(SECT_RDATA, 0x10, 4);           // STB_GLOBAL, SHN_UNDEF
+        obj_int(SECT_RDATA, 0, 8);
+        obj_int(SECT_RDATA, 0, 8);
+    }
+    if out_kind != OUT_DLL { return; }
+    exports := cast(*ObjExport) obj_export_arena.base;
+    for i in 0..<obj_export_count {
+        obj_int(SECT_RDATA, elf_dyn_name(exports[i].name), 4);
+        obj_int(SECT_RDATA, 0x10012, 4);        // STB_GLOBAL, STT_FUNC, section 1
+        obj_addr(SECT_RDATA, exports[i].label);
+        obj_int(SECT_RDATA, 0, 8);
+    }
+}
+
+// .hash: the number of buckets and of symbols, both that of .dynsym, the
+// first symbol of each bucket, and for each symbol the next one of its
+// bucket.
+elf_dyn_hash :: () {
+    n := (elf_tab[ELF_RELA] - elf_tab[ELF_DYNSYM]) / 24;
+    obj_int(SECT_RDATA, n, 4);
+    obj_int(SECT_RDATA, n, 4);
+    buckets := obj_rdata.used;
+    for i in 0..<2 * n { obj_int(SECT_RDATA, 0, 4); }
+    for i in 1..<n {
+        name := cast(s64) (cast(*u32) *obj_rdata.base[elf_tab[ELF_DYNSYM] + 24 * i]).*;
+        h: u64 = 0;
+        k := name;
+        while elf_dyn_strs.base[k] != 0 {
+            h = (h << 4) + cast(u64) elf_dyn_strs.base[k];
+            top := h & 0xF0000000;
+            h = (h ^ (top >> 24)) & ~top;
+            k += 1;
+        }
+        bucket := cast(*u32) *obj_rdata.base[buckets + 4 * (cast(s64) h % n)];
+        (cast(*u32) *obj_rdata.base[buckets + 4 * (n + i)]).* = bucket.*;
+        bucket.* = cast(u32) i;
+    }
+}
+
+// .dynamic, for the file path; init is the label of the address of what a
+// .so runs when it is loaded.
+elf_dyn_dynamic :: (path: *u8, init: s64) {
+    obj_align(SECT_DATA, 16);
+    elf_tab[ELF_DYNAMIC] = obj_data.used;
+    libs := cast(*ObjLib) obj_lib_arena.base;
+    for i in 0..<obj_lib_count { elf_dyn_entry(1, elf_dyn_name(libs[i].name)); }     // DT_NEEDED
+    elf_dyn_entry(29, elf_dyn_name("$ORIGIN"));     // DT_RUNPATH
+    if out_kind == OUT_DLL {
+        name := path;
+        for i in 0..<cstr_len(path) {
+            if path[i] == #char "/" || path[i] == #char "\\" || path[i] == #char ":" { name = *path[i + 1]; }
+        }
+        elf_dyn_entry(14, elf_dyn_name(cg_cstring(name)));      // DT_SONAME
+        elf_dyn_address(25, init);                  // DT_INIT_ARRAY and its size
+        elf_dyn_entry(27, 8);
+    } else {
+        elf_dyn_entry(21, 0);                       // DT_DEBUG, for the debugger
+    }
+    elf_dyn_address(4, obj_label_at(SECT_RDATA, elf_tab[ELF_HASH]));
+    elf_dyn_str_label = obj_label_at(SECT_RDATA, 0);
+    elf_dyn_address(5, elf_dyn_str_label);
+    elf_dyn_address(6, obj_label_at(SECT_RDATA, elf_tab[ELF_DYNSYM]));
+    elf_dyn_entry(10, elf_dyn_strs.used);           // the size of .dynstr, which is complete
+    elf_dyn_entry(11, 24);                          // the size of a symbol
+    elf_dyn_address(7, obj_label_at(SECT_RDATA, elf_tab[ELF_RELA]));
+    elf_dyn_entry(8, elf_tab[ELF_HASH] - elf_tab[ELF_RELA]);
+    elf_dyn_entry(9, 24);                           // the size of a relocation
+    elf_dyn_entry(30, 8);                           // DT_FLAGS: DF_BIND_NOW
+    elf_dyn_entry(0, 0);
+    elf_tab[ELF_DYNAMIC + 1] = obj_data.used;
+}
+
+// An entry of .dynamic: its tag and value.
+elf_dyn_entry :: (tag: s64, value: s64) {
+    obj_int(SECT_DATA, tag, 8);
+    obj_int(SECT_DATA, value, 8);
+}
+
+// An entry of .dynamic with the address of label.
+elf_dyn_address :: (tag: s64, label: s64) {
+    obj_int(SECT_DATA, tag, 8);
+    obj_addr(SECT_DATA, label);
+}
+
+// Fills .rela.dyn, after the layout: R_X86_64_RELATIVE for an address in a
+// .so, then R_X86_64_GLOB_DAT for the slot of each import.
+elf_dyn_relocations :: () {
+    pos := elf_tab[ELF_RELA];
+    labels := obj_labels();
+    if out_kind == OUT_DLL {
+        for i in 0..<elf_dyn_nrelocs {
+            r := *obj_relocs()[i];
+            if r.kind != RELOC_ABS64 { continue; }
+            l := *labels[r.label];
+            elf_dyn_relocation(pos, elf_at[r.sect] + r.pos, 8, elf_at[l.sect] + l.pos + r.addend);
+            pos += 24;
+        }
+    }
+    imports := cast(*ObjImport) obj_import_arena.base;
+    for i in 0..<obj_import_count {
+        elf_dyn_relocation(pos, elf_at[SECT_DATA] + labels[imports[i].label].pos, ((i + 1) << 32) + 6, 0);
+        pos += 24;
+    }
+}
+
+// The relocation at pos in .rodata: the address it fills in, its symbol
+// and type, and its addend.
+elf_dyn_relocation :: (pos: s64, addr: s64, info: s64, addend: s64) {
+    obj_set(obj_rdata.base, pos, addr, 8);
+    obj_set(obj_rdata.base, pos + 8, info, 8);
+    obj_set(obj_rdata.base, pos + 16, addend, 8);
+}
+
+// A program header for table k, which is in section sect.
+elf_dyn_segment :: (kind: s64, flags: s64, sect: s64, k: s64) {
+    size := elf_tab[k + 1] - elf_tab[k];
+    elf_segment(kind, flags, elf_file[sect] + elf_tab[k], elf_at[sect] + elf_tab[k], size, size);
+}
+
+// The section headers of the tables in .rodata.
+elf_dyn_sections :: () {
+    elf_dyn_section(".dynsym", SECT_RDATA, ELF_DYNSYM);
+    elf_section_table(11, ELF_DYNSYM_SECTION + ELF_DYNSTR, 1, 24, 8);
+    elf_dyn_section(".rela.dyn", SECT_RDATA, ELF_RELA);
+    elf_section_table(4, ELF_DYNSYM_SECTION, 0, 24, 8);
+    elf_dyn_section(".hash", SECT_RDATA, ELF_HASH);
+    elf_section_table(5, ELF_DYNSYM_SECTION, 0, 4, 8);
+    elf_dyn_section(".dynstr", SECT_RDATA, ELF_DYNSTR);
+    elf_section_table(3, 0, 0, 0, 1);
+    if out_kind == OUT_EXE {
+        elf_dyn_section(".interp", SECT_RDATA, ELF_INTERP);
+        elf_section_table(1, 0, 0, 0, 1);
+    }
+}
+
+// A section header for table k, which is in section sect.
+elf_dyn_section :: (name: string, sect: s64, k: s64) {
+    flags := 2;
+    if sect == SECT_DATA { flags = 3; }
+    elf_section(name, 1, flags, elf_at[sect] + elf_tab[k], elf_file[sect] + elf_tab[k], elf_tab[k + 1] - elf_tab[k]);
+}

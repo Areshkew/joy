@@ -1,0 +1,446 @@
+// cg_call.joy: joyc's code generator, the calls, the moves that happen as if
+// at once, the phi copies and the terminators, as every target with
+// registers makes them (docs/plan/joyc-backend.md, "Code generator"). The
+// target fills the tables below (tg_init_regs) and makes the instructions
+// (cg_pass.joy lists its procedures).
+//
+// The place of a parameter or argument is a register, or -1 - s for stack
+// slot s. The slots are 8 bytes each, above the shadow space.
+
+cg_int_args: [8]s64;        // the integer argument registers, in order
+cg_nint_args: s64;
+cg_nfloat_args: s64;        // the float argument registers are the first float registers
+cg_arg_by_place: bool;      // argument k takes register k of its class (Windows); else each class counts its own
+cg_shadow: s64;             // bytes a caller leaves at the stack pointer below the stack arguments
+cg_float_base: s64;         // the number of the first float register
+cg_result_reg: s64;         // where a procedure returns an integer, and a float
+cg_result_freg: s64;
+cg_call_reg: s64;           // the procedure value of a CALLI
+cg_hidden_reg: s64;         // the address for a result with aux IR_AUX_RESULT
+cg_temp_reg: s64;           // a register for single instructions, never given to a value
+cg_phi_reg: s64;            // another one, which tg_put leaves as it is
+
+cg_param_places: *s64;      // the place of each parameter (cg_find_params)
+
+// The counts of cg_place_next.
+cg_place_ints: s64;
+cg_place_floats: s64;
+cg_place_slots: s64;
+
+// --- Where parameters and arguments go ---
+
+// Starts a list of parameters or arguments.
+cg_place_start :: () {
+    cg_place_ints = 0;
+    cg_place_floats = 0;
+    cg_place_slots = 0;
+}
+
+// The place of the next one, a float or not.
+cg_place_next :: (float: bool) -> s64 {
+    k := cg_place_ints;
+    if cg_arg_by_place { k += cg_place_floats; } else if float { k = cg_place_floats; }
+    if float && k < cg_nfloat_args {
+        cg_place_floats += 1;
+        return cg_float_base + k;
+    }
+    if !float && k < cg_nint_args {
+        cg_place_ints += 1;
+        return cg_int_args[k];
+    }
+    cg_place_slots += 1;
+    return -cg_place_slots;
+}
+
+// The place of argument or parameter v. One in the stack arguments
+// themselves (IR_AUX_STACK) takes the slots of its size, an ALLOC's a or a
+// PARAM's b; its place is the first.
+cg_place_value :: (v: s64) -> s64 {
+    x := *ir_ins[v];
+    if x.aux == IR_AUX_RESULT && x.op == .PARAM { return cg_hidden_reg; }
+    if x.aux == IR_AUX_STACK && (x.op == .ALLOC || x.op == .PARAM) {
+        place := -1 - cg_place_slots;
+        size := cast(s64) x.a;
+        if x.op == .PARAM { size = cast(s64) x.b; }
+        cg_place_slots += size / 8;
+        return place;
+    }
+    return cg_place_next(cg_is_float(x.ty));
+}
+
+// The number of arguments that call instruction x passes: not the place
+// for a pair.
+cg_arg_count :: (x: *IrIns) -> s64 { return cast(s64) x.c - cast(s64) (x.aux & IR_PAIR); }
+
+// The place of argument k of call instruction x.
+cg_place_arg :: (x: *IrIns, k: s64) -> s64 {
+    if k == 0 && (x.aux & IR_AUX_RESULT) != 0 { return cg_hidden_reg; }
+    return cg_place_value(cast(s64) ir_args[cast(s64) x.b + k]);
+}
+
+// The number of stack slots that the arguments of call instruction i take.
+cg_stack_args :: (i: s64) -> s64 {
+    x := *ir_ins[i];
+    cg_place_start();
+    for k in 0..<cg_arg_count(x) { cg_place_arg(x, k); }
+    return cg_place_slots;
+}
+
+// The bytes for the arguments of calls at the stack pointer: the shadow
+// space and the stack arguments, when the procedure calls. A bounds-failure
+// stub calls the fail routine, so it needs the shadow space too. It is in
+// the frame, so the unwind data describes it.
+cg_args_area :: () -> s64 {
+    if cg_has_call { return cg_shadow + cg_max_stack_args * 8; }
+    for fb in 1..<ir_nblocks {
+        if cg_is_fail(fb) { return cg_shadow; }
+    }
+    return 0;
+}
+
+// Finds the place of each parameter of the procedure: its PARAM
+// instructions are in block 1, in the order of the parameters.
+cg_find_params :: () {
+    cg_place_start();
+    cg_param_places = cg_words(0);
+    i := cast(s64) ir_blocks[1].first;
+    while i != 0 {
+        if ir_ins[i].op == .PARAM { cg_words(1).* = cg_place_value(i); }
+        i = cast(s64) ir_next(cast(u32) i);
+    }
+}
+
+// Is parameter v on the stack, not in a register?
+cg_param_on_stack :: (v: s64) -> bool { return cg_param_places[cast(s64) ir_ins[v].a] < 0; }
+
+// The parameters at the start of the code: those in registers stay there,
+// those on the stack are loaded, or their address for one with aux
+// IR_AUX_STACK (tg_stack_param).
+cg_bind_params :: () {
+    i := cast(s64) ir_blocks[1].first;
+    while i != 0 {
+        if ir_ins[i].op == .PARAM && cg_last[i] != 0 && !cg_param_on_stack(i) {
+            cg_bind(i, cg_param_places[cast(s64) ir_ins[i].a], true);
+        }
+        i = cast(s64) ir_next(cast(u32) i);
+    }
+    i = cast(s64) ir_blocks[1].first;
+    while i != 0 {
+        if ir_ins[i].op == .PARAM && cg_last[i] != 0 && cg_param_on_stack(i) {
+            r := cg_new_reg(i, 0);
+            tg_stack_param(i, r, cg_shadow + 8 * (-1 - cg_param_places[cast(s64) ir_ins[i].a]));
+            cg_bind(i, r, true);
+        }
+        i = cast(s64) ir_next(cast(u32) i);
+    }
+}
+
+// --- Calls ---
+
+// The arguments of call instruction i at position p: those on the stack
+// first, then those already in registers as parallel moves (with the
+// procedure value of a CALLI into cg_call_reg), then the others straight
+// into place. Returns the procedure value of a CALLI, or 0.
+cg_call_args :: (i: s64, p: s64) -> s64 {
+    x := *ir_ins[i];
+    first := cast(s64) x.b;
+    n := cg_arg_count(x);
+    nm := 0;
+    cg_place_start();
+    for k in 0..<n {
+        v := cast(s64) ir_args[first + k];
+        place := cg_place_arg(x, k);
+        if ir_ins[v].op == .ALLOC && ir_ins[v].aux == IR_AUX_STACK {
+            tg_copy_stack(cg_shadow + 8 * (-1 - place), cg_slot[v], cast(s64) ir_ins[v].a);
+        } else if place < 0 {
+            tg_put(v, cg_shadow + 8 * (-1 - place));
+        } else if cg_vreg[v] != 0 {
+            cg_mv_src[nm] = cg_vreg[v] - 1;
+            cg_mv_dst[nm] = place;
+            nm += 1;
+        }
+    }
+    fv := 0;
+    if x.op == .CALLI {
+        fv = cast(s64) x.a;
+        if cg_vreg[fv] != 0 {
+            cg_mv_src[nm] = cg_vreg[fv] - 1;
+            cg_mv_dst[nm] = cg_call_reg;
+            nm += 1;
+        }
+    }
+    cg_parallel_moves(nm);
+    cg_place_start();
+    for k in 0..<n {
+        lv := cast(s64) ir_args[first + k];
+        place := cg_place_arg(x, k);
+        if place >= 0 && cg_vreg[lv] == 0 { tg_load(lv, place); }
+    }
+    if x.op == .CALL && ck_c_varargs(x.a) { tg_c_varargs(first, n); }
+    return fv;
+}
+
+// A CALL or CALLI instruction i at position p: saves what the call may
+// change, places the arguments, calls and takes the result.
+cg_call :: (i: s64, p: s64) {
+    x := *ir_ins[i];
+    cg_save_for_call(p);
+    fv := cg_call_args(i, p);
+    if x.op == .CALLI {
+        if cg_vreg[fv] == 0 { tg_load(fv, cg_call_reg); }
+        tg_call_value();
+    } else {
+        tg_call(cast(s64) x.a);
+    }
+    for r in 0..<cg_rtop {
+        if !cg_is_callee(r) { cg_unbind(r); }
+    }
+    if (x.aux & IR_PAIR) != 0 { tg_pair(cast(s64) x.aux, cg_slot[ir_args[cast(s64) x.b + cast(s64) x.c - 1]], true); }
+    if x.ty != .NONE {
+        if cg_is_float(x.ty) { cg_def(i, cg_result_freg); } else { cg_def(i, cg_result_reg); }
+    }
+}
+
+cg_mv_dst: [18]s64;
+cg_mv_src: [18]s64;
+cg_mv_todo: [18]bool;
+
+// Does the n moves cg_mv_src -> cg_mv_dst as if at once.
+cg_parallel_moves :: (n: s64) {
+    for k in 0..<n { cg_mv_todo[k] = cg_mv_src[k] != cg_mv_dst[k]; }
+    left := true;
+    while left {
+        left = false;
+        done_one := false;
+        for k in 0..<n {
+            if cg_mv_todo[k] {
+                blocked := false;
+                for j in 0..<n {
+                    if j != k && cg_mv_todo[j] && cg_mv_src[j] == cg_mv_dst[k] { blocked = true; }
+                }
+                if !blocked {
+                    tg_move(cg_mv_dst[k], cg_mv_src[k]);
+                    cg_mv_todo[k] = false;
+                    done_one = true;
+                } else {
+                    left = true;
+                }
+            }
+        }
+        if left && !done_one {
+            // A cycle: save the first blocked destination in cg_temp_reg.
+            k := 0;
+            while !cg_mv_todo[k] { k += 1; }
+            r := cg_mv_dst[k];
+            tg_move(cg_temp_reg, r);
+            for j in 0..<n {
+                if cg_mv_todo[j] && cg_mv_src[j] == r { cg_mv_src[j] = cg_temp_reg; }
+            }
+        }
+    }
+}
+
+// --- Terminators and phi copies ---
+
+// A phi copy's source that has no place yet (cg_phi_moves).
+CG_NOWHERE :: -1000;
+
+// The phi copies on the edge from block b to block s, as parallel copies
+// into the phis' slots or home registers. A place (cg_phi_moves) is a
+// slot's offset, or a register r as -(r + 1). A source that is itself a
+// phi's place written here is saved in cg_phi_reg first when the copies form a
+// cycle.
+cg_phi_copies :: (b: s64, s: s64) {
+    e := cg_edge_index(b, s);
+    n := 0;
+    p := cast(s64) ir_blocks[s].phis;
+    while p != 0 {
+        n += 1;
+        p = cast(s64) ir_next(cast(u32) p);
+    }
+    if n == 0 { return; }
+    dst := cg_words(n);
+    src := cg_words(n);
+    sslot := cg_words(n);
+    todo := cg_words(n);
+    k := 0;
+    p = cast(s64) ir_blocks[s].phis;
+    while p != 0 {
+        v := cast(s64) ir_phiops[cast(s64) ir_ins[p].a + e];
+        if cg_home[p] != 0 { dst[k] = -cg_home[p]; } else { dst[k] = cg_slot_of(p); }
+        src[k] = v;
+        sslot[k] = CG_NOWHERE;
+        if cg_vreg[v] != 0 {
+            sslot[k] = -cg_vreg[v];
+        } else if cg_home[v] != 0 {
+            sslot[k] = -cg_home[v];
+        } else if !cg_remat(v) {
+            sslot[k] = cg_slot[v] - 1;
+        }
+        if v != p { todo[k] = 1; }
+        k += 1;
+        p = cast(s64) ir_next(cast(u32) p);
+    }
+    cg_phi_moves(n, dst, src, sslot, todo);
+}
+
+// The n copies of cg_phi_copies: value src[j] into the place dst[j]
+// where todo[j] is set; sslot[j] is the place src[j] is in, or
+// CG_NOWHERE. A copy waits while another still reads its place; in a
+// cycle one place goes to cg_phi_reg first (src 0).
+cg_phi_moves :: (n: s64, dst: *s64, src: *s64, sslot: *s64, todo: *s64) {
+    left := true;
+    while left {
+        left = false;
+        done_one := false;
+        for j in 0..<n {
+            if todo[j] != 0 {
+                blocked := false;
+                for q in 0..<n {
+                    if q != j && todo[q] != 0 && sslot[q] == dst[j] { blocked = true; }
+                }
+                if !blocked {
+                    if dst[j] < 0 {
+                        d := -dst[j] - 1;
+                        if src[j] == 0 { tg_move(d, cg_phi_reg); } else { cg_copy_to(src[j], d); }
+                    } else {
+                        if src[j] == 0 { tg_store_at(dst[j], cg_phi_reg); } else { tg_put(src[j], dst[j]); }
+                    }
+                    todo[j] = 0;
+                    done_one = true;
+                } else {
+                    left = true;
+                }
+            }
+        }
+        if left && !done_one {
+            j := 0;
+            while todo[j] == 0 { j += 1; }
+            if dst[j] < 0 { tg_move(cg_phi_reg, -dst[j] - 1); } else { tg_load_at(cg_phi_reg, dst[j]); }
+            for q in 0..<n {
+                if todo[q] != 0 && sslot[q] == dst[j] {
+                    src[q] = 0;
+                    sslot[q] = CG_NOWHERE;
+                }
+            }
+        }
+    }
+}
+
+// Goes from block b to block s: the phi copies of the edge, then a jump
+// unless s is the next block nxt.
+cg_goto :: (b: s64, s: s64, nxt: s64) {
+    if cg_has_phis(s) { cg_phi_copies(b, s); }
+    if s != nxt { tg_jump(cg_target(b, s)); }
+}
+
+// The terminator of block b at layout index u: RET moves the value to
+// the result register, JMP and BR spill, copy phis and jump or branch. last is
+// true for the last block, which falls through to the epilogue.
+cg_term :: (b: s64, u: s64, last: bool) {
+    blk := *ir_blocks[b];
+    t := cg_bterm[b];
+    nxt := cg_next_block(u);
+    if blk.term == .RET {
+        v := cast(s64) blk.cond;
+        if ir_ret_aux != 0 {
+            tg_pair(cast(s64) ir_ret_aux, cg_slot[v], false);
+        } else if v != 0 {
+            if cg_is_float(ir_ins[v].ty) { cg_copy_to(v, cg_result_freg); } else { cg_copy_to(v, cg_result_reg); }
+            tg_result();
+        }
+        if !last { tg_jump(cg_epi); }
+        return;
+    }
+    if blk.term == .JMP {
+        cg_end_block_spill(t);
+        cg_goto(b, cast(s64) blk.t1, nxt);
+        return;
+    }
+    if blk.term != .BR { return; }
+    c := cast(s64) blk.cond;
+    yes := cast(s64) blk.t1;
+    no := cast(s64) blk.t2;
+    if ir_ins[c].op == .CONST {
+        cg_end_block_spill(t);
+        if cg_const_bits(c) & 0xFF != 0 { cg_goto(b, yes, nxt); } else { cg_goto(b, no, nxt); }
+        return;
+    }
+    cc := 0;
+    if cg_fused == c {
+        cc = cg_fused_cc;
+        cg_fused = 0;
+        cg_end_block_spill(t);
+    } else {
+        r := cg_reg(c, t);
+        cg_end_block_spill(t);
+        cc = tg_test(r);
+    }
+    if !cg_has_phis(yes) && !cg_has_phis(no) {
+        if yes == nxt {
+            tg_branch(cc ^ 1, cg_target(b, no));
+        } else {
+            tg_branch(cc, cg_target(b, yes));
+            if no != nxt { tg_jump(cg_target(b, no)); }
+        }
+        return;
+    }
+    if cg_has_phis(yes) {
+        skip := obj_label();
+        tg_branch(cc ^ 1, skip);
+        cg_phi_copies(b, yes);
+        tg_jump(cg_target(b, yes));
+        obj_place(skip);
+        cg_goto(b, no, nxt);
+        return;
+    }
+    tg_branch(cc, cg_target(b, yes));
+    cg_goto(b, no, nxt);
+}
+
+// --- What an instruction may take for granted ---
+
+cg_fused: s64;              // a compare whose flags the branch uses, or 0
+cg_fused_cc: s64;           // its condition; with bit 0 changed it is the opposite one
+cg_epi: s64;                // label of the epilogue
+
+// The flags of compare i are used by the branch that ends its block.
+cg_can_fuse :: (i: s64) -> bool {
+    b := *ir_blocks[ir_blk(cast(u32) i)];
+    return b.term == .BR && cast(s64) b.cond == i && ir_next(cast(u32) i) == 0 && cg_unum[i] == 1;
+}
+
+// The frame object, global or string that the address in v is in, as a
+// key (0 if not known), and v's offset in it.
+cg_object_at :: (v: s64) -> s64, s64 {
+    w := v;
+    off := 0;
+    if cg_fixed_addr(v) {
+        w = cast(s64) ir_ins[v].a;
+        off = cg_const_value(cast(s64) ir_ins[v].b);
+    }
+    op := ir_ins[w].op;
+    if op == .ALLOC { return w * 4 + 1, off; }
+    if op == .GLOBAL { return cast(s64) ir_ins[w].a * 4 + 2, off; }
+    if op == .STR { return cast(s64) ir_ins[w].a * 4 + 3, off; }
+    return 0, 0;
+}
+
+// Are the n bytes at a and the n bytes at b known to be apart, or the
+// same bytes? Then a copy needs no care for overlap. An address that is
+// not known is apart from a private frame object (cg_private).
+cg_apart :: (a: s64, b: s64, n: s64) -> bool {
+    ka, oa := cg_object_at(a);
+    kb, ob := cg_object_at(b);
+    if ka == 0 && kb == 0 { return false; }
+    if ka == 0 { return cg_in_private(b); }
+    if kb == 0 { return cg_in_private(a); }
+    return ka != kb || oa == ob || oa + n <= ob || ob + n <= oa;
+}
+
+// Is the address in v in a private frame object?
+cg_in_private :: (v: s64) -> bool {
+    w := v;
+    if cg_fixed_addr(v) { w = cast(s64) ir_ins[v].a; }
+    return ir_ins[w].op == .ALLOC && cg_private[w] != 0;
+}

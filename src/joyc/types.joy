@@ -1,0 +1,403 @@
+// types.joy: the type table of joyc's checker (docs/plan/joyc-front-end.md,
+// "Data the checker adds").
+//
+// Every type is an entry of one table and is named by its index (u32).
+// Types are made once: *T, []T, [N]T, procedure and tuple types are kept
+// with their parts, so two types are the same exactly when their indexes
+// are equal. Index 0 is "no type" (a call with no return value); index 1
+// is the error type, given to anything that failed, so that one mistake
+// gives one message.
+
+TyKind :: enum u8 {
+    NONE; ERR; INT; FLOAT; BOOL; POINTER; SLICE; ARRAY; STRUCT; ENUM; PROC; TUPLE;
+    TYPE;   // Joy-2: a type as a value, its index in the type table
+    RESIZABLE;  // Joy-2: [..]T, a struct of four members (ck_resizable_of)
+}
+
+CkType :: struct {
+    kind: TyKind;
+    signed: bool;       // INT, and an ENUM with a signed base
+    c_abi: bool;        // PROC: the C rules, no context argument (#c_abi)
+    count: u32;         // ARRAY: the length; PROC: parameters; TUPLE: values
+    size: s64;
+    align: s64;
+    elem: u32;          // POINTER, SLICE, ARRAY: the element; ENUM: the base type
+    ret: u32;           // PROC: the return type, 0 for none, a TUPLE for several
+    fields: u32;        // STRUCT, PROC, TUPLE: first field; ENUM: first value
+    name: u32;          // built-in types, STRUCT, ENUM: the name index
+    decl: u32;          // STRUCT, ENUM: the declaration; its state says if
+                        // the layout is done (check.joy)
+    pointer: u32;       // *T, once made
+    slice: u32;         // []T, once made
+    arrays: u32;        // the first [N]T with this element; they link through next
+    next: u32;          // the next [N]T of the same element, or the next PROC or TUPLE
+    resizable: u32;     // [..]T, once made (Joy-2)
+    image: u32;         // the bytes a new value starts with (ck_default_image):
+                        // 0 not worked out yet, 1 all zero, else a string's index + 2
+    is_union: bool;     // STRUCT: a union, every member at offset 0 (Joy-2)
+    is_flags: bool;     // ENUM: enum_flags (Joy-2)
+}
+
+// A struct member, a parameter type, or a value of a tuple. Procedure and
+// tuple types use fields with no name.
+CkField :: struct {
+    name: u32;
+    ty: u32;
+    tok: u32;
+    next: u32;
+    offset: s64;
+    init: u32;          // a struct member's default value, or 0 (Joy-2)
+    using_: bool;       // a struct member declared with "using" (Joy-2)
+}
+
+// A value of an enum: a constant as a sign and a magnitude (const.joy).
+CkEnumValue :: struct {
+    name: u32;
+    neg: bool;
+    tok: u32;
+    next: u32;
+    mag: u64;
+}
+
+ty_arena: Arena;
+ty_table: *CkType;
+ty_count: s64;
+ty_field_arena: Arena;
+ty_fields: *CkField;
+ty_field_count: s64;
+ty_value_arena: Arena;
+ty_values: *CkEnumValue;
+ty_value_count: s64;
+
+ty_err: u32;
+ty_s8: u32;
+ty_s16: u32;
+ty_s32: u32;
+ty_s64: u32;
+ty_u8: u32;
+ty_u16: u32;
+ty_u32: u32;
+ty_u64: u32;
+ty_f32: u32;
+ty_f64: u32;
+ty_bool: u32;
+ty_string: u32;         // the same type as []u8
+ty_ptr_u8: u32;
+ty_type: u32;           // Type (Joy-2): 4 bytes, the index of a type
+ty_procs: u32;          // all procedure types, linked through next
+ty_tuples: u32;         // all tuple types, linked through next
+
+// For each name index: the built-in type it names, or 0.
+ty_builtin_of: *u32;
+ty_builtin_arena: Arena;
+
+// Grows the committed part of arena a so that count + 1 entries of size
+// bytes fit, and returns how many fit.
+ty_room :: (a: *Arena, count: s64, size: s64) -> s64 {
+    arena_commit(a, (count + 1) * size);
+    return a.committed / size;
+}
+
+// Adds a type of kind, size and align to ty_table and returns its index.
+// Grows the table when it is full.
+ty_new :: (kind: TyKind, size: s64, align: s64) -> u32 {
+    if (ty_count + 1) * size_of(CkType) > ty_arena.committed { ty_room(*ty_arena, ty_count, size_of(CkType)); }
+    t := *ty_table[ty_count];
+    t.kind = kind;
+    t.size = size;
+    t.align = align;
+    ty_count += 1;
+    return cast(u32) (ty_count - 1);
+}
+
+// Adds a field with name, type ty and token tok to ty_fields and returns
+// its index. Grows the table when it is full.
+ty_new_field :: (name: u32, ty: u32, tok: s64) -> u32 {
+    if (ty_field_count + 1) * size_of(CkField) > ty_field_arena.committed {
+        ty_room(*ty_field_arena, ty_field_count, size_of(CkField));
+    }
+    f := *ty_fields[ty_field_count];
+    f.name = name;
+    f.ty = ty;
+    f.tok = cast(u32) tok;
+    ty_field_count += 1;
+    return cast(u32) (ty_field_count - 1);
+}
+
+// Adds an empty enum value to ty_values and returns its index. Grows the
+// table when it is full.
+ty_new_value :: () -> u32 {
+    if (ty_value_count + 1) * size_of(CkEnumValue) > ty_value_arena.committed {
+        ty_room(*ty_value_arena, ty_value_count, size_of(CkEnumValue));
+    }
+    ty_value_count += 1;
+    return cast(u32) (ty_value_count - 1);
+}
+
+// A built-in type with its reserved name.
+ty_builtin :: (text: string, kind: TyKind, size: s64, signed: bool) -> u32 {
+    t := ty_new(kind, size, size);
+    ty_table[t].signed = signed;
+    ty_table[t].name = ck_intern(text);
+    return t;
+}
+
+// Makes the built-in types. Called once, after every file is lexed, since
+// it adds names. ty_builtin_of covers every name there is afterwards.
+types_init :: () {
+    arena_init(*ty_arena);
+    ty_table = cast(*CkType) ty_arena.base;
+    arena_init(*ty_field_arena);
+    ty_fields = cast(*CkField) ty_field_arena.base;
+    arena_init(*ty_value_arena);
+    ty_values = cast(*CkEnumValue) ty_value_arena.base;
+    ty_count = 0;
+    ty_new(.NONE, 0, 1);
+    ty_field_count = 1;
+    ty_value_count = 1;
+    ty_room(*ty_field_arena, 1, size_of(CkField));
+    ty_room(*ty_value_arena, 1, size_of(CkEnumValue));
+    ty_err = ty_new(.ERR, 8, 8);
+    ty_s8 = ty_builtin("s8", .INT, 1, true);
+    ty_s16 = ty_builtin("s16", .INT, 2, true);
+    ty_s32 = ty_builtin("s32", .INT, 4, true);
+    ty_s64 = ty_builtin("s64", .INT, 8, true);
+    ty_u8 = ty_builtin("u8", .INT, 1, false);
+    ty_u16 = ty_builtin("u16", .INT, 2, false);
+    ty_u32 = ty_builtin("u32", .INT, 4, false);
+    ty_u64 = ty_builtin("u64", .INT, 8, false);
+    ty_f32 = ty_builtin("f32", .FLOAT, 4, false);
+    ty_f64 = ty_builtin("f64", .FLOAT, 8, false);
+    ty_bool = ty_builtin("bool", .BOOL, 1, false);
+    ty_string = slice_of(ty_u8);
+    string_name := ck_intern("string");
+    ty_ptr_u8 = pointer_to(ty_u8);
+    // Type is not in ty_builtin_of: it is not reserved, and a program's own
+    // declaration named Type hides it (ck_builtin_type, check.joy).
+    ty_type = ty_builtin("Type", .TYPE, 4, false);
+    ck_names_init();
+    // In an arena of its own: #insert texts add names (ck_nodes_room).
+    arena_init(*ty_builtin_arena);
+    arena_commit(*ty_builtin_arena, (name_count + 1) * 4);
+    ty_builtin_of = cast(*u32) ty_builtin_arena.base;
+    for t in cast(s64) ty_s8..cast(s64) ty_bool {
+        ty_builtin_of[ty_table[t].name] = cast(u32) t;
+    }
+    ty_builtin_of[string_name] = ty_string;
+}
+
+// The pointer type to t. Made once and kept; ty_err gives ty_err.
+pointer_to :: (t: u32) -> u32 {
+    if t == ty_err { return ty_err; }
+    if ty_table[t].pointer == 0 {
+        p := ty_new(.POINTER, target_ptr, target_ptr);
+        ty_table[p].elem = t;
+        ty_table[t].pointer = p;
+    }
+    return ty_table[t].pointer;
+}
+
+// The slice type of t. Made once and kept; ty_err gives ty_err. The count
+// is at offset 8 on every target.
+slice_of :: (t: u32) -> u32 {
+    if t == ty_err { return ty_err; }
+    if ty_table[t].slice == 0 {
+        s := ty_new(.SLICE, 16, 8);
+        ty_table[s].elem = t;
+        ty_table[t].slice = s;
+    }
+    return ty_table[t].slice;
+}
+
+// [n]t. The size of t must be known.
+array_of :: (t: u32, n: s64) -> u32 {
+    if t == ty_err { return ty_err; }
+    a := ty_table[t].arrays;
+    while a != 0 {
+        if cast(s64) ty_table[a].count == n { return a; }
+        a = ty_table[a].next;
+    }
+    a = ty_new(.ARRAY, n * ty_table[t].size, ty_table[t].align);
+    ty_table[a].elem = t;
+    ty_table[a].count = cast(u32) n;
+    ty_table[a].next = ty_table[t].arrays;
+    ty_table[t].arrays = a;
+    return a;
+}
+
+// Are the types of two field lists the same, in order?
+ty_same_fields :: (a: u32, b: u32) -> bool {
+    x := a;
+    y := b;
+    while x != 0 && y != 0 {
+        if ty_fields[x].ty != ty_fields[y].ty { return false; }
+        x = ty_fields[x].next;
+        y = ty_fields[y].next;
+    }
+    return x == 0 && y == 0;
+}
+
+// The number of fields in the list that starts at f.
+ty_field_list_count :: (f: u32) -> s64 {
+    n := 0;
+    x := f;
+    while x != 0 {
+        n += 1;
+        x = ty_fields[x].next;
+    }
+    return n;
+}
+
+// The procedure type with these parameter types (fields with no names)
+// and return type (0: none; a tuple for several values). A Joy procedure
+// takes the context as a hidden first argument; with c_abi it follows the
+// C rules and takes none (docs/plan/joyc-language.md, "The implicit
+// context").
+proc_type :: (params: u32, ret: u32, c_abi: bool) -> u32 {
+    t := ty_procs;
+    while t != 0 {
+        if ty_table[t].ret == ret && ty_table[t].c_abi == c_abi && ty_same_fields(ty_table[t].fields, params) { return t; }
+        t = ty_table[t].next;
+    }
+    t = ty_new(.PROC, target_ptr, target_ptr);
+    ty_table[t].fields = params;
+    ty_table[t].ret = ret;
+    ty_table[t].c_abi = c_abi;
+    ty_table[t].count = cast(u32) ty_field_list_count(params);
+    ty_table[t].next = ty_procs;
+    ty_procs = t;
+    return t;
+}
+
+// The tuple type of several return values, laid out like a struct.
+tuple_type :: (values: u32) -> u32 {
+    t := ty_tuples;
+    while t != 0 {
+        if ty_same_fields(ty_table[t].fields, values) { return t; }
+        t = ty_table[t].next;
+    }
+    t = ty_new(.TUPLE, 0, 1);
+    ty_table[t].fields = values;
+    offset := 0;
+    align := 1;
+    f := values;
+    while f != 0 {
+        ft := *ty_table[ty_fields[f].ty];
+        offset = round_up(offset, ft.align);
+        ty_fields[f].offset = offset;
+        offset += ft.size;
+        if ft.align > align { align = ft.align; }
+        f = ty_fields[f].next;
+    }
+    ty_table[t].size = round_up(offset, align);
+    ty_table[t].align = align;
+    ty_table[t].count = cast(u32) ty_field_list_count(values);
+    ty_table[t].next = ty_tuples;
+    ty_tuples = t;
+    return t;
+}
+
+// n rounded up to a multiple of align.
+round_up :: (n: s64, align: s64) -> s64 {
+    return (n + align - 1) / align * align;
+}
+
+// The kind of type t.
+ty_kind :: (t: u32) -> TyKind { return ty_table[t].kind; }
+// Is type t an integer type?
+is_int :: (t: u32) -> bool { return ty_table[t].kind == .INT; }
+// Is type t a float type?
+is_float :: (t: u32) -> bool { return ty_table[t].kind == .FLOAT; }
+// Is type t an enum type?
+is_enum :: (t: u32) -> bool { return ty_table[t].kind == .ENUM; }
+
+// The #c_abi form of procedure type t; other types stay.
+c_abi_of :: (t: u32) -> u32 {
+    if ty_table[t].kind != .PROC || ty_table[t].c_abi { return t; }
+    return proc_type(ty_table[t].fields, ty_table[t].ret, true);
+}
+
+// Values kept in memory and handled by address: structs, arrays, slices,
+// tuples and [..]T. All other values fit in a register.
+is_aggregate :: (t: u32) -> bool {
+    k := ty_table[t].kind;
+    return k == .STRUCT || k == .ARRAY || k == .SLICE || k == .TUPLE || k == .RESIZABLE;
+}
+
+// Is type t an enum declared as flags?
+is_flags :: (t: u32) -> bool { return ty_table[t].kind == .ENUM && ty_table[t].is_flags; }
+
+// Does the constant (neg, mag) fit in integer type t?
+ty_fits :: (neg: bool, mag: u64, t: u32) -> bool {
+    bits := ty_table[t].size * 8;
+    if ty_table[t].signed {
+        if neg { return mag <= cast(u64) 1 << cast(u64) (bits - 1); }
+        return mag <= (cast(u64) 1 << cast(u64) (bits - 1)) - 1;
+    }
+    if neg { return false; }
+    if bits == 64 { return true; }
+    return mag <= (cast(u64) 1 << cast(u64) bits) - 1;
+}
+
+// Writes a type into the current message. With ty_string_names, []u8
+// is written "string" (type info names, ir_typeinfo.joy).
+ty_string_names: bool;
+
+// Writes type t as source text into the current error message, for
+// example *u8, []T, [4]T, (A, B) -> C, or a name.
+ck_type :: (t: u32) {
+    if ty_string_names && t == ty_string {
+        err_text("string");
+        return;
+    }
+    k := ty_table[t].kind;
+    if k == .POINTER {
+        err_text("*");
+        ck_type(ty_table[t].elem);
+    } else if k == .SLICE {
+        err_text("[]");
+        ck_type(ty_table[t].elem);
+    } else if k == .RESIZABLE {
+        err_text("[..]");
+        ck_type(ty_table[t].elem);
+    } else if k == .ARRAY {
+        err_text("[");
+        err_dec(cast(s64) ty_table[t].count);
+        err_text("]");
+        ck_type(ty_table[t].elem);
+    } else if k == .PROC {
+        err_text("(");
+        f := ty_table[t].fields;
+        while f != 0 {
+            ck_type(ty_fields[f].ty);
+            if ty_fields[f].next != 0 { err_text(", "); }
+            f = ty_fields[f].next;
+        }
+        err_text(")");
+        if ty_table[t].ret != 0 {
+            err_text(" -> ");
+            ck_type(ty_table[t].ret);
+        }
+        if ty_table[t].c_abi { err_text(" #c_abi"); }
+    } else if k == .TUPLE {
+        f := ty_table[t].fields;
+        while f != 0 {
+            ck_type(ty_fields[f].ty);
+            if ty_fields[f].next != 0 { err_text(", "); }
+            f = ty_fields[f].next;
+        }
+    } else if k == .ERR || k == .NONE {
+        err_text("?");
+    } else {
+        ck_name(ty_table[t].name);
+        // An instance of a polymorphic struct: "Buffer(4, u8)".
+        if k == .STRUCT {
+            i := ck_inst_of(ty_table[t].decl);
+            if i != 0 {
+                err_text("(");
+                ck_inst_args(cast(s64) i);
+                err_text(")");
+            }
+        }
+    }
+}

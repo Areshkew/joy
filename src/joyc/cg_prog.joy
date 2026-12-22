@@ -1,0 +1,414 @@
+// cg_prog.joy: joyc's code generator, the program: the procedures to
+// build, globals, strings, imports, the messages of failed checks, and the
+// output file (docs/plan/joyc-backend.md, "Code generator").
+//
+// .text starts with the target's start code and stack probe
+// (tg_routines), then the procedures the program can reach, in
+// the order they are first named: those the start code calls, the #export
+// procedures, then those each procedure built calls or takes the address
+// of (cg_proc_label). The others are not built. Globals with a value are
+// in .data, the others in its zero tail; strings and float constants are
+// in .rdata. Each #export procedure is exported under its name.
+
+cg_proc_labels: *s64;       // per declaration: label + 1, 0 if none yet
+cg_guard: bool;             // --guard: the start code calls runtime_guard_setup
+cg_queue: *u32;             // the procedures to build, in the order they were first named
+cg_nqueue: s64;
+cg_import_labels: *s64;
+cg_global_labels: *s64;
+cg_str_labels: *s64;        // per string: label + 1
+cg_start_label: s64;
+cg_probe_label: s64;
+cg_f63_label: s64;          // 2^63 as an f64
+cg_f63s_label: s64;         // 2^63 as an f32
+cg_exit_import: s64;
+cg_ti_label: s64;           // the type info table (ir_typeinfo.joy)
+cg_ti_used: bool;           // a procedure other than type_info uses type_info
+
+// The label of the code of procedure d. A new label puts d in the queue
+// of procedures to build.
+cg_proc_label :: (d: s64) -> s64 {
+    if cg_proc_labels[d] == 0 {
+        cg_proc_labels[d] = obj_label() + 1;
+        cg_queue[cg_nqueue] = cast(u32) d;
+        cg_nqueue += 1;
+    }
+    return cg_proc_labels[d] - 1;
+}
+
+// Builds every procedure in cg_queue, which grows as they name others.
+cg_build_queue :: () {
+    k := 0;
+    while k < cg_nqueue {
+        d := cg_queue[k];
+        k += 1;
+        if ck_is_entry(d) {
+            cg_build_entry(d);
+        } else if ck_decls[d].kind == .FOREIGN {
+            tg_syscall(cast(s64) d);
+        } else {
+            cg_build_decl(ck_decls[d].node);
+        }
+    }
+}
+
+// The zero-terminated string s as a string value without the zero.
+cg_cstring :: (s: *u8) -> string { return []u8{s, cstr_len(s)}; }
+
+// The import address table slot of foreign procedure d. A host call of
+// the library "joyc" (ct.joy) has no DLL: its slot in .data holds the
+// address of runtime_host_only.
+cg_import_of :: (d: s64) -> s64 {
+    if cg_import_labels[d] == 0 {
+        dll, name := ir_foreign_names(cast(u32) d);
+        if ir_dll_exact(dll, "joyc") {
+            obj_align(SECT_DATA, 8);
+            cg_import_labels[d] = obj_data_label(SECT_DATA) + 1;
+            obj_addr(SECT_DATA, cg_proc_label(cast(s64) ck_rt_host_only));
+        } else {
+            if target_os == TARGET_LINUX { dll = sysv64_library(dll); }
+            if target_os == TARGET_MACOS { dll = apple_library(dll); }
+            cg_import_labels[d] = obj_import(cg_cstring(dll), cg_cstring(name)) + 1;
+        }
+    }
+    return cg_import_labels[d] - 1;
+}
+
+// The label of string s's bytes, with a 0 after them, in .rdata.
+cg_str_label :: (s: s64) -> s64 {
+    if cg_str_labels[s] == 0 {
+        cg_str_labels[s] = obj_data_label(SECT_RDATA) + 1;
+        obj_bytes(SECT_RDATA, []u8{strings[s].data, strings[s].len});
+        obj_int(SECT_RDATA, 0, 1);
+    }
+    return cg_str_labels[s] - 1;
+}
+
+// Places every global: runtime tables get a label only, default values
+// and initial values go to .data, others to the zero tail of .data.
+cg_globals :: () {
+    for i in 1..<ck_decl_count {
+        dd := *ck_decls[i];
+        if dd.kind == .GLOBAL {
+            t := dd.ty;
+            size := ty_table[t].size;
+            align := ty_table[t].align;
+            a := nodes[dd.node].a;
+            if i == cast(s64) ck_rt_type_infos || i == cast(s64) ck_rt_type_index || i == cast(s64) ck_rt_trace {
+                // The runtime's runtime_type_infos, runtime_type_index and
+                // runtime_trace: placed by cg_type_infos and cg_trace.
+                cg_global_labels[i] = obj_label() + 1;
+            } else if a == 0 && dd.mag != 0 {
+                // The default values of its type (Joy-2, ck_check_global).
+                s := strings[dd.mag - 2];
+                ti_mark_bytes(t, s.data);
+                obj_align(SECT_DATA, align);
+                cg_global_labels[i] = obj_data_label(SECT_DATA) + 1;
+                obj_bytes(SECT_DATA, []u8{s.data, s.len});
+            } else if a == 0 {
+                cg_global_labels[i] = obj_bss(size, align) + 1;
+            } else {
+                obj_align(SECT_DATA, align);
+                cg_global_labels[i] = obj_data_label(SECT_DATA) + 1;
+                if nodes[a].kind == .STRING {
+                    s := cast(s64) tokens[nodes[a].tok].val;
+                    obj_addr(SECT_DATA, cg_str_label(s));
+                    if t == ty_string { obj_int(SECT_DATA, strings[s].len, 8); }
+                } else {
+                    if t == ty_type { ti_mark(cast(u32) ir_global_init_bits(a, t)); }
+                    obj_int(SECT_DATA, cast(s64) ir_global_init_bits(a, t), size);
+                }
+            }
+        }
+    }
+}
+
+cg_msg: [600]u8;
+cg_msg_len: s64;
+
+// Appends the zero-terminated string s to cg_msg, up to 580 bytes.
+cg_msg_cstr :: (s: *u8) {
+    i := 0;
+    while s[i] != 0 && cg_msg_len < 580 {
+        cg_msg[cg_msg_len] = s[i];
+        cg_msg_len += 1;
+        i += 1;
+    }
+}
+
+// Appends v as decimal digits to cg_msg.
+cg_msg_dec :: (v: s64) {
+    digits: [20]u8;
+    n := 0;
+    x := v;
+    while true {
+        digits[n] = cast(u8) (x % 10 + 48);
+        n += 1;
+        x = x / 10;
+        if x == 0 { break; }
+    }
+    while n > 0 {
+        n -= 1;
+        cg_msg[cg_msg_len] = digits[n];
+        cg_msg_len += 1;
+    }
+}
+
+// A failed bounds check at token t: "<file>:<line>:<column>: bounds check
+// failed" to the bounds-failure routine. With IR_CAST_FAIL set in t, a
+// cast_checked failed: "cast check failed".
+cg_fail_stub :: (pos: s64) {
+    t := pos & (IR_FRAME_FAIL - 1);
+    f := src_files[token_file(t)];
+    line, col := line_column(f, cast(s64) tokens[t].start);
+    cg_msg_len = 0;
+    cg_msg_cstr(dbg_path(token_file(t)));
+    cg_msg_cstr(":");
+    cg_msg_dec(line);
+    cg_msg_cstr(":");
+    cg_msg_dec(col);
+    if (pos & IR_FRAME_FAIL) != 0 {
+        cg_msg_cstr(": return of a pointer into the frame\n");
+    } else if (pos & IR_CAST_FAIL) != 0 {
+        cg_msg_cstr(": cast check failed\n");
+    } else {
+        cg_msg_cstr(": bounds check failed\n");
+    }
+    l := obj_data_label(SECT_RDATA);
+    obj_bytes(SECT_RDATA, []u8{*cg_msg[0], cg_msg_len});
+    tg_fail_call(l, cg_msg_len);
+}
+
+cg_verify: bool;
+cg_print: bool;
+cg_map_on: bool;
+cg_map: Out;
+
+// joyc build: the IR of every procedure, printed and checked as asked,
+// and with out not null, the machine code of each procedure right after
+// its IR, and the .exe. Returns the exit code.
+cg_build_program :: (out: *u8, want_print: bool, want_verify: bool, map_path: *u8) -> s64 {
+    if out == null { return ir_build_program(want_print, want_verify, false); }
+    cg_map_on = map_path != null;
+    if cg_map_on {
+        out_init(*cg_map, STD_OUTPUT);
+        cg_map.handle = CreateFileA(map_path, PE_GENERIC_WRITE, 0, null, PE_CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null);
+        if cast(s64) cg_map.handle == -1 {
+            write_error("joy: error: cannot write the map file\n");
+            return EXIT_FILE_ERROR;
+        }
+    }
+    ir_init_program();
+    cg_print = want_print;
+    cg_verify = want_verify;
+    if want_print {
+        out_init(*ir_out, STD_OUTPUT);
+        ir_print_data();
+    }
+    obj_init();
+    x64_unwind_init();
+    dbg_init();
+    arena_init(*cg_tmp);
+    tg_init_regs();
+    cg_init_labels();
+    cg_ti_label = obj_label();
+    cg_ti_used = false;
+    ti_mark_start();
+    cg_globals();
+    tg_routines();
+    for i in 0..<ck_nexports {
+        d := cast(s64) node_ref[ck_exports[i]];
+        nm := names[ck_decls[d].name];
+        obj_export([]u8{nm.text, cast(s64) nm.len}, cg_proc_label(d));
+    }
+    cg_build_queue();
+    if target_os == TARGET_LINUX && out_kind == OUT_EXE && obj_import_count > 0 { sysv64_c_start(); }
+    cg_type_infos();
+    cg_trace();
+    if want_print { out_flush(*ir_out); }
+    if cg_map_on {
+        out_flush(*cg_map);
+        CloseHandle(cg_map.handle);
+    }
+    if ir_verify_errors > 0 { return 3; }
+    t0 := tm_now();
+    if !cg_write(out) { return EXIT_FILE_ERROR; }
+    tm_add(TM_WRITE, t0);
+    return 0;
+}
+
+// Writes the file at out for the target. False when it cannot.
+cg_write :: (out: *u8) -> bool {
+    if target_arch == TARGET_WASM32 { return wasm_write(out, cg_start_label); }
+    if target_os == TARGET_MACOS {
+        if out_kind == OUT_OBJ { return macho_write_obj(out, cg_start_label); }
+        return macho_write(out, cg_start_label);
+    }
+    if target_os == TARGET_LINUX {
+        if out_kind == OUT_OBJ { return elf_write_obj(out, cg_start_label); }
+        return elf_write(out, cg_start_label);
+    }
+    if out_kind == OUT_OBJ { return coff_write(out); }
+    return pe_write(out, cg_start_label);
+}
+
+// The label tables of procedures, imports, globals and strings, all 0
+// (no label yet), and the empty queue of procedures to build.
+cg_init_labels :: () {
+    cg_proc_labels = cast(*s64) arena_alloc(*misc, (ck_decl_count + 1) * 8);
+    cg_import_labels = cast(*s64) arena_alloc(*misc, (ck_decl_count + 1) * 8);
+    cg_global_labels = cast(*s64) arena_alloc(*misc, (ck_decl_count + 1) * 8);
+    cg_str_labels = cast(*s64) arena_alloc(*misc, (str_count + 1) * 8);
+    cg_queue = cast(*u32) arena_alloc(*misc, (ck_decl_count + 1) * 4);
+    cg_nqueue = 0;
+    for i in 0..<ck_decl_count + 1 {
+        cg_proc_labels[i] = 0;
+        cg_import_labels[i] = 0;
+        cg_global_labels[i] = 0;
+    }
+    for i in 0..<str_count + 1 { cg_str_labels[i] = 0; }
+}
+
+// Builds the IR and the code of procedure node n, unless it is foreign
+// or not a procedure.
+cg_build_decl :: (n: u32) {
+    if nodes[n].kind != .D_PROC || ck_flag(n, F_FOREIGN) || ck_decls[node_ref[n]].kind != .PROC { return; }
+    t0 := tm_now();
+    ir_build_proc(n);
+    t0 = tm_add(TM_IR, t0);
+    cg_build_done();
+    tm_add(TM_CODE, t0);
+}
+
+// Builds the IR and the code of entry e.
+cg_build_entry :: (e: u32) {
+    t0 := tm_now();
+    ir_build_entry(e);
+    t0 = tm_add(TM_IR, t0);
+    cg_build_done();
+    tm_add(TM_CODE, t0);
+}
+
+// runtime_type_infos and runtime_type_index hold the addresses of the
+// type info table and its index (ir_typeinfo.joy) when a procedure that is
+// built uses type_info (the runtime's print does). The table has entry 0,
+// for a zero Type, and the types the program can hold as a value
+// (ti_mark). Else there is no table, and the globals are zero in .bss, so
+// the program has no data for them.
+cg_type_infos :: () {
+    l := cg_global_labels[cast(s64) ck_rt_type_infos] - 1;
+    li := cg_global_labels[cast(s64) ck_rt_type_index] - 1;
+    if l < 0 || li < 0 { return; }
+    if cg_ti_used {
+        index_label := obj_label();
+        cg_global_at(l, cg_ti_label);
+        cg_global_at(li, index_label);
+        ti_write_program(cg_ti_label, index_label);
+    } else {
+        cg_global_at(l, -1);
+        cg_global_at(li, -1);
+    }
+}
+
+// Global label l: 8 bytes in .data with the address of label target, or
+// zero in .bss for a target of -1.
+cg_global_at :: (l: s64, target: s64) {
+    lb := *obj_labels()[l];
+    if target >= 0 {
+        obj_align(SECT_DATA, 8);
+        lb.sect = SECT_DATA;
+        lb.pos = obj_data.used;
+        obj_addr(SECT_DATA, target);
+    } else {
+        obj_bss_size = obj_align_up(obj_bss_size, 8);
+        lb.sect = SECT_BSS;
+        lb.pos = obj_bss_size;
+        obj_bss_size += 8;
+    }
+}
+
+// runtime_trace holds the address of the trace table (dbg.joy) in a debug
+// build, and is zero in .bss without one: then the runtime prints no
+// stack trace.
+cg_trace :: () {
+    l := cg_global_labels[cast(s64) ck_rt_trace] - 1;
+    lb := *obj_labels()[l];
+    if dbg_on {
+        table := dbg_trace_table();
+        obj_align(SECT_DATA, 8);
+        lb.sect = SECT_DATA;
+        lb.pos = obj_data.used;
+        obj_addr(SECT_DATA, table);
+    } else {
+        obj_bss_size = obj_align_up(obj_bss_size, 8);
+        lb.sect = SECT_BSS;
+        lb.pos = obj_bss_size;
+        obj_bss_size += 8;
+    }
+}
+
+// After the IR of a procedure is built: notes use of type_info, then
+// verifies, prints and maps it when asked, and makes its code.
+cg_build_done :: () {
+    if !cg_ti_used {
+        for i in 1..<ir_nins {
+            x := *ir_ins[i];
+            if (x.op == .CALL || x.op == .FUNC) && x.a == ck_rt_type_info { cg_ti_used = true; }
+        }
+    }
+    if cg_verify { ir_verify(); }
+    if cg_print { ir_print_proc(); }
+    if cg_map_on { cg_map_proc(); }
+    if target_arch == TARGET_WASM32 { wasm_proc(); } else { cg_proc(); }
+}
+
+// --map: one line "proc <name>" per procedure, then "call <name>" for
+// each direct call and "addr <name>" for each procedure whose address it
+// takes, in the order of its IR. A name is main:<name> in the program's
+// module, runtime:<name> in the runtime module, m<k>:<name> in module k,
+// with .c_entry for a C entry, #<k> for instance k of a polymorph, and
+// foreign:<name> for a foreign procedure (its name in the DLL).
+// tests/check_mem1.joy reads it (MEM-1).
+cg_map_proc :: () {
+    out_cstr(*cg_map, "proc ");
+    cg_map_name(cast(u32) ir_proc);
+    for i in 1..<ir_nins {
+        x := *ir_ins[i];
+        if x.op == .CALL {
+            out_cstr(*cg_map, "  call ");
+            cg_map_name(x.a);
+        } else if x.op == .FUNC {
+            out_cstr(*cg_map, "  addr ");
+            cg_map_name(x.a);
+        }
+    }
+}
+
+// Writes the map line of procedure d to cg_map: module prefix, name,
+// and .c_entry or #instance suffixes. Foreign ones are foreign:name.
+cg_map_name :: (d: u32) {
+    dd := *ck_decls[d];
+    if dd.kind == .FOREIGN {
+        dll, name := ir_foreign_names(d);
+        out_cstr(*cg_map, "foreign:");
+        out_cstr(*cg_map, name);
+    } else {
+        m := cast(s64) dd.module;
+        if m == 0 {
+            out_cstr(*cg_map, "main:");
+        } else if m == rt_module {
+            out_cstr(*cg_map, "runtime:");
+        } else {
+            out_byte(*cg_map, #char "m");
+            out_dec(*cg_map, m);
+            out_byte(*cg_map, #char ":");
+        }
+        out_bytes(*cg_map, []u8{names[dd.name].text, cast(s64) names[dd.name].len});
+        if ck_is_entry(d) { out_cstr(*cg_map, ".c_entry"); }
+        if ck_inst_of(d) != 0 {
+            out_byte(*cg_map, #char "#");
+            out_dec(*cg_map, cast(s64) ck_inst_of(d));
+        }
+    }
+    out_byte(*cg_map, 10);
+}

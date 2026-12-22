@@ -1,0 +1,473 @@
+// check_arm64: checks the arm64 encoder (src/joyc/arm64.joy) against LLVM's
+// assembler (clang). It encodes every instruction form for a set of
+// registers, sizes and immediates, writes the same instructions as assembly
+// text, assembles them and compares the bytes of every instruction. A
+// constant that takes more than one instruction (a64_mov_ri) is checked by
+// what the instructions leave in the register.
+//
+// Usage: joy run tests/joyc/check_arm64.joy
+// Work files go to build/joyc-a/. It needs clang and llvm-objcopy, in the
+// PATH or in C:\Program Files\LLVM\bin.
+
+#load "../../src/joyc/arm64.joy";
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+
+// --- The names of joyc that arm64.joy uses ---
+
+Code :: struct {
+    base: *u8;
+    used: s64;
+}
+
+Label :: struct {
+    sect: s64;
+    pos: s64;
+}
+
+SECT_TEXT :: 1;
+RELOC_PAGE21 :: 3;
+RELOC_PAGEOFF12 :: 4;
+EXIT_COMPILE_ERROR :: 1;
+
+obj_code: Code;
+one_label: Label;           // the label of every jump
+
+write_error :: (s: *u8) {
+    n := 0;
+    while s[n] != 0 { n += 1; }
+    fmt.eprint("%", []u8{s, n});
+}
+
+exit :: (code: s64) { os.exit(code); }
+
+obj_pos :: () -> s64 { return obj_code.used; }
+
+obj_imm :: (n: s64, v: s64) {
+    (cast(*u32) *obj_code.base[obj_code.used]).* = cast(u32) v;
+    obj_code.used += n;
+}
+
+obj_labels :: () -> *Label { return *one_label; }
+
+obj_ref :: (label: s64) -> bool { return one_label.sect == SECT_TEXT; }
+
+obj_reloc :: (sect: s64, pos: s64, kind: s64, label: s64, addend: s64) {}
+
+// --- The cases ---
+
+numbers :: (list: ..s64) -> [..]s64 {
+    out: [..]s64;
+    for n in list { array_add(*out, n); }
+    return out;
+}
+
+cat :: (parts: ..string) -> string { return kit.join(parts, ""); }
+
+texts: str.Builder;         // the assembly text, one instruction in each line
+lines: [..]string;
+failed: s64;
+
+// The instruction just made is text.
+want :: (text: string) {
+    array_add(*lines, text);
+    str.append(*texts, text);
+    str.append(*texts, "\n");
+    if lines.count * 4 != obj_code.used {
+        fmt.eprint("not one instruction: %\n", text);
+        os.exit(1);
+    }
+}
+
+// The name of register r in an instruction of size bytes; 31 is sp or the
+// zero register.
+reg :: (size: s64, r: s64, sp: bool = false) -> string {
+    if r >= A64_V0 {
+        letter := "s";
+        if size == 1 { letter = "b"; }
+        if size == 2 { letter = "h"; }
+        if size == 8 { letter = "d"; }
+        if size == 16 { letter = "q"; }
+        return cat(letter, fmt.sprint("%", r - A64_V0));
+    }
+    if r == 31 && sp && size == 4 { return "wsp"; }
+    if r == 31 && sp { return "sp"; }
+    letter := "w";
+    if size == 8 { letter = "x"; }
+    if r == 31 { return fmt.sprint("%zr", letter); }
+    return cat(letter, fmt.sprint("%", r));
+}
+
+Named :: struct { op: s64; name: string; }
+
+REGS :: 6;
+regs: [REGS]s64;
+
+integer_forms :: (size: s64) {
+    ops: [11]Named;
+    ops[0] = Named{A64_ADD, "add"}; ops[1] = Named{A64_SUB, "sub"}; ops[2] = Named{A64_SUBS, "subs"};
+    ops[3] = Named{A64_AND, "and"}; ops[4] = Named{A64_ORR, "orr"}; ops[5] = Named{A64_EOR, "eor"};
+    ops[6] = Named{A64_UDIV, "udiv"}; ops[7] = Named{A64_SDIV, "sdiv"};
+    ops[8] = Named{A64_LSLV, "lsl"}; ops[9] = Named{A64_LSRV, "lsr"}; ops[10] = Named{A64_ASRV, "asr"};
+    for d in regs { for a in regs { for b in regs {
+        x := reg(size, d); y := reg(size, a); z := reg(size, b);
+        for o in ops {
+            a64_rrr(o.op, size, d, a, b);
+            want(fmt.sprint("% %, %, %", o.name, x, y, z));
+        }
+        a64_madd(size, d, a, b, 7, false);
+        want(fmt.sprint("madd %, %, %, %", x, y, z, reg(size, 7)));
+        a64_madd(size, d, a, b, A64_ZR, true);
+        want(fmt.sprint("msub %, %, %, %", x, y, z, reg(size, 31)));
+    } } }
+    for d in regs { for a in regs {
+        x := reg(size, d); y := reg(size, a);
+        a64_mov(size, d, a);
+        want(fmt.sprint("mov %, %", x, y));
+        a64_mvn(size, d, a);
+        want(fmt.sprint("mvn %, %", x, y));
+        for r in numbers(0, 1, 7, 15, 31, 63) { for s in numbers(0, 1, 7, 15, 31, 63) {
+            if r >= size * 8 || s >= size * 8 { continue; }
+            a64_bits(A64_UBFM, size, d, a, r, s);
+            want(fmt.sprint("ubfm %, %, #%, #%", x, y, r, s));
+            a64_bits(A64_SBFM, size, d, a, r, s);
+            want(fmt.sprint("sbfm %, %, #%, #%", x, y, r, s));
+        } }
+        for n in numbers(0, 1, 8, 4095, 4096, 0xFFF000) {
+            for sign in numbers(1, -1) {
+                name := "add";
+                if sign < 0 && n > 0 { name = "sub"; }
+                a64_add_ri(size, d, a, n * sign, false);
+                want(fmt.sprint("% %, %, #%", name, reg(size, d, true), reg(size, a, true), n));
+                a64_add_ri(size, d, a, n * sign, true);
+                want(fmt.sprint("%s %, %, #%", name, x, reg(size, a, true), n));
+            }
+        }
+    } }
+    for a in regs {
+        for n in numbers(0, 1, 255, 4095, 4096, 0xFFF000) {
+            if a == 31 { continue; }
+            a64_cmp_ri(size, a, n);
+            want(fmt.sprint("cmp %, #%", reg(size, a), n));
+            if n > 0 {
+                a64_cmp_ri(size, a, -n);
+                want(fmt.sprint("cmn %, #%", reg(size, a), n));
+            }
+        }
+        a64_skip_nz(size, a, 1);
+        want(fmt.sprint("cbnz %, #8", reg(size, a)));
+    }
+}
+
+// The forms of one size.
+other_integer_forms :: () {
+    conds := kit.words("eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le");
+    for a in regs {
+        for b in regs {
+            a64_ccmp(a, b, 2, A64_CC_HS);
+            want(fmt.sprint("ccmp %, %, #2, hs", reg(8, a), reg(8, b)));
+            for bsize in numbers(1, 2) {
+                if a == 31 { continue; }
+                letter := "b";
+                if bsize == 2 { letter = "h"; }
+                a64_cmp_ext(a, b, bsize, false);
+                want(fmt.sprint("cmp %, %, uxt%", reg(4, a), reg(4, b), letter));
+                a64_cmp_ext(a, b, bsize, true);
+                want(fmt.sprint("cmp %, %, sxt%", reg(4, a), reg(4, b), letter));
+            }
+            a64_add_sp(a, 31, b);
+            want(fmt.sprint("add %, sp, %, uxtx", reg(8, a, true), reg(8, b)));
+            for n in numbers(0, 1, 5, 63) {
+                a64_lsl(a, b, n);
+                want(fmt.sprint("lsl %, %, #%", reg(8, a), reg(8, b), n));
+            }
+            for n in numbers(1, 2, 4) {
+                letter := "b";
+                if n == 2 { letter = "h"; }
+                if n == 4 { letter = "w"; }
+                a64_extend(a, b, n, true);
+                want(fmt.sprint("sxt% %, %", letter, reg(8, a), reg(4, b)));
+                a64_extend(a, b, n, false);
+                if n == 4 { want(fmt.sprint("mov %, %", reg(4, a), reg(4, b))); } else { want(fmt.sprint("uxt% %, %", letter, reg(4, a), reg(4, b))); }
+            }
+            if a != b && a != 31 && b != 31 {
+                a64_ldaxr(a, b);
+                want(fmt.sprint("ldaxr %, [%]", reg(8, a), reg(8, b)));
+                a64_stlxr(17, a, b);
+                want(fmt.sprint("stlxr w17, %, [%]", reg(8, a), reg(8, b)));
+            }
+        }
+        for cc in 0..<14 {
+            a64_cset(a, cc);
+            want(fmt.sprint("cset %, %", reg(4, a), conds[cc]));
+        }
+        a64_sub_sp(a);
+        want(fmt.sprint("sub sp, sp, %, uxtx", reg(8, a)));
+        if a != 31 {
+            a64_br(a);
+            want(fmt.sprint("br %", reg(8, a)));
+            a64_blr(a);
+            want(fmt.sprint("blr %", reg(8, a)));
+        }
+    }
+    a64_ret();
+    want("ret");
+    a64_brk(0x4A00);
+    want("brk #0x4a00");
+}
+
+// Every immediate of the logical operations with a run of ones in a field of
+// width bits, and constants that are not one.
+logic_forms :: (size: s64) {
+    ops: [4]Named;
+    ops[0] = Named{A64_ANDI, "and"}; ops[1] = Named{A64_ORRI, "orr"}; ops[2] = Named{A64_EORI, "eor"}; ops[3] = Named{A64_ANDSI, "ands"};
+    width := 2;
+    while width <= size * 8 {
+        for run in 1..<width { for turn in 0..<width {
+            if width == 64 && (run * 7 + turn) % 5 != 0 { continue; }
+            v: u64 = 0;
+            for k in 0..<64 {
+                if (k + turn) % width < run { v = v | cast(u64) 1 << cast(u64) k; }
+            }
+            if size == 4 { v = v & 0xFFFFFFFF; }
+            mask := a64_bit_mask(size, cast(s64) v);
+            if mask < 0 {
+                fmt.eprint("no bit mask for %\n", v);
+                failed += 1;
+                continue;
+            }
+            o := ops[(run + turn) % 4];
+            a64_logic_imm(o.op, size, 3, 9, mask);
+            want(fmt.sprint("% %, %, #%", o.name, reg(size, 3), reg(size, 9), v));
+        } }
+        width = width * 2;
+    }
+    for v in numbers(0, -1, 5, 0x12345678, 0x5555AAAA, 0x500000005) {
+        if a64_bit_mask(size, v) >= 0 {
+            fmt.eprint("a bit mask for %\n", v);
+            failed += 1;
+        }
+    }
+}
+
+memory_forms :: () {
+    for load in 0..<2 { for float in 0..<2 {
+        for size in numbers(1, 2, 4, 8, 16) {
+            if size == 16 && float == 0 { continue; }
+            rsize := size;
+            if float == 0 && size < 4 { rsize = 4; }
+            tail := "";
+            if float == 0 && size == 1 { tail = "b"; }
+            if float == 0 && size == 2 { tail = "h"; }
+            name := "st";
+            if load == 1 { name = "ld"; }
+            for r in regs { for base in regs {
+                rr := r + float * A64_V0;
+                text := reg(rsize, rr);
+                b := reg(8, base, true);
+                for off in numbers(0, size, 4095 * size, -1, -256, 255) {
+                    if !a64_ls_fits(size, off) { fmt.eprint("offset % does not fit\n", off); failed += 1; continue; }
+                    a64_ls(load == 1, size, rr, base, off);
+                    form := "r";
+                    if off < 0 || off % size != 0 { form = "ur"; }
+                    want(cat(name, form, tail, fmt.sprint(" %, [%, #%]", text, b, off)));
+                }
+                a64_ls_index(load == 1, size, rr, base, 11);
+                want(cat(name, "r", tail, fmt.sprint(" %, [%, x11]", text, b)));
+                if size < 8 || r == 31 || r == base || base == r + 1 { continue; }
+                pair := reg(rsize, rr + 1);
+                for k in numbers(0, 1, 63, -64) {
+                    a64_lsp(load == 1, size, rr, rr + 1, base, k * size, A64_AT);
+                    want(fmt.sprint("%p %, %, [%, #%]", name, text, pair, b, k * size));
+                    a64_lsp(load == 1, size, rr, rr + 1, base, k * size, A64_POST);
+                    want(fmt.sprint("%p %, %, [%], #%", name, text, pair, b, k * size));
+                    a64_lsp(load == 1, size, rr, rr + 1, base, k * size, A64_PRE);
+                    want(fmt.sprint("%p %, %, [%, #%]!", name, text, pair, b, k * size));
+                }
+            } }
+        }
+    } }
+}
+
+float_forms :: (f: s64) {
+    ops: [4]Named;
+    ops[0] = Named{A64_FMUL, "fmul"}; ops[1] = Named{A64_FDIV, "fdiv"}; ops[2] = Named{A64_FADD, "fadd"}; ops[3] = Named{A64_FSUB, "fsub"};
+    for x in regs { for y in regs {
+        d := x + A64_V0;
+        a := y + A64_V0;
+        dn := reg(f, d);
+        an := reg(f, a);
+        for z in regs {
+            for o in ops {
+                a64_fop(o.op, f, d, a, z + A64_V0);
+                want(fmt.sprint("% %, %, %", o.name, dn, an, reg(f, z + A64_V0)));
+            }
+        }
+        a64_fcmp(f, d, a);
+        want(fmt.sprint("fcmp %, %", dn, an));
+        a64_fmov(f, d, a);
+        want(fmt.sprint("fmov %, %", dn, an));
+        a64_fneg(f, d, a);
+        want(fmt.sprint("fneg %, %", dn, an));
+        a64_fcvt_size(f, d, a);
+        want(fmt.sprint("fcvt %, %", reg(12 - f, d), an));
+        a64_fcvt(A64_FMOV_TO_INT, f, f, x, a);
+        want(fmt.sprint("fmov %, %", reg(f, x), an));
+        a64_fcvt(A64_FMOV_TO_FLOAT, f, f, d, y);
+        want(fmt.sprint("fmov %, %", dn, reg(f, y)));
+        for i in numbers(4, 8) {
+            a64_fcvt(A64_SCVTF, f, i, d, y);
+            want(fmt.sprint("scvtf %, %", dn, reg(i, y)));
+            a64_fcvt(A64_UCVTF, f, i, d, y);
+            want(fmt.sprint("ucvtf %, %", dn, reg(i, y)));
+            a64_fcvt(A64_FCVTZS, f, i, x, a);
+            want(fmt.sprint("fcvtzs %, %", reg(i, x), an));
+            a64_fcvt(A64_FCVTZU, f, i, x, a);
+            want(fmt.sprint("fcvtzu %, %", reg(i, x), an));
+        }
+    } }
+}
+
+// Jumps to a label before them and after them, and the two relocations.
+jump_forms :: () {
+    one_label.sect = SECT_TEXT;
+    for d in numbers(0, 4, -4, 0xFFFFC, -0x100000) {
+        one_label.pos = obj_code.used + d;
+        a64_bcc(A64_CC_GT, 0);
+        want(fmt.sprint("b.gt #%", d));
+    }
+    for d in numbers(0, 4, -4, 0x7FFFFFC, -0x8000000) {
+        one_label.pos = obj_code.used + d;
+        a64_b(0);
+        want(fmt.sprint("b #%", d));
+        one_label.pos = obj_code.used + d;
+        a64_bl(0);
+        want(fmt.sprint("bl #%", d));
+    }
+    one_label.sect = 0;
+    field := obj_code.used;
+    a64_bcc(A64_CC_LS, 0);
+    a64_patch_rel(field, field + 400);
+    want("b.ls #400");
+    for d in numbers(0, 1, 2, 3, 4, -1, 0xFFFFF, -0x100000) {
+        field = obj_code.used;
+        a64_adrp(5, 0, 0);
+        a64_relocate(RELOC_PAGE21, field, 0x7FFFF0123, (0x7FFFF0 + d) * 4096 + 77);
+        want(fmt.sprint("adrp x5, #%", d * 4096));
+    }
+    field = obj_code.used;
+    a64_add_low(5, 6, 0, 0);
+    a64_relocate(RELOC_PAGEOFF12, field, 0, 0x12345ABD);
+    want("add x5, x6, #0xabd");
+    for size in numbers(1, 2, 4, 8, 16) {
+        r := 5;
+        if size == 16 { r = A64_V0 + 5; }
+        tail := "";
+        if size == 1 { tail = "b"; }
+        if size == 2 { tail = "h"; }
+        rsize := size;
+        if size < 4 { rsize = 4; }
+        field = obj_code.used;
+        a64_ls_low(true, size, r, 6, 0, 0);
+        a64_relocate(RELOC_PAGEOFF12, field, 0, 0x12345AB0);
+        want(fmt.sprint("ldr% %, [x6, #0xab0]", tail, reg(rsize, r)));
+    }
+}
+
+// --- Constants ---
+
+// What the instructions from code offset start on leave in register r: movz,
+// movn, movk, and at most one orr with a bit mask, which text checks.
+constant_at :: (start: s64, size: s64) -> u64 {
+    v: u64 = 0;
+    at := start;
+    while at < obj_code.used {
+        w := cast(s64) (cast(*u32) *obj_code.base[at]).*;
+        shift := cast(u64) ((w >> 21) & 3) * 16;
+        imm := cast(u64) ((w >> 5) & 0xFFFF) << shift;
+        op := w & 0x7F800000;
+        if op == 0x52800000 { v = imm; }
+        if op == 0x12800000 { v = ~imm; }
+        if op == 0x72800000 { v = (v & ~(cast(u64) 0xFFFF << shift)) | imm; }
+        at += 4;
+    }
+    if size == 4 { v = v & 0xFFFFFFFF; }
+    return v;
+}
+
+constant_forms :: (size: s64) {
+    list := numbers(0, 1, -1, 0xFFFF, 0x10000, 0x12345678, -5, -65536, -65537, 0xFFFFFFFF, 0x123456789ABCDEF0, 0x00FF00FF00FF00FF, 0x7FFFFFFFFFFFFFFF, -0x7FFFFFFFFFFFFFFF, 0x1234FFFF5678FFFF, 0x43E0000000000000, 0x5555555555555555);
+    for v in list {
+        start := obj_code.used;
+        a64_mov_ri(size, 4, v);
+        bits := cast(u64) v;
+        if size == 4 { bits = bits & 0xFFFFFFFF; }
+        if obj_code.used == start + 4 {
+            want(fmt.sprint("mov %, #%", reg(size, 4), bits));
+            continue;
+        }
+        if constant_at(start, size) != bits {
+            fmt.eprint("constant % with size % is wrong\n", v, size);
+            failed += 1;
+        }
+        obj_code.used = start;
+    }
+}
+
+// --- The comparison ---
+
+// A program of LLVM, in the PATH or where its installer puts it.
+llvm :: (name: string) -> string {
+    if kit.on_linux() { return name; }
+    return kit.path("C:\\Program Files\\LLVM\\bin", fmt.sprint("%.exe", name));
+}
+
+main :: () -> s64 {
+    obj_code.base = alloc(64 * 1024 * 1024);
+    regs[0] = 0; regs[1] = 1; regs[2] = 10; regs[3] = 21; regs[4] = 30; regs[5] = 31;
+    for size in numbers(4, 8) {
+        integer_forms(size);
+        logic_forms(size);
+        float_forms(size);
+        constant_forms(size);
+    }
+    other_integer_forms();
+    memory_forms();
+    jump_forms();
+
+    work := kit.path(kit.root(), "build", "joyc-a");
+    kit.make_dirs(work);
+    asm := kit.path(work, "a.s");
+    obj := kit.path(work, "a.o");
+    bin := kit.path(work, "a.bin");
+    kit.write(asm, str.to_string(*texts));
+    r := kit.run(kit.words(llvm("clang"), "--target=aarch64-none-elf", "-c", "-o", obj, asm));
+    if r.exit_code != 0 {
+        fmt.eprint("%clang failed\n", r.errors);
+        return 1;
+    }
+    kit.run(kit.words(llvm("llvm-objcopy"), "-O", "binary", "-j", ".text", obj, bin));
+    theirs := kit.read(bin);
+    if theirs.count != obj_code.used {
+        fmt.eprint("clang made % bytes, joyc %\n", theirs.count, obj_code.used);
+        return 1;
+    }
+    for line, i in lines {
+        ours := (cast(*u32) *obj_code.base[4 * i]).*;
+        its := (cast(*u32) *theirs[4 * i]).*;
+        if ours != its {
+            failed += 1;
+            if failed < 20 { fmt.eprint("%: joyc %, clang %\n", line, fmt.format_int(cast(s64) ours, 16), fmt.format_int(cast(s64) its, 16)); }
+        }
+    }
+    print("% instructions, % wrong\n", lines.count, failed);
+    if failed > 0 {
+        print("FAIL\n");
+        return 1;
+    }
+    print("PASS\n");
+    return 0;
+}

@@ -1,0 +1,312 @@
+// ir_check: checks joyc's IR builder, verifier and interpreter.
+//
+// 1. "joyc build --verify" on a corpus: every program must build and pass
+//    the verifier (exit code 0). The corpus: each test of tests/joy0 and
+//    tests/joy1 that passes "joyc check", src/boot0 + src/joy1 (joy1), the
+//    Joy-1 files of src/joyc (joyc), and big100k when it is there. And for
+//    each target, no test of tests/joy2 that builds may fail the verifier.
+// 2. tests/joyc/ir_semantics.joy and the bounds tests of tests/joy1, run
+//    by "joyc run": the same output and exit code as built by joy1 and
+//    fasm, and the same output, errors (with the stack trace, which joy1's
+//    exe does not print) and exit code as built by "joyc build".
+// 3. Self-runs in the interpreter, each compared with the native result:
+//    joyc checking a test, joyc printing the IR of its own source, joyc
+//    running a test in its own interpreter, and joy1 compiling a test.
+//
+// joy1 and the programs of 2 are for Windows, so on Linux 2 and the joy1 run
+// of 3 are left out, and the tests of 3 are Joy-2 ones.
+//
+// Usage: joy run tests/joyc/ir_check.joy [-- --joyc <exe>] [--joy1 <exe>] [--work DIR]
+// Work files go to tests/work/ir_check unless --work names another folder.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+
+Program :: struct {
+    name: string;
+    files: [..]string;
+}
+
+Case :: struct {
+    name: string;
+    interp: [..]string;
+    native: [..]string;
+}
+
+absolute_path :: (p: string) -> string {
+    if kit.is_absolute(p) { return p; }
+    return os.join(os.current_directory(), p);
+}
+
+normalize_dir :: (p: string) -> string {
+    q := p;
+    while q.count > 3 && os.is_separator(q[q.count - 1]) { q = q[0..<q.count - 1]; }
+    return q;
+}
+
+head :: (s: string, n: s64) -> string {
+    if n < s.count { return s[0..<n]; }
+    return s;
+}
+
+py_bool :: (v: bool) -> string {
+    if v { return "True"; }
+    return "False";
+}
+
+command_join :: (first: []string, rest: []string) -> [..]string {
+    out: [..]string;
+    for w in first { array_add(*out, w); }
+    for w in rest { array_add(*out, w); }
+    return out;
+}
+
+joyc_files :: (root_dir: string) -> [..]string {
+    folder := kit.path(root_dir, "src", "joyc");
+    out: [..]string;
+    for file_name in kit.joyc_files(folder, kit.host()) {
+        array_add(*out, kit.path(folder, file_name));
+    }
+    return out;
+}
+
+boot_joy1_files :: (root_dir: string) -> [..]string {
+    out: [..]string;
+    boot_dir := kit.path(root_dir, "src", "boot0");
+    for file_name in kit.names(boot_dir, ".joy") {
+        array_add(*out, kit.path(boot_dir, file_name));
+    }
+    j1_dir := kit.path(root_dir, "src", "joy1");
+    for file_name in kit.names(j1_dir, ".joy") {
+        array_add(*out, kit.path(j1_dir, file_name));
+    }
+    return out;
+}
+
+corpus :: (joyc_exe: string, root_dir: string) -> [..]Program {
+    programs: [..]Program;
+    for folder_name in kit.words("joy0", "joy1") {
+        folder := kit.path(root_dir, "tests", folder_name);
+        for file_name in kit.names(folder, ".joy") {
+            file_path := kit.path(folder, file_name);
+            check_res := kit.run(kit.words(joyc_exe, "check", file_path));
+            if check_res.exit_code == 0 {
+                prog: Program;
+                prog.name = fmt.sprint("tests/%/%", folder_name, file_name);
+                array_add(*prog.files, file_path);
+                array_add(*programs, prog);
+            }
+        }
+    }
+    j1_prog: Program;
+    j1_prog.name = "joy1";
+    for f in boot_joy1_files(root_dir) { array_add(*j1_prog.files, f); }
+    array_add(*programs, j1_prog);
+    joyc_prog: Program;
+    joyc_prog.name = "joyc";
+    for f in joyc_files(root_dir) { array_add(*joyc_prog.files, f); }
+    array_add(*programs, joyc_prog);
+    big_path := kit.path(os.dir_name(root_dir), "joy-tools", "bench-src", "big100k", "big100k.joy");
+    if os.exists(big_path) {
+        big_prog: Program;
+        big_prog.name = "big100k";
+        array_add(*big_prog.files, big_path);
+        array_add(*programs, big_prog);
+    }
+    return programs;
+}
+
+// Builds each test of tests/joy2 but those of reject/ and build/ with
+// --verify for target, several at a time, into folder work. A program that
+// the verifier rejects is a failure; one that does not build is not.
+verify_joy2 :: (joyc_exe: string, root_dir: string, work: string, target: string, failures: *[..]string) {
+    files: [..]string;
+    commands: [..]os.Command;
+    out_dir := kit.path(work, target);
+    kit.make_dirs(out_dir);
+    for folder_name in kit.words("ctx", "lang", "meta", "sec", "trace", "type") {
+        for f in kit.files_under(kit.path(root_dir, "tests", "joy2", folder_name), ".joy") {
+            c: os.Command;
+            out_path := kit.path(out_dir, fmt.sprint("%.out", files.count));
+            c.words = kit.words(joyc_exe, "build", "--verify", "--target", target, "-o", out_path, f);
+            array_add(*commands, c);
+            array_add(*files, f);
+        }
+    }
+    built := 0;
+    for r, i in os.run_processes(commands, kit.cpu_count()) {
+        if r.exit_code == 0 { built += 1; }
+        if str.contains(r.errors, "IR verify") {
+            array_add(failures, fmt.sprint("build --verify --target % %: %", target, files[i], head(r.errors, 400)));
+        }
+    }
+    print("build --verify, tests/joy2 for %: % programs\n", target, built);
+    if built == 0 { array_add(failures, fmt.sprint("no program of tests/joy2 builds for %", target)); }
+}
+
+run_fasm :: (fasm_words: []string) {
+    fasm_res := kit.run(fasm_words);
+    if fasm_res.exit_code != 0 { os.exit(1); }
+}
+
+same_bytes :: (path_a: string, path_b: string) -> bool {
+    if !os.exists(path_a) || !os.exists(path_b) { return false; }
+    a_data, ok_a := os.read_file(path_a);
+    b_data, ok_b := os.read_file(path_b);
+    if !ok_a || !ok_b { return false; }
+    return str.equal(a_data, b_data);
+}
+
+main :: () -> s64 {
+    root_dir := kit.root();
+    opts := kit.options();
+    joyc_arg := kit.option(*opts, "--joyc", kit.path(root_dir, "build", "joyc", kit.exe_name("joyc")));
+    joy1_arg := kit.option(*opts, "--joy1", kit.path(root_dir, "build", "joy1.exe"));
+    work_arg := kit.option(*opts, "--work", kit.path(root_dir, "tests", "work", "ir_check"));
+    kit.rest(*opts);
+    joyc := absolute_path(joyc_arg);
+    joy1 := absolute_path(joy1_arg);
+    work := normalize_dir(absolute_path(work_arg));
+    kit.make_dirs(work);
+    fasm := kit.path(os.dir_name(root_dir), "joy-tools", "fasm", "FASM.EXE");
+    failures: [..]string;
+
+    programs := corpus(joyc, root_dir);
+    for prog in programs {
+        cmd_words := command_join(kit.words(joyc, "build", "--verify"), prog.files);
+        r := kit.run(cmd_words);
+        if r.exit_code != 0 {
+            array_add(*failures, fmt.sprint("build --verify %: exit %: %", prog.name, r.exit_code, head(r.errors, 400)));
+        }
+    }
+    print("build --verify: % programs\n", programs.count);
+    for target in kit.words("windows-x64", "linux-x64", "macos-arm64") { verify_joy2(joyc, root_dir, work, target, *failures); }
+
+    diffs: [..]string;
+    array_add(*diffs, kit.path(root_dir, "tests", "joyc", "ir_semantics.joy"));
+    array_add(*diffs, kit.path(root_dir, "tests", "joy1", "006_bounds_index.joy"));
+    array_add(*diffs, kit.path(root_dir, "tests", "joy1", "007_bounds_array.joy"));
+    array_add(*diffs, kit.path(root_dir, "tests", "joy1", "008_bounds_slicing.joy"));
+    if !kit.on_windows() { diffs.count = 0; }
+    for src_path in diffs {
+        src_name := os.base_name(src_path);
+        stem := src_name[0..<src_name.count - 4];
+        asm_path := kit.path(work, fmt.sprint("%.asm", stem));
+        exe_path := kit.path(work, fmt.sprint("%.exe", stem));
+        joyc_exe_path := kit.path(work, fmt.sprint("%_joyc.exe", stem));
+        r := kit.run(kit.words(joy1, asm_path, src_path));
+        if r.exit_code != 0 {
+            array_add(*failures, fmt.sprint("joy1 cannot build %: %", src_name, r.errors));
+            continue;
+        }
+        run_fasm(kit.words(fasm, asm_path, exe_path));
+        old := kit.run(kit.words(exe_path));
+        built := kit.run(kit.words(joyc, "build", "-o", joyc_exe_path, src_path));
+        if built.exit_code != 0 {
+            array_add(*failures, fmt.sprint("joyc cannot build %: %", src_name, built.errors));
+            continue;
+        }
+        native := kit.run(kit.words(joyc_exe_path));
+        interp := kit.run(kit.words(joyc, "run", src_path));
+        if old.exit_code != interp.exit_code || !str.equal(old.output, interp.output) {
+            array_add(*failures, fmt.sprint("%: joy1's exe exit %, interpreted exit %; output equal: %\n%",
+                src_name, old.exit_code, interp.exit_code, py_bool(str.equal(old.output, interp.output)), head(interp.errors, 400)));
+        }
+        if native.exit_code != interp.exit_code || !str.equal(native.output, interp.output) || !str.equal(native.errors, interp.errors) {
+            array_add(*failures, fmt.sprint("%: native exit %, interpreted exit %; output equal: %; errors equal: %\n%",
+                src_name, native.exit_code, interp.exit_code,
+                py_bool(str.equal(native.output, interp.output)),
+                py_bool(str.equal(native.errors, interp.errors)),
+                head(interp.errors, 400)));
+        }
+    }
+    print("native and interpreted: % programs\n", diffs.count);
+
+    me := joyc_files(root_dir);
+    hello := kit.path(root_dir, "tests", "joy1", "001_hello.joy");
+    floats := kit.path(root_dir, "tests", "joy1", "004_float_arith.joy");
+    if !kit.on_windows() {
+        hello = kit.path(root_dir, "tests", "joy2", "lang", "002_named.joy");
+        floats = kit.path(root_dir, "tests", "joy2", "lang", "004_print.joy");
+    }
+    cases: [..]Case;
+    case_one: Case;
+    case_one.name = "joyc check in the interpreter";
+    array_add(*case_one.interp, joyc);
+    array_add(*case_one.interp, "run");
+    for f in me { array_add(*case_one.interp, f); }
+    array_add(*case_one.interp, "--");
+    array_add(*case_one.interp, "check");
+    array_add(*case_one.interp, hello);
+    array_add(*case_one.native, joyc);
+    array_add(*case_one.native, "check");
+    array_add(*case_one.native, hello);
+    array_add(*cases, case_one);
+    case_two: Case;
+    case_two.name = "joyc build --ir of itself in the interpreter";
+    array_add(*case_two.interp, joyc);
+    array_add(*case_two.interp, "run");
+    for f in me { array_add(*case_two.interp, f); }
+    array_add(*case_two.interp, "--");
+    array_add(*case_two.interp, "build");
+    array_add(*case_two.interp, "--ir");
+    array_add(*case_two.interp, "--verify");
+    for f in me { array_add(*case_two.interp, f); }
+    array_add(*case_two.native, joyc);
+    array_add(*case_two.native, "build");
+    array_add(*case_two.native, "--ir");
+    for f in me { array_add(*case_two.native, f); }
+    array_add(*cases, case_two);
+    case_three: Case;
+    case_three.name = "joyc run in the interpreter";
+    array_add(*case_three.interp, joyc);
+    array_add(*case_three.interp, "run");
+    for f in me { array_add(*case_three.interp, f); }
+    array_add(*case_three.interp, "--");
+    array_add(*case_three.interp, "run");
+    array_add(*case_three.interp, floats);
+    array_add(*case_three.native, joyc);
+    array_add(*case_three.native, "run");
+    array_add(*case_three.native, floats);
+    array_add(*cases, case_three);
+
+    for one_case in cases {
+        i_res := kit.run(one_case.interp);
+        n_res := kit.run(one_case.native);
+        if i_res.exit_code != n_res.exit_code || !str.equal(i_res.output, n_res.output) {
+            array_add(*failures, fmt.sprint("%: interpreted exit %, native exit %; outputs equal: %\n%",
+                one_case.name, i_res.exit_code, n_res.exit_code,
+                py_bool(str.equal(i_res.output, n_res.output)), head(i_res.errors, 400)));
+        }
+    }
+    self_runs := cases.count;
+    if kit.on_windows() {
+        self_runs += 1;
+        joy1_files := boot_joy1_files(root_dir);
+        hello_i := kit.path(work, "hello_i.asm");
+        hello_n := kit.path(work, "hello_n.asm");
+        joy1_run: [..]string;
+        array_add(*joy1_run, joyc);
+        array_add(*joy1_run, "run");
+        for f in joy1_files { array_add(*joy1_run, f); }
+        array_add(*joy1_run, "--");
+        array_add(*joy1_run, hello_i);
+        array_add(*joy1_run, hello);
+        i_res := kit.run(joy1_run);
+        n_res := kit.run(kit.words(joy1, hello_n, hello));
+        if i_res.exit_code != 0 || n_res.exit_code != 0 || !same_bytes(hello_i, hello_n) {
+            array_add(*failures, fmt.sprint("joy1 in the interpreter: exit %, or a different .asm", i_res.exit_code));
+        }
+    }
+    print("self-runs: %\n", self_runs);
+
+    for f in failures { print("FAIL %\n", f); }
+    if failures.count == 0 {
+        print("ir_check: all passed\n");
+        return 0;
+    }
+    print("ir_check: % failed\n", failures.count);
+    return 1;
+}

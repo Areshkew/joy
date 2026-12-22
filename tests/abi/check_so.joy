@@ -1,0 +1,153 @@
+// The .so and .o output of joyc for Linux x64 (docs/plan/phase3.md, 3.3), and
+// the .dylib and .o for macOS arm64 (3.8), as check_dll.joy and
+// check_obj.joy test the .dll and the .obj. The C compiler of the system
+// builds the C side (kit.joy).
+//
+// Builds tests/abi/joylib/joylib.joy with "joyc build --dll" and "--obj",
+// with and without --no-debug, and checks that
+//
+// - joyc check --dll accepts it (it has no main);
+// - nm lists the #export procedures as the only global symbols defined, and
+//   for Linux no undefined symbol: the library calls nothing of C;
+// - the .o links with no warning of ld, for Linux as a program at any address
+//   and as one at a fixed address, and needs no relocation in .text;
+// - host.c, which loads the .so with dlopen or has the .o in it, calls the
+//   exports and prints host.out;
+// - with the argument "fail" a bounds check in the Joy code fails: exit code
+//   124 and fail.err on standard error (only its first line with
+//   --no-debug);
+// - threads.c calls threads.joy from eight threads: the heap and the memory
+//   checks give each its own blocks, and std/os knows the program's
+//   arguments.
+//
+// Usage: joy run tests/abi/check_so.joy -- [--joyc build/joyc/joyc.exe] --target linux-x64
+// Work files go to tests/work/check_so-linux/ or -macos/.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+
+joyc: string;
+system: kit.System;     // --target
+folder: string;     // the work files of the build
+debug: bool;
+failed: s64;
+
+// Prints what went wrong.
+problem :: (text: string) {
+    print("FAIL %: %\n", os.base_name(folder), text);
+    failed += 1;
+}
+
+// The folder of the test's sources.
+lib_dir :: () -> string { return kit.path(kit.root(), "tests", "abi", "joylib"); }
+
+// Runs a command of the build in folder where; its output is a problem.
+step :: (command: []string, where: string) {
+    r := kit.run(command, where);
+    text := str.trim(kit.join(kit.words(r.output, r.errors), ""));
+    if r.exit_code != 0 || text.count > 0 { problem(fmt.sprint("% exit %: %", kit.join(command, " "), r.exit_code, text)); }
+}
+
+cc :: (args: ..string) {
+    line := kit.c_compiler(system);
+    options := kit.words("-O1", "-Wall", "-Wl,--fatal-warnings", "-Wl,-z,text");
+    if system == .MACOS { options = kit.words("-O1", "-Wall", "-Wl,-fatal_warnings"); }
+    for x in options { array_add(*line, x); }
+    for a in args { array_add(*line, a); }
+    step(line, folder);
+}
+
+joy :: (source: string, kind: string, out: string) {
+    line := kit.words(joyc, "build", "--target", kit.target_name(system), kind, "-o", os.join(folder, out));
+    if !debug { array_add(*line, "--no-debug"); }
+    array_add(*line, source);
+    step(line, lib_dir());
+}
+
+// nm must list the global symbols names, and nothing else.
+check_symbols :: (file: string, names: string, option: ..string) {
+    line := kit.wsl(kit.words("nm", "--extern-only", "--format=just-symbols", file));
+    if system == .MACOS {
+        line = kit.words("nm", "-gUj", file);
+        if kit.on_windows() { line[0] = "C:\\Program Files\\LLVM\\bin\\llvm-nm.exe"; }
+    }
+    for x in option { array_add(*line, x); }
+    r := kit.run(line, folder);
+    got := str.trim(kit.replace(kit.unix_lines(r.output), "\n", " "));
+    if system == .MACOS { got = str.trim(kit.replace(fmt.sprint(" %", got), " _", " ")); }
+    if !str.equal(got, names) { problem(fmt.sprint("the global symbols of % are %, not %", file, got, names)); }
+}
+
+// Runs exe: its exit code, and its standard output or standard error.
+check_run :: (exe: string, argument: string, code: s64, want: string) {
+    line := kit.program(os.join(folder, exe), system);
+    if argument.count > 0 { array_add(*line, argument); }
+    r := kit.run(line, folder, "", 60000);
+    got := r.output;
+    if code != 0 { got = r.errors; }
+    got = kit.unix_lines(got);
+    if r.exit_code != code || !str.equal(got, want) { problem(fmt.sprint("% % exit %, wrote %", exe, argument, r.exit_code, got)); }
+}
+
+check_host :: (exe: string) {
+    check_run(exe, "", 0, kit.unix_lines(kit.read(os.join(lib_dir(), "host.out"))));
+    fail := kit.target_text(kit.unix_lines(kit.read(os.join(lib_dir(), "fail.err"))), system);
+    if !debug { fail = fail[0..<str.find_byte(fail, #char "\n") + 1]; }
+    check_run(exe, "fail", 124, fail);
+}
+
+check_build :: () {
+    kit.make_dirs(folder);
+    host := os.join(lib_dir(), "host.c");
+    threads := os.join(lib_dir(), "threads.c");
+    where := "-Wl,-rpath,@loader_path";
+    if system == .LINUX {
+        host = kit.linux_path(host);
+        threads = kit.linux_path(threads);
+        where = "-Wl,-rpath,$ORIGIN";
+    }
+    library := kit.library_name("joylib", system);
+    step(kit.words(joyc, "check", "--target", kit.target_name(system), "--dll", "joylib.joy"), lib_dir());
+    joy("joylib.joy", "--dll", library);
+    joy("joylib.joy", "--obj", "joylib.o");
+    joy("threads.joy", "--dll", kit.library_name("threads", system));
+    joy("threads.joy", "--obj", "threads.o");
+    names := "add apply_twice call_count fail hello scale";
+    if system == .LINUX { check_symbols(library, names, "--dynamic"); } else { check_symbols(library, names); }
+    check_symbols("joylib.o", names);
+    cc("-DJOY_DLL", host, "-o", "host_so");
+    cc(host, "joylib.o", "-o", "host_o");
+    check_host("host_so");
+    check_host("host_o");
+    if system == .LINUX {
+        cc("-no-pie", host, "joylib.o", "-o", "host_fixed");
+        check_host("host_fixed");
+    }
+    cc(threads, "-o", "threads_so", "-L.", "-lthreads", where);
+    cc(threads, "threads.o", "-o", "threads_o");
+    check_run("threads_so", "x", 0, "arguments: 2\nbad blocks: 0\n");
+    check_run("threads_o", "x", 0, "arguments: 2\nbad blocks: 0\n");
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    joyc = kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
+    system = kit.target_option(*o);
+    kit.rest(*o);
+    if system == .WINDOWS {
+        print("check_so: --target takes linux-x64 or macos-arm64\n");
+        return 2;
+    }
+    work := kit.path(kit.root(), "tests", "work", fmt.sprint("check_so%", kit.target_suffix(system)));
+    kit.remove_tree(work);
+    for name in kit.words("debug", "no-debug") {
+        debug = str.equal(name, "debug");
+        folder = os.join(work, name);
+        check_build();
+    }
+    print("check_so: 2 builds, % problems\n", failed);
+    if failed > 0 { return 1; }
+    return 0;
+}

@@ -1,0 +1,246 @@
+// How process.joy starts, reads and ends a process, on macOS.
+
+// A process that start_running started, while its output is read.
+Running :: struct {
+    pid: s32;
+    out: *u8;
+    err: *u8;
+    out_open: bool;
+    err_open: bool;
+    output: str.Builder;
+    errors: str.Builder;
+    buffer: *u8;
+    started: bool;
+    timed_out: bool;
+    timeout_ms: s64;
+    start_ns: s64;
+    end_ns: s64;        // when the process was seen to end; 0 before
+}
+
+// Waits up to 1 ms for output of one of the n processes, or the end of it;
+// sleeps when there are more than it can wait on.
+wait_any :: (r: *Running, n: s64) {
+    fds: [128]macos.Pollfd;
+    count := 0;
+    for i in 0..<n {
+        if count + 2 > 128 { break; }
+        if r[i].out_open {
+            fds[count] = macos.Pollfd{macos.fd(r[i].out), macos.POLLIN, 0};
+            count += 1;
+        }
+        if r[i].err_open {
+            fds[count] = macos.Pollfd{macos.fd(r[i].err), macos.POLLIN, 0};
+            count += 1;
+        }
+    }
+    macos.poll(*fds[0], cast(u32) count, 1);
+}
+
+// The time of a clock that never goes back, in nanoseconds.
+clock_ns :: () -> s64 {
+    t: macos.Timespec;
+    macos.clock_gettime(macos.CLOCK_MONOTONIC, *t);
+    return t.seconds * 1000000000 + t.ns;
+}
+
+// The two ends of a new pipe: what is written to the second is read from
+// the first. They are closed in a program that the process starts.
+make_pipe :: () -> s32, s32 {
+    ends: [2]s32;
+    ends[0] = -1;
+    ends[1] = -1;
+    if macos.pipe(*ends[0]) == 0 {
+        macos.fcntl(ends[0], macos.F_SETFD, macos.FD_CLOEXEC);
+        macos.fcntl(ends[1], macos.F_SETFD, macos.FD_CLOEXEC);
+    }
+    return ends[0], ends[1];
+}
+
+// A new file with input in it, which has no name any more, at its start; or
+// -1.
+input_file :: (input: string) -> s32 {
+    path := to_zero_ended("/tmp/joy-input-XXXXXX");
+    file := macos.mkstemp(path);
+    if file >= 0 {
+        macos.unlink(path);
+        macos.fcntl(file, macos.F_SETFD, macos.FD_CLOEXEC);
+        write_handle(cast(*u8) cast(s64) file, input);
+        macos.lseek(file, 0, 0);
+    }
+    free(path);
+    return file;
+}
+
+// Starts a process as run_process says, in a new process group. Its input
+// is a file, so nothing waits for the process to read it. A
+// process that cannot start gives a Running with started false and both
+// pipes closed.
+start_running :: (words: []string, input: string, directory: string, timeout_ms: s64, allocator: Allocator) -> Running {
+    r: Running;
+    r.output.bytes.allocator = allocator;
+    r.errors.bytes.allocator = allocator;
+    r.timeout_ms = timeout_ms;
+    list := cast(**u8) alloc((words.count + 1) * 8);
+    for w, i in words { list[i] = to_zero_ended(w); }
+    program := find_program(words[0]);
+    folder := to_zero_ended(directory);
+    in_file := input_file(input);
+    out_read, out_write := make_pipe();
+    err_read, err_write := make_pipe();
+    // The child writes to this pipe when it cannot start the program; when
+    // it can, the pipe is closed with nothing in it.
+    failed_read, failed_write := make_pipe();
+    r.start_ns = clock_ns();
+    r.pid = macos.fork();
+    if r.pid == 0 {
+        macos.setpgid(0, 0);
+        macos.dup2(in_file, 0);
+        macos.dup2(out_write, 1);
+        macos.dup2(err_write, 2);
+        if directory.count == 0 || macos.chdir(folder) >= 0 {
+            macos.execve(program, list, environment());
+        }
+        macos.write(failed_write, "x", 1);
+        macos.exit(127);
+    }
+    macos.close(in_file);
+    macos.close(out_write);
+    macos.close(err_write);
+    macos.close(failed_write);
+    said: [1]u8;
+    n := cast(s64) macos.EINTR;
+    while n == macos.EINTR { n = macos.read(failed_read, *said[0], 1); }
+    macos.close(failed_read);
+    r.started = r.pid > 0 && n == 0;
+    for i in 0..<words.count { free(list[i]); }
+    free(cast(*u8) list);
+    free(program);
+    free(folder);
+    if !r.started {
+        if r.pid > 0 { macos.wait4(r.pid, null, 0, null); }
+        macos.close(out_read);
+        macos.close(err_read);
+        return r;
+    }
+    macos.fcntl(out_read, macos.F_SETFL, macos.O_NONBLOCK);
+    macos.fcntl(err_read, macos.F_SETFL, macos.O_NONBLOCK);
+    r.out = cast(*u8) cast(s64) out_read;
+    r.err = cast(*u8) cast(s64) err_read;
+    r.out_open = true;
+    r.err_open = true;
+    r.buffer = alloc(PIPE_BUFFER);
+    return r;
+}
+
+// The path of program name, zero-ended, in new memory: name itself, from
+// the current directory, when it has a "/"; else the first file of that
+// name in the folders of PATH; else name.
+find_program :: (name: string) -> *u8 {
+    if str.find_byte(name, #char "/") > 0 {
+        here := current_directory();
+        full := join(here, name);
+        free(here.data);
+        return full.data;
+    }
+    path, ok := get_env("PATH");
+    defer free(path.data);
+    start := 0;
+    for i in 0..path.count {
+        if i < path.count && path[i] != #char ":" { continue; }
+        full := join(path[start..<i], name);
+        start = i + 1;
+        if macos.access(full.data, macos.X_OK) >= 0 && !is_directory(full) { return full.data; }
+        free(full.data);
+    }
+    return to_zero_ended(name);
+}
+
+// Has the process of r ended? With wait, waits until it has. It stays
+// until finish_running takes its result.
+has_ended :: (r: *Running, wait: bool) -> bool {
+    if r.end_ns != 0 { return true; }
+    options: s32 = macos.WEXITED | macos.WNOWAIT;
+    if !wait { options = options | macos.WNOHANG; }
+    info: [128]u8;
+    while macos.waitid(macos.P_PID, r.pid, *info[0], options) == macos.EINTR { }
+    // si_signo is SIGCHLD when it has ended, and stays 0 when not.
+    if (cast(*s32) *info[0]).* == 0 { return false; }
+    r.end_ns = clock_ns();
+    return true;
+}
+
+// Ends the process of r and those it started, if it has run longer than
+// its timeout.
+check_timeout :: (r: *Running) {
+    if r.timeout_ms < 0 || r.timed_out || clock_ns() - r.start_ns <= r.timeout_ms * 1000000 { return; }
+    macos.kill(-r.pid, macos.SIGKILL);
+    r.timed_out = true;
+}
+
+// Reads what the pipes of r have now; ends the process when it runs past
+// its timeout. Gives whether it read some bytes.
+poll_running :: (r: *Running) -> bool {
+    moved := false;
+    if r.out_open && pump(r.out, *r.output, *r.out_open, r.buffer) { moved = true; }
+    if r.err_open && pump(r.err, *r.errors, *r.err_open, r.buffer) { moved = true; }
+    if r.started {
+        has_ended(r, false);
+        // Checked at every poll, also while the process writes all the time.
+        check_timeout(r);
+    }
+    return moved;
+}
+
+// Waits for the process of r, whose pipes are closed, and gives its result.
+finish_running :: (r: *Running) -> ProcessResult {
+    result: ProcessResult;
+    result.started = r.started;
+    str.append_byte(*r.output, 0);
+    r.output.bytes.count -= 1;
+    str.append_byte(*r.errors, 0);
+    r.errors.bytes.count -= 1;
+    result.output = str.to_string(*r.output);
+    result.errors = str.to_string(*r.errors);
+    if !r.started { return result; }
+    // A process that closed its pipes may still run: wait for it until the
+    // time left, then end it.
+    while r.timeout_ms >= 0 && !r.timed_out && !has_ended(r, false) {
+        macos.poll(null, 0, 1);
+        check_timeout(r);
+    }
+    result.timed_out = r.timed_out;
+    has_ended(r, true);
+    result.wall_ns = r.end_ns - r.start_ns;
+    // The processes it started end with it, as in a job object of Windows.
+    macos.kill(-r.pid, macos.SIGKILL);
+    status: s32;
+    usage: macos.Rusage;
+    while macos.wait4(r.pid, *status, 0, *usage) == macos.EINTR { }
+    result.exit_code = cast(s64) (status >> 8) & 0xFF;
+    if (status & 0x7F) != 0 { result.exit_code = 128 + cast(s64) (status & 0x7F); }
+    if r.timed_out { result.exit_code = 1; }
+    result.cpu_ns = (usage.user_seconds + usage.system_seconds) * 1000000000 + cast(s64) (usage.user_us + usage.system_us) * 1000;
+    // The system keeps no peak of the memory that all of them held.
+    result.peak_memory = usage.max_resident;
+    result.peak_working_set = usage.max_resident;
+    macos.close(macos.fd(r.out));
+    macos.close(macos.fd(r.err));
+    free(r.buffer);
+    return result;
+}
+
+PIPE_BUFFER :: 65536;
+
+// Reads what pipe h has now, if anything, into b, through buffer; gives
+// whether it read some bytes. Sets open.* to false when the pipe is
+// closed and empty.
+pump :: (h: *u8, b: *str.Builder, open: *bool, buffer: *u8) -> bool {
+    n := macos.read(macos.fd(h), buffer, PIPE_BUFFER);
+    if n == macos.EAGAIN || n == macos.EINTR { return false; }
+    if n <= 0 {
+        open.* = false;
+        return false;
+    }
+    str.append(b, string{buffer, n});
+    return true;
+}

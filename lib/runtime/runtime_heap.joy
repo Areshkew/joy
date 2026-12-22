@@ -1,0 +1,148 @@
+// runtime_heap.joy: the heap for the systems that give a program only pages
+// (rt_pages_get), all but Windows. Windows has a heap of its own, so there
+// the #if leaves all of this out.
+//
+// A block has a header of 16 bytes: its size, as asked for, and its class.
+// The room of a block with its header is 32, 48, 64, 96, 128 ... bytes, up
+// to RT_HEAP_LARGE: class k has room for 32 << (k / 2) bytes, and half as
+// much again for an odd k. A free block waits in the list of its class,
+// with the next one in place of its size; when the list is empty, the
+// block comes from the end of the newest 1 MB chunk. A larger block is
+// pages of its own (class -1), which its FREE gives back to the system.
+
+#if TARGET_OS != .WINDOWS {
+    RtHeapBlock :: struct {
+        size: s64;
+        class: s64;
+    }
+
+    RtHeapBytes :: struct { bytes: [64]u8; }
+
+    RT_HEAP_LARGE :: 0x20000;       // 128 KB, class 24
+    RT_HEAP_CHUNK :: 0x100000;      // 1 MB
+    rt_heap_lists: [25]*RtHeapBlock;
+    rt_heap_next: *u8;              // the free end of the newest chunk
+    rt_heap_left: s64;              // its bytes
+    rt_heap_lock: *u8;              // for all of the above
+
+    // The heap allocator.
+    runtime_heap_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_memory: *u8, data: *u8) -> *u8 {
+        if mode == .FREE_ALL || mode == .FREE && old_memory == null { return null; }
+        if #is_compile_time { return rt_run_heap(cast(s64) mode, size, old_memory); }
+        rt_lock(*rt_heap_lock);
+        defer rt_unlock(*rt_heap_lock);
+        if mode == .ALLOCATE || old_memory == null { return rt_heap_get(size); }
+        b := cast(*RtHeapBlock) *old_memory[-16];
+        if mode == .RESIZE {
+            if size >= 0 && b.class >= 0 && size + 16 <= rt_heap_room(b.class) {
+                // It has the room. Bytes it had before may be behind its end.
+                if size > b.size { rt_zero(*old_memory[b.size], size - b.size); }
+                b.size = size;
+                return old_memory;
+            }
+            p := rt_heap_get(size);
+            if p == null { return null; }
+            keep := b.size;
+            if size < keep { keep = size; }
+            rt_copy(p, old_memory, keep);
+            rt_heap_put(b);
+            return p;
+        }
+        rt_heap_put(b);
+        return null;
+    }
+
+    // The bytes of a block of class k, with its header.
+    rt_heap_room :: (k: s64) -> s64 {
+        room := 32 << (k / 2);
+        if k % 2 != 0 { room += room / 2; }
+        return room;
+    }
+
+    // A new block of size bytes of zeroed memory, or null.
+    rt_heap_get :: (size: s64) -> *u8 {
+        if size < 0 || size > 0x7FFFFFFFFFFF { return null; }
+        if size + 16 > RT_HEAP_LARGE {
+            large := cast(*RtHeapBlock) rt_pages_get(size + 16);
+            if large == null { return null; }
+            large.size = size;
+            large.class = -1;
+            return *(cast(*u8) large)[16];
+        }
+        k := 0;
+        while rt_heap_room(k) < size + 16 { k += 1; }
+        list := *(cast(**RtHeapBlock) *rt_heap_lists)[k];
+        b := list.*;
+        if b != null {
+            list.* = cast(*RtHeapBlock) b.size;
+            rt_zero(*(cast(*u8) b)[16], size);
+        } else {
+            room := rt_heap_room(k);
+            if room > rt_heap_left {
+                chunk := rt_pages_get(RT_HEAP_CHUNK);
+                if chunk == null { return null; }
+                rt_heap_next = chunk;
+                rt_heap_left = RT_HEAP_CHUNK;
+            }
+            b = cast(*RtHeapBlock) rt_heap_next;
+            rt_heap_next = *rt_heap_next[room];
+            rt_heap_left -= room;
+        }
+        b.size = size;
+        b.class = k;
+        return *(cast(*u8) b)[16];
+    }
+
+    // Takes block b back.
+    rt_heap_put :: (b: *RtHeapBlock) {
+        if b.class < 0 {
+            rt_pages_free(cast(*u8) b, b.size + 16);
+            return;
+        }
+        list := *(cast(**RtHeapBlock) *rt_heap_lists)[b.class];
+        b.size = cast(s64) list.*;
+        list.* = b;
+    }
+
+    // Sets the n bytes at p to 0.
+    rt_zero :: (p: *u8, n: s64) {
+        i := 0;
+        while i + 64 <= n {
+            w := cast(*u64) *p[i];
+            w[0] = 0;
+            w[1] = 0;
+            w[2] = 0;
+            w[3] = 0;
+            w[4] = 0;
+            w[5] = 0;
+            w[6] = 0;
+            w[7] = 0;
+            i += 64;
+        }
+        while i + 8 <= n {
+            (cast(*u64) *p[i]).* = 0;
+            i += 8;
+        }
+        while i < n {
+            p[i] = 0;
+            i += 1;
+        }
+    }
+
+    // Copies n bytes from q to p; the two are apart.
+    rt_copy :: (p: *u8, q: *u8, n: s64) {
+        i := 0;
+        while i + 64 <= n {
+            (cast(*RtHeapBytes) *p[i]).* = (cast(*RtHeapBytes) *q[i]).*;
+            i += 64;
+        }
+        while i + 8 <= n {
+            (cast(*u64) *p[i]).* = (cast(*u64) *q[i]).*;
+            i += 8;
+        }
+        while i < n {
+            p[i] = q[i];
+            i += 1;
+        }
+    }
+}

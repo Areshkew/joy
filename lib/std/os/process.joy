@@ -1,0 +1,98 @@
+// Other processes: start one, give it input, take its output, wait; or
+// run a list of them, several at a time. The system calls are in
+// process_windows.joy, process_linux.joy and process_macos.joy; WASI cannot
+// start a process (process_wasi.joy).
+
+ProcessResult :: struct {
+    exit_code: s64;     // the process's exit code, or 1 when it timed out
+    timed_out: bool;    // it ran past the timeout and was ended
+    output: string;     // what it wrote to standard output
+    errors: string;     // what it wrote to standard error
+    started: bool;      // false when the process could not start
+    wall_ns: s64;       // from its start to its end
+    cpu_ns: s64;        // user and kernel time of it and the processes it started
+    peak_memory: s64;   // the most memory (commit) they held together, in bytes
+    peak_working_set: s64;  // the most physical memory the process itself used, in bytes
+}
+
+// One process for run_processes: the program words[0] with the arguments
+// words[1..], input as its standard input, in directory (the current one
+// when it is ""), ended after timeout_ms milliseconds (none when it is 0).
+Command :: struct {
+    words: []string;
+    input: string;
+    directory: string;
+    timeout_ms: s64;
+}
+
+// Starts the program words[0] with the arguments words[1..] (joined by
+// command_line), in directory (the current one when it is ""), with
+// input as its standard input; takes what it writes to standard output
+// and standard error, and waits for it to end. After timeout_ms
+// milliseconds (none when it is below 0) the process is ended. Gives the
+// result and true, or false when the process could not start. The output
+// is new memory from allocator.
+//
+// On Windows the process runs in a job object, which gives its CPU time and
+// peak memory with those of the processes it starts, and ends them all
+// at a timeout. On Linux and macOS it runs in a process group of its own, whose
+// processes all end at a timeout; its CPU time has that of the processes it
+// waited for, both peaks are the most physical memory that one of them used,
+// and a signal n that ended it gives exit code 128 + n.
+// The output is read with no threads: the pipes are polled
+// in turn, so none fills up and stops the process. Between polls it waits
+// on the process for up to 1 ms, so its end is seen at once and wall_ns
+// is not made longer by the clock's 15.6 ms steps.
+run_process :: (words: []string, input: string = "", timeout_ms: s64 = -1, directory: string = "", allocator: Allocator = context.allocator) -> ProcessResult, bool {
+    r := start_running(words, input, directory, timeout_ms, allocator);
+    while r.out_open || r.err_open {
+        if !poll_running(*r) { wait_any(*r, 1); }
+    }
+    result := finish_running(*r);
+    return result, result.started;
+}
+
+// Runs every command, at most workers of them at a time (at least one),
+// and gives their results in the order of commands, as run_process gives
+// them (a command that could not start has started false).
+run_processes :: (commands: []Command, workers_wanted: s64, allocator: Allocator = context.allocator) -> []ProcessResult {
+    workers := workers_wanted;
+    if workers < 1 { workers = 1; }
+    results: [..]ProcessResult;
+    results.allocator = allocator;
+    array_reserve(*results, commands.count);
+    results.count = commands.count;
+    running: [..]Running;
+    which: [..]s64;
+    next := 0;
+    while next < commands.count || running.count > 0 {
+        while next < commands.count && running.count < workers {
+            c := commands[next];
+            timeout := c.timeout_ms;
+            if timeout == 0 { timeout = -1; }
+            array_add(*running, start_running(c.words, c.input, c.directory, timeout, allocator));
+            array_add(*which, next);
+            next += 1;
+        }
+        moved := false;
+        i := 0;
+        while i < running.count {
+            if poll_running(*running[i]) { moved = true; }
+            if !running[i].out_open && !running[i].err_open {
+                results[which[i]] = finish_running(*running[i]);
+                last := running.count - 1;
+                running[i] = running[last];
+                which[i] = which[last];
+                running.count -= 1;
+                which.count -= 1;
+                moved = true;
+            } else {
+                i += 1;
+            }
+        }
+        if !moved { wait_any(running.data, running.count); }
+    }
+    array_free(*running);
+    array_free(*which);
+    return results;
+}

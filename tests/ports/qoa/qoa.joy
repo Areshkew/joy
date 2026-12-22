@@ -1,0 +1,642 @@
+// qoa: the QOA ("Quite OK Audio") encoder and decoder. A port of the
+// format and behavior of phoboslab/qoa's qoa.h (spec.md).
+
+str :: #import "std/str";
+hash :: #import "std/hash";
+
+// The description of a file or stream: channels, samplerate and samples
+// per channel.
+Desc :: struct {
+    channels: s64;
+    samplerate: s64;
+    samples: s64;
+}
+
+// The state of the sign-sign LMS predictor for one channel.
+Lms :: struct {
+    history: [4]s32;
+    weights: [4]s32;
+}
+
+// The quantization, reciprocal and dequantization tables of QOA.
+Tables :: struct {
+    quant: [17]s32;
+    scale: [16]s32;
+    reciprocal: [16]s32;
+    dequant: [128]s32;
+}
+
+make_tables :: () -> Tables {
+    t: Tables;
+    // Residuals -8..-1 map to 7 7 7 5 5 3 3 1, residual 0 to 0, and
+    // residuals 1..8 map to 0 2 2 4 4 6 6 6.
+    t.quant[0] = 7; t.quant[1] = 7; t.quant[2] = 7; t.quant[3] = 5;
+    t.quant[4] = 5; t.quant[5] = 3; t.quant[6] = 3; t.quant[7] = 1;
+    t.quant[8] = 0;
+    t.quant[9] = 0; t.quant[10] = 2; t.quant[11] = 2; t.quant[12] = 4;
+    t.quant[13] = 4; t.quant[14] = 6; t.quant[15] = 6; t.quant[16] = 6;
+
+    // round(pow(s + 1, 2.75)) for s = 0..15.
+    t.scale[0] = 1; t.scale[1] = 7; t.scale[2] = 21; t.scale[3] = 45;
+    t.scale[4] = 84; t.scale[5] = 138; t.scale[6] = 211; t.scale[7] = 304;
+    t.scale[8] = 421; t.scale[9] = 562; t.scale[10] = 731; t.scale[11] = 928;
+    t.scale[12] = 1157; t.scale[13] = 1419; t.scale[14] = 1715; t.scale[15] = 2048;
+
+    // ceil(65536 / scalefactor) in .16 fixed point.
+    t.reciprocal[0] = 65536; t.reciprocal[1] = 9363; t.reciprocal[2] = 3121; t.reciprocal[3] = 1457;
+    t.reciprocal[4] = 781; t.reciprocal[5] = 475; t.reciprocal[6] = 311; t.reciprocal[7] = 216;
+    t.reciprocal[8] = 156; t.reciprocal[9] = 117; t.reciprocal[10] = 90; t.reciprocal[11] = 71;
+    t.reciprocal[12] = 57; t.reciprocal[13] = 47; t.reciprocal[14] = 39; t.reciprocal[15] = 32;
+
+    // Dequantized values for quantized residuals 0..7: scalefactor times
+    // 0.75, -0.75, 2.5, -2.5, 4.5, -4.5, 7, -7, rounded to nearest with
+    // ties away from zero.
+    for s in 0..<16 {
+        a := t.scale[s];
+        t.dequant[s * 8 + 0] = (a * 3 + 2) / 4;
+        t.dequant[s * 8 + 1] = -(a * 3 + 2) / 4;
+        t.dequant[s * 8 + 2] = (a * 5 + 1) / 2;
+        t.dequant[s * 8 + 3] = -(a * 5 + 1) / 2;
+        t.dequant[s * 8 + 4] = (a * 9 + 1) / 2;
+        t.dequant[s * 8 + 5] = -(a * 9 + 1) / 2;
+        t.dequant[s * 8 + 6] = a * 7;
+        t.dequant[s * 8 + 7] = -(a * 7);
+    }
+    return t;
+}
+
+TABLES :: #run make_tables();
+
+// Writes v as eight big-endian bytes at b[at].
+write_u64 :: (b: *u8, at: s64, v: u64) {
+    b[at] = cast(u8) (v >> 56);
+    b[at + 1] = cast(u8) (v >> 48);
+    b[at + 2] = cast(u8) (v >> 40);
+    b[at + 3] = cast(u8) (v >> 32);
+    b[at + 4] = cast(u8) (v >> 24);
+    b[at + 5] = cast(u8) (v >> 16);
+    b[at + 6] = cast(u8) (v >> 8);
+    b[at + 7] = cast(u8) v;
+}
+
+// Reads eight big-endian bytes at b[at] as a u64.
+read_u64 :: (b: string, at: s64) -> u64 {
+    v: u64 = 0;
+    for i in 0..<8 {
+        v = (v << 8) | cast(u64) b[at + i];
+    }
+    return v;
+}
+
+// Predicts the next sample from the LMS state: sum of weight * history,
+// shifted right arithmetically by 13.
+lms_predict :: (l: *Lms) -> s32 {
+    p: s32 = 0;
+    for i in 0..<4 {
+        p += l.weights[i] * l.history[i];
+    }
+    return p >> 13;
+}
+
+// Updates the LMS state with a reconstructed sample and its dequantized
+// residual: weights move by residual >> 4 signed by the history sample,
+// then history shifts left by one and gets sample at the end.
+lms_update :: (l: *Lms, sample: s32, residual: s32) {
+    delta := residual >> 4;
+    for i in 0..<4 {
+        if l.history[i] < 0 {
+            l.weights[i] = l.weights[i] - delta;
+        } else {
+            l.weights[i] = l.weights[i] + delta;
+        }
+    }
+    for i in 0..<3 {
+        l.history[i] = l.history[i + 1];
+    }
+    l.history[3] = sample;
+}
+
+// Divides v by scalefactor with the reciprocal table and rounds the
+// result away from zero (with 0 giving 0).
+qoa_div :: (v: s32, scalefactor: s64) -> s32 {
+    r := TABLES.reciprocal[scalefactor];
+    n := (v * r + 32768) >> 16;
+    sv: s32 = 0;
+    if v > 0 { sv = 1; } else if v < 0 { sv = -1; }
+    sn: s32 = 0;
+    if n > 0 { sn = 1; } else if n < 0 { sn = -1; }
+    return n + sv - sn;
+}
+
+// Clamps v to the signed 16-bit range.
+clamp_s16 :: (v: s32) -> s32 {
+    if v < -32768 { return -32768; }
+    if v > 32767 { return 32767; }
+    return v;
+}
+
+// Encodes one frame of interleaved samples (at most 5120 per channel)
+// into out starting at out_at, updating lms for each channel. Gives the
+// number of bytes written.
+encode_frame :: (samples: []s16, channels: s64, samplerate: s64, frame_len: s64, lms: []Lms, out: *u8, out_at: s64) -> s64 {
+    slices := (frame_len + 19) / 20;
+    frame_size := 8 + 16 * channels + 8 * slices * channels;
+    header: u64 = (cast(u64) channels << 56) | (cast(u64) samplerate << 32) | (cast(u64) frame_len << 16) | cast(u64) frame_size;
+    pos: s64 = 0;
+    write_u64(out, out_at + pos, header);
+    pos += 8;
+
+    // Write each channel's LMS state: 4 signed 16-bit history values then
+    // 4 signed 16-bit weights, most recent last.
+    for c in 0..<channels {
+        history: u64 = 0;
+        weights: u64 = 0;
+        for i in 0..<4 {
+            history = (history << 16) | ((cast(u64) lms[c].history[i]) & 0xffff);
+            weights = (weights << 16) | ((cast(u64) lms[c].weights[i]) & 0xffff);
+        }
+        write_u64(out, out_at + pos, history);
+        pos += 8;
+        write_u64(out, out_at + pos, weights);
+        pos += 8;
+    }
+
+    prev: [8]s64;
+    si2: s64 = 0;
+    while si2 < frame_len {
+        c := 0;
+        while c < channels {
+            slice_len := frame_len - si2;
+            if slice_len > 20 { slice_len = 20; }
+            slice_start := si2 * channels + c;
+            slice_end := (si2 + slice_len) * channels + c;
+
+            best_rank: u64 = 0xffffffffffffffff;
+            best_slice: u64 = 0;
+            best_lms: Lms;
+            best_sf: s64 = 0;
+
+            sfi := 0;
+            while sfi < 16 {
+                sf := (sfi + prev[c]) & 15;
+                lms_try := lms[c];
+                slice: u64 = cast(u64) sf;
+                current_rank: u64 = 0;
+                si := slice_start;
+                while si < slice_end {
+                    sample := cast(s32) samples[si];
+                    predicted := lms_predict(*lms_try);
+                    residual := sample - predicted;
+                    scaled := qoa_div(residual, sf);
+                    clamped := scaled;
+                    if clamped < -8 { clamped = -8; }
+                    if clamped > 8 { clamped = 8; }
+                    quantized := TABLES.quant[cast(s64) (clamped + 8)];
+                    dequantized := TABLES.dequant[sf * 8 + cast(s64) quantized];
+                    reconstructed := clamp_s16(predicted + dequantized);
+
+                    w0 := lms_try.weights[0];
+                    w1 := lms_try.weights[1];
+                    w2 := lms_try.weights[2];
+                    w3 := lms_try.weights[3];
+                    sumsq := w0 * w0 + w1 * w1 + w2 * w2 + w3 * w3;
+                    wp := (sumsq >> 18) - 0x8ff;
+                    if wp < 0 { wp = 0; }
+
+                    err: s64 = cast(s64) sample - cast(s64) reconstructed;
+                    err_sq := cast(u64) (err * err);
+                    current_rank += err_sq + cast(u64) (wp * wp);
+                    if current_rank > best_rank { break; }
+                    lms_update(*lms_try, reconstructed, dequantized);
+                    slice = (slice << 3) | cast(u64) quantized;
+                    si += channels;
+                }
+
+                if current_rank < best_rank {
+                    best_rank = current_rank;
+                    best_slice = slice;
+                    best_lms = lms_try;
+                    best_sf = sf;
+                }
+                sfi += 1;
+            }
+
+            prev[c] = best_sf;
+            lms[c] = best_lms;
+            best_slice = best_slice << ((20 - slice_len) * 3);
+            write_u64(out, out_at + pos, best_slice);
+            pos += 8;
+            c += 1;
+        }
+        si2 += 20;
+    }
+    return pos;
+}
+// Decodes one frame from bytes at start (with size bytes available) into
+// out starting at out_base, using the channels and samplerate from the
+// file header. Gives the bytes consumed and the samples per channel in
+// the frame; gives 0, 0 if the frame header is not valid.
+decode_frame :: (bytes: string, start: s64, size: s64, want_channels: s64, want_samplerate: s64, out: []s16, out_base: s64) -> s64, s64 {
+    if size < 8 + 16 * want_channels { return 0, 0; }
+    fh := read_u64(bytes, start);
+    channels := cast(s64) ((fh >> 56) & 0xff);
+    samplerate := cast(s64) ((fh >> 32) & 0xffffff);
+    samples := cast(s64) ((fh >> 16) & 0xffff);
+    frame_size := cast(s64) (fh & 0xffff);
+    header_size := 8 + 16 * channels;
+    num_slices := (samples + 19) / 20;
+    if channels != want_channels || samplerate != want_samplerate || frame_size < header_size || frame_size > size || num_slices > 256 {
+        return 0, 0;
+    }
+    if num_slices * channels > (frame_size - header_size) / 8 {
+        return 0, 0;
+    }
+
+    pos: s64 = 8;
+    lms: [8]Lms;
+    c := 0;
+    while c < channels {
+        hbits := read_u64(bytes, start + pos);
+        pos += 8;
+        wbits := read_u64(bytes, start + pos);
+        pos += 8;
+        for i in 0..<4 {
+            lms[c].history[i] = cast(s32) (cast(s16) (hbits >> 48));
+            hbits = hbits << 16;
+            lms[c].weights[i] = cast(s32) (cast(s16) (wbits >> 48));
+            wbits = wbits << 16;
+        }
+        c += 1;
+    }
+
+    si2 := 0;
+    while si2 < samples {
+        c2 := 0;
+        while c2 < channels {
+            slice := read_u64(bytes, start + pos);
+            pos += 8;
+            sf := cast(s64) ((slice >> 60) & 0xf);
+            slice = slice << 4;
+            slice_start := si2 * channels + c2;
+            end_samples := si2 + 20;
+            if samples < end_samples { end_samples = samples; }
+            slice_end := end_samples * channels + c2;
+            si := slice_start;
+            while si < slice_end {
+                predicted := lms_predict(*lms[c2]);
+                quantized := cast(s64) ((slice >> 61) & 7);
+                dequantized := TABLES.dequant[sf * 8 + quantized];
+                reconstructed := clamp_s16(predicted + dequantized);
+                out[out_base + si] = cast(s16) reconstructed;
+                slice = slice << 3;
+                lms_update(*lms[c2], reconstructed, dequantized);
+                si += channels;
+            }
+            c2 += 1;
+        }
+        si2 += 20;
+    }
+    return pos, samples;
+}
+
+// Encodes interleaved s16 samples (channels * samples-per-channel) at
+// samplerate into .qoa bytes. Gives "" when the parameters are invalid.
+encode :: (samples: []s16, channels: s64, samplerate: s64) -> string {
+    if channels <= 0 || channels > 8 || samplerate <= 0 || samplerate > 0xffffff || samples.count <= 0 {
+        return "";
+    }
+    total := samples.count / channels;
+    if total <= 0 { return ""; }
+    num_frames := (total + 5119) / 5120;
+    num_slices := (total + 19) / 20;
+    encoded_size := 8 + num_frames * 8 + num_frames * 16 * channels + num_slices * 8 * channels;
+    buf := alloc(encoded_size);
+    header: u64 = (cast(u64) 0x716f6166 << 32) | cast(u64) total;
+    write_u64(buf, 0, header);
+    lms_arr: [8]Lms;
+    for c in 0..<channels {
+        lms_arr[c].weights[0] = 0;
+        lms_arr[c].weights[1] = 0;
+        lms_arr[c].weights[2] = -8192;
+        lms_arr[c].weights[3] = 16384;
+        for i in 0..<4 {
+            lms_arr[c].history[i] = 0;
+        }
+    }
+    p := 8;
+    sample_index: s64 = 0;
+    while sample_index < total {
+        frame_len := 5120;
+        rem := total - sample_index;
+        if rem < frame_len { frame_len = rem; }
+        fs := samples[sample_index * channels ..< (sample_index + frame_len) * channels];
+        used := encode_frame(fs, channels, samplerate, frame_len, lms_arr, buf, p);
+        p += used;
+        sample_index += frame_len;
+    }
+    return string{buf, encoded_size};
+}
+
+// Decodes .qoa bytes. Gives the decoded interleaved s16 samples and the
+// description; an invalid or too-short input gives an empty slice and a
+// zero description.
+decode :: (bytes: string) -> []s16, Desc {
+    none: []s16;
+    d: Desc;
+    if bytes.count < 16 { return none, d; }
+    fh := read_u64(bytes, 0);
+    if (fh >> 32) != 0x716f6166 { return none, d; }
+    total_u: u64 = fh & 0xffffffff;
+    if total_u == 0 { return none, d; }
+    frame_h := read_u64(bytes, 8);
+    channels := cast(s64) ((frame_h >> 56) & 0xff);
+    samplerate := cast(s64) ((frame_h >> 32) & 0xffffff);
+    if channels == 0 || total_u == 0 || samplerate == 0 || channels > 8 {
+        return none, d;
+    }
+    total := cast(s64) total_u;
+    num_frames := (total + 5119) / 5120;
+    total_samples := num_frames * 5120 * channels;
+    if total_samples > 0x7fffffff { return none, d; }
+    ptr := cast(*s16) alloc(total_samples * 2);
+    buf := []s16{ptr, total_samples};
+    p := 8;
+    sample_index: s64 = 0;
+    frame_len: s64 = 0;
+    while true {
+        fs, fl := decode_frame(bytes, p, bytes.count - p, channels, samplerate, buf, sample_index * channels);
+        p += fs;
+        frame_len = fl;
+        sample_index += frame_len;
+        if !(frame_len == 5120 && sample_index < total) { break; }
+    }
+    d.channels = channels;
+    d.samplerate = samplerate;
+    d.samples = sample_index;
+    return []s16{ptr, sample_index * channels}, d;
+}
+
+// --- Deterministic test signals (integer arithmetic only, so C and Joy
+// make the same samples) ---
+
+make_mono_triangle_lcg :: () -> []s16 {
+    n: s64 = 5000;
+    p := cast(*s16) alloc(n * 2);
+    state: u32 = 12345;
+    for i in 0..<n {
+        state = state * 1664525 + 1013904223;
+        noise := cast(s64) ((state >> 16) & 0xffff) - 32768;
+        ph := i % 64;
+        tri: s64 = 0;
+        if ph < 32 {
+            tri = -16000 + ph * 1000;
+        } else {
+            tri = 16000 - (ph - 32) * 1000;
+        }
+        p[i] = cast(s16) ((tri * 3) / 4 + noise / 2);
+    }
+    return []s16{p, n};
+}
+
+make_stereo_loud_quiet_peaks :: () -> []s16 {
+    n: s64 = 3 * 5120 + 777;
+    p := cast(*s16) alloc(n * 2 * 2);
+    sl: u32 = 0x13579BDF;
+    sr: u32 = 0x2468ACE1;
+    for i in 0..<n {
+        sl = sl * 1664525 + 1013904223;
+        sr = sr * 1664525 + 1013904223;
+        nl := cast(s64) ((sl >> 12) & 0xffff) - 32768;
+        nr := cast(s64) ((sr >> 12) & 0xffff) - 32768;
+
+        phl := i % 160;
+        tril: s64 = 0;
+        if phl < 80 {
+            tril = -16000 + phl * 400;
+        } else {
+            tril = 16000 - (phl - 80) * 400;
+        }
+        segl := (i / 1024) % 4;
+        left: s64 = 0;
+        if (segl & 1) == 0 {
+            left = tril / 8 + nl / 16;
+        } else {
+            left = (tril * 7) / 8 + nl / 2;
+        }
+
+        phr := i % 250;
+        sqr: s64 = 18000;
+        if phr < 125 { sqr = -18000; }
+        segr := ((i + 512) / 1024) % 4;
+        right: s64 = 0;
+        if (segr & 1) == 0 {
+            right = sqr / 10 + nr / 20;
+        } else {
+            right = (sqr * 4) / 5 + nr / 3;
+        }
+
+        if i % 4096 == 100 { left = 32767; }
+        if i % 4096 == 200 { left = -32768; }
+        if i % 4096 == 300 { right = -32768; }
+        if i % 4096 == 400 { right = 32767; }
+
+        p[2 * i] = cast(s16) left;
+        p[2 * i + 1] = cast(s16) right;
+    }
+    return []s16{p, n * 2};
+}
+
+make_silence :: () -> []s16 {
+    n: s64 = 300;
+    p := cast(*s16) alloc(n * 2);
+    return []s16{p, n};
+}
+
+make_one_sample :: () -> []s16 {
+    p := cast(*s16) alloc(2);
+    p[0] = 12345;
+    return []s16{p, 1};
+}
+
+// Encodes and decodes a signal and prints its result line: name, channels,
+// samplerate, samples per channel, encoded size, sha256 of the encoded
+// bytes, decoded samples per channel, and sha256 of the decoded samples as
+// little-endian s16.
+print_signal :: (name: string, samples: []s16, channels: s64, samplerate: s64) {
+    enc := encode(samples, channels, samplerate);
+    dec, desc := decode(enc);
+    nbytes := dec.count * 2;
+    bp := alloc(nbytes);
+    for i in 0..<dec.count {
+        v := cast(s64) dec[i] & 0xffff;
+        bp[2 * i] = cast(u8) (v & 0xff);
+        bp[2 * i + 1] = cast(u8) (v >> 8);
+    }
+    raw := string{bp, nbytes};
+    enc_hex := hash.digest_hex(hash.sha256(enc));
+    dec_hex := hash.digest_hex(hash.sha256(raw));
+    print("% channels=% samplerate=% samples=% encoded_size=% sha256=% decoded_samples=% decoded_sha256=%\n",
+        name, channels, samplerate, samples.count / channels, enc.count, enc_hex, desc.samples, dec_hex);
+    free(enc_hex.data);
+    free(dec_hex.data);
+    free(raw.data);
+    free(cast(*u8) dec.data);
+    free(enc.data);
+}
+
+// --- Tests: reference bytes and decoded values from qoa.h ---
+
+test_20_sample_bytes :: () @test {
+    x: [20]s16;
+    x[0] = 1000; x[1] = 2000; x[2] = 3000; x[3] = 4000; x[4] = 5000;
+    x[5] = 6000; x[6] = 7000; x[7] = 8000; x[8] = 9000; x[9] = 10000;
+    x[10] = -12000; x[11] = -10000; x[12] = -8000; x[13] = -6000; x[14] = -4000;
+    x[15] = -2000; x[16] = 0; x[17] = 2000; x[18] = 4000; x[19] = 6000;
+    enc := encode(x[0..<20], 1, 8000);
+    assert(enc.count == 40, "t20 encoded size");
+    assert(str.equal(enc, "\x71\x6f\x61\x66\x00\x00\x00\x14\x01\x00\x1f\x40\x00\x14\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe0\x00\x40\x00\xf0\x41\x04\x10\x7c\x8c\x82\x08"), "t20 encoded bytes");
+    free(enc.data);
+}
+
+test_1_sample_header_and_bytes :: () @test {
+    x: [1]s16;
+    x[0] = 12345;
+    enc := encode(x[0..<1], 1, 8000);
+    assert(enc.count == 40, "t1 encoded size");
+    assert(str.equal(enc[0..<8], "\x71\x6f\x61\x66\x00\x00\x00\x01"), "t1 file header");
+    assert(str.equal(enc, "\x71\x6f\x61\x66\x00\x00\x00\x01\x01\x00\x1f\x40\x00\x01\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe0\x00\x40\x00\xec\x00\x00\x00\x00\x00\x00\x00"), "t1 encoded bytes");
+    dec, desc := decode(enc);
+    assert(desc.channels == 1 && desc.samplerate == 8000 && desc.samples == 1, "t1 description");
+    assert(dec.count == 1 && dec[0] == 12005, "t1 decoded sample");
+    free(enc.data);
+    free(cast(*u8) dec.data);
+}
+
+test_stereo_23_sample_bytes :: () @test {
+    x: [46]s16;
+    for i in 0..<23 {
+        x[2 * i] = cast(s16) (i * 1000 - 11000);
+        x[2 * i + 1] = cast(s16) (15000 - i * 1300);
+    }
+    enc := encode(x[0..<46], 2, 44100);
+    assert(enc.count == 80, "t23 encoded size");
+    assert(str.equal(enc, "\x71\x6f\x61\x66\x00\x00\x00\x17\x02\x00\xac\x44\x00\x17\x00\x48\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe0\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe0\x00\x40\x00\xef\x89\x69\x82\x08\x20\x10\x40\xed\xc9\x00\x80\xd1\x0d\x12\x08\x5f\x00\x00\x00\x00\x00\x00\x00\x6e\x40\x00\x00\x00\x00\x00\x00"), "t23 encoded bytes");
+    dec, desc := decode(enc);
+    assert(desc.channels == 2 && desc.samplerate == 44100 && desc.samples == 23, "t23 description");
+    assert(dec.count == 46, "t23 decoded count");
+    free(enc.data);
+    free(cast(*u8) dec.data);
+}
+
+test_21_sample_two_slices_bytes :: () @test {
+    x: [21]s16;
+    for i in 0..<21 {
+        x[i] = cast(s16) (i * 300 - 3000);
+    }
+    enc := encode(x[0..<21], 1, 8000);
+    assert(enc.count == 48, "t21 encoded size");
+    assert(str.equal(enc, "\x71\x6f\x61\x66\x00\x00\x00\x15\x01\x00\x1f\x40\x00\x15\x00\x28\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe0\x00\x40\x00\x8f\x81\x20\x82\x09\x00\x82\x01\x2a\x00\x00\x00\x00\x00\x00\x00"), "t21 encoded bytes");
+    free(enc.data);
+}
+
+test_decode_t20_samples :: () @test {
+    enc := "\x71\x6f\x61\x66\x00\x00\x00\x14\x01\x00\x1f\x40\x00\x14\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe0\x00\x40\x00\xf0\x41\x04\x10\x7c\x8c\x82\x08";
+    dec, desc := decode(enc);
+    assert(desc.channels == 1 && desc.samplerate == 8000 && desc.samples == 20, "t20 decode description");
+    assert(dec.count == 20, "t20 decode count");
+    exp: [20]s16;
+    exp[0] = 1536; exp[1] = 1554; exp[2] = 3108; exp[3] = 3198; exp[4] = 4824;
+    exp[5] = 5062; exp[6] = 6836; exp[7] = 7307; exp[8] = 9314; exp[9] = 10119;
+    exp[10] = -3412; exp[11] = -10279; exp[12] = -6709; exp[13] = -5248; exp[14] = -4441;
+    exp[15] = -1497; exp[16] = 222; exp[17] = 3135; exp[18] = 3838; exp[19] = 5067;
+    for i in 0..<20 {
+        assert(dec[i] == exp[i], "t20 decoded sample");
+    }
+    free(cast(*u8) dec.data);
+}
+
+test_silence_roundtrip :: () @test {
+    x: [300]s16;
+    enc := encode(x[0..<300], 1, 8000);
+    assert(enc.count == 152, "silence encoded size");
+    dec, desc := decode(enc);
+    assert(desc.channels == 1 && desc.samplerate == 8000 && desc.samples == 300, "silence description");
+    assert(dec.count == 300, "silence decoded count");
+    for i in 0..<300 {
+        assert(dec[i] >= -1 && dec[i] <= 1, "silence decoded near zero");
+    }
+    free(enc.data);
+    free(cast(*u8) dec.data);
+}
+
+test_stereo_roundtrip_properties :: () @test {
+    x: [54]s16;
+    for i in 0..<27 {
+        x[2 * i] = cast(s16) (i * 1000 - 10000);
+        x[2 * i + 1] = cast(s16) (12000 - i * 900);
+    }
+    enc := encode(x[0..<54], 2, 44100);
+    assert(enc.count == 80, "stereo 27 file size");
+    assert(str.equal(enc[0..<8], "\x71\x6f\x61\x66\x00\x00\x00\x1b"), "stereo 27 file header");
+    dec1, desc1 := decode(enc);
+    assert(desc1.channels == 2 && desc1.samplerate == 44100 && desc1.samples == 27, "stereo 27 description");
+    assert(dec1.count == 54, "stereo 27 decoded count");
+    dec2, desc2 := decode(enc);
+    assert(desc2.channels == 2 && desc2.samplerate == 44100 && desc2.samples == 27, "stereo 27 second description");
+    assert(dec2.count == 54, "stereo 27 second count");
+    for i in 0..<54 {
+        assert(dec1[i] == dec2[i], "stereo 27 decode deterministic");
+    }
+    free(enc.data);
+    free(cast(*u8) dec1.data);
+    free(cast(*u8) dec2.data);
+}
+
+test_constant_roundtrip_properties :: () @test {
+    x: [200]s16;
+    for i in 0..<200 {
+        x[i] = 1000;
+    }
+    enc := encode(x[0..<200], 1, 8000);
+    assert(enc.count == 112, "constant 200 file size");
+    dec, desc := decode(enc);
+    assert(desc.channels == 1 && desc.samplerate == 8000 && desc.samples == 200, "constant 200 description");
+    assert(dec.count == 200, "constant 200 decoded count");
+    for i in 0..<200 {
+        assert(dec[i] >= 744 && dec[i] <= 1256, "constant 200 decoded near 1000");
+    }
+    free(enc.data);
+    free(cast(*u8) dec.data);
+}
+
+// Runs every test case; a failed one stops the program at its assert.
+run_all :: () {
+    test_20_sample_bytes();
+    test_1_sample_header_and_bytes();
+    test_stereo_23_sample_bytes();
+    test_21_sample_two_slices_bytes();
+    test_decode_t20_samples();
+    test_silence_roundtrip();
+    test_stereo_roundtrip_properties();
+    test_constant_roundtrip_properties();
+}
+
+#run run_all();     // the same cases at compile time
+
+main :: () -> s64 {
+    run_all();
+    s1 := make_mono_triangle_lcg();
+    print_signal("mono_triangle_lcg", s1, 1, 8000);
+    s2 := make_stereo_loud_quiet_peaks();
+    print_signal("stereo_loud_quiet_peaks", s2, 2, 44100);
+    s3 := make_silence();
+    print_signal("silence_300", s3, 1, 8000);
+    s4 := make_one_sample();
+    print_signal("one_sample", s4, 1, 8000);
+    free(cast(*u8) s1.data);
+    free(cast(*u8) s2.data);
+    free(cast(*u8) s3.data);
+    free(cast(*u8) s4.data);
+    print("qoa: 8 tests passed\n");
+    return 0;
+}

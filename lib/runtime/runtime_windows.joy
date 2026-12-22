@@ -1,0 +1,186 @@
+// runtime_windows.joy: what the runtime (runtime.joy) needs of Windows x64:
+// kernel32 procedures.
+
+rt_kernel32 :: #library "kernel32";
+rt_GetProcessHeap :: () -> *u8 #foreign rt_kernel32 "GetProcessHeap";
+rt_HeapAlloc :: (heap: *u8, flags: u32, size: u64) -> *u8 #foreign rt_kernel32 "HeapAlloc";
+rt_HeapReAlloc :: (heap: *u8, flags: u32, p: *u8, size: u64) -> *u8 #foreign rt_kernel32 "HeapReAlloc";
+rt_HeapFree :: (heap: *u8, flags: u32, p: *u8) -> s32 #foreign rt_kernel32 "HeapFree";
+rt_VirtualAlloc :: (p: *u8, size: u64, kind: u32, protect: u32) -> *u8 #foreign rt_kernel32 "VirtualAlloc";
+rt_VirtualFree :: (p: *u8, size: u64, kind: u32) -> s32 #foreign rt_kernel32 "VirtualFree";
+rt_GetStdHandle :: (which: s32) -> *u8 #foreign rt_kernel32 "GetStdHandle";
+rt_WriteFile :: (h: *u8, bytes: *u8, n: u32, done: *u32, ov: *u8) -> s32 #foreign rt_kernel32 "WriteFile";
+rt_exit :: (code: u32) #foreign rt_kernel32 "ExitProcess";
+
+RT_PAGE :: 4096;
+RT_HEAP_ZERO_MEMORY :: 8;
+RT_MEM_COMMIT_RESERVE :: 0x3000;
+RT_MEM_RELEASE :: 0x8000;
+RT_PAGE_READWRITE :: 4;
+RT_STD_OUTPUT :: -11;
+RT_STD_ERROR :: -12;
+RT_MEM_DECOMMIT :: 0x4000;
+RT_PAGE_NOACCESS :: 1;
+
+// The heap allocator: the process heap.
+runtime_heap_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_memory: *u8, data: *u8) -> *u8 {
+    heap := rt_GetProcessHeap();
+    if mode == .ALLOCATE || (mode == .RESIZE && old_memory == null) {
+        return rt_HeapAlloc(heap, RT_HEAP_ZERO_MEMORY, cast(u64) size);
+    }
+    if mode == .RESIZE {
+        return rt_HeapReAlloc(heap, RT_HEAP_ZERO_MEMORY, old_memory, cast(u64) size);
+    }
+    if mode == .FREE && old_memory != null { rt_HeapFree(heap, 0, old_memory); }
+    return null;
+}
+
+// size bytes of zeroed memory on pages of its own, or null.
+rt_pages_get :: (size: s64) -> *u8 {
+    return rt_VirtualAlloc(null, cast(u64) size, RT_MEM_COMMIT_RESERVE, RT_PAGE_READWRITE);
+}
+
+// Gives the pages at p, from rt_pages_get(size), back.
+rt_pages_free :: (p: *u8, size: s64) {
+    rt_VirtualFree(p, 0, RT_MEM_RELEASE);
+}
+
+// A use of the page at p stops the program.
+rt_page_guard :: (p: *u8) {
+    old: u32;
+    rt_VirtualProtect(p, RT_PAGE, RT_PAGE_NOACCESS, *old);
+}
+
+// Takes the memory of the pages at p away; they stay reserved, so they
+// can no longer be used and are never given again.
+rt_pages_drop :: (p: *u8, size: s64) {
+    rt_VirtualFree(p, cast(u64) size, RT_MEM_DECOMMIT);
+}
+
+rt_VirtualProtect :: (p: *u8, size: u64, protect: u32, old: *u32) -> s32 #foreign rt_kernel32 "VirtualProtect";
+rt_RtlCaptureStackBackTrace :: (skip: u32, n: u32, frames: *u64, hash: *u32) -> u16 #foreign rt_kernel32 "RtlCaptureStackBackTrace";
+rt_lock :: (lock: **u8) #foreign rt_kernel32 "AcquireSRWLockExclusive";
+rt_unlock :: (lock: **u8) #foreign rt_kernel32 "ReleaseSRWLockExclusive";
+
+// Puts in frames the return addresses from the caller of rt_track_do's
+// caller (runtime_track_proc), or from the frame above it, 0 for none.
+rt_track_stack :: (frames: *u64) {
+    for f in 0..<RT_TRACK_FRAMES { frames[f] = 0; }
+    rt_RtlCaptureStackBackTrace(3, RT_TRACK_FRAMES, frames, null);
+}
+
+runtime_write :: (p: *u8, n: s64) {
+    done: u32;
+    rt_WriteFile(rt_GetStdHandle(RT_STD_ERROR), p, cast(u32) n, *done, null);
+}
+
+rt_out :: (p: *u8, n: s64) {
+    if n <= 0 { return; }
+    done: u32;
+    rt_WriteFile(rt_GetStdHandle(RT_STD_OUTPUT), p, cast(u32) n, *done, null);
+}
+
+// --- Stack traces and crashes (docs/plan/joyc-abi-debug.md) ---
+
+rt_RtlCaptureContext :: (registers: *u8) #foreign rt_kernel32 "RtlCaptureContext";
+rt_RtlLookupFunctionEntry :: (pc: u64, image_base: *u64, history: *u8) -> *u8 #foreign rt_kernel32 "RtlLookupFunctionEntry";
+rt_RtlVirtualUnwind :: (kind: u32, image_base: u64, pc: u64, entry: *u8, registers: *u8, handler_data: **u8, establisher: *u64, pointers: *u8) -> *u8 #foreign rt_kernel32 "RtlVirtualUnwind";
+rt_SetUnhandledExceptionFilter :: (filter: (*u8) -> s32) -> *u8 #foreign rt_kernel32 "SetUnhandledExceptionFilter";
+
+// A CONTEXT record (1,232 bytes, 16-byte aligned) for the walk.
+rt_trace_buffer: [1248]u8;
+RT_CONTEXT_SIZE :: 1232;
+RT_CONTEXT_RSP :: 0x98;
+RT_CONTEXT_RIP :: 0xF8;
+
+// Writes the stack trace from the caller on standard error: a line
+// "  <file>:<line>: <procedure>" for each frame of a procedure of the
+// program, innermost first, at most RT_TRACE_MAX of them and then "  ..."
+// if there are more. joy run prints the interpreter's own trace in place
+// of this one, by the same rules.
+runtime_trace_print :: () {
+    if runtime_trace == null { return; }
+    c := rt_trace_registers();
+    rt_RtlCaptureContext(c);
+    rt_trace_walk(c, false);
+}
+
+rt_trace_registers :: () -> *u8 {
+    p := cast(s64) *rt_trace_buffer[0];
+    return cast(*u8) ((p + 15) & ~15);
+}
+
+// Walks the stack from the registers in c with the unwind data. fault:
+// the first pc is the instruction that faulted, not a return address.
+rt_trace_walk :: (c: *u8, fault: bool) {
+    rip := cast(*u64) *c[RT_CONTEXT_RIP];
+    rsp := cast(*u64) *c[RT_CONTEXT_RSP];
+    first := fault;
+    shown := 0;
+    if fault && rip.* == 0 {
+        // A call through a null procedure value: the return address is at
+        // rsp, in the frame of the caller.
+        sp := cast(*u64) cast(s64) rsp.*;
+        rip.* = sp.*;
+        rsp.* = rsp.* + 8;
+        first = false;
+    }
+    for k in 0..<0x100000 {
+        pc := rip.*;
+        if pc == 0 { return; }
+        at := pc - 1;
+        if first { at = pc; }
+        if rt_trace_frame(at, shown < RT_TRACE_MAX) {
+            if shown == RT_TRACE_MAX {
+                runtime_write_text("  ...\n");
+                return;
+            }
+            shown += 1;
+        }
+        first = false;
+        base: u64 = 0;
+        entry := rt_RtlLookupFunctionEntry(pc, *base, null);
+        if entry == null {
+            // A procedure with no prologue: the return address is at rsp.
+            sp := cast(*u64) cast(s64) rsp.*;
+            rip.* = sp.*;
+            rsp.* = rsp.* + 8;
+        } else {
+            data: *u8 = null;
+            establisher: u64 = 0;
+            rt_RtlVirtualUnwind(0, base, pc, entry, c, *data, *establisher, null);
+        }
+    }
+}
+
+// Run by the start code of a program after runtime_init: an exception
+// that nothing handles prints its name and the stack trace.
+runtime_crash_setup :: () #c_abi {
+    rt_SetUnhandledExceptionFilter(runtime_crash);
+}
+
+// "<what> (exception 0x<code>)", the stack trace from the instruction
+// that faulted, and the exception code as the exit code, as Windows gives
+// with no handler.
+runtime_crash :: (info: *u8) -> s32 #c_abi {
+    record := (cast(**u8) info).*;
+    registers := (cast(**u8) *info[8]).*;
+    code := (cast(*u32) record).*;
+    what := "exception";
+    if code == 0xC0000005 { what = "access violation"; }
+    else if code == 0xC0000094 { what = "integer division by zero"; }
+    else if code == 0xC0000095 { what = "integer overflow"; }
+    else if code == 0xC00000FD { what = "stack overflow"; }
+    else if code == 0xC000001D { what = "illegal instruction"; }
+    runtime_write_text(what);
+    runtime_write_text(" (exception 0x");
+    runtime_write_number(cast(u64) code, 16);
+    runtime_write_text(")\n");
+    if runtime_trace != null {
+        c := rt_trace_registers();
+        for i in 0..<RT_CONTEXT_SIZE { c[i] = registers[i]; }
+        rt_trace_walk(c, true);
+    }
+    rt_exit(code);
+    return 0;
+}

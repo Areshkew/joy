@@ -1,0 +1,538 @@
+// check_expr.joy: types of expressions.
+//
+// Types are checked both ways (bidirectional, P05): check_expr gets the
+// type the context expects, or null. Constants, float literals, null,
+// .NAME and .{} take their type from the context. When the checker knows
+// the value of an expression it turns the node into N_CONST.
+
+name_data: *Name;
+name_count: *Name;
+
+check_init :: () {
+    name_data = intern_cstr("data");
+    name_count = intern_cstr("count");
+}
+
+// Checks e and returns its type: null for a call with no return value,
+// a tuple for a call with several.
+check_expr :: (e: *Node, expected: *Type) -> *Type {
+    t: *Type;
+    k := e.kind;
+    if is_constant(e) { t = check_constant(e, expected); }
+    else if k == N_FLOAT { t = check_float(e, expected); }
+    else if k == N_STRING {
+        t = ty_string;
+        if expected == ty_ptr_u8 { t = ty_ptr_u8; }
+    }
+    else if k == N_BOOL { t = ty_bool; }
+    else if k == N_NULL {
+        if expected == null || (expected.kind != TY_POINTER && expected.kind != TY_PROC) {
+            fail(e.pos, "null needs a pointer type from the context");
+        }
+        t = expected;
+    }
+    else if k == N_NAME { t = check_name(e, lookup(e.name)); }
+    else if k == N_FIELD { t = check_field(e); }
+    else if k == N_ENUM_DOT { t = check_enum_dot(e, expected); }
+    else if k == N_UNARY { t = check_unary(e, expected); }
+    else if k == N_BINARY { t = check_binary(e, expected); }
+    else if k == N_CALL { t = check_call(e); }
+    else if k == N_INDEX { t = check_index(e); }
+    else if k == N_SLICING { t = check_slicing(e); }
+    else if k == N_DEREF {
+        base := check_value(e.a, null);
+        if base.kind != TY_POINTER { fail_type(e.pos, "'.*' needs a pointer, got ", base, ""); }
+        complete_type(base.elem, e.pos);
+        t = base.elem;
+    }
+    else if k == N_CAST { t = check_cast(e); }
+    else if k == N_LITERAL { t = check_literal(e, expected); }
+    else { fail(e.pos, "expected an expression"); }
+    e.ty = t;
+    return t;
+}
+
+// check_expr for a place that needs one value.
+check_value :: (e: *Node, expected: *Type) -> *Type {
+    t := check_expr(e, expected);
+    if t == null { fail(e.pos, "this call returns no value"); }
+    if t.kind == TY_TUPLE {
+        fail(e.pos, "this call returns several values; receive them with 'a, b := f();'");
+    }
+    return t;
+}
+
+// Checks e against type t.
+expect :: (e: *Node, t: *Type) {
+    expect_type(e, check_value(e, t), t);
+}
+
+// Reports an error if got is not t. A fixed array [N]T becomes a slice
+// []T where a slice is expected (joy1.md section 5).
+expect_type :: (e: *Node, got: *Type, t: *Type) {
+    if got == t { return; }
+    if t.kind == TY_SLICE && got.kind == TY_ARRAY && got.elem == t.elem {
+        inner := new_node(0, 0);
+        mem_copy(cast(*u8) inner, cast(*u8) e, size_of(Node));
+        e.kind = N_TO_SLICE;
+        e.a = inner;
+        e.ty = t;
+        return;
+    }
+    fail_expected_type(e.pos, t, got);
+}
+
+// An integer constant takes the expected integer type, or s64. Where a
+// float is expected it becomes that float.
+check_constant :: (e: *Node, expected: *Type) -> *Type {
+    fold_constant(e);
+    neg := cv_neg;
+    mag := cv_mag;
+    e.kind = N_CONST;
+    if is_float(expected) {
+        e.ival = float_from_int(neg, mag, expected.size == 4, e.pos);
+        e.neg = false;
+        return expected;
+    }
+    t := ty_s64;
+    if is_int(expected) { t = expected; }
+    if !const_fits(neg, mag, t) { fail_no_fit(e.pos, neg, mag, t); }
+    e.neg = neg;
+    e.ival = mag;
+    return t;
+}
+
+// A FLOAT literal: f32 or f64 from the context, else f64.
+check_float :: (e: *Node, expected: *Type) -> *Type {
+    t := ty_f64;
+    if is_float(expected) { t = expected; }
+    e.ival = float_from_text(e.str, e.str_len, t.size == 4, e.pos);
+    e.kind = N_CONST;
+    return t;
+}
+
+// A name used as a value.
+check_name :: (e: *Node, d: *Decl) -> *Type {
+    if d == null { fail_name(e.pos, "unknown name '", e.name, "'"); }
+    k := d.kind;
+    e.decl = d;
+    if k == DK_LOCAL || k == DK_PARAM { return d.ty; }
+    if k == DK_GLOBAL {
+        if d.state != 2 { fail(e.pos, "the initial value of a global must be a constant"); }
+        return d.ty;
+    }
+    if k == DK_PROC || k == DK_FOREIGN {
+        check_signature(d);
+        if d.ty.ret != null && d.ty.ret.kind == TY_TUPLE {
+            fail_name(e.pos, "'", e.name, "' returns several values, so it cannot be used as a value");
+        }
+        return d.ty;
+    }
+    if k == DK_TYPE { fail_name(e.pos, "'", e.name, "' is a type, not a value"); }
+    if k == DK_LIBRARY { fail_name(e.pos, "'", e.name, "' is a library, not a value"); }
+    if k == DK_MODULE { fail_name(e.pos, "'", e.name, "' is a module, not a value"); }
+    fail_name(e.pos, "'", e.name, "' is not a value");
+    return null;
+}
+
+// The type named by expression e (a NAME or module.NAME), or null.
+type_named_by :: (e: *Node) -> *Type {
+    d: *Decl;
+    if e.kind == N_NAME {
+        if e.name.builtin != null { return e.name.builtin; }
+        d = lookup(e.name);
+    } else if e.kind == N_FIELD {
+        m := module_of(e.a);
+        if m == null { return null; }
+        d = lookup_in(m, e.name);
+    }
+    if d == null || d.kind != DK_TYPE { return null; }
+    return decl_type(d);
+}
+
+// The value v of enum t, as a constant node.
+make_enum_const :: (e: *Node, t: *Type, name: *Name) -> *Type {
+    complete_type(t, e.pos);
+    v := find_enum_value(t.values, name);
+    if v == null {
+        err_start(e.pos);
+        err_text("enum '");
+        err_name(t.name);
+        err_text("' has no value '");
+        err_name(name);
+        err_text("'");
+        err_end();
+    }
+    e.kind = N_CONST;
+    e.neg = v.neg;
+    e.ival = v.mag;
+    return t;
+}
+
+// a.name: a module member, an enum value, a struct member, or the data
+// or count of a slice.
+check_field :: (e: *Node) -> *Type {
+    base := e.a;
+    m := module_of(base);
+    if m != null {
+        d := qualified(m, base, e.name, e.pos);
+        e.kind = N_NAME;
+        e.a = null;
+        return check_name(e, d);
+    }
+    named := type_named_by(base);
+    if named != null {
+        if named.kind == TY_ENUM { return make_enum_const(e, named, e.name); }
+        fail_type(base.pos, "'", named, "' is a type, not a value");
+    }
+    bt := check_value(base, null);
+    st := bt;
+    if bt.kind == TY_POINTER && (bt.elem.kind == TY_STRUCT || bt.elem.kind == TY_SLICE) {
+        st = bt.elem;
+        e.op = 1;
+    }
+    if st.kind == TY_STRUCT {
+        complete_type(st, e.pos);
+        f := find_field(st.fields, e.name);
+        if f == null {
+            err_start(e.pos);
+            err_text("struct '");
+            err_name(st.name);
+            err_text("' has no member '");
+            err_name(e.name);
+            err_text("'");
+            err_end();
+        }
+        e.ival = f.offset;
+        return f.ty;
+    }
+    if st.kind == TY_SLICE {
+        if e.name == name_data { return pointer_to(st.elem); }
+        if e.name == name_count {
+            e.ival = 8;
+            return ty_s64;
+        }
+        fail_name(e.pos, "a slice has 'data' and 'count', not '", e.name, "'");
+    }
+    err_start(e.pos);
+    err_text("'.");
+    err_name(e.name);
+    err_text("' needs a struct or a pointer to a struct, got ");
+    err_type(bt);
+    err_end();
+    return null;
+}
+
+check_enum_dot :: (e: *Node, expected: *Type) -> *Type {
+    if !is_enum(expected) { fail_name(e.pos, "'.", e.name, "' needs an enum type from the context"); }
+    return make_enum_const(e, expected, e.name);
+}
+
+// Can e take its type from the other side of a binary operator?
+is_float_literal :: (e: *Node) -> bool {
+    if e.kind == N_FLOAT { return true; }
+    return e.kind == N_UNARY && e.op == #char "-" && is_float_literal(e.a);
+}
+
+is_flexible :: (e: *Node) -> bool {
+    k := e.kind;
+    return k == N_NULL || k == N_ENUM_DOT || is_float_literal(e) || is_constant(e);
+}
+
+// Writes "'<op>' " for an operator message.
+err_op :: (op: s64) {
+    err_text("'");
+    err_punct(op);
+    err_text("' ");
+}
+
+fail_op :: (pos: s64, op: s64, message: *u8, t: *Type) {
+    err_start(pos);
+    err_op(op);
+    err_text(message);
+    if t != null { err_type(t); }
+    err_end();
+}
+
+check_unary :: (e: *Node, expected: *Type) -> *Type {
+    op := e.op;
+    if op == #char "-" || op == #char "~" {
+        t := check_value(e.a, expected);
+        if op == #char "~" && !is_int(t) { fail_op(e.pos, op, "needs an integer, got ", t); }
+        if !is_int(t) && !is_float(t) { fail_op(e.pos, op, "needs an integer or a float, got ", t); }
+        if e.a.kind == N_CONST && is_float(t) {
+            // -1.5: flip the sign bit.
+            e.kind = N_CONST;
+            e.neg = false;
+            e.ival = e.a.ival ^ (1 << (t.size * 8 - 1));
+        }
+        return t;
+    }
+    if op == #char "!" {
+        expect(e.a, ty_bool);
+        return ty_bool;
+    }
+    // '*': the address of a place.
+    a := e.a;
+    if const_decl_of(a) != null { fail_name(e.pos, "'", a.name, "' is a constant; it has no address"); }
+    t := check_value(a, null);
+    if !is_place(a) {
+        fail(e.pos, "'*' can only take the address of a variable, field, element or dereference");
+    }
+    return pointer_to(t);
+}
+
+// Variables, fields, elements and dereferences: they have an address.
+is_place :: (e: *Node) -> bool {
+    k := e.kind;
+    if k == N_NAME {
+        dk := e.decl.kind;
+        return dk == DK_LOCAL || dk == DK_PARAM || dk == DK_GLOBAL;
+    }
+    if k == N_FIELD { return e.op == 1 || is_place(e.a); }
+    if k == N_INDEX {
+        bk := e.a.ty.kind;
+        if bk == TY_ARRAY { return is_place(e.a); }
+        return true;
+    }
+    return k == N_DEREF;
+}
+
+check_binary :: (e: *Node, expected: *Type) -> *Type {
+    op := e.op;
+    if op == P_OROR || op == P_ANDAND {
+        expect(e.a, ty_bool);
+        expect(e.b, ty_bool);
+        return ty_bool;
+    }
+    if is_comparison(op) {
+        t := check_pair(e.a, e.b, null);
+        k := t.kind;
+        ok := k == TY_INT || k == TY_FLOAT || k == TY_ENUM;
+        if op == P_EQ || op == P_NE {
+            ok = ok || k == TY_BOOL || k == TY_POINTER || k == TY_PROC;
+        }
+        if !ok { fail_op(e.pos, op, "cannot compare ", t); }
+        return ty_bool;
+    }
+    if op == P_SHL || op == P_SHR {
+        // The count never gives its type to the other side.
+        left := check_value(e.a, expected);
+        right := check_value(e.b, null);
+        if !is_int(left) || !is_int(right) { fail_op(e.pos, op, "needs integers", null); }
+        return left;
+    }
+    t := check_pair(e.a, e.b, expected);
+    if op == #char "+" || op == #char "-" || op == #char "*" || op == #char "/" {
+        if !is_int(t) && !is_float(t) { fail_op(e.pos, op, "needs integers or floats, got ", t); }
+    } else if !is_int(t) {
+        fail_op(e.pos, op, "needs integers, got ", t);
+    }
+    return t;
+}
+
+// Checks two operands that must have the same type, and returns it. A
+// side that can take its type from the context takes the other side's
+// type. If both can, they take the expected number type, else f64 when
+// one is a float literal, else s64.
+check_pair :: (left: *Node, right: *Node, expected: *Type) -> *Type {
+    left_flexible := is_flexible(left);
+    t: *Type;
+    if left_flexible && !is_flexible(right) {
+        t = check_value(right, null);
+        expect(left, t);
+    } else if !left_flexible {
+        t = check_value(left, null);
+        expect(right, t);
+    } else {
+        t = ty_s64;
+        if is_float_literal(left) || is_float_literal(right) { t = ty_f64; }
+        if is_int(expected) || is_float(expected) { t = expected; }
+        expect(left, t);
+        expect(right, t);
+    }
+    return t;
+}
+
+check_call :: (e: *Node) -> *Type {
+    callee := e.a;
+    d: *Decl;
+    if callee.kind == N_NAME {
+        d = lookup(callee.name);
+    } else if callee.kind == N_FIELD {
+        m := module_of(callee.a);
+        if m != null {
+            d = qualified(m, callee.a, callee.name, callee.pos);
+            callee.kind = N_NAME;
+            callee.a = null;
+        }
+    }
+    pt: *Type;
+    if d != null && (d.kind == DK_PROC || d.kind == DK_FOREIGN) {
+        check_signature(d);
+        callee.decl = d;
+        callee.ty = d.ty;
+        pt = d.ty;
+    } else {
+        pt = check_value(callee, null);
+        if pt.kind != TY_PROC { fail_type(e.pos, "cannot call a value of type ", pt, ""); }
+    }
+    n: s64 = 0;
+    arg := e.list;
+    while arg != null {
+        n = n + 1;
+        arg = arg.next;
+    }
+    if n != pt.count {
+        err_start(e.pos);
+        if d != null {
+            err_text("'");
+            err_name(d.name);
+            err_text("'");
+        } else {
+            err_text("the procedure");
+        }
+        err_text(" takes ");
+        err_dec(pt.count);
+        err_text(" arguments, got ");
+        err_dec(n);
+        err_end();
+    }
+    f := pt.fields;
+    arg = e.list;
+    while arg != null {
+        expect(arg, f.ty);
+        f = f.next;
+        arg = arg.next;
+    }
+    return pt.ret;
+}
+
+// The element type of an array, slice or pointer being indexed.
+check_index :: (e: *Node) -> *Type {
+    bt := check_value(e.a, null);
+    it := check_value(e.b, null);
+    if !is_int(it) { fail_type(e.b.pos, "an index must be an integer, got ", it, ""); }
+    k := bt.kind;
+    if k != TY_ARRAY && k != TY_SLICE && k != TY_POINTER {
+        fail_type(e.pos, "cannot index a value of type ", bt, "");
+    }
+    complete_type(bt.elem, e.pos);
+    return bt.elem;
+}
+
+// s[lo..<hi] on a slice or a fixed array.
+check_slicing :: (e: *Node) -> *Type {
+    bt := check_value(e.a, null);
+    if bt.kind != TY_ARRAY && bt.kind != TY_SLICE {
+        fail_type(e.pos, "cannot slice a value of type ", bt, "");
+    }
+    lo := check_value(e.b, null);
+    if !is_int(lo) { fail_type(e.b.pos, "an index must be an integer, got ", lo, ""); }
+    hi := check_value(e.c, null);
+    if !is_int(hi) { fail_type(e.c.pos, "an index must be an integer, got ", hi, ""); }
+    return slice_of(bt.elem);
+}
+
+// cast(T) x (joy0.md section 5 and joy1.md section 3).
+check_cast :: (e: *Node) -> *Type {
+    target := resolve_type(e.b);
+    complete_type(target, e.pos);
+    source := check_value(e.a, null);
+    s := source.kind;
+    t := target.kind;
+    number := s == TY_INT || s == TY_FLOAT;
+    ok := source == target
+        || (number && (t == TY_INT || t == TY_FLOAT))
+        || (s == TY_POINTER && t == TY_POINTER)
+        || (s == TY_POINTER && target == ty_s64)
+        || (source == ty_s64 && t == TY_POINTER)
+        || ((s == TY_BOOL || s == TY_ENUM) && t == TY_INT)
+        || (s == TY_INT && t == TY_ENUM);
+    if !ok {
+        err_start(e.pos);
+        err_text("cannot cast ");
+        err_type(source);
+        err_text(" to ");
+        err_type(target);
+        err_end();
+    }
+    return target;
+}
+
+// The members of a slice type, for []T{data, count}.
+slice_fields :: (t: *Type) -> *Field {
+    data := new_field(name_data, pointer_to(t.elem), 0);
+    count := new_field(name_count, ty_s64, 0);
+    count.offset = 8;
+    data.next = count;
+    return data;
+}
+
+// T{values}, T{name = value}, .{...} and []T{data, count}. After the
+// check every value is an N_NAMED node with the member's offset in ival
+// and its type in ty.
+check_literal :: (e: *Node, expected: *Type) -> *Type {
+    t: *Type;
+    if e.b == null {
+        t = expected;
+        if t == null || (t.kind != TY_STRUCT && t.kind != TY_SLICE) {
+            fail(e.pos, "'.{' needs a struct or slice type from the context");
+        }
+    } else {
+        t = resolve_type(e.b);
+    }
+    complete_type(t, e.pos);
+    fields: *Field;
+    if t.kind == TY_STRUCT {
+        fields = t.fields;
+    } else if t.kind == TY_SLICE {
+        fields = slice_fields(t);
+    } else {
+        fail_type(e.pos, "a literal needs a struct or slice type, got ", t, "");
+    }
+    by_name := e.list != null && e.list.kind == N_NAMED;
+    first: *Node;
+    last: *Node;
+    f := fields;
+    v := e.list;
+    while v != null {
+        next := v.next;
+        if (v.kind == N_NAMED) != by_name {
+            fail(v.pos, "a literal gives all values by position or all by name");
+        }
+        item := v;
+        if by_name {
+            f = find_field(fields, v.name);
+            if f == null {
+                err_start(v.pos);
+                err_type(t);
+                err_text(" has no member '");
+                err_name(v.name);
+                err_text("'");
+                err_end();
+            }
+            w := first;
+            while w != null {
+                if w.name == v.name { fail_name(v.pos, "member '", v.name, "' is given twice"); }
+                w = w.next;
+            }
+            expect(v.a, f.ty);
+        } else {
+            if f == null { fail_type(v.pos, "too many values for ", t, ""); }
+            expect(v, f.ty);
+            item = new_node(N_NAMED, v.pos);
+            item.a = v;
+            item.name = f.name;
+        }
+        item.ival = f.offset;
+        item.ty = f.ty;
+        item.next = null;
+        if first == null { first = item; } else { last.next = item; }
+        last = item;
+        if !by_name { f = f.next; }
+        v = next;
+    }
+    e.list = first;
+    return t;
+}

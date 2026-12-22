@@ -1,0 +1,517 @@
+// wasm.joy: the WebAssembly module that joyc writes (docs/specs/wasm.md):
+// procedure types, functions, the start code, the procedures of the library
+// "wasm", and the file. wasm_cg.joy makes the code of the procedures.
+//
+// The object model (obj.joy) holds the code and data as for the other
+// targets. In obj_code an operand that depends on the whole program (the
+// index of a function, its place in the table, the address of a global) has
+// no bytes: a relocation at its place says what it is, and wasm_write puts
+// the shortest number there. So a code offset of obj_code is not one of the
+// file; the trace table (dbg.joy) uses those of obj_code, from address 0.
+//
+// Memory: the stack from address 0 up to WASM_STACK, so that one that grows
+// too far leaves the memory and traps; then .rdata, .data and its zero
+// tail. The heap is what memory.grow adds. Global 0 is the stack pointer,
+// and in a debug build global 1 the innermost frame record (wasm_cg.joy).
+// Entry 0 of the function table is empty: it is the null procedure.
+
+WASM_STACK :: 0x100000;
+
+// Relocations in the code: the number to write at their place.
+WASM_FUNC :: 3;         // the index of the function at a label
+WASM_TABLE :: 4;        // its index in the function table
+WASM_ADDR :: 5;         // the address of a label, plus the addend
+
+WASM_I32 :: 0x7F;       // value types
+WASM_I64 :: 0x7E;
+WASM_F32 :: 0x7D;
+WASM_F64 :: 0x7C;
+
+// A function type: its bytes in wasm_sig_bytes.
+WasmSig :: struct {
+    start: s64;
+    size: s64;
+}
+
+// A function: its label, its type, its code in obj_code, and the types of
+// its locals after the parameters, a byte each, in wasm_locals.
+WasmFunc :: struct {
+    label: s64;
+    sig: s64;
+    begin: s64;
+    end: s64;
+    first: s64;
+    count: s64;
+}
+
+wasm_sigs: Arena;           // WasmSig array
+wasm_nsigs: s64;
+wasm_sig_bytes: Arena;
+wasm_params: Arena;         // the parameter types of the type being made (wasm_sig_param)
+wasm_funcs: Arena;          // WasmFunc array, in code order
+wasm_nfuncs: s64;
+wasm_locals: Arena;
+wasm_import_sigs: Arena;    // s64 per ObjImport: its type
+
+wasm_index: *s64;           // per label: function index + 1, 0 if it is none (wasm_write)
+wasm_slot: *s64;            // per label: its index in the table, 0 if it is in none
+wasm_table: Arena;          // u32 per table entry from 1: the function index
+wasm_ntable: s64;
+wasm_at: [5]s64;            // the address of each SECT_*
+wasm_out: Arena;            // the file
+wasm_part: Arena;           // the section being made
+wasm_body: Arena;           // the function body being made
+
+// Makes the arenas, for tg_init_regs.
+wasm_init :: () {
+    arena_init(*wasm_sigs);
+    arena_init(*wasm_sig_bytes);
+    arena_init(*wasm_params);
+    arena_init(*wasm_funcs);
+    arena_init(*wasm_locals);
+    arena_init(*wasm_import_sigs);
+    wasm_nsigs = 0;
+    wasm_nfuncs = 0;
+}
+
+// --- Function types ---
+
+// The value type of IR type t.
+wasm_type :: (t: IrTy) -> s64 {
+    if t == .I64 { return WASM_I64; }
+    if t == .F32 { return WASM_F32; }
+    if t == .F64 { return WASM_F64; }
+    return WASM_I32;
+}
+
+// Adds a parameter of IR type t to the function type being made.
+wasm_sig_param :: (t: IrTy) { obj_append(*wasm_params, wasm_type(t), 1); }
+
+// Ends the function type being made, with a result of type ret (.NONE for
+// none). Gives its index; equal types have one.
+wasm_sig_end :: (ret: IrTy) -> s64 {
+    start := wasm_sig_bytes.used;
+    obj_append(*wasm_sig_bytes, 0x60, 1);
+    obj_leb(*wasm_sig_bytes, cast(u64) wasm_params.used);
+    for i in 0..<wasm_params.used { obj_append(*wasm_sig_bytes, cast(s64) wasm_params.base[i], 1); }
+    if ret == .NONE {
+        obj_append(*wasm_sig_bytes, 0, 1);
+    } else {
+        obj_append(*wasm_sig_bytes, 1, 1);
+        obj_append(*wasm_sig_bytes, wasm_type(ret), 1);
+    }
+    wasm_params.used = 0;
+    size := wasm_sig_bytes.used - start;
+    sigs := cast(*WasmSig) wasm_sigs.base;
+    for k in 0..<wasm_nsigs {
+        if sigs[k].size == size && wasm_same(sigs[k].start, start, size) {
+            wasm_sig_bytes.used = start;
+            return k;
+        }
+    }
+    s := cast(*WasmSig) arena_alloc(*wasm_sigs, size_of(WasmSig));
+    s.start = start;
+    s.size = size;
+    wasm_nsigs += 1;
+    return wasm_nsigs - 1;
+}
+
+// Are the size bytes at a and b of wasm_sig_bytes equal?
+wasm_same :: (a: s64, b: s64, size: s64) -> bool {
+    for i in 0..<size {
+        if wasm_sig_bytes.base[a + i] != wasm_sig_bytes.base[b + i] { return false; }
+    }
+    return true;
+}
+
+// The function type of procedures of type pt: the context, but for a C
+// procedure, the hidden result pointer, and the parameters.
+wasm_sig_of :: (pt: u32) -> s64 {
+    if !ty_table[pt].c_abi { wasm_sig_param(.PTR); }
+    if ir_ret_mode(pt) == IR_RET_HIDDEN { wasm_sig_param(.PTR); }
+    f := ty_table[pt].fields;
+    while f != 0 {
+        wasm_sig_param(ir_param_ty(ty_fields[f].ty));
+        f = ty_fields[f].next;
+    }
+    return wasm_sig_end(ir_ret_ty(pt));
+}
+
+// The number of parameters of function type sig.
+wasm_sig_count :: (sig: s64) -> s64 {
+    p := *wasm_sig_bytes.base[(cast(*WasmSig) wasm_sigs.base)[sig].start + 1];
+    n: s64 = 0;
+    shift: s64 = 0;
+    k := 0;
+    while true {
+        n = n | (cast(s64) (p[k] & 127) << shift);
+        if p[k] < 128 { return n; }
+        shift += 7;
+        k += 1;
+    }
+    return n;
+}
+
+// --- Functions ---
+
+// Starts the function at code label label, of type sig.
+wasm_begin :: (label: s64, sig: s64) {
+    obj_place(label);
+    f := cast(*WasmFunc) arena_alloc(*wasm_funcs, size_of(WasmFunc));
+    f.label = label;
+    f.sig = sig;
+    f.begin = obj_pos();
+    f.first = wasm_locals.used;
+    f.count = 0;
+    wasm_nfuncs += 1;
+}
+
+// The function being made.
+wasm_func :: () -> *WasmFunc { return *(cast(*WasmFunc) wasm_funcs.base)[wasm_nfuncs - 1]; }
+
+// Ends the function being made.
+wasm_end :: () {
+    obj_byte(0x0B);
+    wasm_func().end = obj_pos();
+}
+
+// A new local of value type t in the function being made. Gives its index.
+wasm_new_local :: (t: s64) -> s64 {
+    f := wasm_func();
+    obj_append(*wasm_locals, t, 1);
+    f.count += 1;
+    return wasm_sig_count(f.sig) + f.count - 1;
+}
+
+// The code label of procedure d: that of the import for a #foreign
+// procedure of the host.
+wasm_label :: (d: s64) -> s64 {
+    if ck_decls[d].kind != .FOREIGN || tg_is_syscall(d) { return cg_proc_label(d); }
+    if cg_import_labels[d] == 0 {
+        lib, name := ir_foreign_names(cast(u32) d);
+        cg_import_labels[d] = wasm_import(cg_cstring(lib), cg_cstring(name), wasm_sig_of(ck_decls[d].ty)) + 1;
+    }
+    return cg_import_labels[d] - 1;
+}
+
+// The label of the function name of module lib, imported as type sig.
+wasm_import :: (lib: string, name: string, sig: s64) -> s64 {
+    label := obj_import(lib, name);
+    imports := cast(*ObjImport) obj_import_arena.base;
+    k := 0;
+    while imports[k].label != label { k += 1; }
+    if k * 8 == wasm_import_sigs.used { (cast(*s64) arena_alloc(*wasm_import_sigs, 8)).* = sig; }
+    if (cast(*s64) wasm_import_sigs.base)[k] != sig { obj_bad("wasm: two #foreign procedures import one function with different types"); }
+    return label;
+}
+
+// Is d a #foreign procedure whose code is in the program: of the library
+// "wasm", or a host call of the compiler (ct.joy)?
+wasm_is_builtin :: (d: s64) -> bool {
+    lib, name := ir_foreign_names(cast(u32) d);
+    return ir_dll_exact(lib, "wasm") || ir_dll_exact(lib, "joyc");
+}
+
+// The code of procedure d of the library "wasm": "memory_size" and
+// "memory_grow" are the instructions, "joy_frame" gives the innermost
+// frame record. The others are for compile-time code: no program gets to a
+// call of them. A host call of the library "joyc" stops with the runtime's
+// message.
+wasm_builtin :: (d: s64) {
+    lib, name := ir_foreign_names(cast(u32) d);
+    wasm_begin(cg_proc_label(d), wasm_sig_of(ck_decls[d].ty));
+    if ir_dll_exact(lib, "joyc") { wasm_call_proc(ck_rt_host_only); }
+    if same_cstr(name, "memory_size") {
+        obj_imm(2, 0x003F);
+    } else if same_cstr(name, "memory_grow") {
+        wasm_get(0);
+        obj_imm(2, 0x0040);
+    } else if same_cstr(name, "joy_frame") {
+        if dbg_on { obj_imm(2, 0x0123); } else { wasm_i32(0); }    // global.get 1; no records without debug information
+    } else {
+        obj_byte(0);            // unreachable
+    }
+    wasm_end();
+}
+
+// A call of runtime procedure d.
+wasm_call_proc :: (d: u32) {
+    obj_byte(0x10);
+    obj_reloc(SECT_TEXT, obj_pos(), WASM_FUNC, cg_proc_label(cast(s64) d), 0);
+}
+
+// The start code, exported as _start: runtime_init, main with the default
+// context, and proc_exit of the host if the exit code is not 0. A debug
+// build tracks memory as on the other targets (x64_start_main).
+wasm_start_code :: () {
+    cg_start_label = obj_label();
+    wasm_begin(cg_start_label, wasm_sig_end(.NONE));
+    wasm_call_proc(ck_rt_init);
+    track := dbg_on && (ir_checks_off & IR_CHECK_MEMORY) == 0;
+    if track { wasm_call_proc(ck_rt_track_setup); }
+    main_decl := ck_lookup_in(0, ck_name_main);
+    wasm_address(cg_global_labels[ck_rt_default] - 1, 0);
+    wasm_call_proc(main_decl);
+    t := ir_ret_ty(ck_decls[main_decl].ty);
+    if t == .NONE { wasm_i64(0); } else if t != .I64 { obj_byte(0xAC); }
+    if track { wasm_call_proc(ck_rt_track_report); }
+    code := wasm_new_local(WASM_I32);
+    obj_byte(0xA7);         // i32.wrap_i64
+    wasm_local_op(0x22, code);
+    obj_imm(2, 0x4004);     // if
+    wasm_get(code);
+    wasm_sig_param(.I32);
+    exit_label := wasm_import("wasi_snapshot_preview1", "proc_exit", wasm_sig_end(.NONE));
+    obj_byte(0x10);
+    obj_reloc(SECT_TEXT, obj_pos(), WASM_FUNC, exit_label, 0);
+    obj_byte(0x0B);
+    wasm_end();
+}
+
+// --- The file ---
+
+// Appends v as signed LEB128 to arena out.
+wasm_sleb :: (out: *Arena, v: s64) {
+    x := v;
+    while x < -64 || x > 63 {
+        obj_append(out, (x & 127) + 128, 1);
+        x = x >> 7;
+    }
+    obj_append(out, x & 127, 1);
+}
+
+// Appends the n bytes at p to arena out.
+wasm_copy :: (out: *Arena, p: *u8, n: s64) {
+    if out.used + n > out.committed { arena_commit(out, out.used + n); }
+    RtlMoveMemory(*out.base[out.used], p, n);
+    out.used += n;
+}
+
+// Appends name s, its length first, to the section being made. A name must be
+// UTF-8. The lexer has read all its files, so its text can be s.
+wasm_name :: (s: string) {
+    lx_text = s.data;
+    lx_len = s.count;
+    i := 0;
+    while i < s.count {
+        n := 1;
+        if s.data[i] >= 128 { n = lx_utf8_len(i); }
+        if n == 0 { obj_bad("wasm: the name of an import or export is not valid UTF-8"); }
+        i += n;
+    }
+    obj_leb(*wasm_part, cast(u64) s.count);
+    wasm_copy(*wasm_part, s.data, s.count);
+}
+
+// Appends the section being made to the file as section id, and starts a
+// new one.
+wasm_section :: (id: s64) {
+    obj_append(*wasm_out, id, 1);
+    obj_leb(*wasm_out, cast(u64) wasm_part.used);
+    wasm_copy(*wasm_out, wasm_part.base, wasm_part.used);
+    wasm_part.used = 0;
+}
+
+// Writes the module to path; entry is the label of the start code. false,
+// after a message on standard error, if the file cannot be written.
+wasm_write :: (path: *u8, entry: s64) -> bool {
+    arena_init(*wasm_table);
+    arena_init(*wasm_out);
+    arena_init(*wasm_part);
+    arena_init(*wasm_body);
+    wasm_number();
+    wasm_relocate_data();
+    obj_append(*wasm_out, 0x6D736100, 4);       // "\0asm", version 1
+    obj_append(*wasm_out, 1, 4);
+    wasm_write_types();
+    wasm_write_globals();
+    wasm_write_exports(entry);
+    if wasm_ntable > 0 {
+        obj_append(*wasm_part, 1, 1);           // one segment, from entry 1
+        obj_append(*wasm_part, 0x0B014100, 4);
+        obj_leb(*wasm_part, cast(u64) wasm_ntable);
+        for k in 0..<wasm_ntable { obj_leb(*wasm_part, cast(u64) (cast(*u32) wasm_table.base)[k]); }
+        wasm_section(9);
+    }
+    obj_leb(*wasm_part, cast(u64) wasm_nfuncs);
+    next: s64 = 0;
+    for k in 0..<wasm_nfuncs { next = wasm_write_body(*(cast(*WasmFunc) wasm_funcs.base)[k], next); }
+    wasm_section(10);
+    wasm_write_data();
+    if !pe_write_file(path, wasm_out.base, wasm_out.used) {
+        write_error("joy: wasm: cannot write the output file\n");
+        return false;
+    }
+    return true;
+}
+
+// The function index of every label of a function, the imports first; the
+// function table, with each function whose address the code or the data
+// takes; and the addresses of the sections.
+wasm_number :: () {
+    wasm_index = cast(*s64) arena_alloc(*misc, (obj_label_count + 1) * 8);
+    wasm_slot = cast(*s64) arena_alloc(*misc, (obj_label_count + 1) * 8);
+    for l in 0..<obj_label_count {
+        wasm_index[l] = 0;
+        wasm_slot[l] = 0;
+    }
+    imports := cast(*ObjImport) obj_import_arena.base;
+    for i in 0..<obj_import_count { wasm_index[imports[i].label] = i + 1; }
+    funcs := cast(*WasmFunc) wasm_funcs.base;
+    for k in 0..<wasm_nfuncs { wasm_index[funcs[k].label] = obj_import_count + k + 1; }
+    relocs := obj_relocs();
+    wasm_ntable = 0;
+    for i in 0..<obj_reloc_count {
+        l := relocs[i].label;
+        if (relocs[i].kind == WASM_TABLE || relocs[i].kind == RELOC_ABS64) && wasm_index[l] != 0 && wasm_slot[l] == 0 {
+            obj_append(*wasm_table, wasm_index[l] - 1, 4);
+            wasm_ntable += 1;
+            wasm_slot[l] = wasm_ntable;
+        }
+    }
+    wasm_at[SECT_TEXT] = 0;
+    wasm_at[SECT_RDATA] = WASM_STACK;
+    wasm_at[SECT_DATA] = obj_align_up(WASM_STACK + obj_rdata.used, 16);
+    wasm_at[SECT_BSS] = obj_align_up(wasm_at[SECT_DATA] + obj_data.used, 16);
+}
+
+// The address of label l: for a function its index in the table.
+wasm_address_of :: (l: s64) -> s64 {
+    if wasm_index[l] != 0 { return wasm_slot[l]; }
+    lb := *obj_labels()[l];
+    if lb.sect == SECT_NONE { obj_bad("wasm: a relocation to a label that is not placed"); }
+    return wasm_at[lb.sect] + lb.pos;
+}
+
+// Fills in the addresses in .rdata and .data (obj_addr).
+wasm_relocate_data :: () {
+    relocs := obj_relocs();
+    for i in 0..<obj_reloc_count {
+        r := *relocs[i];
+        if r.sect != SECT_TEXT { obj_set(obj_sect_base(r.sect), r.pos, wasm_address_of(r.label) + r.addend, 8); }
+    }
+}
+
+// The sections of types, imports and functions.
+wasm_write_types :: () {
+    obj_leb(*wasm_part, cast(u64) wasm_nsigs);
+    wasm_copy(*wasm_part, wasm_sig_bytes.base, wasm_sig_bytes.used);
+    wasm_section(1);
+    if obj_import_count > 0 {
+        obj_leb(*wasm_part, cast(u64) obj_import_count);
+        imports := cast(*ObjImport) obj_import_arena.base;
+        libs := cast(*ObjLib) obj_lib_arena.base;
+        for i in 0..<obj_import_count {
+            wasm_name(libs[imports[i].lib].name);
+            wasm_name(imports[i].name);
+            obj_append(*wasm_part, 0, 1);
+            obj_leb(*wasm_part, cast(u64) (cast(*s64) wasm_import_sigs.base)[i]);
+        }
+        wasm_section(2);
+    }
+    obj_leb(*wasm_part, cast(u64) wasm_nfuncs);
+    for k in 0..<wasm_nfuncs { obj_leb(*wasm_part, cast(u64) (cast(*WasmFunc) wasm_funcs.base)[k].sig); }
+    wasm_section(3);
+}
+
+// The sections of the function table, the memory and the globals: the
+// stack pointer and, in a debug build, the innermost frame record.
+wasm_write_globals :: () {
+    obj_append(*wasm_part, 0x007001, 3);        // one table of functions, with a minimum size
+    obj_leb(*wasm_part, cast(u64) wasm_ntable + 1);
+    wasm_section(4);
+    obj_append(*wasm_part, 0x0001, 2);          // one memory, with a minimum size in pages
+    pages := (wasm_at[SECT_BSS] + obj_bss_size + 0xFFFF) >> 16;
+    if pages > 0x10000 { obj_bad("wasm: the globals and constants need more than 4 GB of memory"); }
+    obj_leb(*wasm_part, cast(u64) pages);
+    wasm_section(5);
+    n := 1;
+    if dbg_on { n = 2; }
+    obj_append(*wasm_part, n, 1);
+    for k in 0..<n {
+        obj_append(*wasm_part, 0x41017F, 3);    // a mutable i32
+        if k == 0 { wasm_sleb(*wasm_part, WASM_STACK); } else { wasm_sleb(*wasm_part, 0); }
+        obj_append(*wasm_part, 0x0B, 1);
+    }
+    wasm_section(6);
+}
+
+// The section of exports: the memory, the start code as _start, and the
+// #export procedures.
+wasm_write_exports :: (entry: s64) {
+    obj_leb(*wasm_part, cast(u64) obj_export_count + 2);
+    wasm_name("memory");
+    obj_append(*wasm_part, 0x0002, 2);
+    wasm_name("_start");
+    obj_append(*wasm_part, 0, 1);
+    obj_leb(*wasm_part, cast(u64) wasm_index[entry] - 1);
+    exports := cast(*ObjExport) obj_export_arena.base;
+    for i in 0..<obj_export_count {
+        if same_text(exports[i].name, "memory") || same_text(exports[i].name, "_start") { obj_bad("wasm: an #export procedure cannot have the name memory or _start"); }
+        wasm_name(exports[i].name);
+        obj_append(*wasm_part, 0, 1);
+        obj_leb(*wasm_part, cast(u64) wasm_index[exports[i].label] - 1);
+    }
+    wasm_section(7);
+}
+
+// The body of function f, with its locals as runs of one type and with the
+// relocations of its code filled in. next is the first relocation not
+// passed yet; gives the one after those of f.
+wasm_write_body :: (f: *WasmFunc, next: s64) -> s64 {
+    wasm_body.used = 0;
+    types := *wasm_locals.base[f.first];
+    runs := 0;
+    for i in 0..<f.count {
+        if i == 0 || types[i] != types[i - 1] { runs += 1; }
+    }
+    obj_leb(*wasm_body, cast(u64) runs);
+    i := 0;
+    while i < f.count {
+        j := i;
+        while j < f.count && types[j] == types[i] { j += 1; }
+        obj_leb(*wasm_body, cast(u64) (j - i));
+        obj_append(*wasm_body, cast(s64) types[i], 1);
+        i = j;
+    }
+    relocs := obj_relocs();
+    pos := f.begin;
+    k := next;
+    while k < obj_reloc_count && (relocs[k].sect != SECT_TEXT || relocs[k].pos <= f.end) {
+        r := *relocs[k];
+        k += 1;
+        if r.sect != SECT_TEXT { continue; }
+        wasm_copy(*wasm_body, *obj_code.base[pos], r.pos - pos);
+        pos = r.pos;
+        if r.kind == WASM_FUNC {
+            if wasm_index[r.label] == 0 { obj_bad("wasm: a call of a function that has no code"); }
+            obj_leb(*wasm_body, cast(u64) wasm_index[r.label] - 1);
+        } else {
+            wasm_sleb(*wasm_body, x64_signed(4, wasm_address_of(r.label) + r.addend));
+        }
+    }
+    wasm_copy(*wasm_body, *obj_code.base[pos], f.end - pos);
+    obj_leb(*wasm_part, cast(u64) wasm_body.used);
+    wasm_copy(*wasm_part, wasm_body.base, wasm_body.used);
+    return k;
+}
+
+// The section of data: a segment for .rdata and one for .data, when they
+// have bytes.
+wasm_write_data :: () {
+    n := 0;
+    if obj_rdata.used > 0 { n += 1; }
+    if obj_data.used > 0 { n += 1; }
+    if n == 0 { return; }
+    obj_append(*wasm_part, n, 1);
+    for sect in SECT_RDATA..<SECT_DATA + 1 {
+        a := obj_arena(sect);
+        if a.used == 0 { continue; }
+        obj_append(*wasm_part, 0x4100, 2);      // at i32.const address
+        wasm_sleb(*wasm_part, wasm_at[sect]);
+        obj_append(*wasm_part, 0x0B, 1);
+        obj_leb(*wasm_part, cast(u64) a.used);
+        wasm_copy(*wasm_part, a.base, a.used);
+    }
+    wasm_section(11);
+}

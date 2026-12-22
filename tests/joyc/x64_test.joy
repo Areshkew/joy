@@ -1,0 +1,440 @@
+// x64_test.joy: encodes every instruction form of src/joyc/x64.joy for
+// every register and size it supports, with a set of memory operands and
+// immediates. tests/joyc/check_encoder.joy builds it with sys.joy, x64.joy
+// and pe.joy, writes the same instructions as fasm text and compares the
+// bytes.
+//
+//     x64_test <code.bin>
+//
+// Standard output: one line per instruction,
+//     <form> <arguments> @ <start> <end>
+// where the arguments are those of the x64_ procedure in order (a memory
+// operand as base, index, scale, disp; base 16 is [rip + label 0 + disp]),
+// and start and end are its offsets in the code. "label <n>" marks where
+// label n is placed. The code itself goes to code.bin, with the
+// rip-relative fields filled in as if label 0 were at offset 0.
+
+xt_out: Out;
+xt_start: s64;
+xt_rip: s64;                    // label 0, at offset 0
+
+XT_MAX_MEMS :: 4096;
+xt_mems: [XT_MAX_MEMS]X64_Mem;  // every memory operand tested
+xt_mem_count: s64;
+xt_small_count: s64;            // the first xt_small_count of them: a short list
+
+XT_IMM_COUNT :: 19;
+xt_imms: [XT_IMM_COUNT]s64;
+
+xt_begin :: (name: *u8) {
+    xt_start = obj_pos();
+    out_cstr(*xt_out, name);
+}
+
+xt_n :: (v: s64) {
+    out_byte(*xt_out, #char " ");
+    out_dec(*xt_out, v);
+}
+
+xt_m :: (m: X64_Mem) {
+    xt_n(m.base);
+    xt_n(m.index);
+    xt_n(m.scale);
+    xt_n(m.disp);
+}
+
+xt_end :: () {
+    out_cstr(*xt_out, " @");
+    xt_n(xt_start);
+    xt_n(obj_pos());
+    out_byte(*xt_out, 10);
+}
+
+xt_add_mem :: (m: X64_Mem) {
+    xt_mems[xt_mem_count] = m;
+    xt_mem_count += 1;
+}
+
+xt_init_mems :: () {
+    // The short list: the special cases of ModRM and SIB.
+    xt_add_mem(x64_mem(X64_RAX, 0));
+    xt_add_mem(x64_mem(X64_RSP, 0));
+    xt_add_mem(x64_mem(X64_RBP, 0));
+    xt_add_mem(x64_mem(X64_R12, 0));
+    xt_add_mem(x64_mem(X64_R13, 0));
+    xt_add_mem(x64_mem(X64_RBP, 8));
+    xt_add_mem(x64_mem(X64_RSP, 128));
+    xt_add_mem(x64_mem(X64_R15, -129));
+    xt_add_mem(x64_mem_index(X64_RAX, X64_RCX, 4, 0x100));
+    xt_add_mem(x64_mem_index(X64_R12, X64_R13, 8, -8));
+    xt_add_mem(x64_mem_index(X64_RSP, X64_RBP, 2, 127));
+    xt_add_mem(x64_mem_index(X64_R13, X64_R12, 1, 0));
+    xt_add_mem(x64_mem_rip(xt_rip, 16));
+    xt_small_count = xt_mem_count;
+    // Every base with displacements at the edges of disp8 and disp32.
+    disps: [9]s64;
+    disps[0] = 0;
+    disps[1] = 1;
+    disps[2] = -1;
+    disps[3] = 127;
+    disps[4] = -128;
+    disps[5] = 128;
+    disps[6] = -129;
+    disps[7] = 0x7FFFFFFF;
+    disps[8] = -0x80000000;
+    for base in 0..<16 {
+        for d in 0..<9 { xt_add_mem(x64_mem(base, disps[d])); }
+    }
+    // Every base with every index and scale.
+    for base in 0..<16 {
+        for index in 0..<16 {
+            if index != X64_RSP {
+                for k in 0..<4 { xt_add_mem(x64_mem_index(base, index, 1 << k, disps[(base + index + k) % 7])); }
+            }
+        }
+    }
+    xt_add_mem(x64_mem_rip(xt_rip, 0));
+    xt_add_mem(x64_mem_rip(xt_rip, -100));
+    xt_add_mem(x64_mem_rip(xt_rip, 0x12345));
+}
+
+xt_init_imms :: () {
+    xt_imms[0] = 0;
+    xt_imms[1] = 1;
+    xt_imms[2] = -1;
+    xt_imms[3] = 127;
+    xt_imms[4] = -128;
+    xt_imms[5] = 128;
+    xt_imms[6] = -129;
+    xt_imms[7] = 255;
+    xt_imms[8] = 0x7FFF;
+    xt_imms[9] = -0x8000;
+    xt_imms[10] = 0xFFFF;
+    xt_imms[11] = 0x12345678;
+    xt_imms[12] = 0x7FFFFFFF;
+    xt_imms[13] = -0x80000000;
+    xt_imms[14] = 0xFFFFFFFF;
+    xt_imms[15] = 0x80000000;
+    xt_imms[16] = 0x123456789A;
+    xt_imms[17] = -0x80000001;
+    xt_imms[18] = 0x7FFFFFFFFFFFFFFF;
+}
+
+// v is a valid immediate of size bytes in fasm text: signed or unsigned
+// for sizes 1, 2, 4; signed 32 bits for size 8 (wide: any value).
+xt_imm_ok :: (size: s64, v: s64, wide: bool) -> bool {
+    if size == 8 {
+        return wide || x64_fits32(v);
+    }
+    bits := size * 8;
+    return v >= -(1 << (bits - 1)) && v < (1 << bits);
+}
+
+// The register for memory case i of the full list.
+xt_reg_for :: (i: s64) -> s64 {
+    return (i * 7) % 16;
+}
+
+xt_moves :: () {
+    for k in 0..<4 {
+        s := 1 << k;
+        for d in 0..<16 {
+            for r in 0..<16 {
+                xt_begin("mov_rr"); x64_mov_rr(s, d, r); xt_n(s); xt_n(d); xt_n(r); xt_end();
+            }
+        }
+        for i in 0..<xt_mem_count {
+            r := xt_reg_for(i);
+            xt_begin("mov_rm"); x64_mov_rm(s, r, xt_mems[i]); xt_n(s); xt_n(r); xt_m(xt_mems[i]); xt_end();
+            xt_begin("mov_mr"); x64_mov_mr(s, xt_mems[i], r); xt_n(s); xt_m(xt_mems[i]); xt_n(r); xt_end();
+        }
+        for r in 0..<16 {
+            for i in 0..<xt_small_count {
+                xt_begin("mov_rm"); x64_mov_rm(s, r, xt_mems[i]); xt_n(s); xt_n(r); xt_m(xt_mems[i]); xt_end();
+                xt_begin("mov_mr"); x64_mov_mr(s, xt_mems[i], r); xt_n(s); xt_m(xt_mems[i]); xt_n(r); xt_end();
+            }
+            for j in 0..<XT_IMM_COUNT {
+                if xt_imm_ok(s, xt_imms[j], true) {
+                    xt_begin("mov_ri"); x64_mov_ri(s, r, xt_imms[j]); xt_n(s); xt_n(r); xt_n(xt_imms[j]); xt_end();
+                }
+            }
+        }
+        for i in 0..<xt_small_count {
+            for j in 0..<XT_IMM_COUNT {
+                if xt_imm_ok(s, xt_imms[j], false) {
+                    xt_begin("mov_mi"); x64_mov_mi(s, xt_mems[i], xt_imms[j]); xt_n(s); xt_m(xt_mems[i]); xt_n(xt_imms[j]); xt_end();
+                }
+            }
+        }
+    }
+    // movzx and movsx from 1 and 2 bytes, movsxd.
+    for k in 1..<4 {
+        ds := 1 << k;
+        for ss in 1..2 {
+            if ss < ds {
+                for d in 0..<16 {
+                    for r in 0..<16 {
+                        xt_begin("movzx_rr"); x64_movzx_rr(ds, ss, d, r); xt_n(ds); xt_n(ss); xt_n(d); xt_n(r); xt_end();
+                        xt_begin("movsx_rr"); x64_movsx_rr(ds, ss, d, r); xt_n(ds); xt_n(ss); xt_n(d); xt_n(r); xt_end();
+                    }
+                    for i in 0..<xt_small_count {
+                        xt_begin("movzx_rm"); x64_movzx_rm(ds, ss, d, xt_mems[i]); xt_n(ds); xt_n(ss); xt_n(d); xt_m(xt_mems[i]); xt_end();
+                        xt_begin("movsx_rm"); x64_movsx_rm(ds, ss, d, xt_mems[i]); xt_n(ds); xt_n(ss); xt_n(d); xt_m(xt_mems[i]); xt_end();
+                    }
+                }
+            }
+        }
+    }
+    for d in 0..<16 {
+        for r in 0..<16 {
+            xt_begin("movsxd_rr"); x64_movsxd_rr(d, r); xt_n(d); xt_n(r); xt_end();
+        }
+        for i in 0..<xt_small_count {
+            xt_begin("movsxd_rm"); x64_movsxd_rm(d, xt_mems[i]); xt_n(d); xt_m(xt_mems[i]); xt_end();
+        }
+    }
+    // lea with 4 and 8 bytes.
+    for k in 2..3 {
+        s := 1 << k;
+        for i in 0..<xt_mem_count {
+            if xt_mems[i].base != X64_RIP || s == 8 {
+                r := xt_reg_for(i);
+                xt_begin("lea"); x64_lea(s, r, xt_mems[i]); xt_n(s); xt_n(r); xt_m(xt_mems[i]); xt_end();
+            }
+        }
+    }
+    for r in 0..<16 {
+        xt_begin("push"); x64_push(r); xt_n(r); xt_end();
+        xt_begin("pop"); x64_pop(r); xt_n(r); xt_end();
+    }
+}
+
+xt_arith :: () {
+    for k in 0..<4 {
+        s := 1 << k;
+        for op in 0..<8 {
+            for d in 0..<16 {
+                for r in 0..<16 {
+                    xt_begin("alu_rr"); x64_alu_rr(op, s, d, r); xt_n(op); xt_n(s); xt_n(d); xt_n(r); xt_end();
+                }
+                for i in 0..<xt_small_count {
+                    xt_begin("alu_rm"); x64_alu_rm(op, s, d, xt_mems[i]); xt_n(op); xt_n(s); xt_n(d); xt_m(xt_mems[i]); xt_end();
+                    xt_begin("alu_mr"); x64_alu_mr(op, s, xt_mems[i], d); xt_n(op); xt_n(s); xt_m(xt_mems[i]); xt_n(d); xt_end();
+                }
+                for j in 0..<XT_IMM_COUNT {
+                    if xt_imm_ok(s, xt_imms[j], false) {
+                        xt_begin("alu_ri"); x64_alu_ri(op, s, d, xt_imms[j]); xt_n(op); xt_n(s); xt_n(d); xt_n(xt_imms[j]); xt_end();
+                    }
+                }
+            }
+            for i in 0..<xt_small_count {
+                for j in 0..<XT_IMM_COUNT {
+                    if xt_imm_ok(s, xt_imms[j], false) {
+                        xt_begin("alu_mi"); x64_alu_mi(op, s, xt_mems[i], xt_imms[j]); xt_n(op); xt_n(s); xt_m(xt_mems[i]); xt_n(xt_imms[j]); xt_end();
+                    }
+                }
+            }
+        }
+        for d in 0..<16 {
+            for r in 0..<16 {
+                xt_begin("test_rr"); x64_test_rr(s, d, r); xt_n(s); xt_n(d); xt_n(r); xt_end();
+            }
+            for i in 0..<xt_small_count {
+                xt_begin("test_mr"); x64_test_mr(s, xt_mems[i], d); xt_n(s); xt_m(xt_mems[i]); xt_n(d); xt_end();
+            }
+            for j in 0..<XT_IMM_COUNT {
+                if xt_imm_ok(s, xt_imms[j], false) {
+                    xt_begin("test_ri"); x64_test_ri(s, d, xt_imms[j]); xt_n(s); xt_n(d); xt_n(xt_imms[j]); xt_end();
+                }
+            }
+        }
+        for i in 0..<xt_small_count {
+            for j in 0..<XT_IMM_COUNT {
+                if xt_imm_ok(s, xt_imms[j], false) {
+                    xt_begin("test_mi"); x64_test_mi(s, xt_mems[i], xt_imms[j]); xt_n(s); xt_m(xt_mems[i]); xt_n(xt_imms[j]); xt_end();
+                }
+            }
+        }
+        for op in 2..7 {
+            if op != 5 {
+                for r in 0..<16 {
+                    xt_begin("unary_r"); x64_unary_r(op, s, r); xt_n(op); xt_n(s); xt_n(r); xt_end();
+                }
+                for i in 0..<xt_small_count {
+                    xt_begin("unary_m"); x64_unary_m(op, s, xt_mems[i]); xt_n(op); xt_n(s); xt_m(xt_mems[i]); xt_end();
+                }
+            }
+        }
+        for op in 0..7 {
+            if op == X64_ROL || op == X64_ROR || op == X64_SHL || op == X64_SHR || op == X64_SAR {
+                for r in 0..<16 {
+                    xt_begin("shift_cl"); x64_shift_cl(op, s, r); xt_n(op); xt_n(s); xt_n(r); xt_end();
+                    for c in 1..3 {
+                        xt_begin("shift_ri"); x64_shift_ri(op, s, r, c * c); xt_n(op); xt_n(s); xt_n(r); xt_n(c * c); xt_end();
+                    }
+                }
+                for i in 0..<xt_small_count {
+                    xt_begin("shift_m_cl"); x64_shift_m_cl(op, s, xt_mems[i]); xt_n(op); xt_n(s); xt_m(xt_mems[i]); xt_end();
+                    for c in 1..3 {
+                        xt_begin("shift_mi"); x64_shift_mi(op, s, xt_mems[i], c * c); xt_n(op); xt_n(s); xt_m(xt_mems[i]); xt_n(c * c); xt_end();
+                    }
+                }
+            }
+        }
+    }
+    for k in 1..<4 {
+        s := 1 << k;
+        for d in 0..<16 {
+            for r in 0..<16 {
+                xt_begin("imul_rr"); x64_imul_rr(s, d, r); xt_n(s); xt_n(d); xt_n(r); xt_end();
+                for j in 0..<XT_IMM_COUNT {
+                    if (j == 1 || j == 4 || j == 6 || j == 8 || j == 11) && xt_imm_ok(s, xt_imms[j], false) {
+                        xt_begin("imul_rri"); x64_imul_rri(s, d, r, xt_imms[j]); xt_n(s); xt_n(d); xt_n(r); xt_n(xt_imms[j]); xt_end();
+                    }
+                }
+            }
+            for i in 0..<xt_small_count {
+                xt_begin("imul_rm"); x64_imul_rm(s, d, xt_mems[i]); xt_n(s); xt_n(d); xt_m(xt_mems[i]); xt_end();
+            }
+        }
+    }
+    xt_begin("cqo"); x64_cqo(); xt_end();
+    xt_begin("cdq"); x64_cdq(); xt_end();
+    for cc in 0..<16 {
+        for r in 0..<16 {
+            xt_begin("setcc_r"); x64_setcc_r(cc, r); xt_n(cc); xt_n(r); xt_end();
+        }
+        for i in 0..<xt_small_count {
+            xt_begin("setcc_m"); x64_setcc_m(cc, xt_mems[i]); xt_n(cc); xt_m(xt_mems[i]); xt_end();
+        }
+    }
+}
+
+xt_label :: (l: s64) {
+    xt_begin("label");
+    obj_place(l);
+    xt_n(l);
+    xt_end();
+}
+
+xt_jumps :: () {
+    back := obj_label();
+    xt_label(back);
+    // Backward and near: the short forms.
+    xt_begin("jmp"); x64_jmp(back); xt_n(back); xt_end();
+    for cc in 0..<16 {
+        xt_begin("jcc"); x64_jcc(cc, back); xt_n(cc); xt_n(back); xt_end();
+    }
+    xt_begin("call"); x64_call(back); xt_n(back); xt_end();
+    // Forward: rel32, filled in by obj_place. Several jumps wait for one label.
+    ahead := obj_label();
+    xt_begin("jmp"); x64_jmp(ahead); xt_n(ahead); xt_end();
+    for cc in 0..<16 {
+        xt_begin("jcc"); x64_jcc(cc, ahead); xt_n(cc); xt_n(ahead); xt_end();
+    }
+    xt_begin("call"); x64_call(ahead); xt_n(ahead); xt_end();
+    xt_label(ahead);
+    // Backward and far: rel32. The last short distance is -128.
+    for i in 0..<30 {
+        xt_begin("cqo"); x64_cqo(); xt_end();
+    }
+    near := obj_label();
+    xt_label(near);
+    for i in 0..<63 {
+        xt_begin("cqo"); x64_cqo(); xt_end();
+    }
+    xt_begin("jmp"); x64_jmp(near); xt_n(near); xt_end();      // -128: short
+    xt_begin("jmp"); x64_jmp(near); xt_n(near); xt_end();      // -130: near
+    xt_begin("jmp"); x64_jmp(back); xt_n(back); xt_end();
+    for cc in 0..<16 {
+        xt_begin("jcc"); x64_jcc(cc, back); xt_n(cc); xt_n(back); xt_end();
+    }
+    xt_begin("call"); x64_call(back); xt_n(back); xt_end();
+    // A forward jump that ends up near is still rel32.
+    soon := obj_label();
+    xt_begin("jmp"); x64_jmp(soon); xt_n(soon); xt_end();
+    xt_label(soon);
+    for i in 0..<xt_small_count {
+        xt_begin("call_m"); x64_call_m(xt_mems[i]); xt_m(xt_mems[i]); xt_end();
+        xt_begin("jmp_m"); x64_jmp_m(xt_mems[i]); xt_m(xt_mems[i]); xt_end();
+    }
+    for r in 0..<16 {
+        xt_begin("call_r"); x64_call_r(r); xt_n(r); xt_end();
+    }
+    xt_begin("ret"); x64_ret(); xt_end();
+    xt_begin("rep_movsb"); x64_rep_movsb(); xt_end();
+    xt_begin("rep_stosb"); x64_rep_stosb(); xt_end();
+}
+
+xt_floats :: () {
+    for k in 2..3 {
+        f := 1 << k;
+        for d in 0..<16 {
+            for r in 0..<16 {
+                xt_begin("movs_rr"); x64_movs_rr(f, d, r); xt_n(f); xt_n(d); xt_n(r); xt_end();
+                xt_begin("movq_xr"); x64_movq_xr(f, d, r); xt_n(f); xt_n(d); xt_n(r); xt_end();
+                xt_begin("movq_rx"); x64_movq_rx(f, d, r); xt_n(f); xt_n(d); xt_n(r); xt_end();
+                xt_begin("ucomi_rr"); x64_ucomi_rr(f, d, r); xt_n(f); xt_n(d); xt_n(r); xt_end();
+                xt_begin("xorp_rr"); x64_xorp_rr(f, d, r); xt_n(f); xt_n(d); xt_n(r); xt_end();
+                for op in 0x51..0x5E {
+                    if op == X64_FSQRT || op == X64_FADD || op == X64_FMUL || op == X64_FCVT || op == X64_FSUB || op == X64_FDIV {
+                        xt_begin("fop_rr"); x64_fop_rr(op, f, d, r); xt_n(op); xt_n(f); xt_n(d); xt_n(r); xt_end();
+                    }
+                }
+                for j in 2..3 {
+                    is := 1 << j;
+                    xt_begin("cvtsi2s_rr"); x64_cvtsi2s_rr(f, is, d, r); xt_n(f); xt_n(is); xt_n(d); xt_n(r); xt_end();
+                    xt_begin("cvtts2si_rr"); x64_cvtts2si_rr(is, f, d, r); xt_n(is); xt_n(f); xt_n(d); xt_n(r); xt_end();
+                }
+            }
+            for i in 0..<xt_small_count {
+                xt_begin("movs_rm"); x64_movs_rm(f, d, xt_mems[i]); xt_n(f); xt_n(d); xt_m(xt_mems[i]); xt_end();
+                xt_begin("movs_mr"); x64_movs_mr(f, xt_mems[i], d); xt_n(f); xt_m(xt_mems[i]); xt_n(d); xt_end();
+                xt_begin("ucomi_rm"); x64_ucomi_rm(f, d, xt_mems[i]); xt_n(f); xt_n(d); xt_m(xt_mems[i]); xt_end();
+                xt_begin("xorp_rm"); x64_xorp_rm(f, d, xt_mems[i]); xt_n(f); xt_n(d); xt_m(xt_mems[i]); xt_end();
+                for op in 0x51..0x5E {
+                    if op == X64_FSQRT || op == X64_FADD || op == X64_FMUL || op == X64_FCVT || op == X64_FSUB || op == X64_FDIV {
+                        xt_begin("fop_rm"); x64_fop_rm(op, f, d, xt_mems[i]); xt_n(op); xt_n(f); xt_n(d); xt_m(xt_mems[i]); xt_end();
+                    }
+                }
+                for j in 2..3 {
+                    is := 1 << j;
+                    xt_begin("cvtsi2s_rm"); x64_cvtsi2s_rm(f, is, d, xt_mems[i]); xt_n(f); xt_n(is); xt_n(d); xt_m(xt_mems[i]); xt_end();
+                    xt_begin("cvtts2si_rm"); x64_cvtts2si_rm(is, f, d, xt_mems[i]); xt_n(is); xt_n(f); xt_n(d); xt_m(xt_mems[i]); xt_end();
+                }
+            }
+        }
+    }
+}
+
+main :: () -> s64 {
+    arena_init(*misc);
+    args_split();
+    if arg_count != 2 {
+        write_error("usage: x64_test <code.bin>\n");
+        return 2;
+    }
+    out_init(*xt_out, STD_OUTPUT);
+    obj_init();
+    xt_rip = obj_label();
+    xt_label(xt_rip);
+    xt_init_mems();
+    xt_init_imms();
+    xt_moves();
+    xt_arith();
+    xt_jumps();
+    xt_floats();
+    out_flush(*xt_out);
+    // The rip-relative fields, with label 0 at offset 0.
+    labels := obj_labels();
+    relocs := obj_relocs();
+    for i in 0..<obj_reloc_count {
+        l := *labels[relocs[i].label];
+        obj_put32(relocs[i].pos, l.pos + relocs[i].addend - relocs[i].pos);
+    }
+    if !pe_write_file(arg_words[1], obj_code.base, obj_code.used) {
+        write_error("x64_test: cannot write the code file\n");
+        return 2;
+    }
+    return 0;
+}

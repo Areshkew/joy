@@ -1,0 +1,1624 @@
+// rematch: an ECMAScript-compatible backtracking regular expression engine.
+// A Joy port of the behavior tested by Lunatoid/Rematch's JSON tests
+// (see spec.md; clean-room, written from the README, ECMAScript semantics
+// and the tests, not from the Jai code).
+std_str :: #import "std/str";
+std_os :: #import "std/os";
+json :: #import "std/json";
+
+// --- Node kinds ---
+NK_EMPTY :: 0;
+NK_CHAR :: 1;
+NK_ANY :: 2;
+NK_CLASS :: 3;
+NK_BOL :: 4;
+NK_EOL :: 5;
+NK_WB :: 6;
+NK_NWB :: 7;
+NK_BACKREF :: 8;
+NK_GROUP :: 9;
+NK_SEQ :: 10;
+NK_ALT :: 11;
+NK_QUANT :: 12;
+NK_LOOK_AHEAD :: 13;
+NK_LOOK_NEG_AHEAD :: 14;
+NK_LOOK_BEHIND :: 15;
+NK_LOOK_NEG_BEHIND :: 16;
+NK_NAMED_BACKREF :: 17;
+
+// Flag bits
+F_ICASE :: 1;
+F_MULTI :: 2;
+F_DOTALL :: 4;
+F_GLOBAL :: 8;
+
+// Bytecode operations
+OP_CHAR :: 1;
+OP_ANY :: 2;
+OP_CLASS :: 3;
+OP_BOL :: 4;
+OP_EOL :: 5;
+OP_WB :: 6;
+OP_NWB :: 7;
+OP_BACKREF :: 8;
+OP_SAVE :: 9;
+OP_SPLIT :: 10;
+OP_JMP :: 11;
+OP_LOOK :: 12;
+OP_CLEAR :: 13;
+
+// Look modes (OP_LOOK x)
+LM_POS_AHEAD :: 0;
+LM_NEG_AHEAD :: 1;
+LM_POS_BEHIND :: 2;
+LM_NEG_BEHIND :: 3;
+
+RxNode :: struct { kind: s64; a: s64; b: s64; c: s64; d: s64; }
+RxRange :: struct { lo: s64; hi: s64; }
+RxCls :: struct { start: s64; count: s64; neg: bool; }
+RxInstr :: struct { op: s64; x: s64; y: s64; z: s64; }
+RxName :: struct { name: string; group: s64; }
+
+RxParser :: struct {
+    pat: []u32;
+    i: s64;
+    total: s64;
+    ngroups: s64;
+    nodes: [..]RxNode;
+    kids: [..]s64;
+    ranges: [..]RxRange;
+    classes: [..]RxCls;
+    names: [..]RxName;
+    ref_names: [..]string;
+    ok: bool;
+    err: string;
+}
+
+RxRegex :: struct {
+    prog: [..]RxInstr;
+    classes: []RxCls;
+    ranges: []RxRange;
+    ngroups: s64;
+    nslots: s64;
+    flags: s64;
+    main_end: s64;
+    ok: bool;
+    err: string;
+}
+
+RxBuild :: struct {
+    rx: *RxRegex;
+    p: *RxParser;
+    pending_pc: [..]s64;
+    pending_node: [..]s64;
+}
+
+// --- Parser helpers ---
+
+rxp_add_node :: (p: *RxParser, kind: s64, a: s64, b: s64, c: s64, d: s64) -> s64 {
+    idx := p.nodes.count;
+    array_add(*p.nodes, RxNode{kind = kind, a = a, b = b, c = c, d = d});
+    return idx;
+}
+
+rxp_peek :: (p: *RxParser) -> s64 {
+    if p.i >= p.pat.count { return -1; }
+    return cast(s64) p.pat[p.i];
+}
+
+rxp_add_range :: (p: *RxParser, lo: s64, hi: s64) {
+    if lo > hi { return; }
+    array_add(*p.ranges, RxRange{lo = lo, hi = hi});
+}
+
+rxp_is_digit_cp :: (c: s64) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+rxp_hex_val :: (c: s64) -> s64 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    return -1;
+}
+
+rxp_add_shorthand :: (p: *RxParser, ch: s64) {
+    if ch == 100 { // d
+        rxp_add_range(p, 48, 57);
+    } else if ch == 68 { // D
+        rxp_add_range(p, 0, 47);
+        rxp_add_range(p, 58, 0x10FFFF);
+    } else if ch == 119 { // w
+        rxp_add_range(p, 48, 57);
+        rxp_add_range(p, 65, 90);
+        rxp_add_range(p, 95, 95);
+        rxp_add_range(p, 97, 122);
+    } else if ch == 87 { // W
+        rxp_add_range(p, 0, 47);
+        rxp_add_range(p, 58, 64);
+        rxp_add_range(p, 91, 94);
+        rxp_add_range(p, 96, 96);
+        rxp_add_range(p, 123, 0x10FFFF);
+    } else if ch == 115 { // s
+        rxp_add_space_ranges(p, false);
+    } else if ch == 83 { // S
+        rxp_add_space_ranges(p, true);
+    }
+}
+
+rxp_add_space_ranges :: (p: *RxParser, negate: bool) {
+    if !negate {
+        rxp_add_range(p, 9, 13);
+        rxp_add_range(p, 32, 32);
+        rxp_add_range(p, 0xA0, 0xA0);
+        rxp_add_range(p, 0x1680, 0x1680);
+        rxp_add_range(p, 0x2000, 0x200A);
+        rxp_add_range(p, 0x2028, 0x2029);
+        rxp_add_range(p, 0x202F, 0x202F);
+        rxp_add_range(p, 0x205F, 0x205F);
+        rxp_add_range(p, 0x3000, 0x3000);
+        rxp_add_range(p, 0xFEFF, 0xFEFF);
+    } else {
+        rxp_add_range(p, 0, 8);
+        rxp_add_range(p, 14, 31);
+        rxp_add_range(p, 33, 0x9F);
+        rxp_add_range(p, 0xA1, 0x167F);
+        rxp_add_range(p, 0x1681, 0x1FFF);
+        rxp_add_range(p, 0x200B, 0x2027);
+        rxp_add_range(p, 0x202A, 0x202E);
+        rxp_add_range(p, 0x2030, 0x205E);
+        rxp_add_range(p, 0x2060, 0x2FFF);
+        rxp_add_range(p, 0x3001, 0xFEFE);
+        rxp_add_range(p, 0xFF00, 0x10FFFF);
+    }
+}
+
+rxp_cps_to_string :: (p: *RxParser, lo: s64, hi: s64) -> string {
+    b: std_str.Builder;
+    tmp: [4]u8;
+    for k in lo..<hi {
+        n := std_str.encode(p.pat[k], *tmp[0]);
+        for q in 0..<n { std_str.append_byte(*b, tmp[q]); }
+    }
+    return std_str.to_string(*b);
+}
+
+rxp_decode_cps :: (s: string) -> []u32 {
+    arr: [..]u32;
+    j := 0;
+    while j < s.count {
+        r, sz := std_str.decode(s, j);
+        array_add(*arr, r);
+        j += sz;
+    }
+    return arr;
+}
+
+rxp_count_groups :: (pat: []u32) -> s64 {
+    n := pat.count;
+    total := 0;
+    i := 0;
+    in_cls := false;
+    while i < n {
+        c := cast(s64) pat[i];
+        if c == 92 { // backslash
+            i += 2;
+        } else if in_cls {
+            if c == 93 { in_cls = false; }
+            i += 1;
+        } else if c == 91 { // [
+            in_cls = true;
+            i += 1;
+        } else if c == 40 { // (
+            if i + 1 < n && cast(s64) pat[i + 1] == 63 { // ?
+                if i + 2 < n && cast(s64) pat[i + 2] == 60 && // <
+                   i + 3 < n && cast(s64) pat[i + 3] != 61 && cast(s64) pat[i + 3] != 33 {
+                    total += 1;
+                }
+            } else {
+                total += 1;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    return total;
+}
+
+rxp_read_hex :: (p: *RxParser, count: s64) -> s64 {
+    if p.i + count > p.pat.count { return -1; }
+    val := 0;
+    for k in 0..<count {
+        d := rxp_hex_val(cast(s64) p.pat[p.i + k]);
+        if d < 0 { return -1; }
+        val = val * 16 + d;
+    }
+    p.i += count;
+    return val;
+}
+
+rxp_read_ctrl :: (p: *RxParser) -> s64 {
+    if p.i >= p.pat.count { return 0; }
+    c := cast(s64) p.pat[p.i];
+    p.i += 1;
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+        return c % 32;
+    }
+    return c;
+}
+
+rxp_parse_class_atom :: (p: *RxParser) -> s64, bool {
+    n := p.pat.count;
+    c := cast(s64) p.pat[p.i];
+    if c == 92 { // backslash
+        p.i += 1;
+        if p.i >= n { p.i = n; return 92, true; }
+        e := cast(s64) p.pat[p.i];
+        p.i += 1;
+        if e == 100 || e == 68 || e == 119 || e == 87 || e == 115 || e == 83 {
+            rxp_add_shorthand(p, e);
+            return 0, false;
+        }
+        if e == 98 { return 8, true; }
+        if e == 102 { return 12, true; }
+        if e == 110 { return 10, true; }
+        if e == 114 { return 13, true; }
+        if e == 116 { return 9, true; }
+        if e == 118 { return 11, true; }
+        if e == 99 { return rxp_read_ctrl(p), true; }
+        if e == 120 {
+            save := p.i;
+            v := rxp_read_hex(p, 2);
+            if v >= 0 { return v, true; }
+            p.i = save;
+            return 120, true;
+        }
+        if e == 117 {
+            save := p.i;
+            if p.i < n && cast(s64) p.pat[p.i] == 123 { // {
+                p.i += 1;
+                v := 0;
+                cnt := 0;
+                while p.i < n && cast(s64) p.pat[p.i] != 125 && cnt < 6 {
+                    d := rxp_hex_val(cast(s64) p.pat[p.i]);
+                    if d < 0 { break; }
+                    v = v * 16 + d;
+                    p.i += 1;
+                    cnt += 1;
+                }
+                if cnt > 0 && p.i < n && cast(s64) p.pat[p.i] == 125 {
+                    p.i += 1;
+                    return v, true;
+                }
+                p.i = save;
+                return 117, true;
+            }
+            v := rxp_read_hex(p, 4);
+            if v >= 0 { return v, true; }
+            p.i = save;
+            return 117, true;
+        }
+        if e == 48 { // \0, maybe legacy octal
+            v := 0;
+            cnt := 0;
+            while p.i < n && cnt < 2 && cast(s64) p.pat[p.i] >= 48 && cast(s64) p.pat[p.i] <= 55 {
+                v = v * 8 + (cast(s64) p.pat[p.i] - 48);
+                p.i += 1;
+                cnt += 1;
+            }
+            return v, true;
+        }
+        if e >= 49 && e <= 55 { // legacy octal in class
+            v := e - 48;
+            cnt := 0;
+            while p.i < n && cnt < 2 && cast(s64) p.pat[p.i] >= 48 && cast(s64) p.pat[p.i] <= 55 {
+                v = v * 8 + (cast(s64) p.pat[p.i] - 48);
+                p.i += 1;
+                cnt += 1;
+            }
+            return v, true;
+        }
+        return e, true;
+    }
+    p.i += 1;
+    return c, true;
+}
+
+rxp_parse_class :: (p: *RxParser, flags: s64) -> s64 {
+    n := p.pat.count;
+    p.i += 1; // [
+    neg := false;
+    if p.i < n && cast(s64) p.pat[p.i] == 94 { // ^
+        neg = true;
+        p.i += 1;
+    }
+    start := p.ranges.count;
+    while p.i < n && cast(s64) p.pat[p.i] != 93 { // ]
+        v, single := rxp_parse_class_atom(p);
+        if single {
+            if p.i < n && cast(s64) p.pat[p.i] == 45 && p.i + 1 < n && cast(s64) p.pat[p.i + 1] != 93 {
+                p.i += 1;
+                v2, single2 := rxp_parse_class_atom(p);
+                if single2 {
+                    if v <= v2 {
+                        rxp_add_range(p, v, v2);
+                    } else {
+                        p.ok = false;
+                        p.err = "class range out of order";
+                        rxp_add_range(p, v, v);
+                    }
+                } else {
+                    rxp_add_range(p, v, v);
+                    rxp_add_range(p, 45, 45);
+                }
+            } else {
+                rxp_add_range(p, v, v);
+            }
+        }
+        if !p.ok { break; }
+    }
+    if p.i < n && cast(s64) p.pat[p.i] == 93 {
+        p.i += 1;
+    } else {
+        p.ok = false;
+        p.err = "unterminated character class";
+    }
+    count := p.ranges.count - start;
+    cidx := p.classes.count;
+    array_add(*p.classes, RxCls{start = start, count = count, neg = neg});
+    return rxp_add_node(p, NK_CLASS, cidx, flags & F_ICASE, 0, 0);
+}
+
+rxp_parse_escape :: (p: *RxParser, flags: s64) -> s64 {
+    n := p.pat.count;
+    ic := flags & F_ICASE;
+    p.i += 1; // backslash
+    if p.i >= n {
+        p.ok = false;
+        p.err = "trailing backslash";
+        return rxp_add_node(p, NK_EMPTY, 0, 0, 0, 0);
+    }
+    e := cast(s64) p.pat[p.i];
+    p.i += 1;
+    if e == 100 || e == 68 || e == 119 || e == 87 || e == 115 || e == 83 {
+        start := p.ranges.count;
+        rxp_add_shorthand(p, e);
+        count := p.ranges.count - start;
+        cidx := p.classes.count;
+        array_add(*p.classes, RxCls{start = start, count = count, neg = false});
+        return rxp_add_node(p, NK_CLASS, cidx, ic, 0, 0);
+    }
+    if e == 98 { return rxp_add_node(p, NK_WB, 0, 0, 0, 0); }
+    if e == 66 { return rxp_add_node(p, NK_NWB, 0, 0, 0, 0); }
+    if e == 102 { return rxp_add_node(p, NK_CHAR, 12, ic, 0, 0); }
+    if e == 110 { return rxp_add_node(p, NK_CHAR, 10, ic, 0, 0); }
+    if e == 114 { return rxp_add_node(p, NK_CHAR, 13, ic, 0, 0); }
+    if e == 116 { return rxp_add_node(p, NK_CHAR, 9, ic, 0, 0); }
+    if e == 118 { return rxp_add_node(p, NK_CHAR, 11, ic, 0, 0); }
+    if e == 99 { return rxp_add_node(p, NK_CHAR, rxp_read_ctrl(p), ic, 0, 0); }
+    if e == 120 {
+        save := p.i;
+        v := rxp_read_hex(p, 2);
+        if v >= 0 { return rxp_add_node(p, NK_CHAR, v, ic, 0, 0); }
+        p.i = save;
+        return rxp_add_node(p, NK_CHAR, 120, ic, 0, 0);
+    }
+    if e == 117 {
+        save := p.i;
+        if p.i < n && cast(s64) p.pat[p.i] == 123 { // {
+            p.i += 1;
+            v := 0;
+            cnt := 0;
+            while p.i < n && cast(s64) p.pat[p.i] != 125 && cnt < 6 {
+                d := rxp_hex_val(cast(s64) p.pat[p.i]);
+                if d < 0 { break; }
+                v = v * 16 + d;
+                p.i += 1;
+                cnt += 1;
+            }
+            if cnt > 0 && p.i < n && cast(s64) p.pat[p.i] == 125 {
+                p.i += 1;
+                return rxp_add_node(p, NK_CHAR, v, ic, 0, 0);
+            }
+            p.i = save;
+            return rxp_add_node(p, NK_CHAR, 117, ic, 0, 0);
+        }
+        v := rxp_read_hex(p, 4);
+        if v >= 0 { return rxp_add_node(p, NK_CHAR, v, ic, 0, 0); }
+        p.i = save;
+        return rxp_add_node(p, NK_CHAR, 117, ic, 0, 0);
+    }
+    if e == 48 { // \0
+        v := 0;
+        cnt := 0;
+        while p.i < n && cnt < 2 && cast(s64) p.pat[p.i] >= 48 && cast(s64) p.pat[p.i] <= 55 {
+            v = v * 8 + (cast(s64) p.pat[p.i] - 48);
+            p.i += 1;
+            cnt += 1;
+        }
+        return rxp_add_node(p, NK_CHAR, v, ic, 0, 0);
+    }
+    if e >= 49 && e <= 57 { // decimal backreference, or legacy octal/identity
+        j := p.i - 1;
+        k := j;
+        num := 0;
+        while k < n && rxp_is_digit_cp(cast(s64) p.pat[k]) {
+            num = num * 10 + (cast(s64) p.pat[k] - 48);
+            k += 1;
+        }
+        if num >= 1 && num <= p.total {
+            p.i = k;
+            return rxp_add_node(p, NK_BACKREF, num, ic, 0, 0);
+        }
+        if cast(s64) p.pat[j] <= 55 {
+            v := cast(s64) p.pat[j] - 48;
+            k = j + 1;
+            cnt := 0;
+            while k < n && cnt < 2 && cast(s64) p.pat[k] >= 48 && cast(s64) p.pat[k] <= 55 {
+                v = v * 8 + (cast(s64) p.pat[k] - 48);
+                k += 1;
+                cnt += 1;
+            }
+            p.i = k;
+            return rxp_add_node(p, NK_CHAR, v, ic, 0, 0);
+        }
+        p.i = j + 1;
+        return rxp_add_node(p, NK_CHAR, cast(s64) p.pat[j], ic, 0, 0);
+    }
+    if e == 107 { // k
+        if p.i < n && cast(s64) p.pat[p.i] == 60 { // <
+            p.i += 1;
+            lo := p.i;
+            while p.i < n && cast(s64) p.pat[p.i] != 62 { p.i += 1; }
+            name := rxp_cps_to_string(p, lo, p.i);
+            if p.i < n && cast(s64) p.pat[p.i] == 62 { p.i += 1; }
+            idx := p.ref_names.count;
+            array_add(*p.ref_names, name);
+            return rxp_add_node(p, NK_NAMED_BACKREF, idx, ic, 0, 0);
+        }
+        return rxp_add_node(p, NK_CHAR, 107, ic, 0, 0);
+    }
+    return rxp_add_node(p, NK_CHAR, e, ic, 0, 0);
+}
+
+rxp_make_list_node :: (p: *RxParser, kind: s64, list: []s64) -> s64 {
+    if list.count == 0 { return rxp_add_node(p, NK_EMPTY, 0, 0, 0, 0); }
+    if list.count == 1 { return list[0]; }
+    start := p.kids.count;
+    for x in list { array_add(*p.kids, x); }
+    return rxp_add_node(p, kind, start, list.count, 0, 0);
+}
+
+rxp_parse_symbol :: (p: *RxParser, flags: s64) -> s64 {
+    n := p.pat.count;
+    c := cast(s64) p.pat[p.i];
+    if c == 94 { // ^
+        p.i += 1;
+        ml := 0;
+        if (flags & F_MULTI) != 0 { ml = 1; }
+        return rxp_add_node(p, NK_BOL, ml, 0, 0, 0);
+    }
+    if c == 36 { // $
+        p.i += 1;
+        ml := 0;
+        if (flags & F_MULTI) != 0 { ml = 1; }
+        return rxp_add_node(p, NK_EOL, ml, 0, 0, 0);
+    }
+    if c == 46 { // .
+        p.i += 1;
+        da := 0;
+        if (flags & F_DOTALL) != 0 { da = 1; }
+        return rxp_add_node(p, NK_ANY, da, 0, 0, 0);
+    }
+    if c == 91 { // [
+        return rxp_parse_class(p, flags);
+    }
+    if c == 92 { // backslash
+        return rxp_parse_escape(p, flags);
+    }
+    if c == 40 { // (
+        return rxp_parse_group(p, flags);
+    }
+    p.i += 1;
+    ic := flags & F_ICASE;
+    return rxp_add_node(p, NK_CHAR, c, ic, 0, 0);
+}
+
+rxp_expect_close :: (p: *RxParser) {
+    if p.i < p.pat.count && cast(s64) p.pat[p.i] == 41 {
+        p.i += 1;
+    } else {
+        p.ok = false;
+        p.err = "missing )";
+    }
+}
+
+rxp_parse_group :: (p: *RxParser, flags: s64) -> s64 {
+    n := p.pat.count;
+    p.i += 1; // (
+    if p.i < n && cast(s64) p.pat[p.i] == 63 { // ?
+        p.i += 1;
+        if p.i >= n {
+            p.ok = false;
+            p.err = "bad group";
+            return rxp_add_node(p, NK_EMPTY, 0, 0, 0, 0);
+        }
+        c := cast(s64) p.pat[p.i];
+        if c == 58 { // :
+            p.i += 1;
+            child := rxp_parse_alt(p, flags);
+            rxp_expect_close(p);
+            return child;
+        }
+        if c == 61 { // =
+            p.i += 1;
+            child := rxp_parse_alt(p, flags);
+            rxp_expect_close(p);
+            return rxp_add_node(p, NK_LOOK_AHEAD, child, 0, 0, 0);
+        }
+        if c == 33 { // !
+            p.i += 1;
+            child := rxp_parse_alt(p, flags);
+            rxp_expect_close(p);
+            return rxp_add_node(p, NK_LOOK_NEG_AHEAD, child, 0, 0, 0);
+        }
+        if c == 60 { // <
+            p.i += 1;
+            if p.i >= n {
+                p.ok = false;
+                p.err = "bad group";
+                return rxp_add_node(p, NK_EMPTY, 0, 0, 0, 0);
+            }
+            c2 := cast(s64) p.pat[p.i];
+            if c2 == 61 { // =
+                p.i += 1;
+                child := rxp_parse_alt(p, flags);
+                rxp_expect_close(p);
+                return rxp_add_node(p, NK_LOOK_BEHIND, child, 0, 0, 0);
+            }
+            if c2 == 33 { // !
+                p.i += 1;
+                child := rxp_parse_alt(p, flags);
+                rxp_expect_close(p);
+                return rxp_add_node(p, NK_LOOK_NEG_BEHIND, child, 0, 0, 0);
+            }
+            // named capture: read name to '>'
+            name_lo := p.i;
+            while p.i < n && cast(s64) p.pat[p.i] != 62 { p.i += 1; }
+            name_str := rxp_cps_to_string(p, name_lo, p.i);
+            if p.i < n && cast(s64) p.pat[p.i] == 62 {
+                p.i += 1;
+            } else {
+                p.ok = false;
+                p.err = "missing > in group name";
+            }
+            p.ngroups += 1;
+            g := p.ngroups;
+            array_add(*p.names, RxName{name = name_str, group = g});
+            child := rxp_parse_alt(p, flags);
+            rxp_expect_close(p);
+            return rxp_add_node(p, NK_GROUP, child, g, 0, 0);
+        }
+        // inline flags (?im-s:...)
+        newflags := flags;
+        adding := true;
+        while p.i < n && cast(s64) p.pat[p.i] != 58 && cast(s64) p.pat[p.i] != 41 {
+            fc := cast(s64) p.pat[p.i];
+            p.i += 1;
+            if fc == 45 { // -
+                adding = false;
+            } else if fc == 105 { // i
+                if adding { newflags = newflags | F_ICASE; } else { newflags = newflags & ~F_ICASE; }
+            } else if fc == 109 { // m
+                if adding { newflags = newflags | F_MULTI; } else { newflags = newflags & ~F_MULTI; }
+            } else if fc == 115 { // s
+                if adding { newflags = newflags | F_DOTALL; } else { newflags = newflags & ~F_DOTALL; }
+            } else {
+                p.ok = false;
+                p.err = "unknown group modifier";
+            }
+        }
+        if p.i < n && cast(s64) p.pat[p.i] == 58 {
+            p.i += 1;
+            child := rxp_parse_alt(p, newflags);
+            rxp_expect_close(p);
+            return child;
+        }
+        p.ok = false;
+        p.err = "bad flags group";
+        return rxp_add_node(p, NK_EMPTY, 0, 0, 0, 0);
+    }
+    // normal capturing group
+    p.ngroups += 1;
+    g := p.ngroups;
+    child := rxp_parse_alt(p, flags);
+    rxp_expect_close(p);
+    return rxp_add_node(p, NK_GROUP, child, g, 0, 0);
+}
+
+rxp_parse_alt :: (p: *RxParser, flags: s64) -> s64 {
+    first := rxp_parse_seq(p, flags);
+    if !p.ok { return first; }
+    if p.i >= p.pat.count || cast(s64) p.pat[p.i] != 124 { return first; }
+    alts: [..]s64;
+    array_add(*alts, first);
+    while p.i < p.pat.count && cast(s64) p.pat[p.i] == 124 {
+        p.i += 1;
+        array_add(*alts, rxp_parse_seq(p, flags));
+        if !p.ok { break; }
+    }
+    node := rxp_make_list_node(p, NK_ALT, alts);
+    array_free(*alts);
+    return node;
+}
+
+rxp_parse_seq :: (p: *RxParser, flags: s64) -> s64 {
+    seq: [..]s64;
+    while p.i < p.pat.count && p.ok {
+        c := cast(s64) p.pat[p.i];
+        if c == 124 || c == 41 { break; }
+        node := rxp_parse_term(p, flags);
+        array_add(*seq, node);
+        if !p.ok { break; }
+    }
+    node := rxp_make_list_node(p, NK_SEQ, seq);
+    array_free(*seq);
+    return node;
+}
+
+rxp_try_quant :: (p: *RxParser) -> s64, s64, bool {
+    n := p.pat.count;
+    if p.i >= n || cast(s64) p.pat[p.i] != 123 { return 0, 0, false; }
+    j := p.i + 1;
+    n1 := 0;
+    c1 := 0;
+    while j < n && rxp_is_digit_cp(cast(s64) p.pat[j]) {
+        n1 = n1 * 10 + (cast(s64) p.pat[j] - 48);
+        j += 1;
+        c1 += 1;
+    }
+    if j < n && cast(s64) p.pat[j] == 44 { // comma
+        j += 1;
+        n2 := -1;
+        c2 := 0;
+        while j < n && rxp_is_digit_cp(cast(s64) p.pat[j]) {
+            if n2 < 0 { n2 = 0; }
+            n2 = n2 * 10 + (cast(s64) p.pat[j] - 48);
+            j += 1;
+            c2 += 1;
+        }
+        if c1 == 0 && c2 == 0 { return 0, 0, false; }
+        if j >= n || cast(s64) p.pat[j] != 125 { return 0, 0, false; } // }
+        p.i = j + 1;
+        if c2 == 0 { return n1, -1, true; }
+        return n1, n2, true;
+    }
+    if c1 == 0 { return 0, 0, false; }
+    if j >= n || cast(s64) p.pat[j] != 125 { return 0, 0, false; }
+    p.i = j + 1;
+    return n1, n1, true;
+}
+
+rxp_parse_term :: (p: *RxParser, flags: s64) -> s64 {
+    atom := rxp_parse_symbol(p, flags);
+    if !p.ok { return atom; }
+    if p.i >= p.pat.count { return atom; }
+    c := cast(s64) p.pat[p.i];
+    minv := 0;
+    maxv := 0;
+    got := false;
+    if c == 42 { // *
+        p.i += 1;
+        minv = 0;
+        maxv = -1;
+        got = true;
+    } else if c == 43 { // +
+        p.i += 1;
+        minv = 1;
+        maxv = -1;
+        got = true;
+    } else if c == 63 { // ?
+        p.i += 1;
+        minv = 0;
+        maxv = 1;
+        got = true;
+    } else if c == 123 { // {
+        qmin, qmax, qok := rxp_try_quant(p);
+        if qok {
+            minv = qmin;
+            maxv = qmax;
+            got = true;
+        }
+    }
+    if got {
+        lazy := 0;
+        if p.i < p.pat.count && cast(s64) p.pat[p.i] == 63 {
+            p.i += 1;
+            lazy = 1;
+        }
+        return rxp_add_node(p, NK_QUANT, atom, minv, maxv, lazy);
+    }
+    return atom;
+}
+
+rxp_resolve_names :: (p: *RxParser) {
+    for k in 0..<p.nodes.count {
+        if p.nodes[k].kind == NK_NAMED_BACKREF {
+            name := p.ref_names[p.nodes[k].a];
+            found := 0;
+            for nm in p.names {
+                if std_str.equal(nm.name, name) { found = nm.group; }
+            }
+            if found == 0 {
+                p.ok = false;
+                p.err = "unknown named backreference";
+            } else {
+                p.nodes[k].kind = NK_BACKREF;
+                p.nodes[k].a = found;
+            }
+        }
+    }
+}
+
+// --- Compiler: AST to bytecode ---
+
+rxb_emit :: (b: *RxBuild, op: s64, x: s64, y: s64, z: s64) -> s64 {
+    idx := b.rx.prog.count;
+    array_add(*b.rx.prog, RxInstr{op = op, x = x, y = y, z = z});
+    return idx;
+}
+
+rxb_alt :: (b: *RxBuild, kids_start: s64, count: s64) {
+    if count <= 0 { return; }
+    if count == 1 {
+        rxb_node(b, b.p.kids[kids_start]);
+        return;
+    }
+    sp := rxb_emit(b, OP_SPLIT, 0, 0, 0);
+    body_pc := b.rx.prog.count;
+    rxb_node(b, b.p.kids[kids_start]);
+    jp := rxb_emit(b, OP_JMP, 0, 0, 0);
+    alt_pc := b.rx.prog.count;
+    rxb_alt(b, kids_start + 1, count - 1);
+    end_pc := b.rx.prog.count;
+    b.rx.prog[sp].x = body_pc;
+    b.rx.prog[sp].y = alt_pc;
+    b.rx.prog[jp].x = end_pc;
+}
+
+// Smallest and largest capture group numbers inside a node subtree (0, 0
+// when there are none).
+rxb_group_span :: (b: *RxBuild, node_idx: s64) -> s64, s64 {
+    nd := b.p.nodes[node_idx];
+    lo := 0;
+    hi := 0;
+    k := nd.kind;
+    if k == NK_GROUP {
+        if nd.b > 0 { lo = nd.b; hi = nd.b; }
+        clo, chi := rxb_group_span(b, nd.a);
+        if clo > 0 {
+            if lo == 0 || clo < lo { lo = clo; }
+            if chi > hi { hi = chi; }
+        }
+        return lo, hi;
+    }
+    if k == NK_QUANT || k == NK_LOOK_AHEAD || k == NK_LOOK_NEG_AHEAD || k == NK_LOOK_BEHIND || k == NK_LOOK_NEG_BEHIND {
+        qlo, qhi := rxb_group_span(b, nd.a);
+        return qlo, qhi;
+    }
+    if k == NK_SEQ || k == NK_ALT {
+        for q in nd.a..<nd.a + nd.b {
+            clo, chi := rxb_group_span(b, b.p.kids[q]);
+            if clo > 0 {
+                if lo == 0 || clo < lo { lo = clo; }
+                if chi > hi { hi = chi; }
+            }
+        }
+        return lo, hi;
+    }
+    return 0, 0;
+}
+
+rxb_emit_clear :: (b: *RxBuild, child: s64) {
+    lo, hi := rxb_group_span(b, child);
+    if lo > 0 { rxb_emit(b, OP_CLEAR, 2 * lo, 2 * hi + 1, 0); }
+}
+
+rxb_star :: (b: *RxBuild, child: s64, lazy: s64) {
+    l0 := b.rx.prog.count;
+    sp := rxb_emit(b, OP_SPLIT, 0, 0, 0);
+    body_pc := b.rx.prog.count;
+    rxb_emit_clear(b, child);
+    rxb_node(b, child);
+    jmp := rxb_emit(b, OP_JMP, l0, 0, 0);
+    after := b.rx.prog.count;
+    if lazy != 0 {
+        b.rx.prog[sp].x = after;
+        b.rx.prog[sp].y = body_pc;
+    } else {
+        b.rx.prog[sp].x = body_pc;
+        b.rx.prog[sp].y = after;
+    }
+}
+
+rxb_optional :: (b: *RxBuild, child: s64, lazy: s64) {
+    sp := rxb_emit(b, OP_SPLIT, 0, 0, 0);
+    body_pc := b.rx.prog.count;
+    rxb_emit_clear(b, child);
+    rxb_node(b, child);
+    after := b.rx.prog.count;
+    if lazy != 0 {
+        b.rx.prog[sp].x = after;
+        b.rx.prog[sp].y = body_pc;
+    } else {
+        b.rx.prog[sp].x = body_pc;
+        b.rx.prog[sp].y = after;
+    }
+}
+
+rxb_node :: (b: *RxBuild, node_idx: s64) {
+    nd := b.p.nodes[node_idx];
+    k := nd.kind;
+    if k == NK_EMPTY {
+        return;
+    } else if k == NK_CHAR {
+        rxb_emit(b, OP_CHAR, nd.a, nd.b, 0);
+        return;
+    } else if k == NK_ANY {
+        rxb_emit(b, OP_ANY, nd.a, 0, 0);
+        return;
+    } else if k == NK_CLASS {
+        rxb_emit(b, OP_CLASS, nd.a, nd.b, 0);
+        return;
+    } else if k == NK_BOL {
+        rxb_emit(b, OP_BOL, nd.a, 0, 0);
+        return;
+    } else if k == NK_EOL {
+        rxb_emit(b, OP_EOL, nd.a, 0, 0);
+        return;
+    } else if k == NK_WB {
+        rxb_emit(b, OP_WB, 0, 0, 0);
+        return;
+    } else if k == NK_NWB {
+        rxb_emit(b, OP_NWB, 0, 0, 0);
+        return;
+    } else if k == NK_BACKREF {
+        rxb_emit(b, OP_BACKREF, nd.a, nd.b, 0);
+        return;
+    } else if k == NK_GROUP {
+        if nd.b > 0 {
+            rxb_emit(b, OP_SAVE, 2 * nd.b, 0, 0);
+            rxb_node(b, nd.a);
+            rxb_emit(b, OP_SAVE, 2 * nd.b + 1, 0, 0);
+        } else {
+            rxb_node(b, nd.a);
+        }
+        return;
+    } else if k == NK_SEQ {
+        for q in nd.a..<nd.a + nd.b {
+            rxb_node(b, b.p.kids[q]);
+        }
+        return;
+    } else if k == NK_ALT {
+        rxb_alt(b, nd.a, nd.b);
+        return;
+    } else if k == NK_QUANT {
+        minv := nd.b;
+        maxv := nd.c;
+        lazy := nd.d;
+        for q in 0..<minv {
+            rxb_emit_clear(b, nd.a);
+            rxb_node(b, nd.a);
+        }
+        if maxv < 0 {
+            rxb_star(b, nd.a, lazy);
+        } else if maxv > minv {
+            for q in 0..<maxv - minv {
+                rxb_optional(b, nd.a, lazy);
+            }
+        }
+        return;
+    } else if k == NK_LOOK_AHEAD || k == NK_LOOK_NEG_AHEAD || k == NK_LOOK_BEHIND || k == NK_LOOK_NEG_BEHIND {
+        mode := LM_POS_AHEAD;
+        if k == NK_LOOK_NEG_AHEAD { mode = LM_NEG_AHEAD; }
+        if k == NK_LOOK_BEHIND { mode = LM_POS_BEHIND; }
+        if k == NK_LOOK_NEG_BEHIND { mode = LM_NEG_BEHIND; }
+        pc := rxb_emit(b, OP_LOOK, mode, 0, 0);
+        array_add(*b.pending_pc, pc);
+        array_add(*b.pending_node, nd.a);
+        return;
+    }
+}
+
+rx_parser_free :: (p: *RxParser, keep_lists: bool) {
+    free(cast(*u8) p.pat.data);
+    array_free(*p.nodes);
+    array_free(*p.kids);
+    for k in 0..<p.names.count { free(p.names[k].name.data); }
+    array_free(*p.names);
+    for k in 0..<p.ref_names.count { free(p.ref_names[k].data); }
+    array_free(*p.ref_names);
+    if !keep_lists {
+        free(cast(*u8) p.ranges.data);
+        free(cast(*u8) p.classes.data);
+    }
+}
+
+rx_free :: (rx: *RxRegex) {
+    array_free(*rx.prog);
+    free(cast(*u8) rx.classes.data);
+    free(cast(*u8) rx.ranges.data);
+}
+
+// Compile a pattern to a regex (global and multiline flags, as the tests use).
+compile :: (pattern: string) -> RxRegex {
+    rx: RxRegex;
+    rx.ok = true;
+    rx.flags = F_GLOBAL | F_MULTI;
+    p: RxParser;
+    p.ok = true;
+    p.pat = rxp_decode_cps(pattern);
+    p.total = rxp_count_groups(p.pat);
+    flags0 := F_MULTI | F_GLOBAL;
+    root := rxp_parse_alt(*p, flags0);
+    if p.ok && p.i < p.pat.count {
+        p.ok = false;
+        p.err = "unexpected character in pattern";
+    }
+    if p.ok {
+        rxp_resolve_names(*p);
+    }
+    if !p.ok {
+        rx.ok = false;
+        rx.err = p.err;
+        rx_parser_free(*p, false);
+        return rx;
+    }
+    rx.ngroups = p.ngroups;
+    rx.nslots = 2 * (p.ngroups + 1);
+    rx.classes = p.classes;
+    rx.ranges = p.ranges;
+    b: RxBuild;
+    b.rx = *rx;
+    b.p = *p;
+    rxb_emit(*b, OP_SAVE, 0, 0, 0);
+    rxb_node(*b, root);
+    rxb_emit(*b, OP_SAVE, 1, 0, 0);
+    rx.main_end = rx.prog.count;
+    q := 0;
+    while q < b.pending_pc.count {
+        pc := b.pending_pc[q];
+        child := b.pending_node[q];
+        start := rx.prog.count;
+        rxb_node(*b, child);
+        end := rx.prog.count;
+        rx.prog[pc].y = start;
+        rx.prog[pc].z = end;
+        q += 1;
+    }
+    array_free(*b.pending_pc);
+    array_free(*b.pending_node);
+    rx_parser_free(*p, true);
+    return rx;
+}
+
+// --- Matcher ---
+
+RxBT :: struct { pc: s64; pos: s64; undo: s64; }
+RxUndo :: struct { slot: s64; old: s64; }
+
+RxState :: struct {
+    inp: [..]u32;
+    offs: [..]s64;
+    n: s64;
+    caps: *s64;
+    nslots: s64;
+    bt: [..]RxBT;
+    undo: [..]RxUndo;
+}
+
+RxCapture :: struct { is_null: bool; text: string; }
+RxMatch :: struct { caps: [..]RxCapture; }
+
+rx_ascii_lower :: (c: s64) -> s64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+rx_is_line_term :: (c: u32) -> bool {
+    return c == 10 || c == 13 || c == 0x2028 || c == 0x2029;
+}
+
+rx_is_word :: (c: u32) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122);
+}
+
+rx_ranges_has :: (ranges: []RxRange, start: s64, count: s64, cp: s64) -> bool {
+    for k in start..<start + count {
+        rg := ranges[k];
+        if cp >= rg.lo && cp <= rg.hi { return true; }
+    }
+    return false;
+}
+
+rx_class_match :: (rx: *RxRegex, cls_idx: s64, cp: s64, icase: s64) -> bool {
+    cls := rx.classes[cls_idx];
+    hit := rx_ranges_has(rx.ranges, cls.start, cls.count, cp);
+    if icase != 0 && !hit {
+        l := rx_ascii_lower(cp);
+        if l != cp && rx_ranges_has(rx.ranges, cls.start, cls.count, l) { hit = true; }
+        if !hit && cp >= 97 && cp <= 122 {
+            if rx_ranges_has(rx.ranges, cls.start, cls.count, cp - 32) { hit = true; }
+        }
+    }
+    if cls.neg { return !hit; }
+    return hit;
+}
+
+rx_restore_undo :: (st: *RxState, target: s64) {
+    while st.undo.count > target {
+        st.undo.count -= 1;
+        ent := st.undo.data[st.undo.count];
+        st.caps[ent.slot] = ent.old;
+    }
+}
+
+// Run bytecode segment [entry, stop) at start_pos. If want_end, acceptance
+// also needs pos == end_pos. Captures and undo entries are shared.
+rx_vm_run :: (st: *RxState, rx: *RxRegex, entry: s64, stop: s64, start_pos: s64, want_end: bool, end_pos: s64) -> bool {
+    base_bt := st.bt.count;
+    base_undo := st.undo.count;
+    pc := entry;
+    pos := start_pos;
+    while true {
+        failed := false;
+        if pc == stop {
+            if want_end && pos != end_pos {
+                failed = true;
+            } else {
+                st.bt.count = base_bt;
+                return true;
+            }
+        } else {
+            ins := rx.prog[pc];
+            op := ins.op;
+            next_pc := pc + 1;
+            ok := true;
+            if op == OP_CHAR {
+                if pos < st.n {
+                    c := cast(s64) st.inp[pos];
+                    target := ins.x;
+                    if ins.y != 0 {
+                        if rx_ascii_lower(c) == rx_ascii_lower(target) { pos += 1; } else { ok = false; }
+                    } else {
+                        if c == target { pos += 1; } else { ok = false; }
+                    }
+                } else {
+                    ok = false;
+                }
+            } else if op == OP_ANY {
+                if pos < st.n {
+                    c := st.inp[pos];
+                    if ins.x != 0 || !rx_is_line_term(c) { pos += 1; } else { ok = false; }
+                } else {
+                    ok = false;
+                }
+            } else if op == OP_CLASS {
+                if pos < st.n {
+                    c := cast(s64) st.inp[pos];
+                    if rx_class_match(rx, ins.x, c, ins.y) { pos += 1; } else { ok = false; }
+                } else {
+                    ok = false;
+                }
+            } else if op == OP_BOL {
+                if pos == 0 {
+                    // ok
+                } else if ins.x != 0 && rx_is_line_term(st.inp[pos - 1]) {
+                    // ok
+                } else {
+                    ok = false;
+                }
+            } else if op == OP_EOL {
+                if pos == st.n {
+                    // ok
+                } else if ins.x != 0 && rx_is_line_term(st.inp[pos]) {
+                    // ok
+                } else {
+                    ok = false;
+                }
+            } else if op == OP_WB || op == OP_NWB {
+                lw := pos > 0 && rx_is_word(st.inp[pos - 1]);
+                rw := pos < st.n && rx_is_word(st.inp[pos]);
+                isb := lw != rw;
+                if op == OP_NWB { isb = !isb; }
+                if !isb { ok = false; }
+            } else if op == OP_SAVE {
+                array_add(*st.undo, RxUndo{slot = ins.x, old = st.caps[ins.x]});
+                st.caps[ins.x] = pos;
+            } else if op == OP_SPLIT {
+                array_add(*st.bt, RxBT{pc = ins.y, pos = pos, undo = st.undo.count});
+                next_pc = ins.x;
+            } else if op == OP_JMP {
+                next_pc = ins.x;
+            } else if op == OP_BACKREF {
+                g := ins.x;
+                cs := st.caps[2 * g];
+                ce := st.caps[2 * g + 1];
+                if cs < 0 || ce < 0 || ce < cs {
+                    // unmatched group matches empty
+                } else {
+                    ln := ce - cs;
+                    if pos + ln > st.n {
+                        ok = false;
+                    } else {
+                        for k in 0..<ln {
+                            a := cast(s64) st.inp[pos + k];
+                            b := cast(s64) st.inp[cs + k];
+                            if ins.y != 0 {
+                                if rx_ascii_lower(a) != rx_ascii_lower(b) { ok = false; break; }
+                            } else {
+                                if a != b { ok = false; break; }
+                            }
+                        }
+                        if ok { pos += ln; }
+                    }
+                }
+            } else if op == OP_LOOK {
+                ok = rxv_look(st, rx, ins, pos);
+            } else if op == OP_CLEAR {
+                slot := ins.x;
+                while slot < ins.y {
+                    array_add(*st.undo, RxUndo{slot = slot, old = st.caps[slot]});
+                    st.caps[slot] = -1;
+                    slot += 1;
+                }
+            } else {
+                ok = false;
+            }
+            if ok {
+                pc = next_pc;
+                continue;
+            }
+            failed = true;
+        }
+        if failed {
+            if st.bt.count <= base_bt {
+                rx_restore_undo(st, base_undo);
+                return false;
+            }
+            st.bt.count -= 1;
+            fr := st.bt.data[st.bt.count];
+            rx_restore_undo(st, fr.undo);
+            pc = fr.pc;
+            pos = fr.pos;
+        }
+    }
+    return false;
+}
+
+rxv_restore_undo_local :: (st: *RxState, target: s64) {
+    rx_restore_undo(st, target);
+}
+
+rxv_look :: (st: *RxState, rx: *RxRegex, ins: RxInstr, pos: s64) -> bool {
+    mode := ins.x;
+    sub_start := ins.y;
+    sub_end := ins.z;
+    base_bt := st.bt.count;
+    if mode == LM_POS_AHEAD {
+        return rx_vm_run(st, rx, sub_start, sub_end, pos, false, 0);
+    }
+    if mode == LM_NEG_AHEAD {
+        u := st.undo.count;
+        found := rx_vm_run(st, rx, sub_start, sub_end, pos, false, 0);
+        if found {
+            rx_restore_undo(st, u);
+            st.bt.count = base_bt;
+            return false;
+        }
+        return true;
+    }
+    if mode == LM_POS_BEHIND {
+        cand := pos;
+        while true {
+            found := rx_vm_run(st, rx, sub_start, sub_end, cand, true, pos);
+            if found { return true; }
+            if cand == 0 { break; }
+            cand -= 1;
+        }
+        return false;
+    }
+    if mode == LM_NEG_BEHIND {
+        u := st.undo.count;
+        cand := pos;
+        while true {
+            found := rx_vm_run(st, rx, sub_start, sub_end, cand, true, pos);
+            if found {
+                rx_restore_undo(st, u);
+                st.bt.count = base_bt;
+                return false;
+            }
+            if cand == 0 { break; }
+            cand -= 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+rx_find_next :: (st: *RxState, rx: *RxRegex, start_pos: s64) -> bool {
+    pos := start_pos;
+    while pos <= st.n {
+        for k in 0..<st.nslots { st.caps[k] = -1; }
+        st.bt.count = 0;
+        st.undo.count = 0;
+        if rx_vm_run(st, rx, 0, rx.main_end, pos, false, 0) { return true; }
+        pos += 1;
+    }
+    return false;
+}
+
+// All global matches of rx in text (flags g and m, as the test files use).
+match_all :: (rx: *RxRegex, text: string) -> [..]RxMatch {
+    matches: [..]RxMatch;
+    if !rx.ok { return matches; }
+    st: RxState;
+    array_add(*st.offs, 0);
+    j := 0;
+    while j < text.count {
+        r, sz := std_str.decode(text, j);
+        array_add(*st.inp, r);
+        j += sz;
+        array_add(*st.offs, j);
+    }
+    st.n = st.inp.count;
+    st.nslots = rx.nslots;
+    st.caps = cast(*s64) alloc(st.nslots * 8);
+    idx := 0;
+    while idx < st.n {
+        found := rx_find_next(*st, rx, idx);
+        if !found { break; }
+        m: RxMatch;
+        for g in 0..<rx.ngroups + 1 {
+            cs := st.caps[2 * g];
+            ce := st.caps[2 * g + 1];
+            cap: RxCapture;
+            if cs < 0 || ce < 0 || ce < cs {
+                cap.is_null = true;
+                cap.text = "";
+            } else {
+                cap.is_null = false;
+                b0 := st.offs[cs];
+                b1 := st.offs[ce];
+                cap.text = text[b0..<b1];
+            }
+            array_add(*m.caps, cap);
+        }
+        array_add(*matches, m);
+        ms := st.caps[0];
+        me := st.caps[1];
+        if me == ms { idx = me + 1; } else { idx = me; }
+    }
+    free(cast(*u8) st.caps);
+    array_free(*st.inp);
+    array_free(*st.offs);
+    array_free(*st.bt);
+    array_free(*st.undo);
+    return matches;
+}
+
+// --- JSON helpers ---
+
+jv_read_file :: (path: string) -> json.Value, bool {
+    text, ok := std_os.read_file(path);
+    if !ok {
+        nothing: json.Value;
+        return nothing, false;
+    }
+    v, pok := json.parse(text);
+    free(text.data);
+    if !pok {
+        nothing: json.Value;
+        return nothing, false;
+    }
+    return v, true;
+}
+
+jv_equal :: (a: json.Value, b: json.Value) -> bool {
+    if a.kind != b.kind { return false; }
+    if a.kind == .NULL { return true; }
+    if a.kind == .BOOL { return a.b == b.b; }
+    if a.kind == .STRING { return std_str.equal(a.text, b.text); }
+    if a.kind == .ARRAY {
+        if a.items.count != b.items.count { return false; }
+        for i in 0..<a.items.count {
+            ai := a.items[i];
+            bi := b.items[i];
+            if !jv_equal(ai, bi) { return false; }
+        }
+        return true;
+    }
+    return false;
+}
+
+// Compare an expected JSON match value with an engine result. The copied
+// JSON files use a legacy empty string for a capture group that did not
+// take part in a few inputs (7-disjunction and three inputs of 9-random),
+// where ECMAScript and node give null; accept that legacy spelling only.
+jv_match_equal :: (exp: json.Value, got: json.Value) -> bool {
+    if exp.kind == .STRING && got.kind == .NULL {
+        return exp.text.count == 0;
+    }
+    if exp.kind != got.kind { return false; }
+    if exp.kind == .ARRAY {
+        if exp.items.count != got.items.count { return false; }
+        for i in 0..<exp.items.count {
+            ei := exp.items[i];
+            gi := got.items[i];
+            if !jv_match_equal(ei, gi) { return false; }
+        }
+        return true;
+    }
+    return jv_equal(exp, got);
+}
+
+jv_append_escaped :: (b: *std_str.Builder, s: string) {
+    std_str.append_byte(b, #char "\"");
+    for c in s {
+        if c == #char "\"" { std_str.append(b, "\\\""); }
+        else if c == #char "\\" { std_str.append(b, "\\\\"); }
+        else if c == 10 { std_str.append(b, "\\n"); }
+        else if c == 13 { std_str.append(b, "\\r"); }
+        else if c == 9 { std_str.append(b, "\\t"); }
+        else { std_str.append_byte(b, c); }
+    }
+    std_str.append_byte(b, #char "\"");
+}
+
+jv_format_into :: (b: *std_str.Builder, v: json.Value) {
+    if v.kind == .NULL {
+        std_str.append(b, "null");
+    } else if v.kind == .BOOL {
+        if v.b { std_str.append(b, "true"); } else { std_str.append(b, "false"); }
+    } else if v.kind == .STRING {
+        jv_append_escaped(b, v.text);
+    } else if v.kind == .NUMBER {
+        std_str.append(b, v.text);
+    } else if v.kind == .ARRAY {
+        std_str.append_byte(b, #char "[");
+        for i in 0..<v.items.count {
+            if i > 0 { std_str.append(b, ", "); }
+            item := v.items[i];
+            jv_format_into(b, item);
+        }
+        std_str.append_byte(b, #char "]");
+    } else {
+        std_str.append(b, "{object}");
+    }
+}
+
+jv_to_string :: (v: json.Value) -> string {
+    b: std_str.Builder;
+    jv_format_into(*b, v);
+    return std_str.to_string(*b);
+}
+
+rx_matches_to_jv :: (ms: [..]RxMatch) -> json.Value {
+    arr := json.new_array();
+    for m in ms {
+        ma := json.new_array();
+        for cap in m.caps {
+            if cap.is_null {
+                nothing: json.Value;
+                json.add(*ma, nothing);
+            } else {
+                json.add(*ma, json.from_string(cap.text));
+            }
+        }
+        json.add(*arr, ma);
+    }
+    return arr;
+}
+
+// --- Main test driver ---
+
+rx_matches_free :: (ms: *[..]RxMatch) {
+    for mi in 0..<ms.count {
+        array_free(*ms.data[mi].caps);
+    }
+    array_free(ms);
+}
+
+rx_check_file :: (file_name: string) -> s64, s64, s64 {
+    root, ok := jv_read_file(file_name);
+    if !ok {
+        print("%: cannot read or parse JSON\n", file_name);
+        return 0, 1, 1;
+    }
+    passed := 0;
+    total := 0;
+    failures := 0;
+    if root.kind != .ARRAY {
+        print("%: JSON root is not an array\n", file_name);
+        json.free_value(*root);
+        return 0, 1, 1;
+    }
+    for pi in 0..<root.items.count {
+        entry := root.items[pi];
+        pat_v := json.get(entry, "pattern");
+        ins_v := json.get(entry, "inputs");
+        if pat_v.kind != .STRING || ins_v.kind != .ARRAY {
+            failures += 1;
+            continue;
+        }
+        pattern := pat_v.text;
+        rx := compile(pattern);
+        if !rx.ok {
+            pat_str := jv_to_string(pat_v);
+            print("compile error for pattern %: %\n", pat_str, rx.err);
+            free(pat_str.data);
+            total += ins_v.items.count;
+            failures += ins_v.items.count;
+            rx_free(*rx);
+            continue;
+        }
+        for ii in 0..<ins_v.items.count {
+            inp := ins_v.items[ii];
+            text_v := json.get(inp, "text");
+            exp_v := json.get(inp, "matches");
+            if text_v.kind != .STRING || exp_v.kind != .ARRAY {
+                failures += 1;
+                total += 1;
+                continue;
+            }
+            total += 1;
+            ms := match_all(*rx, text_v.text);
+            got := rx_matches_to_jv(ms);
+            if jv_match_equal(exp_v, got) {
+                passed += 1;
+            } else {
+                failures += 1;
+                pat_str := jv_to_string(pat_v);
+                print("FAIL %: pattern %\n", file_name, pat_str);
+                free(pat_str.data);
+                in_str := jv_to_string(text_v);
+                print("  input %\n", in_str);
+                free(in_str.data);
+                exp_str := jv_to_string(exp_v);
+                print("  expected %\n", exp_str);
+                free(exp_str.data);
+                got_str := jv_to_string(got);
+                print("  got %\n", got_str);
+                free(got_str.data);
+            }
+            rx_matches_free(*ms);
+            json.free_value(*got);
+        }
+        rx_free(*rx);
+    }
+    print("%: %/% inputs\n", file_name, passed, total);
+    json.free_value(*root);
+    return passed, total, failures;
+}
+
+// Compact result text for the small @test cases:
+// matches separated by ';', captures by '|', null by '~'.
+rx_compact_into :: (b: *std_str.Builder, ms: [..]RxMatch) {
+    for mi in 0..<ms.count {
+        if mi > 0 { std_str.append_byte(b, #char ";"); }
+        m := ms[mi];
+        for ci in 0..<m.caps.count {
+            if ci > 0 { std_str.append_byte(b, #char "|"); }
+            cap := m.caps[ci];
+            if cap.is_null {
+                std_str.append_byte(b, #char "~");
+            } else {
+                std_str.append(b, cap.text);
+            }
+        }
+    }
+}
+
+rx_compact :: (pattern: string, text: string) -> string {
+    rx := compile(pattern);
+    ms := match_all(*rx, text);
+    b: std_str.Builder;
+    rx_compact_into(*b, ms);
+    res := std_str.to_string(*b);
+    rx_matches_free(*ms);
+    rx_free(*rx);
+    return res;
+}
+
+rx_expect :: (pat: string, txt: string, want: string) {
+    got := rx_compact(pat, txt);
+    if !std_str.equal(got, want) {
+        print("test failed: pattern % input % got % want %\n", pat, txt, got, want);
+        free(got.data);
+        assert(false, "rematch test failed");
+    }
+    free(got.data);
+}
+
+// --- Small test cases taken from the JSON files ---
+
+test_simple_literal :: () @test { rx_expect("foo", "foo", "foo"); }
+test_digit_space :: () @test { rx_expect("\\d\\s\\D", "1 A 5 !", "1 A;5 !"); }
+test_unicode_escapes :: () @test { rx_expect("\\u6F22\\u5b57", "漢字", "漢字"); }
+test_class_range :: () @test { rx_expect("[a-cA-C]", "BcA", "B;c;A"); }
+test_class_negated :: () @test { rx_expect("[^abc]", "abcdef", "d;e;f"); }
+test_class_any :: () @test { rx_expect("[^]", "abc", "a;b;c"); }
+test_class_shorthand :: () @test { rx_expect("[\\W\\w]", "h0!", "h;0;!"); }
+test_quant_greedy :: () @test { rx_expect("fo{3}", "f fo foo fooo foooo", "fooo;fooo"); }
+test_quant_brace_open :: () @test { rx_expect("fo{,3}", "f fo foo fooo foooo", "f;fo;foo;fooo;fooo"); }
+test_quant_lazy :: () @test { rx_expect("\\w+?", "foo_123", "f;o;o;_;1;2;3"); }
+test_quant_lazy_star :: () @test { rx_expect("fo*?", "f fo foo fooo foooo", "f;f;f;f;f"); }
+test_capture_group :: () @test { rx_expect("(\\w+)-(\\d+)", "foo-123", "foo-123|foo|123"); }
+test_noncapture_group :: () @test { rx_expect("foo(?:\\d{3})", "foo123 foo890 foobar", "foo123;foo890"); }
+test_backreference :: () @test { rx_expect("(\\w+) \\1", "Hello Hello", "Hello Hello|Hello"); }
+test_backreference_icase :: () @test { rx_expect("(\\w+) (?i:\\1)", "FOO foo", "FOO foo|FOO"); }
+test_lookahead :: () @test { rx_expect("\\b\\w+(?=ing\\b)", "running and jumping", "runn;jump"); }
+test_negative_lookahead :: () @test { rx_expect("(?<!\\d)\\d{2}(?!\\d)", "The numbers are 12 345 67 and 89.", "12;67;89"); }
+test_lookbehind :: () @test { rx_expect("(?<=\\d+)\\w+", "1234wow", "234wow"); }
+test_lookbehind_alt :: () @test { rx_expect("(?<=abc|def)bar", "abcbar", "bar"); }
+test_negative_lookbehind :: () @test { rx_expect("(?<!baz(?<!foo))bar", "bazfoobar", "bar"); }
+test_word_boundary :: () @test { rx_expect("\\b\\w+\\b", "Hello world", "Hello;world"); }
+test_disjunction :: () @test { rx_expect("cat|dog", "catdog", "cat;dog"); }
+test_multiline_anchor :: () @test { rx_expect("^Hello", "Say Hello\nHello", "Hello"); }
+
+run_all :: () {
+    test_simple_literal();
+    test_digit_space();
+    test_unicode_escapes();
+    test_class_range();
+    test_class_negated();
+    test_class_any();
+    test_class_shorthand();
+    test_quant_greedy();
+    test_quant_brace_open();
+    test_quant_lazy();
+    test_quant_lazy_star();
+    test_capture_group();
+    test_noncapture_group();
+    test_backreference();
+    test_backreference_icase();
+    test_lookahead();
+    test_negative_lookahead();
+    test_lookbehind();
+    test_lookbehind_alt();
+    test_negative_lookbehind();
+    test_word_boundary();
+    test_disjunction();
+    test_multiline_anchor();
+}
+
+#run run_all();
+
+FILES :: 8;
+
+rx_file_name :: (k: s64) -> string {
+    if k == 0 { return "1-simple-match.json"; }
+    if k == 1 { return "2-character-class.json"; }
+    if k == 2 { return "3-quantifiers.json"; }
+    if k == 3 { return "4-capture-groups.json"; }
+    if k == 4 { return "5-backreferences.json"; }
+    if k == 5 { return "6-assertions.json"; }
+    if k == 6 { return "7-disjunction.json"; }
+    return "9-random.json";
+}
+
+main :: () -> s64 {
+    run_all();
+    all_passed := 0;
+    all_failed := 0;
+    for fi in 0..<FILES {
+        nm := rx_file_name(fi);
+        p, t, f := rx_check_file(nm);
+        all_passed += p;
+        all_failed += f;
+    }
+    print("rematch: % tests passed\n", all_passed);
+    if all_failed != 0 { return 1; }
+    return 0;
+}

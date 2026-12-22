@@ -1,0 +1,1919 @@
+// check.joy: names, types and constants of the top-level declarations
+// (docs/plan/joyc-front-end.md, "The checker"). The rules are those of
+// docs/language/joy0.md sections 4 to 7 and docs/language/joy1.md; joy1's
+// checker (src/joy1/check*.joy) is the reference, with the same messages.
+//
+// Order: the top-level names of every module are collected, then every
+// declaration of every module is checked (struct layouts, enums,
+// constants, globals, signatures), then every procedure body, then main.
+// Names may be used before they are declared, so layouts, constants and
+// signatures are worked out when first needed. While that happens the
+// checker switches to the declaration (ck_enter): its module, no visible
+// locals, and its own error state.
+//
+// Errors do not stop the checker. The first error in a declaration or a
+// procedure body marks it failed and makes the rest of it silent. A use
+// of a failed declaration fails the user without a new message, so one
+// mistake gives one message, and independent declarations go on.
+//
+// Data (side tables indexed by node): node_type[n] is the type of
+// expression n; node_ref[n] is, by node kind and flag:
+//   NAME, FIELD with F_CK_MODULE, S_VAR, D_PARAM, S_FOR    the declaration
+//   S_MULTI places with ':='                               the declaration
+//   FIELD of a struct                                      the CkField
+//   a literal's value                                      the CkField
+//   any node with F_CK_CONST                               the CkConst
+// FIELD with F_CK_DEREF reaches the struct or slice through a pointer. An
+// array where a slice is expected is turned into a slice: node_type of
+// the value is the array type, the context gives the slice type.
+//
+// Error codes (docs/errors/E0xxx.md):
+//   E04xx declarations and names
+//     401 unknown name                    402 already declared
+//     403 reserved type name              404 no shadowing
+//     405 unknown type                    406 not a type
+//     407 module has no such name         408 expected a module name
+//     409 not a value                     410 duplicate struct member
+//     411 duplicate enum value            412 duplicate parameter
+//     413 not a #library                  414 no main
+//     415 wrong main                      416 empty struct
+//     417 struct contains itself          418 enum depends on itself
+//     419 constant depends on itself      421 locals over 4096 bytes
+//     422 aggregate global initialized    423 global initial value
+//     424 member default value            425 default value in a union
+//     426 using on a wrong type
+//   E05xx types and expressions
+//     501 wrong type                      502 bad array size
+//     503 fixed array parameter/return    505 enum base type
+//     506 null without a type
+//     507 call returns no value           508 call returns several values
+//     509 procedure with several values   510 no such enum value
+//     512 no such struct member           513 no such slice member
+//     514 '.' on a wrong type             515 '.NAME' without an enum
+//     516 operator on a wrong type        517 address of a constant
+//     518 address of a value              519 call of a non-procedure
+//     520 wrong argument count            521 index not an integer
+//     522 cannot index                    523 cannot slice
+//     524 bad cast                        525 '.{' without a type
+//     526 literal of a wrong type         527 mixed literal
+//     528 literal: no such member         529 member given twice
+//     530 too many values                 531 '.*' on a non-pointer
+//     504 type too big                    532 too deeply nested
+//     533 #c_abi value not a procedure    534 variable of type Type as a type
+//     535 no parameter of that name       536 parameter given twice
+//     537 positional after named          538 named or '..' through a value
+//     540 varargs rules                   541 '..' not for the varargs
+//     542 overloads fit equally well      543 no overload fits
+//     544 overload set as a value         545 #caller_location misuse
+//     546 name of two 'using' members     547 union literal with several values
+//     549 returned Any points into the frame
+//     550 #export misuse                  551 two exports of one name
+//     552 C varargs argument rules        553 C varargs procedure as a value
+//     554 returned pointer into the frame
+//   E06xx statements
+//     601 missing return                  602 expression statement
+//     603 break/continue outside a loop   604 break/continue/return in defer
+//     605 defer declares a variable       606 assignment to a constant
+//     607 not assignable                  608 'op=' on a wrong type
+//     609 several values not from a call  610 wrong value count
+//     611 return value without a type     612 wrong return values
+//     613 range loop with two variables   614 range of non-integers
+//     615 for over an array value         616 for over a wrong type
+//     617 empty case not last             618 case value not constant
+//     619 duplicate case                  620 #all_cases without an enum
+//     621 missing case                    622 switch on a wrong type
+//     623 #must_use result dropped
+//   E07xx constants (const.joy)
+//     701 outside -2^63 to 2^64-1         702 division by zero
+//     703 negative shift                  704 not a constant expression
+//     705 not an integer constant         706 does not fit
+//     707 float too big                   708 too many float digits
+//   E08xx compile-time execution (ct.joy)
+//     801 action denied at compile time   802 step limit
+//     803 memory limit                    804 calls nested too deeply
+//     805 error while running             806 result cannot be a constant
+//     807 #if condition not a constant    808 #insert text not a constant string
+//     809 #if condition needs a name the #if declares
+//     810 #load or #import in #if or #insert
+//     811 #if or #insert deferred
+//   E09xx polymorphic procedures (check_poly.joy)
+//     901 '$NAME' declared twice          902 '$' in a wrong place
+//     903 compile-time parameter type     904 polymorph used as a value
+//     905 compile-time value not constant 906 argument does not match
+//     907 where condition false           908 instances nested too deeply
+//     909 where on a procedure that is not polymorphic, or #foreign
+//     910 an instance needs itself
+//     911 polymorphic struct without arguments
+//     912 arguments for a type that is not a polymorphic struct
+
+CK_MAX_FRAME :: 4096;   // bytes of locals in one procedure (joy0.md, 6)
+CK_MAX_LOCALS :: 65536;
+CK_MAX_SIZE :: 0x7FFFFFFF;  // bytes in one type: offsets fit a 32-bit displacement
+CK_MAX_DEPTH :: 4000;       // stack units for recursion (ck_deeper): about 1,000 levels of a + b; 64 MB stack (main.joy)
+
+F_CK_CONST :: 0x8000;
+F_CK_MODULE :: 0x4000;
+F_CK_DEREF :: 0x2000;
+F_CK_CONTEXT :: 0x1000;     // NAME: the built-in context
+F_CK_CENTRY :: 0x0800;      // NAME of a Joy procedure used as #c_abi: its C entry
+F_CK_ANY :: 0x0080;         // a value where an Any is expected: it becomes one (ir_make_any)
+F_CK_CVARARGS :: 0x0040;    // VARARGS: the C varargs of a #foreign procedure (ck_c_varargs_args)
+F_CK_BLOB :: 0x0200;        // RUN or NAME of a #run constant of aggregate type: node_ref is
+                            // the index of a string with its bytes (ct.joy)
+
+Dk :: enum u8 {
+    NONE; PROC; FOREIGN; TYPE; CONST; GLOBAL; LIBRARY; MODULE; LOCAL; PARAM;
+    RUN;    // a #run: node is the RUN or D_RUN node, ty the result type (ct.joy)
+    DIRECTIVE;  // a top-level #if or #insert: node is the D_IF or D_INSERT node (check_dir.joy)
+    POLY;       // a polymorphic procedure: target is its first instance (check_poly.joy)
+    PSTRUCT;    // a polymorphic struct: target is its first instance (check_poly.joy)
+    OVERLOAD;   // procedures of one name in one module: target is the first (check_args.joy)
+}
+
+CkDecl :: struct {
+    kind: Dk;
+    state: u8;          // 0 not started, 1 in progress, 2 done, 3 failed
+    neg: bool;          // CONST: the value
+    body: u8;           // PROC: 0 body not checked yet, 1 checked, 2 failed
+    node: u32;
+    name: u32;
+    module: u32;
+    ty: u32;            // TYPE: the type it declares; others: their type
+    target: u32;        // MODULE: the module
+    mag: u64;           // CONST: the value; a #run constant of another type
+                        // than an integer or Type: its bits, or for an
+                        // aggregate the index of a string with its bytes
+    offset: s64;        // LOCAL: end of its bytes below rbp; PROC, TYPE:
+                        // its instance number if it is an instance of a
+                        // polymorph or polymorphic struct (check_poly.joy),
+                        // else 0
+}
+
+// A constant value of an expression: an integer as a sign and magnitude,
+// or the bits of a float.
+CkConst :: struct {
+    bits: u64;
+    neg: bool;
+}
+
+// What the checker switches when it checks a declaration out of order.
+CkCtx :: struct {
+    cur: u32;
+    module: u32;
+    inst: u32;
+    base: s64;
+    silent: bool;
+}
+
+node_type: *u32;
+node_ref: *u32;
+ck_node_type_arena: Arena;  // node_type and node_ref grow with the nodes of #insert texts
+ck_node_ref_arena: Arena;
+ck_param_mark_arena: Arena;
+
+ck_decl_arena: Arena;
+ck_decls: *CkDecl;
+ck_decl_count: s64;
+ck_const_arena: Arena;
+ck_consts: *CkConst;
+ck_const_count: s64;
+
+// Top-level names: open addressing, key (module + 1) << 32 | name.
+ck_scope_keys: *u64;
+ck_scope_vals: *u32;
+ck_scope_mask: s64;
+ck_scope_used: s64;
+
+ck_locals: *u32;        // visible locals and parameters, oldest first
+ck_local_count: s64;
+ck_local_base: s64;     // locals below this are hidden
+
+ck_module: u32;         // the module whose names are visible
+ck_cur: u32;            // the declaration being checked, or 0 in a body
+ck_silent: bool;        // an error was reported here: report no more
+ck_proc: u32;           // the procedure whose body is checked
+ck_locals_end: s64;
+ck_loops: s64;
+ck_defer: s64;
+ck_defer_loops: s64;
+
+// For the duplicate parameter check: per name, the stamp of the last
+// signature that had a parameter of that name.
+ck_param_mark: *u32;
+ck_param_stamp: u32;
+
+ck_name_data: u32;
+ck_name_count: u32;
+ck_name_main: u32;
+ck_name_context: u32;
+ck_name_type: u32;      // Type: a built-in type that a declaration may hide
+ck_name_int: u32;       // int and float: names for s64 and f64 that a declaration may hide (Joy-2)
+ck_name_float: u32;
+ck_name_allocated: u32;
+ck_name_allocator: u32;
+ck_name_target_os: u32;    // the runtime's TARGET_OS and TARGET_ARCH (ck_target_value)
+ck_name_target_arch: u32;
+ck_name_pointer_size: u32;
+
+// Declarations of the runtime module (load.joy) that joyc itself uses.
+ck_rt_context: u32;     // the struct Context
+ck_rt_default: u32;     // the global runtime_context, the default context
+ck_rt_init: u32;        // runtime_init, run by the start code before main
+ck_rt_location: u32;    // the struct SourceLocation, the type of #caller_location
+ck_rt_any: u32;         // the struct Any (F_CK_ANY)
+ck_rt_typeinfo: u32;    // the struct TypeInfo, the layout of the type info table
+ck_rt_type_infos: u32;  // the global runtime_type_infos: the table (ir_typeinfo.joy)
+ck_rt_type_index: u32;  // the global runtime_type_index: a type's entry in it
+ck_rt_type_info: u32;   // type_info: a call of it needs the table in the program
+ck_rt_print: u32;       // print: a call of it from the program needs the table too
+ck_rt_host_only: u32;   // runtime_host_only: what a host call does in the program
+ck_rt_allocator: u32;   // the struct Allocator, a member of every [..]T
+ck_rt_trace: u32;       // the global runtime_trace: the trace table (dbg.joy)
+ck_rt_fail: u32;        // runtime_fail: what a failed bounds check or cast_checked calls
+ck_rt_crash_setup: u32; // runtime_crash_setup, run by the start code after runtime_init
+ck_rt_track_setup: u32; // runtime_track_setup, run by the start code of a debug build
+ck_rt_guard_setup: u32; // runtime_guard_setup, in its place with --guard
+ck_rt_track_report: u32; // runtime_track_report, run by it when main returns
+ck_rt_trace_print: u32; // runtime_trace_print: the interpreter prints its own trace instead
+ck_rt_fill: u32;        // the polymorph runtime_fill_default: joyc writes the
+                        // starting bytes of T in place of its calls
+ck_file_strs: *u32;     // per file: index + 1 of a string with its path, 0 if none yet
+
+// The name id of string s (calls intern with its bytes and length).
+ck_intern :: (s: string) -> u32 {
+    return intern(s.data, s.count);
+}
+
+// The procedure a program starts at: main, or joy_test_main for joy test
+// (main.joy, main_test).
+ck_main_name: *u8 = "main";
+
+// Sets the ck_name_* ids of the names the checker looks for:
+// data, count, the main procedure, context, Type, int, float, allocated,
+// allocator, TARGET_OS and TARGET_ARCH.
+ck_names_init :: () {
+    ck_name_data = ck_intern("data");
+    ck_name_count = ck_intern("count");
+    ck_name_main = ck_intern(string{ck_main_name, cstr_len(ck_main_name)});
+    ck_name_context = ck_intern("context");
+    ck_name_type = ck_intern("Type");
+    ck_name_int = ck_intern("int");
+    ck_name_float = ck_intern("float");
+    ck_name_allocated = ck_intern("allocated");
+    ck_name_allocator = ck_intern("allocator");
+    ck_name_target_os = ck_intern("TARGET_OS");
+    ck_name_target_arch = ck_intern("TARGET_ARCH");
+    ck_name_pointer_size = ck_intern("POINTER_SIZE");
+}
+
+// The built-in type of a name that a declaration may hide: Type, and
+// int and float for s64 and f64 (Joy-2; spec.md, 21.1 and 30.10). 0 for
+// any other name.
+ck_hidable_type :: (name: u32) -> u32 {
+    if name == ck_name_type { return ty_type; }
+    if name == ck_name_int { return ty_s64; }
+    if name == ck_name_float { return ty_f64; }
+    return 0;
+}
+
+// --- Small helpers ---
+
+// The token index of node n, as s64.
+ck_tok :: (n: u32) -> s64 { return cast(s64) nodes[n].tok; }
+
+// The name at node n's token.
+ck_nm :: (n: u32) -> u32 { return tokens[nodes[n].tok].val; }
+
+// Is flag bit f set in node n?
+ck_flag :: (n: u32, f: u16) -> bool { return (nodes[n].flags & f) != 0; }
+
+// Sets flag bits f in node n.
+ck_set_flag :: (n: u32, f: u16) {
+    nodes[n].flags = nodes[n].flags | f;
+}
+
+// Clears flag bits f in node n.
+ck_clear_flag :: (n: u32, f: u16) {
+    nodes[n].flags = nodes[n].flags & ~f;
+}
+
+// Adds a declaration of kind, name, node and module to ck_decls and
+// returns its index. Grows the decl arena when it is full.
+ck_new_decl :: (kind: Dk, name: u32, node: u32, module: u32) -> u32 {
+    if (ck_decl_count + 1) * size_of(CkDecl) > ck_decl_arena.committed {
+        ty_room(*ck_decl_arena, ck_decl_count, size_of(CkDecl));
+    }
+    d := *ck_decls[ck_decl_count];
+    d.kind = kind;
+    d.name = name;
+    d.node = node;
+    d.module = module;
+    ck_decl_count += 1;
+    return cast(u32) (ck_decl_count - 1);
+}
+
+// Marks node e as a constant with this value.
+ck_mark_const :: (e: u32, neg: bool, bits: u64) {
+    if (ck_const_count + 1) * size_of(CkConst) > ck_const_arena.committed {
+        ty_room(*ck_const_arena, ck_const_count, size_of(CkConst));
+    }
+    ck_consts[ck_const_count].bits = bits;
+    ck_consts[ck_const_count].neg = neg;
+    node_ref[e] = cast(u32) ck_const_count;
+    ck_const_count += 1;
+    ck_set_flag(e, F_CK_CONST);
+}
+
+// Is expression e marked as a constant (F_CK_CONST)? Its value is then
+// in ck_consts.
+ck_is_marked_const :: (e: u32) -> bool { return ck_flag(e, F_CK_CONST); }
+
+// --- Errors ---
+
+// The current declaration or body failed: report nothing more in it.
+ck_failed :: () {
+    ck_silent = true;
+    if ck_cur != 0 { ck_decls[ck_cur].state = 3; }
+}
+
+// Starts a message at token t; in a failed place it is not reported.
+ck_begin :: (t: s64, code: s64) {
+    if ck_silent { err_quiet = true; }
+    err_begin(t, code);
+    ck_failed();
+}
+
+// Reports error code at token t with a fixed message, and marks the
+// current declaration as failed.
+ck_fail :: (t: s64, code: s64, message: *u8) {
+    ck_begin(t, code);
+    err_text(message);
+    err_finish();
+}
+
+// Writes the text of name k into the current error message.
+ck_name :: (k: u32) {
+    err_bytes([]u8{names[k].text, cast(s64) names[k].len});
+}
+
+// A message of the form: before 'name' after.
+ck_fail_name :: (t: s64, code: s64, before: *u8, k: u32, after: *u8) {
+    ck_begin(t, code);
+    err_text(before);
+    ck_name(k);
+    err_text(after);
+    err_finish();
+}
+
+// Reports error code at token t: text before, the type ty, text after.
+// Marks the current declaration as failed.
+ck_fail_type :: (t: s64, code: s64, before: *u8, ty: u32, after: *u8) {
+    ck_begin(t, code);
+    err_text(before);
+    ck_type(ty);
+    err_text(after);
+    err_finish();
+}
+
+// "expected <want>, got <got>".
+ck_fail_expected :: (t: s64, want: u32, got: u32) {
+    ck_begin(t, 501);
+    err_text("expected ");
+    ck_type(want);
+    err_text(", got ");
+    ck_type(got);
+    err_finish();
+}
+
+// "<value> does not fit in <type>".
+ck_fail_no_fit :: (t: s64, neg: bool, mag: u64, ty: u32) {
+    ck_begin(t, 706);
+    ck_const(neg, mag);
+    err_text(" does not fit in ");
+    ck_type(ty);
+    err_finish();
+}
+
+// A type over CK_MAX_SIZE bytes. Sizes are checked as types are built,
+// so they never wrap around.
+ck_fail_too_big :: (t: s64) {
+    ck_fail(t, 504, "the type is too big: more than 2147483647 bytes");
+}
+
+// The checker recurses on nested expressions, constants and types. A
+// long chain such as 1 + 1 + ... + 1 is built by a loop in the parser,
+// so it is limited here: each level adds its cost in stack units (about
+// 600 bytes each, measured), and past CK_MAX_DEPTH units the checker
+// stops with an error instead of overflowing the 64 MB stack. ck_deeper
+// adds cost units; the caller takes them away again.
+ck_depth: s64;
+
+// Adds cost units to ck_depth. Past CK_MAX_DEPTH it reports E0532
+// at token t and returns false; else true.
+ck_deeper :: (t: s64, cost: s64) -> bool {
+    if ck_depth + cost > CK_MAX_DEPTH {
+        ck_fail(t, 532, "too deeply nested");
+        return false;
+    }
+    ck_depth += cost;
+    return true;
+}
+
+// "<file>:<line>:<column>" of token t.
+ck_pos :: (t: s64) {
+    f := token_file(t);
+    line, column := line_column(src_files[f], cast(s64) tokens[t].start);
+    err_text(src_files[f].path);
+    err_byte(#char ":");
+    err_dec(line);
+    err_byte(#char ":");
+    err_dec(column);
+}
+
+// Switches to declaration d, which is checked out of order.
+ck_enter :: (d: u32) -> CkCtx {
+    saved := CkCtx{ck_cur, ck_module, ck_inst_cur, ck_local_base, ck_silent};
+    ck_cur = d;
+    ck_module = ck_decls[d].module;
+    ck_inst_cur = ck_inst_of(d);
+    ck_local_base = ck_local_count;
+    ck_silent = false;
+    return saved;
+}
+
+// Switches back. If the declaration failed, so does the place that used
+// it, without a message. Returns false then.
+ck_leave :: (saved: CkCtx) -> bool {
+    failed := ck_decls[ck_cur].state == 3;
+    ck_cur = saved.cur;
+    ck_module = saved.module;
+    ck_inst_cur = saved.inst;
+    ck_local_base = saved.base;
+    ck_silent = saved.silent;
+    if failed { ck_failed(); }
+    return !failed;
+}
+
+// --- Names ---
+
+// The slot in the open-addressing scope table for key: the slot that
+// holds key, or the first empty slot on its probe path.
+ck_scope_slot :: (key: u64) -> s64 {
+    h := cast(s64) ((key ^ (key >> 29)) * 0x9E3779B97F4A7C15 >> 32);
+    i := h & ck_scope_mask;
+    while ck_scope_keys[i] != 0 && ck_scope_keys[i] != key { i = (i + 1) & ck_scope_mask; }
+    return i;
+}
+
+// The scope table key of name in module m.
+ck_scope_key :: (m: u32, name: u32) -> u64 {
+    return (cast(u64) m + 1) << 32 | cast(u64) name;
+}
+
+// A #private declaration that the last lookup found but that the code
+// being checked may not use (Joy-2), or 0. ck_fail_unknown names it.
+ck_private_miss: u32;
+
+// The declaration of name in module m, if the code being checked may use
+// it: a declaration after #private only from its own file (Joy-2).
+// Otherwise 0, with ck_private_miss set.
+ck_lookup_at :: (m: u32, name: u32) -> u32 {
+    ck_private_miss = 0;
+    d := ck_lookup_in(m, name);
+    if d != 0 && !ck_visible(d) { return 0; }
+    return d;
+}
+
+// May the code being checked use declaration d? Only module names after
+// #private are limited, to code of their own file.
+ck_visible :: (d: u32) -> bool {
+    // An overload set: ck_call_overload checks each procedure of it.
+    if ck_decls[d].kind == .OVERLOAD { return true; }
+    n := ck_decls[d].node;
+    if (nodes[n].flags & F_PRIVATE) == 0 { return true; }
+    // A local's node may have the same flag bit for another use.
+    if ck_scope_vals[ck_scope_slot(ck_scope_key(ck_decls[d].module, ck_decls[d].name))] != d { return true; }
+    return ck_visible_file(d);
+}
+
+// May the code being checked use module declaration d: is it not after
+// #private, or in the same file? Otherwise ck_private_miss is set.
+ck_visible_file :: (d: u32) -> bool {
+    n := ck_decls[d].node;
+    if (nodes[n].flags & F_PRIVATE) == 0 { return true; }
+    user := ck_cur;
+    if user == 0 { user = ck_proc; }
+    if user == 0 { return true; }
+    if token_file(ck_tok(ck_decls[user].node)) == token_file(ck_tok(n)) { return true; }
+    ck_private_miss = d;
+    return false;
+}
+
+// The declaration of name in module m, or 0. If not found and the
+// module has undecided #if or #insert, waits for them (ck_lookup_wait).
+ck_lookup_in :: (m: u32, name: u32) -> u32 {
+    d := ck_scope_vals[ck_scope_slot(ck_scope_key(m, name))];
+    // A name not found may be declared by an #if or #insert of the module
+    // that is not decided yet (check_dir.joy).
+    if d == 0 && ck_dir_work[cast(s64) m] != 0 { d = ck_lookup_wait(m, name); }
+    return d;
+}
+
+// Grows the tables indexed by node or by name after an #insert text
+// added nodes and names.
+ck_nodes_room :: () {
+    arena_commit(*ck_node_type_arena, (node_count + 1) * 4);
+    arena_commit(*ck_node_ref_arena, (node_count + 1) * 4);
+    arena_commit(*ck_param_mark_arena, (name_count + 1) * 4);
+    arena_commit(*ty_builtin_arena, (name_count + 1) * 4);
+}
+
+// Finds a name: locals and parameters first, then the module, then the
+// runtime module.
+ck_lookup :: (name: u32) -> u32 {
+    ck_private_miss = 0;
+    d := ck_lookup_local(name);
+    if d != 0 { return d; }     // always visible
+    d = ck_lookup_own(name);
+    if d != 0 && !ck_visible(d) { return 0; }
+    // A name that the #if being decided declares hides the runtime's even
+    // in its condition: that is E0809 (check_dir.joy, ck_fail_unknown).
+    if d == 0 && ck_cycle_dir != 0 && ck_cycle_name == name { return 0; }
+    if d == 0 && cast(s64) ck_module != rt_module { d = ck_lookup_at(cast(u32) rt_module, name); }
+    return d;
+}
+
+// The local or parameter of the procedure being checked called name, or 0.
+ck_lookup_local :: (name: u32) -> u32 {
+    i := ck_local_count - 1;
+    while i >= ck_local_base {
+        if ck_decls[ck_locals[i]].name == name { return ck_locals[i]; }
+        i -= 1;
+    }
+    return 0;
+}
+
+// Locals, parameters, the compile-time names of an instance
+// (check_poly.joy) and the module, not the runtime: the names that a new
+// local may not repeat (no shadowing).
+ck_lookup_own :: (name: u32) -> u32 {
+    d := ck_lookup_local(name);
+    if d != 0 { return d; }
+    if ck_inst_cur != 0 {
+        b := ck_lookup_bind(name);
+        if b != 0 { return b; }
+    }
+    return ck_lookup_in(ck_module, name);
+}
+
+// A declaration of the runtime module that joyc needs.
+ck_rt_decl :: (text: *u8, kind: Dk) -> u32 {
+    d := ck_lookup_in(cast(u32) rt_module, intern(text, cstr_len(text)));
+    if d == 0 || ck_decls[d].kind != kind {
+        write_error("joy: error: the runtime module (lib/runtime) has no ");
+        write_error(text);
+        write_error("\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    return d;
+}
+
+// The type of the built-in context, the runtime's Context.
+ck_context_type :: (t: s64) -> u32 {
+    ty := ck_decl_type(ck_rt_context);
+    if !ck_complete(ty, t) { return ty_err; }
+    return ty;
+}
+
+// Is declaration d the C entry of a Joy procedure (made by ck_c_entry)?
+ck_is_entry :: (d: u32) -> bool {
+    return ck_decls[d].kind == .PROC && node_ref[ck_decls[d].node] != d;
+}
+
+// The C entry of Joy procedure d: a #c_abi procedure that calls d with the
+// default context. Made once; its target is d, and d's target is it.
+ck_c_entry :: (d: u32) -> u32 {
+    if ck_decls[d].target == 0 {
+        e := ck_new_decl(.PROC, ck_decls[d].name, ck_decls[d].node, ck_decls[d].module);
+        ck_decls[e].ty = c_abi_of(ck_decls[d].ty);
+        ck_decls[e].state = 2;
+        ck_decls[e].target = d;
+        ck_decls[d].target = e;
+    }
+    return ck_decls[d].target;
+}
+
+// The index of a string with the path of file f, for assert's location.
+ck_file_string :: (f: s64) -> u32 {
+    if ck_file_strs[f] == 0 {
+        p := dbg_path(f);
+        n := cstr_len(p);
+        bytes := arena_alloc(*str_bytes, n + 1);
+        for i in 0..<n { bytes[i] = p[i]; }
+        if str_count * size_of(Str) >= str_arena.committed { arena_commit(*str_arena, (str_count + 1) * size_of(Str)); }
+        strings[str_count] = Str{bytes, n};
+        str_count += 1;
+        ck_file_strs[f] = cast(u32) str_count;
+    }
+    return ck_file_strs[f] - 1;
+}
+
+// The module named by NAME or T_NAME node e, or -1.
+ck_module_of :: (e: u32) -> s64 {
+    k := nodes[e].kind;
+    if k != .NAME && k != .T_NAME { return -1; }
+    d := ck_lookup(ck_nm(e));
+    if d == 0 || ck_decls[d].kind != .MODULE { return -1; }
+    return cast(s64) ck_decls[d].target;
+}
+
+// The declaration of "base.name" in module m, or 0 after an error.
+ck_qualified :: (m: s64, base: u32, name: u32, t: s64) -> u32 {
+    d := ck_lookup_at(cast(u32) m, name);
+    if d == 0 && ck_private_miss != 0 {
+        ck_fail_private(t, name);
+    } else if d == 0 && ck_dir_failed[m] {
+        // An #if or #insert of that module failed: it may have declared it.
+        ck_failed();
+    } else if d == 0 {
+        ck_begin(t, 407);
+        err_text("module '");
+        ck_name(ck_nm(base));
+        err_text("' has no '");
+        ck_name(name);
+        err_text("'");
+        err_finish();
+    }
+    return d;
+}
+
+// A declaration may not use a built-in type name.
+ck_not_reserved :: (name: u32, t: s64) -> bool {
+    if ty_builtin_of[name] != 0 {
+        ck_fail_name(t, 403, "'", name, "' is a reserved type name");
+        return false;
+    }
+    return true;
+}
+
+// --- Types ---
+
+// The type declared by struct or enum declaration d. Its layout may not
+// be done yet.
+ck_decl_type :: (d: u32) -> u32 {
+    if ck_decls[d].ty == 0 {
+        kind := TyKind.STRUCT;
+        if nodes[ck_decls[d].node].kind == .D_ENUM { kind = .ENUM; }
+        t := ty_new(kind, 0, 1);
+        ty_table[t].name = ck_decls[d].name;
+        ty_table[t].decl = d;
+        ty_table[t].is_union = kind == .STRUCT && ck_flag(ck_decls[d].node, F_UNION);
+        ty_table[t].is_flags = kind == .ENUM && ck_flag(ck_decls[d].node, F_FLAGS);
+        ck_decls[d].ty = t;
+    }
+    return ck_decls[d].ty;
+}
+
+// The type that declaration d names, used at token t: a struct or enum,
+// or a constant of type Type (Joy-2). 0: d names no type; ty_err: working
+// out the constant failed.
+ck_type_of_decl :: (d: u32, t: s64) -> u32 {
+    k := ck_decls[d].kind;
+    if k == .TYPE { return ck_decl_type(d); }
+    if k == .CONST {
+        if !ck_const_eval(d, t) { return ty_err; }
+        if ck_decls[d].ty == ty_type { return cast(u32) ck_decls[d].mag; }
+    }
+    return 0;
+}
+
+// Is d a variable or parameter of type Type? A global not checked yet is
+// checked now; one that is being checked is not.
+ck_is_type_var :: (d: u32) -> bool {
+    dd := *ck_decls[d];
+    if dd.kind == .GLOBAL && dd.state == 0 {
+        saved := ck_enter(d);
+        dd.state = 1;
+        ck_check_global(d);
+        if !ck_leave(saved) { return false; }
+    }
+    if dd.kind != .LOCAL && dd.kind != .PARAM && dd.kind != .GLOBAL { return false; }
+    return dd.state != 1 && dd.ty == ty_type;
+}
+
+// The type named by declaration d (0: none), used at token t.
+ck_type_from_decl :: (d: u32, name: u32, t: s64) -> u32 {
+    if d == 0 {
+        ck_fail_unknown(t, 405, "unknown type '", name);
+        return ty_err;
+    }
+    ty := ck_type_of_decl(d, t);
+    if ty != 0 { return ty; }
+    if ck_decls[d].kind == .PSTRUCT {
+        ck_fail_pstruct(t, name);
+        return ty_err;
+    }
+    if ck_is_type_var(d) {
+        ck_fail_name(t, 534, "'", name, "' is a variable of type Type; only a constant can be used as a type");
+        return ty_err;
+    }
+    ck_fail_name(t, 406, "'", name, "' is not a type");
+    return ty_err;
+}
+
+// Turns type syntax into a type. Struct layouts are not done here.
+ck_resolve_type :: (n: u32) -> u32 {
+    k := nodes[n].kind;
+    t := ck_tok(n);
+    if k == .T_NAME || k == .NAME {
+        name := ck_nm(n);
+        if ty_builtin_of[name] != 0 { return ty_builtin_of[name]; }
+        d := ck_lookup(name);
+        if d == 0 && ck_hidable_type(name) != 0 { return ck_hidable_type(name); }
+        return ck_type_from_decl(d, name, t);
+    }
+    if k == .TYPE_OF {
+        // type_of(x): the type of x, which is not run.
+        return ck_value(nodes[n].a, 0);
+    }
+    if k == .T_POLY { return ck_resolve_dollar(n); }
+    if k == .T_INST || k == .CALL { return ck_resolve_inst(n); }
+    if k == .T_QUALIFIED || k == .FIELD {
+        a := nodes[n].a;
+        m := ck_module_of(a);
+        if m < 0 {
+            ck_fail(ck_tok(a), 408, "expected a module name before '.'");
+            return ty_err;
+        }
+        d := ck_qualified(m, a, ck_nm(n), t);
+        if d == 0 { return ty_err; }
+        return ck_type_from_decl(d, ck_nm(n), t);
+    }
+    if k == .T_POINTER { return pointer_to(ck_resolve_type(nodes[n].a)); }
+    if k == .T_SLICE { return slice_of(ck_resolve_type(nodes[n].a)); }
+    if k == .T_RESIZABLE { return ck_resizable_of(ck_resolve_type(nodes[n].a), t); }
+    if k == .T_ARRAY { return ck_resolve_array(n); }
+    if k == .T_PROC { return ck_resolve_proc_type(n); }
+    // The parser makes only type nodes, NAME and FIELD here.
+    ck_failed();
+    return ty_err;
+}
+
+// [N]T: N is a positive constant, and the array is not too big.
+ck_resolve_array :: (n: u32) -> u32 {
+    t := ck_tok(n);
+    size := nodes[n].b;
+    if !ck_fold(size) { return ty_err; }
+    if cv_neg || cv_mag == 0 || cv_mag > 0x7FFFFFFF {
+        ck_fail(ck_tok(size), 502, "an array size must be a positive constant");
+        return ty_err;
+    }
+    count := cast(s64) cv_mag;
+    elem := ck_resolve_type(nodes[n].a);
+    if !ck_complete(elem, t) { return ty_err; }
+    if ty_table[elem].size > CK_MAX_SIZE / count {
+        ck_fail_too_big(t);
+        return ty_err;
+    }
+    return array_of(elem, count);
+}
+
+// A procedure type (T, U) -> R: its parameter and return types.
+ck_resolve_proc_type :: (n: u32) -> u32 {
+    first: u32 = 0;
+    last: u32 = 0;
+    p := nodes[n].b;
+    while p != 0 {
+        pt := ck_resolve_type(p);
+        if pt == ty_err { return ty_err; }
+        if !ck_value_type(pt, ck_tok(p), "a parameter") { return ty_err; }
+        f := ty_new_field(0, pt, ck_tok(p));
+        if first == 0 { first = f; } else { ty_fields[last].next = f; }
+        last = f;
+        p = nodes[p].next;
+    }
+    ret: u32 = 0;
+    if nodes[n].a != 0 {
+        ret = ck_resolve_type(nodes[n].a);
+        if ret == ty_err { return ty_err; }
+        if !ck_value_type(ret, ck_tok(nodes[n].a), "a return value") { return ty_err; }
+    }
+    return proc_type(first, ret, ck_flag(n, F_C_ABI));
+}
+
+// Parameters and return values cannot be fixed arrays.
+ck_value_type :: (ty: u32, t: s64, what: *u8) -> bool {
+    if ty_table[ty].kind == .ARRAY {
+        ck_begin(t, 503);
+        err_text(what);
+        err_text(" cannot be a fixed array; use a slice or a pointer");
+        err_finish();
+        return false;
+    }
+    return true;
+}
+
+// Makes sure the size of ty is known: lays out structs and enums. Returns
+// false if that failed.
+ck_complete :: (ty: u32, t: s64) -> bool {
+    k := ty_table[ty].kind;
+    if k == .ERR {
+        ck_failed();
+        return false;
+    }
+    if k != .STRUCT && k != .ENUM { return true; }
+    d := ty_table[ty].decl;
+    dd := *ck_decls[d];
+    if dd.state == 2 { return true; }
+    if dd.state == 3 {
+        ck_failed();
+        return false;
+    }
+    if dd.state == 1 {
+        if k == .STRUCT {
+            ck_fail_contains(t, ty);
+        } else {
+            ck_fail_name(t, 418, "enum '", dd.name, "' depends on itself");
+        }
+        return false;
+    }
+    if !ck_deeper(t, 3) { return false; }
+    saved := ck_enter(d);
+    // "$T" is not a type inside a struct, even when the layout is needed
+    // by an instance's parameter types.
+    poly_types := ck_poly_types;
+    ck_poly_types = false;
+    dd.state = 1;
+    if k == .STRUCT { ck_complete_struct(ty); } else { ck_complete_enum(ty); }
+    if dd.state == 1 { dd.state = 2; }
+    ck_poly_types = poly_types;
+    ck_depth -= 3;
+    return ck_leave(saved);
+}
+
+// The field named name in the field list that starts at first, or 0.
+ck_find_field :: (first: u32, name: u32) -> u32 {
+    f := first;
+    while f != 0 {
+        if ty_fields[f].name == name { return f; }
+        f = ty_fields[f].next;
+    }
+    return 0;
+}
+
+// The enum value named name in the value list that starts at first,
+// or 0.
+ck_find_enum_value :: (first: u32, name: u32) -> u32 {
+    v := first;
+    while v != 0 {
+        if ty_values[v].name == name { return v; }
+        v = ty_values[v].next;
+    }
+    return 0;
+}
+
+// C layout (joy0.md section 5). A union (Joy-2) has every member at
+// offset 0 and the size of the largest. A member may have a default
+// value and may be declared with "using" (spec.md, section 29).
+ck_complete_struct :: (ty: u32) {
+    n := ck_decls[ty_table[ty].decl].node;
+    name := ty_table[ty].name;
+    if nodes[n].a == 0 {
+        ck_fail_name(ck_tok(n), 416, "struct '", name, "' needs at least one member");
+        return;
+    }
+    offset: s64 = 0;
+    align: s64 = 1;
+    last: u32 = 0;
+    m := nodes[n].a;
+    while m != 0 {
+        mname := ck_nm(m);
+        if !ck_not_reserved(mname, ck_tok(m)) { return; }
+        if ck_find_field(ty_table[ty].fields, mname) != 0 {
+            ck_begin(ck_tok(m), 410);
+            err_text("struct '");
+            ck_name(name);
+            err_text("' already has a member '");
+            ck_name(mname);
+            err_text("'");
+            err_finish();
+            return;
+        }
+        // The chain of members being laid out, for E0417.
+        ck_chain_push(ty, ck_tok(m));
+        mt := ck_resolve_type(nodes[m].b);
+        ok := ck_complete(mt, ck_tok(m));
+        ck_chain_n -= 1;
+        if !ok { return; }
+        f := ty_new_field(mname, mt, ck_tok(m));
+        if ck_flag(m, F_USING) && !ck_using_member(m, f, mt) { return; }
+        if nodes[m].a != 0 && !ck_member_default(ty, f, nodes[m].a) { return; }
+        if ty_table[ty].is_union {
+            if ty_table[mt].size > offset { offset = ty_table[mt].size; }
+        } else {
+            offset = round_up(offset, ty_table[mt].align);
+            ty_fields[f].offset = offset;
+            offset += ty_table[mt].size;
+        }
+        if offset > CK_MAX_SIZE {
+            ck_fail_too_big(ck_tok(m));
+            return;
+        }
+        if ty_table[mt].align > align { align = ty_table[mt].align; }
+        if last == 0 { ty_table[ty].fields = f; } else { ty_fields[last].next = f; }
+        last = f;
+        m = nodes[m].next;
+    }
+    ty_table[ty].size = round_up(offset, align);
+    ty_table[ty].align = align;
+    if ty_table[ty].size > CK_MAX_SIZE { ck_fail_too_big(ck_tok(n)); }
+}
+
+// Member node m, field f of type mt, declared with "using": mt is a
+// struct or a pointer to one. False after an error.
+ck_using_member :: (m: u32, f: u32, mt: u32) -> bool {
+    ut := mt;
+    if ty_table[ut].kind == .POINTER { ut = ty_table[ut].elem; }
+    if ty_table[ut].kind != .STRUCT {
+        ck_fail_type(ck_tok(m), 426, "'using' needs a struct or a pointer to a struct, got ", mt, "");
+        return false;
+    }
+    ty_fields[f].using_ = true;
+    return true;
+}
+
+// The default value v of member f of struct ty (Joy-2): "---", or a
+// constant as for a global (ck_check_global). False after an error.
+ck_member_default :: (ty: u32, f: u32, v: u32) -> bool {
+    if ty_table[ty].is_union {
+        ck_fail(ck_tok(v), 425, "a member of a union cannot have a default value; a union starts as zero bytes");
+        return false;
+    }
+    ty_fields[f].init = v;
+    if nodes[v].kind == .UNINIT { return true; }
+    mt := ty_fields[f].ty;
+    if is_aggregate(mt) {
+        ck_fail_type(ck_tok(v), 424, "a member of type ", mt, " cannot have a default value; only numbers, bool, enums, Type and pointers can");
+        return false;
+    }
+    got := ck_value(v, mt);
+    if got == ty_err { return false; }
+    k := nodes[v].kind;
+    if !ck_is_marked_const(v) && k != .BOOL && k != .NULL {
+        ck_fail(ck_tok(v), 424, "the default value of a member must be a constant: a number, bool, enum value, Type or null");
+        return false;
+    }
+    return ck_expect_type(v, got, mt);
+}
+
+// [..]T (Joy-2): data, count, allocated and the allocator that gave the
+// memory, 24 bytes and two pointers. data and count are where a slice has
+// them, so indexing, slicing and for work as on a slice, and a [..]T becomes
+// a []T by its first 16 bytes (spec.md, 29.6).
+ck_resizable_of :: (elem: u32, t: s64) -> u32 {
+    if elem == ty_err { return ty_err; }
+    if ty_table[elem].resizable == 0 {
+        alloc_ty := ck_decl_type(ck_rt_allocator);
+        if !ck_complete(alloc_ty, t) { return ty_err; }
+        r := ty_new(.RESIZABLE, 24 + 2 * target_ptr, 8);
+        ty_table[r].elem = elem;
+        data := ty_new_field(ck_name_data, pointer_to(elem), 0);
+        count := ty_new_field(ck_name_count, ty_s64, 0);
+        allocated := ty_new_field(ck_name_allocated, ty_s64, 0);
+        allocator := ty_new_field(ck_name_allocator, alloc_ty, 0);
+        ty_fields[count].offset = 8;
+        ty_fields[allocated].offset = 16;
+        ty_fields[allocator].offset = 24;
+        ty_fields[data].next = count;
+        ty_fields[count].next = allocated;
+        ty_fields[allocated].next = allocator;
+        ty_table[r].fields = data;
+        ty_table[elem].resizable = r;
+    }
+    return ty_table[elem].resizable;
+}
+
+// The bytes a new value of type ty starts with (spec.md, 29.2): the
+// default values of struct members, also in members and array elements
+// of such structs, and zero elsewhere. A union starts as zero bytes.
+// Returns the index + 2 of a string with the bytes, or 1 when they are
+// all zero. Worked out once per type, by the checker, so the string is
+// there before code is made.
+ck_default_image :: (ty: u32) -> u32 {
+    if ty_table[ty].image != 0 { return ty_table[ty].image; }
+    k := ty_table[ty].kind;
+    some := false;
+    if k == .STRUCT && !ty_table[ty].is_union {
+        f := ty_table[ty].fields;
+        while f != 0 {
+            if (ty_fields[f].init != 0 && nodes[ty_fields[f].init].kind != .UNINIT) || ck_default_image(ty_fields[f].ty) > 1 { some = true; }
+            f = ty_fields[f].next;
+        }
+    } else if k == .ARRAY {
+        some = ck_default_image(ty_table[ty].elem) > 1;
+    }
+    image: u32 = 1;
+    if some {
+        size := ty_table[ty].size;
+        bytes := arena_alloc(*misc, size);
+        for i in 0..<size { bytes[i] = 0; }
+        ck_image_fill(ty, bytes);
+        image = ck_run_blob(bytes, size) + 2;
+    }
+    ty_table[ty].image = image;
+    return image;
+}
+
+// Writes the starting bytes of a value of type ty at p, which is zero.
+ck_image_fill :: (ty: u32, p: *u8) {
+    k := ty_table[ty].kind;
+    if k == .STRUCT && !ty_table[ty].is_union {
+        f := ty_table[ty].fields;
+        while f != 0 {
+            ft := ty_fields[f].ty;
+            q := *p[ty_fields[f].offset];
+            v := ty_fields[f].init;
+            if v != 0 {
+                if nodes[v].kind != .UNINIT {
+                    bits := ir_global_init_bits(v, ft);
+                    for i in 0..<ty_table[ft].size { q[i] = cast(u8) (bits >> cast(u64) (i * 8)); }
+                }
+            } else {
+                ck_image_copy(ft, q);
+            }
+            f = ty_fields[f].next;
+        }
+    } else if k == .ARRAY {
+        size := ty_table[ty_table[ty].elem].size;
+        for i in 0..<cast(s64) ty_table[ty].count { ck_image_copy(ty_table[ty].elem, *p[i * size]); }
+    }
+}
+
+// Copies the starting bytes of type ty to p, unless they are all zero.
+ck_image_copy :: (ty: u32, p: *u8) {
+    image := ck_default_image(ty);
+    if image < 2 { return; }
+    s := strings[image - 2];
+    for i in 0..<s.len { p[i] = s.data[i]; }
+}
+
+// Does struct ty, or the struct ty points at, have a member called
+// name, also through its "using" members (Joy-2)? depth stops structs
+// that reach each other through pointers.
+ck_type_has :: (ty: u32, name: u32, depth: s64, t: s64) -> bool {
+    st := ty;
+    if ty_table[st].kind == .POINTER { st = ty_table[st].elem; }
+    if ty_table[st].kind != .STRUCT || depth > 32 || !ck_complete(st, t) { return false; }
+    if ck_find_field(ty_table[st].fields, name) != 0 { return true; }
+    return ck_using_way(st, name, depth + 1, t) != 0;
+}
+
+// The "using" member of struct st through which it has a member called
+// name, or 0. Two such members are E0546; then ck_silent is set.
+ck_using_way :: (st: u32, name: u32, depth: s64, t: s64) -> u32 {
+    found: u32 = 0;
+    f := ty_table[st].fields;
+    while f != 0 && !ck_silent {
+        if ty_fields[f].using_ && ck_type_has(ty_fields[f].ty, name, depth, t) {
+            if found != 0 {
+                ck_begin(t, 546);
+                err_text("'");
+                ck_name(name);
+                err_text("' is a member of both 'using' members '");
+                ck_name(ty_fields[found].name);
+                err_text("' and '");
+                ck_name(ty_fields[f].name);
+                err_text("' of ");
+                ck_type(st);
+                err_finish();
+                return 0;
+            }
+            found = f;
+        }
+        f = ty_fields[f].next;
+    }
+    return found;
+}
+
+// The structs whose members are being laid out, with the member: the
+// chain that a struct which contains itself names (E0417).
+CK_MAX_CHAIN :: 4096;
+ck_chain_ty: *u32;
+ck_chain_tok: *u32;     // the member's token
+ck_chain_n: s64;
+
+// Adds type ty and member token member_tok to the chain of structs
+// being laid out. Allocates the chain on first use; ck_chain_n still
+// counts past CK_MAX_CHAIN.
+ck_chain_push :: (ty: u32, member_tok: s64) {
+    if ck_chain_ty == null {
+        ck_chain_ty = cast(*u32) arena_alloc(*misc, CK_MAX_CHAIN * 4);
+        ck_chain_tok = cast(*u32) arena_alloc(*misc, CK_MAX_CHAIN * 4);
+    }
+    // Deeper than this ck_deeper stops first; the chain is then left short.
+    if ck_chain_n < CK_MAX_CHAIN {
+        ck_chain_ty[ck_chain_n] = ty;
+        ck_chain_tok[ck_chain_n] = cast(u32) member_tok;
+    }
+    ck_chain_n += 1;
+}
+
+// Does name a sort before name b, byte by byte?
+ck_name_before :: (a: u32, b: u32) -> bool {
+    na := *names[a];
+    nb := *names[b];
+    n := cast(s64) na.len;
+    if cast(s64) nb.len < n { n = cast(s64) nb.len; }
+    for i in 0..<n {
+        if na.text[i] != nb.text[i] { return na.text[i] < nb.text[i]; }
+    }
+    return na.len < nb.len;
+}
+
+// "struct 'A' contains itself", at token t. When it does through other
+// structs, the message names the chain, "A.b -> B.a -> A". The chain
+// starts at the struct whose name sorts first and the error is at the
+// member that holds it, so the error does not depend on which struct was
+// laid out first (TYPE-4).
+ck_fail_contains :: (t: s64, ty: u32) {
+    top := ck_chain_n;
+    if top > CK_MAX_CHAIN { top = CK_MAX_CHAIN; }
+    j := top - 1;
+    while j >= 0 && ck_chain_ty[j] != ty { j -= 1; }
+    if j < 0 || top - j < 2 {
+        ck_begin(t, 417);
+        err_text("struct '");
+        ck_type(ty);
+        err_text("' contains itself");
+        err_finish();
+        return;
+    }
+    first := j;
+    for i in j + 1..<top {
+        if ck_name_before(ty_table[ck_chain_ty[i]].name, ty_table[ck_chain_ty[first]].name) { first = i; }
+    }
+    holder := first - 1;
+    if first == j { holder = top - 1; }
+    ck_begin(cast(s64) ck_chain_tok[holder], 417);
+    err_text("struct '");
+    ck_type(ck_chain_ty[first]);
+    err_text("' contains itself: ");
+    for k in 0..<top - j {
+        i := first + k;
+        if i >= top { i -= top - j; }
+        ck_type(ck_chain_ty[i]);
+        err_text(".");
+        ck_name(tokens[ck_chain_tok[i]].val);
+        err_text(" -> ");
+    }
+    ck_type(ck_chain_ty[first]);
+    err_finish();
+}
+
+// Kind :: enum u8 { A; B :: 10; C; } (joy1.md section 7). A value with
+// no "::" is the previous one plus 1; the first is 0. In an enum_flags
+// (Joy-2) it is the previous one times 2, or 1 after 0; the first is 1.
+ck_complete_enum :: (ty: u32) {
+    n := ck_decls[ty_table[ty].decl].node;
+    name := ty_table[ty].name;
+    base := ty_s64;
+    if nodes[n].b != 0 {
+        base = ck_resolve_type(nodes[n].b);
+        if base == ty_err { return; }
+        if ty_table[base].kind != .INT {
+            ck_fail(ck_tok(nodes[n].b), 505, "the base type of an enum must be an integer type");
+            return;
+        }
+    }
+    ty_table[ty].elem = base;
+    ty_table[ty].size = ty_table[base].size;
+    ty_table[ty].align = ty_table[base].align;
+    ty_table[ty].signed = ty_table[base].signed;
+    neg := false;
+    mag: u64 = 0;
+    first := true;
+    last: u32 = 0;
+    v := nodes[n].a;
+    while v != 0 {
+        vname := ck_nm(v);
+        if ck_find_enum_value(ty_table[ty].fields, vname) != 0 {
+            ck_begin(ck_tok(v), 411);
+            err_text("enum '");
+            ck_name(name);
+            err_text("' already has a value '");
+            ck_name(vname);
+            err_text("'");
+            err_finish();
+            return;
+        }
+        ok, vneg, vmag := ck_enum_next(v, ty, first, neg, mag);
+        if !ok { return; }
+        neg = vneg;
+        mag = vmag;
+        first = false;
+        if !ty_fits(neg, mag, base) {
+            ck_fail_no_fit(ck_tok(v), neg, mag, base);
+            return;
+        }
+        e := ty_new_value();
+        ty_values[e].name = vname;
+        ty_values[e].neg = neg;
+        ty_values[e].mag = mag;
+        ty_values[e].tok = nodes[v].tok;
+        if last == 0 { ty_table[ty].fields = e; } else { ty_values[last].next = e; }
+        last = e;
+        v = nodes[v].next;
+    }
+}
+
+// The value of enum value v of enum ty: its "::" value, or the one after
+// the previous value neg, mag (first: v is the first). Returns false
+// after an error, then the value.
+ck_enum_next :: (v: u32, ty: u32, first: bool, neg: bool, mag: u64) -> bool, bool, u64 {
+    if nodes[v].a != 0 {
+        if !ck_fold(nodes[v].a) { return false, neg, mag; }
+        return true, cv_neg, cv_mag;
+    }
+    if ty_table[ty].is_flags {
+        if first || neg || mag == 0 { return true, false, 1; }
+        cv_add(false, mag, false, mag, ck_tok(v));
+        if ck_silent { return false, neg, mag; }
+        return true, neg, cv_mag;
+    }
+    if first { return true, neg, mag; }
+    cv_add(neg, mag, false, 1, ck_tok(v));
+    if ck_silent { return false, neg, mag; }
+    return true, cv_neg, cv_mag;
+}
+
+// --- Constants ---
+
+// Works out constant declaration d once, used at token t. An integer
+// constant keeps its value in neg and mag, with ty 0. A constant of type
+// Type (Joy-2: "Small :: u32;") has ty = ty_type and the type's index in
+// mag. False if it failed.
+ck_const_eval :: (d: u32, t: s64) -> bool {
+    dd := *ck_decls[d];
+    if dd.state == 3 {
+        ck_failed();
+        return false;
+    }
+    if dd.state == 1 {
+        ck_fail_name(t, 419, "constant '", dd.name, "' depends on itself");
+        return false;
+    }
+    if dd.state == 0 {
+        saved := ck_enter(d);
+        dd.state = 1;
+        a := nodes[dd.node].a;
+        ty: u32 = 0;
+        if nodes[a].kind != .RUN { ty = ck_type_expr(a); }
+        if nodes[a].kind == .RUN {
+            ck_run_const(d, a);
+        } else if ty == ty_err {
+            ck_failed();
+        } else if ty != 0 {
+            dd.ty = ty_type;
+            dd.neg = false;
+            dd.mag = cast(u64) ty;
+        } else if ck_is_enum_value(a) || ck_is_flags_expr(a) {
+            // Joy-2: an enum value, "TARGET_OS :: Target_OS.WINDOWS;", or
+            // values of an enum_flags joined by '|', '&' and '^'.
+            ety := ck_value(a, 0);
+            if ety == ty_err {
+                ck_failed();
+            } else if !ck_is_marked_const(a) {
+                ck_fail(ck_tok(a), 704, "not a constant expression");
+            } else {
+                c := ck_consts[node_ref[a]];
+                dd.ty = ety;
+                dd.neg = false;
+                dd.mag = c.bits;
+                if c.neg { dd.mag = 0 - c.bits; }
+                ck_target_value(d);
+            }
+        } else if ck_fold(a) {
+            dd.neg = cv_neg;
+            dd.mag = cv_mag;
+            ck_target_value(d);
+        }
+        if dd.state == 1 { dd.state = 2; }
+        if !ck_leave(saved) { return false; }
+    }
+    return true;
+}
+
+// The runtime's TARGET_OS, TARGET_ARCH and POINTER_SIZE (spec.md, 23.7) take
+// those of the build's target (--target, build.set_target) in place of the values written in
+// lib/runtime/runtime.joy, which are those of the default target.
+ck_target_value :: (d: u32) {
+    dd := *ck_decls[d];
+    if cast(s64) dd.module != rt_module { return; }
+    if dd.name == ck_name_target_os { dd.mag = cast(u64) target_os; }
+    if dd.name == ck_name_target_arch { dd.mag = cast(u64) target_arch; }
+    if dd.name == ck_name_pointer_size { dd.mag = cast(u64) target_ptr; }
+}
+
+// Is e "Enum.NAME", a value of an enum type?
+ck_is_enum_value :: (e: u32) -> bool {
+    if nodes[e].kind != .FIELD { return false; }
+    ty := ck_type_named_by(nodes[e].a);
+    return ty != 0 && ty_table[ty].kind == .ENUM;
+}
+
+// Is e values of an enum joined by '|', '&' and '^', or one with '~'
+// before it (Joy-2, enum_flags)?
+ck_is_flags_expr :: (e: u32) -> bool {
+    op := nodes[e].op;
+    if nodes[e].kind == .UNARY && op == .TILDE {
+        a := nodes[e].a;
+        return ck_is_enum_value(a) || ck_is_flags_expr(a);
+    }
+    if nodes[e].kind != .BINARY { return false; }
+    if op != .PIPE && op != .AMP && op != .CARET { return false; }
+    a := nodes[e].a;
+    b := nodes[e].b;
+    return (ck_is_enum_value(a) || ck_is_flags_expr(a)) && (ck_is_enum_value(b) || ck_is_flags_expr(b));
+}
+
+// The value of integer constant declaration d into cv_neg and cv_mag.
+// False if it failed or d is a type.
+ck_const_value :: (d: u32, t: s64) -> bool {
+    if !ck_const_eval(d, t) { return false; }
+    dd := *ck_decls[d];
+    if dd.ty != 0 {
+        ck_fail_name(t, 705, "'", dd.name, "' is not an integer constant");
+        return false;
+    }
+    cv_set(dd.neg, dd.mag);
+    return true;
+}
+
+// The constant declaration that e names (NAME or module.NAME), or 0.
+ck_const_decl_of :: (e: u32) -> u32 {
+    k := nodes[e].kind;
+    d: u32 = 0;
+    if k == .NAME {
+        d = ck_lookup(ck_nm(e));
+    } else if k == .FIELD {
+        m := ck_module_of(nodes[e].a);
+        if m < 0 { return ck_inst_field_decl(e); }
+        d = ck_lookup_at(cast(u32) m, ck_nm(e));
+    }
+    if d != 0 && ck_decls[d].kind == .CONST { return d; }
+    return 0;
+}
+
+// Is binary operator op one that a constant expression may use?
+ck_is_const_op :: (op: Tk) -> bool {
+    return op == .PLUS || op == .MINUS || op == .STAR || op == .SLASH || op == .PERCENT
+        || op == .AMP || op == .PIPE || op == .CARET || op == .SHL || op == .SHR;
+}
+
+// Is e an integer constant (joy0.md section 5, "Constants")? Past the
+// depth limit it says no; ck_expr then reports the depth.
+ck_is_constant :: (e: u32) -> bool {
+    if ck_depth + 1 > CK_MAX_DEPTH { return false; }
+    ck_depth += 1;
+    yes := ck_is_constant_now(e);
+    ck_depth -= 1;
+    return yes;
+}
+
+// Is expression e an integer constant at this point? Literals,
+// size_of, align_of, integer constants, $N bindings, and - ~ + - * / %
+// & | ^ << >> of constants. A constant of type Type is not one.
+ck_is_constant_now :: (e: u32) -> bool {
+    k := nodes[e].kind;
+    if k == .INT || k == .SIZE_OF || k == .ALIGN_OF { return true; }
+    if k == .T_POLY {
+        // "$N" in a pattern argument, in an instance's parameter types.
+        d: u32 = 0;
+        if ck_poly_types { d = ck_lookup_bind(ck_nm(e)); }
+        return d != 0 && ck_decls[d].ty == 0;
+    }
+    if k == .NAME || k == .FIELD {
+        // A constant of type Type is not an integer constant.
+        d := ck_const_decl_of(e);
+        if d == 0 { return false; }
+        if !ck_const_eval(d, ck_tok(e)) { return true; }
+        // A constant of type Type, or a #run constant that is not an
+        // integer, is not an integer constant.
+        return ck_decls[d].ty == 0;
+    }
+    op := nodes[e].op;
+    if k == .UNARY { return (op == .MINUS || op == .TILDE) && ck_is_constant(nodes[e].a); }
+    if k == .BINARY {
+        return ck_is_const_op(op) && ck_is_constant(nodes[e].a) && ck_is_constant(nodes[e].b);
+    }
+    return false;
+}
+
+// The value of an INT node: the integer, or the byte of #char.
+ck_int_value :: (e: u32) -> u64 {
+    t := ck_tok(e);
+    if ck_flag(e, F_CHAR) { return cast(u64) strings[tokens[t + 1].val].data[0]; }
+    return cast(u64) int_values[tokens[t].val];
+}
+
+// Computes the integer constant e into cv_neg and cv_mag. False if it
+// failed.
+ck_fold :: (e: u32) -> bool {
+    if ck_silent || !ck_deeper(ck_tok(e), 2) { return false; }
+    ok := ck_fold_now(e);
+    ck_depth -= 2;
+    return ok;
+}
+
+// Folds integer constant expression e into cv_neg and cv_mag; false
+// after an error.
+ck_fold_now :: (e: u32) -> bool {
+    k := nodes[e].kind;
+    t := ck_tok(e);
+    if k == .INT {
+        cv_set(false, ck_int_value(e));
+        return true;
+    }
+    if k == .NAME || k == .FIELD {
+        d := ck_const_decl_of(e);
+        if d == 0 {
+            if k == .NAME && ck_lookup(ck_nm(e)) == 0 {
+                ck_fail_unknown(t, 401, "unknown name '", ck_nm(e));
+            } else {
+                ck_fail_name(t, 705, "'", ck_nm(e), "' is not an integer constant");
+            }
+            return false;
+        }
+        return ck_const_value(d, t);
+    }
+    if k == .SIZE_OF || k == .ALIGN_OF {
+        ty := ck_resolve_type(nodes[e].b);
+        if !ck_complete(ty, t) { return false; }
+        if k == .ALIGN_OF {
+            cv_set(false, cast(u64) ty_table[ty].align);
+        } else {
+            cv_set(false, cast(u64) ty_table[ty].size);
+        }
+        return true;
+    }
+    if k == .RUN { return ck_run_fold(e); }
+    if k == .T_POLY { return ck_fold_dollar(e); }
+    op := nodes[e].op;
+    if k == .UNARY && (op == .MINUS || op == .TILDE) {
+        if !ck_fold(nodes[e].a) { return false; }
+        if op == .MINUS {
+            cv_add(false, 0, !cv_neg, cv_mag, t);
+        } else {
+            cv_bitwise(.TILDE, cv_neg, cv_mag, false, 0, t);
+        }
+        return !ck_silent;
+    }
+    if k == .BINARY && ck_is_const_op(op) { return ck_fold_binary(e); }
+    ck_fail(t, 704, "not a constant expression");
+    return false;
+}
+
+// Folds binary expression e, of an operator that ck_is_const_op takes,
+// into cv_neg and cv_mag.
+ck_fold_binary :: (e: u32) -> bool {
+    op := nodes[e].op;
+    t := ck_tok(e);
+    if !ck_fold(nodes[e].a) { return false; }
+    an := cv_neg;
+    am := cv_mag;
+    if !ck_fold(nodes[e].b) { return false; }
+    bn := cv_neg;
+    bm := cv_mag;
+    if op == .PLUS { cv_add(an, am, bn, bm, t); }
+    else if op == .MINUS { cv_add(an, am, !bn, bm, t); }
+    else if op == .STAR { cv_mul(an, am, bn, bm, t); }
+    else if op == .SLASH { cv_div(an, am, bn, bm, false, t); }
+    else if op == .PERCENT { cv_div(an, am, bn, bm, true, t); }
+    else if op == .SHL { cv_shift(an, am, bn, bm, true, t); }
+    else if op == .SHR { cv_shift(an, am, bn, bm, false, t); }
+    else { cv_bitwise(op, an, am, bn, bm, t); }
+    return !ck_silent;
+}
+
+// --- Declarations ---
+
+// Calls body(m, d) for every top-level declaration node d of module m, in
+// file order. Joy-1 has procedure values, so the walk is written once.
+ck_each_decl :: (m: s64, body: (u32)) {
+    for i in 0..<src_count {
+        f := src_files[i];
+        if cast(s64) f.module == m {
+            d := f.decls;
+            while d != 0 {
+                if nodes[d].kind != .D_LOAD { body(d); }
+                d = nodes[d].next;
+            }
+        }
+    }
+}
+
+ck_count_decls: s64;
+
+// Counts one declaration in ck_count_decls (for ck_each_decl).
+ck_count_one :: (n: u32) { ck_count_decls += 1; }
+
+// Adds top-level declaration node n to the scope of ck_module.
+ck_add_top_decl :: (n: u32) {
+    k := nodes[n].kind;
+    if k == .D_RUN {
+        node_ref[n] = 0;
+        return;
+    }
+    if k == .D_IF || k == .D_INSERT {
+        // Decided before the declarations are checked (check_dir.joy).
+        d := ck_new_decl(.DIRECTIVE, 0, n, ck_module);
+        node_ref[n] = d;
+        ck_dir_pending[cast(s64) ck_module] += 1;
+        ck_dir_work[cast(s64) ck_module] += 1;
+        return;
+    }
+    kind := Dk.MODULE;
+    if k == .D_PROC {
+        kind = .PROC;
+        if ck_flag(n, F_FOREIGN) { kind = .FOREIGN; }
+        else if ck_is_poly_node(n) { kind = .POLY; }
+    } else if k == .D_STRUCT || k == .D_ENUM {
+        kind = .TYPE;
+        if k == .D_STRUCT && nodes[n].b != 0 { kind = .PSTRUCT; }
+    } else if k == .D_CONST {
+        kind = .CONST;
+    } else if k == .D_GLOBAL {
+        kind = .GLOBAL;
+    } else if k == .D_LIBRARY {
+        kind = .LIBRARY;
+    }
+    name := ck_nm(n);
+    d := ck_new_decl(kind, name, n, ck_module);
+    node_ref[n] = d;
+    if kind == .MODULE { ck_decls[d].target = nodes[n].c - 1; }
+    ck_cur = d;
+    ck_silent = false;
+    if !ck_not_reserved(name, ck_tok(n)) { return; }
+    slot := ck_scope_slot(ck_scope_key(ck_module, name));
+    old := ck_scope_vals[slot];
+    // Procedures of one name in one module are overloads (check_args.joy).
+    if old != 0 && ck_overload_add(slot, old, d) { return; }
+    if old != 0 {
+        ck_begin(ck_tok(n), 402);
+        err_text("'");
+        ck_name(name);
+        err_text("' is already declared at ");
+        ck_pos(ck_tok(ck_decls[old].node));
+        err_finish();
+        return;
+    }
+    ck_scope_keys[slot] = ck_scope_key(ck_module, name);
+    ck_scope_vals[slot] = d;
+    ck_scope_used += 1;
+    if ck_scope_used * 2 > ck_scope_mask + 1 { ck_scope_grow(); }
+}
+
+// Doubles the table of top-level names; #if and #insert add names.
+ck_scope_grow :: () {
+    old_keys := ck_scope_keys;
+    old_vals := ck_scope_vals;
+    old_size := ck_scope_mask + 1;
+    size := old_size * 2;
+    ck_scope_mask = size - 1;
+    ck_scope_keys = cast(*u64) arena_alloc(*misc, size * 8);
+    ck_scope_vals = cast(*u32) arena_alloc(*misc, size * 4);
+    for i in 0..<old_size {
+        if old_keys[i] != 0 {
+            slot := ck_scope_slot(old_keys[i]);
+            ck_scope_keys[slot] = old_keys[i];
+            ck_scope_vals[slot] = old_vals[i];
+        }
+    }
+}
+
+// Checks the whole program: the tables, the top-level declarations of
+// every module, #if and #insert, the bodies, #run and the instances.
+check_program :: () {
+    types_init();
+    arena_init(*ck_node_type_arena);
+    arena_init(*ck_node_ref_arena);
+    arena_init(*ck_param_mark_arena);
+    node_type = cast(*u32) ck_node_type_arena.base;
+    node_ref = cast(*u32) ck_node_ref_arena.base;
+    ck_param_mark = cast(*u32) ck_param_mark_arena.base;
+    ck_nodes_room();
+    arena_init(*ck_decl_arena);
+    ck_decls = cast(*CkDecl) ck_decl_arena.base;
+    ck_decl_count = 1;
+    ty_room(*ck_decl_arena, 1, size_of(CkDecl));
+    arena_init(*ck_const_arena);
+    ck_consts = cast(*CkConst) ck_const_arena.base;
+    ck_const_count = 1;
+    ty_room(*ck_const_arena, 1, size_of(CkConst));
+    ck_locals = cast(*u32) arena_alloc(*misc, CK_MAX_LOCALS * 4);
+    ck_poly_init();
+
+    ck_count_decls = 0;
+    for m in 0..<module_count { ck_each_decl(m, ck_count_one); }
+    size := 64;
+    while size < ck_count_decls * 2 { size *= 2; }
+    ck_scope_mask = size - 1;
+    ck_scope_keys = cast(*u64) arena_alloc(*misc, size * 8);
+    ck_scope_vals = cast(*u32) arena_alloc(*misc, size * 4);
+    ck_scope_used = 0;
+
+    for m in 0..<module_count {
+        ck_module = cast(u32) m;
+        ck_each_decl(m, ck_add_top_decl);
+    }
+    // An #insert text is a file of its own, so the table has room for all.
+    ck_file_strs = cast(*u32) arena_alloc(*misc, (MAX_FILES + 1) * 4);
+    ck_find_runtime();
+    // #if and #insert at top level, in source order (check_dir.joy).
+    ck_dirs_ready = true;
+    for m in 0..<module_count { ck_decide_module(cast(u32) m, 0); }
+    for m in 0..<module_count { ck_each_decl(m, ck_check_declaration); }
+    ck_check_bodies();
+    ck_check_exports();
+    ck_check_instances();
+    // Top-level #run statements, in source order (ct.joy).
+    if error_count == 0 {
+        for m in 0..<module_count { ck_each_decl(m, ck_run_top); }
+    }
+    // Instances that only compile-time code made (check_poly.joy).
+    ck_check_instances();
+    // Struct instances not laid out yet: their layout, and the instances
+    // that their where conditions make.
+    if error_count == 0 {
+        while ck_lay_out_instances() { ck_check_instances(); }
+    }
+    ck_check_main();
+}
+
+// Checks the bodies of every module. An #insert in a body adds a file for
+// its text, whose procedure literals are procedures (check_dir.joy): the
+// bodies are checked again until no file is added; a body is checked once.
+ck_check_bodies :: () {
+    files := 0;
+    while files != src_count {
+        files = src_count;
+        for m in 0..<module_count { ck_each_decl(m, ck_check_body); }
+    }
+}
+
+// The declarations of the runtime module that the checker and the IR
+// use by name.
+ck_find_runtime :: () {
+    ck_rt_context = ck_rt_decl("Context", .TYPE);
+    ck_rt_default = ck_rt_decl("runtime_context", .GLOBAL);
+    ck_rt_init = ck_rt_decl("runtime_init", .PROC);
+    ck_rt_location = ck_rt_decl("SourceLocation", .TYPE);
+    ck_rt_any = ck_rt_decl("Any", .TYPE);
+    ck_rt_typeinfo = ck_rt_decl("TypeInfo", .TYPE);
+    ck_rt_type_infos = ck_rt_decl("runtime_type_infos", .GLOBAL);
+    ck_rt_type_index = ck_rt_decl("runtime_type_index", .GLOBAL);
+    ck_rt_type_info = ck_rt_decl("type_info", .PROC);
+    ck_rt_print = ck_rt_decl("print", .PROC);
+    ck_rt_host_only = ck_rt_decl("runtime_host_only", .PROC);
+    ck_rt_allocator = ck_rt_decl("Allocator", .TYPE);
+    ck_rt_fill = ck_rt_decl("runtime_fill_default", .POLY);
+    ck_rt_trace = ck_rt_decl("runtime_trace", .GLOBAL);
+    ck_rt_fail = ck_rt_decl("runtime_fail", .PROC);
+    ck_rt_crash_setup = ck_rt_decl("runtime_crash_setup", .PROC);
+    ck_rt_track_setup = ck_rt_decl("runtime_track_setup", .PROC);
+    ck_rt_guard_setup = ck_rt_decl("runtime_guard_setup", .PROC);
+    ck_rt_track_report = ck_rt_decl("runtime_track_report", .PROC);
+    ck_rt_trace_print = ck_rt_decl("runtime_trace_print", .PROC);
+}
+
+// Two #export procedures of one program cannot have the same name: it is
+// the name a .dll or .obj gives them.
+ck_exports: *u32;
+ck_nexports: s64;
+
+// Checks that no two #export procedures share a name (E0551). Fills
+// ck_exports with the exported procedures of all modules.
+ck_check_exports :: () {
+    ck_exports = cast(*u32) arena_alloc(*misc, (ck_decl_count + 1) * 4);
+    ck_nexports = 0;
+    for m in 0..<module_count { ck_each_decl(m, ck_check_export); }
+}
+
+// Adds declaration node n to ck_exports if it is an #export procedure.
+// Reports E0551 if another procedure is exported under the same name.
+ck_check_export :: (n: u32) {
+    if nodes[n].kind != .D_PROC || !ck_flag(n, F_EXPORT) || node_ref[n] == 0 { return; }
+    name := ck_decls[node_ref[n]].name;
+    for i in 0..<ck_nexports {
+        if ck_decls[node_ref[ck_exports[i]]].name == name {
+            ck_fail_name(ck_tok(n), 551, "another procedure is exported as '", name, "' already");
+            return;
+        }
+    }
+    ck_exports[ck_nexports] = n;
+    ck_nexports += 1;
+}
+
+// Has procedure d C varargs: is it #foreign with "args: ..Any" last?
+ck_c_varargs :: (d: u32) -> bool {
+    if ck_decls[d].kind != .FOREIGN { return false; }
+    p := nodes[ck_decls[d].node].a;
+    if p == 0 { return false; }
+    while nodes[p].next != 0 { p = nodes[p].next; }
+    return ck_flag(p, F_VARARGS);
+}
+
+// Checks top-level declaration node n: sets the checker state for it,
+// then checks a polymorphic procedure or struct, a type, a constant, a
+// global, or a procedure signature. Reports E0550 for #export on a
+// polymorphic procedure and E0909 for 'where' on any other.
+ck_check_declaration :: (n: u32) {
+    d := node_ref[n];
+    if d == 0 { return; }
+    ck_module = ck_decls[d].module;
+    ck_inst_cur = 0;
+    ck_local_count = 0;
+    ck_local_base = 0;
+    ck_proc = 0;
+    ck_cur = d;
+    ck_silent = false;
+    if ck_decls[d].state == 3 { return; }
+    k := ck_decls[d].kind;
+    if k == .POLY {
+        if ck_flag(n, F_EXPORT) {
+            ck_fail(ck_tok(n), 550, "#export needs a procedure with no compile-time parameters: a polymorphic procedure has no single code to export");
+            return;
+        }
+        ck_poly_ready(d);
+        return;
+    }
+    if k == .PSTRUCT {
+        ck_pstruct_ready(d);
+        return;
+    }
+    if k == .PROC && nodes[n].c != 0 && nodes[nodes[n].c].c != 0 {
+        ck_fail(ck_tok(nodes[nodes[n].c].c), 909, "only a polymorphic procedure can have a 'where' condition");
+        return;
+    }
+    if k == .TYPE {
+        ck_complete(ck_decl_type(d), ck_tok(n));
+    } else if k == .CONST {
+        ck_const_eval(d, ck_tok(n));
+    } else if k == .GLOBAL {
+        // A global may have been checked already, when used as a type.
+        if ck_decls[d].state == 0 { ck_check_global(d); }
+    } else if k == .PROC || k == .FOREIGN {
+        ck_signature(d);
+    }
+}
+
+// "main :: () -> s64" in the program's own module (joy0.md section 4).
+ck_check_main :: () {
+    ck_cur = 0;
+    ck_silent = false;
+    d := ck_lookup_in(0, ck_name_main);
+    // build.joy needs no main (bld.joy), and a .dll or .obj none either.
+    if d == 0 && (bld_mode || out_kind != OUT_EXE) { return; }
+    if d == 0 {
+        err_begin_offset(0, 0, 414);
+        err_text("the program has no 'main :: () -> s64'");
+        err_finish();
+        return;
+    }
+    if ck_decls[d].state == 3 { return; }
+    if ck_decls[d].kind != .PROC || ck_decls[d].ty != proc_type(0, ty_s64, false) {
+        ck_fail(ck_tok(ck_decls[d].node), 415, "main must be declared as 'main :: () -> s64'");
+    }
+}
+
+// A global and its initial value: a constant, true, false, null, a
+// STRING or an enum value (joy0.md section 7). With no value it starts
+// with the default values of its type (Joy-2; mag is the index + 2 of
+// their string, ck_default_image); with "---" it is zero.
+ck_check_global :: (d: u32) {
+    n := ck_decls[d].node;
+    ty: u32 = 0;
+    if nodes[n].b != 0 {
+        ty = ck_resolve_type(nodes[n].b);
+        if !ck_complete(ty, ck_tok(n)) { return; }
+    }
+    a := nodes[n].a;
+    if a != 0 && nodes[a].kind == .UNINIT {
+        nodes[n].a = 0;
+    } else if a == 0 {
+        image := ck_default_image(ty);
+        if image > 1 { ck_decls[d].mag = cast(u64) image; }
+    } else {
+        if ty != 0 && is_aggregate(ty) && ty != ty_string {
+            ck_fail(ck_tok(a), 422, "a struct, array or slice global cannot have an initial value");
+            return;
+        }
+        got := ck_value(a, ty);
+        if got == ty_err { return; }
+        k := nodes[a].kind;
+        if !ck_is_marked_const(a) && k != .STRING && k != .BOOL && k != .NULL {
+            ck_fail(ck_tok(a), 423, "the initial value of a global must be a constant");
+            return;
+        }
+        if ty == 0 { ty = got; }
+        if !ck_expect_type(a, got, ty) { return; }
+    }
+    ck_decls[d].ty = ty;
+    ck_decls[d].state = 2;
+}
+
+// Parameter types, return types and the library of a foreign procedure,
+// worked out once. False if they failed.
+ck_signature :: (d: u32) -> bool {
+    if ck_decls[d].state == 2 { return true; }
+    if ck_decls[d].state == 3 {
+        ck_failed();
+        return false;
+    }
+    saved := ck_enter(d);
+    ck_decls[d].state = 1;
+    ck_signature_now(d);
+    if ck_decls[d].state == 1 { ck_decls[d].state = 2; }
+    return ck_leave(saved);
+}
+
+// The type of procedure or #foreign declaration d, from its signature.
+// The parameters become declarations.
+ck_signature_now :: (d: u32) {
+    n := ck_decls[d].node;
+    // Procedure types compare parameter types only, so they get fields
+    // without names. The parameters become declarations.
+    first: u32 = 0;
+    last: u32 = 0;
+    foreign := ck_decls[d].kind == .FOREIGN;
+    ck_param_stamp += 1;
+    p := nodes[n].a;
+    while p != 0 {
+        // A compile-time parameter of an instance is a binding, not a
+        // parameter (check_poly.joy).
+        while p != 0 && ck_flag(p, F_CT_PARAM) { p = nodes[p].next; }
+        if p == 0 { break; }
+        name := ck_nm(p);
+        if !ck_not_reserved(name, ck_tok(p)) { return; }
+        if ck_param_mark[name] == ck_param_stamp {
+            ck_fail_name(ck_tok(p), 412, "two parameters are named '", name, "'");
+            return;
+        }
+        ck_param_mark[name] = ck_param_stamp;
+        // "$T" in the type is the instance's type (check_poly.joy).
+        ck_poly_types = ck_inst_cur != 0;
+        ty := ck_resolve_type(nodes[p].b);
+        ck_poly_types = false;
+        if !ck_complete(ty, ck_tok(p)) { return; }
+        if !ck_value_type(ty, ck_tok(nodes[p].b), "a parameter") { return; }
+        // "args: ..T" is a []T (check_args.joy).
+        if ck_flag(p, F_VARARGS) { ty = slice_of(ty); }
+        // A procedure type in a #foreign declaration is #c_abi.
+        if foreign { ty = c_abi_of(ty); }
+        f := ty_new_field(0, ty, ck_tok(p));
+        if first == 0 { first = f; } else { ty_fields[last].next = f; }
+        last = f;
+        pd := ck_new_decl(.PARAM, name, p, ck_decls[d].module);
+        ck_decls[pd].ty = ty;
+        node_ref[p] = pd;
+        p = nodes[p].next;
+    }
+    ret, ok := ck_signature_returns(n, foreign);
+    if !ok { return; }
+    ck_decls[d].ty = proc_type(first, ret, foreign || ck_flag(n, F_C_ABI));
+    if ck_decls[d].kind == .FOREIGN {
+        lib_node := nodes[n].c;
+        lib := ck_lookup(ck_nm(lib_node));
+        if lib == 0 || ck_decls[lib].kind != .LIBRARY {
+            ck_fail_name(ck_tok(lib_node), 413, "'", ck_nm(lib_node), "' is not a #library");
+            return;
+        }
+        node_ref[lib_node] = lib;
+    }
+    // Default values and varargs, and overloads (check_args.joy).
+    if !ck_check_defaults(n, foreign) { return; }
+    ck_overload_same(d);
+}
+
+// The result type of procedure node n: 0 for none, the type of its one
+// return value, or a tuple of several; false after an error.
+ck_signature_returns :: (n: u32, foreign: bool) -> u32, bool {
+    r := nodes[n].b;
+    if r == 0 { return 0, true; }
+    values: u32 = 0;
+    vlast: u32 = 0;
+    count := 0;
+    while r != 0 {
+        ty := ck_resolve_type(r);
+        if !ck_complete(ty, ck_tok(r)) { return 0, false; }
+        if !ck_value_type(ty, ck_tok(r), "a return value") { return 0, false; }
+        if foreign { ty = c_abi_of(ty); }
+        v := ty_new_field(0, ty, ck_tok(r));
+        if values == 0 { values = v; } else { ty_fields[vlast].next = v; }
+        vlast = v;
+        count += 1;
+        r = nodes[r].next;
+    }
+    if count > 1 { return tuple_type(values), true; }
+    return ty_fields[values].ty, true;
+}

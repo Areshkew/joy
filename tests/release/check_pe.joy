@@ -1,0 +1,95 @@
+// SEC-3 (docs/requirements.md; docs/plan/phase2-gaps.md, step 2.11.2):
+// the security flags of PE files that joyc writes. For each file given:
+// a PE32+ header; dynamic base, high entropy and NX in DllCharacteristics;
+// relocations not stripped and a base relocation directory (D34); and no
+// section that is both writable and executable. Prints one line per file
+// and exits with 0 only if every file passes.
+//
+// Usage: joy run tests/release/check_pe.joy -- <file.exe or .dll> ...
+
+kit :: #import "../kit";
+fmt :: #import "std/fmt";
+
+DYNAMIC_BASE :: 0x40;
+HIGH_ENTROPY_VA :: 0x20;
+NX_COMPAT :: 0x100;
+RELOCS_STRIPPED :: 0x1;
+MEM_EXECUTE :: 0x20000000;
+MEM_WRITE :: 0x80000000;
+
+main :: () -> s64 {
+    o := kit.options();
+    names := kit.rest(*o);
+    if names.count == 0 {
+        print("usage: joy run tests/release/check_pe.joy -- <file> ...\n");
+        return 2;
+    }
+    failed := 0;
+    for p in names {
+        problems := pe_problems(kit.read(p));
+        if problems.count == 0 {
+            print("pass  %\n", p);
+        } else {
+            print("FAIL  %: %\n", p, kit.join(problems, "; "));
+            failed += 1;
+        }
+    }
+    if failed > 0 { return 1; }
+    return 0;
+}
+
+// What is wrong with the PE file data, or nothing.
+pe_problems :: (data: string) -> [..]string {
+    out: [..]string;
+    if data.count < 0x40 || data[0] != #char "M" || data[1] != #char "Z" {
+        array_add(*out, "not an MZ file");
+        return out;
+    }
+    pe := le(data, 0x3C, 4);
+    if pe + 24 > data.count || le(data, pe, 4) != 0x4550 {
+        array_add(*out, "no PE signature");
+        return out;
+    }
+    sections := le(data, pe + 6, 2);
+    opt_size := le(data, pe + 20, 2);
+    opt := pe + 24;
+    if opt + 112 + 6 * 8 > data.count || le(data, opt, 2) != 0x20B {
+        array_add(*out, "not PE32+");
+        return out;
+    }
+    if (le(data, pe + 22, 2) & RELOCS_STRIPPED) != 0 { array_add(*out, "relocations stripped"); }
+    dll := le(data, opt + 70, 2);
+    if (dll & DYNAMIC_BASE) == 0 { array_add(*out, "no dynamic base"); }
+    if (dll & HIGH_ENTROPY_VA) == 0 { array_add(*out, "no high entropy"); }
+    if (dll & NX_COMPAT) == 0 { array_add(*out, "no NX"); }
+    // Data directory 5 is the base relocation table.
+    if le(data, opt + 108, 4) < 6 || le(data, opt + 112 + 5 * 8, 4) == 0 || le(data, opt + 112 + 5 * 8 + 4, 4) == 0 {
+        array_add(*out, "no base relocation directory");
+    }
+    at := opt + opt_size;
+    for i in 0..<sections {
+        s := at + i * 40;
+        if s + 40 > data.count {
+            array_add(*out, "section table past the end");
+            return out;
+        }
+        flags := le(data, s + 36, 4);
+        if (flags & MEM_WRITE) != 0 && (flags & MEM_EXECUTE) != 0 {
+            array_add(*out, fmt.sprint("section % is writable and executable", name_of(data, s)));
+        }
+    }
+    return out;
+}
+
+// The n-byte little-endian number at data[at].
+le :: (data: string, at: s64, n: s64) -> s64 {
+    v := 0;
+    for i in 0..<n { v = v | (cast(s64) data[at + i] << (8 * i)); }
+    return v;
+}
+
+name_of :: (data: string, s: s64) -> string {
+    n := 0;
+    while n < 8 && data[s + n] != 0 { n += 1; }
+    return data[s..<s + n];
+}

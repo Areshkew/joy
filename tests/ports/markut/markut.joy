@@ -1,0 +1,3339 @@
+// markut: a Joy port of tsoding/markut's behavior, written from spec.md.
+
+std_str :: #import "std/str";
+std_fmt :: #import "std/fmt";
+std_os :: #import "std/os";
+std_sort :: #import "std/sort";
+std_hash :: #import "std/hash";
+
+// --- Token kinds ---
+TokKind :: enum {
+    EOF; SYMBOL; STRING; TIMESTAMP;
+    BRACKET_OPEN; BRACKET_CLOSE; CURLY_OPEN; CURLY_CLOSE;
+    PAREN_OPEN; PAREN_CLOSE; ELLIPSIS; ASTERISK; DASH; PLUS;
+}
+
+hex_digits_lower :: "0123456789abcdef";
+hex_digits_upper :: "0123456789ABCDEF";
+DEFAULT_VIDEO_CODEC :: "libx264";
+DEFAULT_VIDEO_BITRATE :: "4000k";
+DEFAULT_AUDIO_CODEC :: "aac";
+DEFAULT_AUDIO_BITRATE :: "300k";
+YT_CHAPTER_URL :: "https://support.google.com/youtube/answer/9884579";
+NO_CUTS_CLOSE :: ": ERROR: no cuts to close";
+
+// --- Structs ---
+
+Loc :: struct {
+    file: string;
+    row: s64;
+    col: s64;
+}
+
+Tok :: struct {
+    kind: TokKind;
+    text: string;
+    ts: s64;
+    loc: Loc;
+}
+
+Lexer :: struct {
+    src: string;
+    file: string;
+    pos: s64;
+    row: s64;
+    bol: s64;
+    failed: bool;
+    err: string;
+}
+
+Message :: struct {
+    nickname: string;
+    color: string;
+    text: string;
+}
+
+Group :: struct {
+    time_offset: s64;
+    messages: [..]Message;
+}
+
+PendingChapter :: struct {
+    loc: Loc;
+    timestamp: s64;
+    label: string;
+}
+
+Chapter :: struct {
+    loc: Loc;
+    timestamp: s64;
+    label: string;
+}
+
+Chunk :: struct {
+    loc: Loc;
+    start: s64;
+    end: s64;
+    input_path: string;
+    chat_log: [..]Group;
+    blur: bool;
+    unfinished: bool;
+    extra_out_flags: [..]Tok;
+}
+
+Cut :: struct {
+    start_loc: Loc;
+    start_offset: s64;
+    start_chunk: s64;
+    end_loc: Loc;
+    end_offset: s64;
+    end_chunk: s64;
+    closed: bool;
+}
+
+Ctx :: struct {
+    stack: [..]Tok;
+    pending: [..]PendingChapter;
+    input_path: string;
+    input_path_log: [..]Tok;
+    chat_log: [..]Group;
+    chat_offset: s64;
+    chats_loaded: s64;
+    chunks: [..]Chunk;
+    chunks_defined_for_current_input: s64;
+    chapters: [..]Chapter;
+    cuts: [..]Cut;
+    chap_offset: s64;
+    video_codec: Maybe(Tok);
+    video_bitrate: Maybe(Tok);
+    audio_codec: Maybe(Tok);
+    audio_bitrate: Maybe(Tok);
+    extra_out_flags: [..]Tok;
+    extra_in_flags: [..]Tok;
+    diagnostics: [..]string;
+    sources: [..]string;
+    failed: bool;
+}
+
+XAttr :: struct {
+    name: string;
+    value: string;
+}
+
+XNode :: struct {
+    is_text: bool;
+    text: string;
+    attr_start: s64;
+    attr_count: s64;
+    first_child: s64;
+    last_child: s64;
+    next_sibling: s64;
+}
+
+XTree :: struct {
+    nodes: [..]XNode;
+    attrs: [..]XAttr;
+}
+
+XmlParser :: struct {
+    src: string;
+    pos: s64;
+    fail: bool;
+}
+
+XmlStats :: struct {
+    elements: s64;
+    attributes: s64;
+    text_nodes: s64;
+    text_chars: s64;
+    names: [..]string;
+    counts: [..]s64;
+}
+
+Color :: struct {
+    r: u8;
+    g: u8;
+    b: u8;
+    a: u8;
+}
+
+Params :: struct {
+    bold: bool;
+    italic: bool;
+    underline: bool;
+    fg: Color;
+    bg: Color;
+    edge: Color;
+    edge_type: s64;
+    font_style: s64;
+    font_size: s64;
+    alignment: s64;
+    hmargin: s64;
+    vspacing: s64;
+    separator: string;
+    max_width: s64;
+    total_lines: s64;
+}
+
+SubMsg :: struct {
+    time: s64;
+    user: string;
+    color: Color;
+    message: string;
+}
+
+ChatLine :: struct {
+    user: Maybe(string);
+    color: Color;
+    text: string;
+}
+
+Batch :: struct {
+    time: s64;
+    lines: [..]ChatLine;
+}
+
+WrapResult :: struct {
+    username: string;
+    lines: [..]string;
+    owned: [..]string;
+}
+
+// --- Small string and formatting helpers ---
+
+free_str :: (s: string) {
+    if s.count > 0 { free(s.data); }
+}
+
+free_owned :: (s: string) {
+    if s.data != null { free(s.data); }
+}
+
+free_tok :: (t: Tok) {
+    if t.kind == .STRING { free_str(t.text); }
+}
+
+dup_tok :: (t: Tok) -> Tok {
+    nt := t;
+    if t.kind == .STRING && t.text.count > 0 {
+        nt.text = std_str.copy(t.text);
+    }
+    return nt;
+}
+
+free_tok_slice :: (toks: *[..]Tok) {
+    for i in 0..<toks.count { free_tok(toks.data[i]); }
+    array_free(toks);
+}
+
+free_groups :: (groups: *[..]Group) {
+    for i in 0..<groups.count { array_free(*groups.data[i].messages); }
+    array_free(groups);
+}
+
+group_copy :: (g: Group) -> Group {
+    msgs: [..]Message;
+    for mi in 0..<g.messages.count {
+        array_add(*msgs, g.messages[mi]);
+    }
+    return Group{time_offset = g.time_offset, messages = msgs};
+}
+
+free_maybe_tok :: (m: Maybe(Tok)) {
+    if m.ok { free_tok(m.value); }
+}
+
+ctx_free :: (ctx: *Ctx) {
+    for i in 0..<ctx.stack.count { free_tok(ctx.stack[i]); }
+    array_free(*ctx.stack);
+    for i in 0..<ctx.pending.count { free_str(ctx.pending[i].label); }
+    array_free(*ctx.pending);
+    for i in 0..<ctx.input_path_log.count { free_tok(ctx.input_path_log[i]); }
+    array_free(*ctx.input_path_log);
+    for i in 0..<ctx.chunks.count {
+        ck := ctx.chunks[i];
+        free_tok_slice(*ck.extra_out_flags);
+        free_groups(*ck.chat_log);
+    }
+    array_free(*ctx.chunks);
+    for i in 0..<ctx.chapters.count { free_str(ctx.chapters[i].label); }
+    array_free(*ctx.chapters);
+    array_free(*ctx.cuts);
+    free_maybe_tok(ctx.video_codec);
+    free_maybe_tok(ctx.video_bitrate);
+    free_maybe_tok(ctx.audio_codec);
+    free_maybe_tok(ctx.audio_bitrate);
+    free_tok_slice(*ctx.extra_out_flags);
+    free_tok_slice(*ctx.extra_in_flags);
+    for i in 0..<ctx.diagnostics.count { free_str(ctx.diagnostics[i]); }
+    array_free(*ctx.diagnostics);
+    for i in 0..<ctx.sources.count { free_owned(ctx.sources[i]); }
+    array_free(*ctx.sources);
+    free_groups(*ctx.chat_log);
+}
+
+s64_str :: (v: s64) -> string { return std_str.from_int(v); }
+
+str_concat2 :: (a: string, b: string) -> string {
+    bd: std_str.Builder;
+    std_str.append(*bd, a);
+    std_str.append(*bd, b);
+    return std_str.to_string(*bd);
+}
+
+byte_str :: (c: u8) -> string {
+    bd: std_str.Builder;
+    std_str.append_byte(*bd, c);
+    return std_str.to_string(*bd);
+}
+
+pad_left_char :: (s: string, width: s64, fill: u8) -> string {
+    if s.count >= width { return std_str.copy(s); }
+    bd: std_str.Builder;
+    for k in 0..<width - s.count {
+        std_str.append_byte(*bd, fill);
+    }
+    std_str.append(*bd, s);
+    return std_str.to_string(*bd);
+}
+
+pad_end_spaces :: (s: string, width: s64) -> string {
+    if s.count >= width { return std_str.copy(s); }
+    bd: std_str.Builder;
+    std_str.append(*bd, s);
+    for k in 0..<width - s.count {
+        std_str.append_byte(*bd, #char " ");
+    }
+    return std_str.to_string(*bd);
+}
+
+format_uint :: (v: s64, width: s64, fill: u8) -> string {
+    ds := s64_str(v);
+    res := pad_left_char(ds, width, fill);
+    free_str(ds);
+    return res;
+}
+
+ts_fmt :: (m: s64) -> string {
+    bd: std_str.Builder;
+    ab := m;
+    if m < 0 {
+        std_str.append_byte(*bd, #char "-");
+        ab = -m;
+    }
+    hh := ab / 3600000;
+    mm := (ab / 60000) % 60;
+    ss := (ab / 1000) % 60;
+    ms := ab % 1000;
+    t := format_uint(hh, 2, #char "0");
+    std_str.append(*bd, t);
+    free_str(t);
+    std_str.append_byte(*bd, #char ":");
+    t = format_uint(mm, 2, #char "0");
+    std_str.append(*bd, t);
+    free_str(t);
+    std_str.append_byte(*bd, #char ":");
+    t = format_uint(ss, 2, #char "0");
+    std_str.append(*bd, t);
+    free_str(t);
+    std_str.append_byte(*bd, #char ".");
+    t = format_uint(ms, 3, #char "0");
+    std_str.append(*bd, t);
+    free_str(t);
+    return std_str.to_string(*bd);
+}
+
+youtube_ts_fmt :: (m: s64) -> string {
+    bd: std_str.Builder;
+    ab := m;
+    if m < 0 {
+        std_str.append_byte(*bd, #char "-");
+        ab = -m;
+    }
+    hh := ab / 3600000;
+    mm := (ab / 60000) % 60;
+    ss := (ab / 1000) % 60;
+    t := format_uint(hh, 2, #char "0");
+    std_str.append(*bd, t);
+    free_str(t);
+    std_str.append_byte(*bd, #char ":");
+    t = format_uint(mm, 2, #char "0");
+    std_str.append(*bd, t);
+    free_str(t);
+    std_str.append_byte(*bd, #char ":");
+    t = format_uint(ss, 2, #char "0");
+    std_str.append(*bd, t);
+    free_str(t);
+    return std_str.to_string(*bd);
+}
+
+ffmpeg_secs_fmt :: (m: s64) -> string {
+    secs := m / 1000;
+    rem := m - secs * 1000;
+    bd: std_str.Builder;
+    std_str.append_int(*bd, secs);
+    std_str.append_byte(*bd, #char ".");
+    t := format_uint(rem, 3, #char "0");
+    std_str.append(*bd, t);
+    free_str(t);
+    return std_str.to_string(*bd);
+}
+
+loc_str :: (l: Loc) -> string {
+    bd: std_str.Builder;
+    std_str.append(*bd, l.file);
+    std_str.append_byte(*bd, #char ":");
+    std_str.append_int(*bd, l.row + 1);
+    std_str.append_byte(*bd, #char ":");
+    std_str.append_int(*bd, l.col + 1);
+    return std_str.to_string(*bd);
+}
+
+loc_colon_padded :: (l: Loc, width: s64) -> string {
+    lc := loc_str(l);
+    with_colon := str_concat2(lc, ":");
+    free_str(lc);
+    res := pad_end_spaces(with_colon, width);
+    free_str(with_colon);
+    return res;
+}
+
+loc_make :: (file: string, row: s64, col: s64) -> Loc {
+    return Loc{file = file, row = row, col = col};
+}
+
+diag_add :: (ctx: *Ctx, msg: string) {
+    array_add(*ctx.diagnostics, msg);
+}
+
+diag_fail :: (ctx: *Ctx, msg: string) -> bool {
+    array_add(*ctx.diagnostics, msg);
+    ctx.failed = true;
+    return false;
+}
+
+diag_clear :: (ctx: *Ctx) {
+    for i in 0..<ctx.diagnostics.count {
+        free_str(ctx.diagnostics[i]);
+    }
+    ctx.diagnostics.count = 0;
+}
+
+tok_kind_name :: (k: TokKind) -> string {
+    if k == .EOF { return "end of file"; }
+    if k == .SYMBOL { return "symbol"; }
+    if k == .STRING { return "string literal"; }
+    if k == .TIMESTAMP { return "timestamp"; }
+    if k == .BRACKET_OPEN { return "open bracket"; }
+    if k == .BRACKET_CLOSE { return "close bracket"; }
+    if k == .CURLY_OPEN { return "open curly"; }
+    if k == .CURLY_CLOSE { return "close curly"; }
+    if k == .PAREN_OPEN { return "open paren"; }
+    if k == .PAREN_CLOSE { return "close paren"; }
+    if k == .ELLIPSIS { return "ellipsis"; }
+    if k == .ASTERISK { return "asterisk"; }
+    if k == .DASH { return "dash"; }
+    if k == .PLUS { return "plus"; }
+    return "unknown";
+}
+
+// --- SHA-1 ---
+
+// The SHA-1 of data as 40 lowercase hex digits.
+sha1_hex :: (data: []u8) -> string {
+    return std_hash.sha1_hex(std_hash.sha1(data));
+}
+
+// --- Lexer ---
+
+lex_err :: (lx: *Lexer, loc: Loc, text: string) {
+    lx.failed = true;
+    bd: std_str.Builder;
+    lc := loc_str(loc);
+    std_str.append(*bd, lc);
+    free_str(lc);
+    std_str.append(*bd, ": ERROR: ");
+    std_str.append(*bd, text);
+    lx.err = std_str.to_string(*bd);
+}
+
+lex_advance :: (lx: *Lexer) {
+    if lx.pos < lx.src.count {
+        if lx.src[lx.pos] == #char "\n" {
+            lx.row += 1;
+            lx.bol = lx.pos + 1;
+        }
+        lx.pos += 1;
+    }
+}
+
+lex_skip :: (lx: *Lexer) {
+    while lx.pos < lx.src.count {
+        c := lx.src[lx.pos];
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 {
+            lex_advance(lx);
+            continue;
+        }
+        if c == 47 && lx.pos + 1 < lx.src.count && lx.src[lx.pos + 1] == 47 {
+            lex_advance(lx);
+            lex_advance(lx);
+            while lx.pos < lx.src.count {
+                ch := lx.src[lx.pos];
+                lex_advance(lx);
+                if ch == 10 { break; }
+            }
+            continue;
+        }
+        if c == 47 && lx.pos + 1 < lx.src.count && lx.src[lx.pos + 1] == 42 {
+            lex_advance(lx);
+            lex_advance(lx);
+            while lx.pos < lx.src.count {
+                if lx.src[lx.pos] == 42 && lx.pos + 1 < lx.src.count && lx.src[lx.pos + 1] == 47 {
+                    lex_advance(lx);
+                    lex_advance(lx);
+                    break;
+                }
+                lex_advance(lx);
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+hex_digit_val :: (c: u8) -> s64 {
+    if c >= 48 && c <= 57 { return cast(s64) (c - 48); }
+    if c >= 65 && c <= 70 { return cast(s64) (c - 65) + 10; }
+    if c >= 97 && c <= 102 { return cast(s64) (c - 97) + 10; }
+    return -1;
+}
+
+split_char_preserve :: (s: string, sep: u8) -> [..]string {
+    out: [..]string;
+    start := 0;
+    i := 0;
+    while i < s.count {
+        if s[i] == sep {
+            array_add(*out, s[start..<i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    array_add(*out, s[start..<s.count]);
+    return out;
+}
+
+all_digits :: (s: string) -> bool {
+    if s.count == 0 { return false; }
+    for c in s {
+        if c < 48 || c > 57 { return false; }
+    }
+    return true;
+}
+
+digits_to_s64 :: (s: string) -> s64 {
+    v: s64 = 0;
+    for c in s {
+        v = v * 10 + cast(s64) (c - 48);
+    }
+    return v;
+}
+
+lex_parse_timestamp :: (lx: *Lexer, text: string, loc: Loc) -> s64, bool {
+    parts := split_char_preserve(text, #char ":");
+    defer array_free(*parts);
+    ncomp := parts.count;
+    if ncomp < 1 || ncomp > 3 {
+        msg := std_fmt.sprint("Unexpected amount of components in the timestamp (%): \"%\"", ncomp, text);
+        lex_err(lx, loc, msg);
+        free_str(msg);
+        return 0, false;
+    }
+    hours_s: string = "0";
+    mins_s: string = "0";
+    sec_field: string = parts[0];
+    if ncomp == 2 {
+        mins_s = parts[0];
+        sec_field = parts[1];
+    } else if ncomp == 3 {
+        hours_s = parts[0];
+        mins_s = parts[1];
+        sec_field = parts[2];
+    }
+    if !all_digits(hours_s) {
+        msg := std_fmt.sprint("invalid hours \"%\"", hours_s);
+        lex_err(lx, loc, msg);
+        free_str(msg);
+        return 0, false;
+    }
+    if !all_digits(mins_s) {
+        msg := std_fmt.sprint("invalid minutes \"%\"", mins_s);
+        lex_err(lx, loc, msg);
+        free_str(msg);
+        return 0, false;
+    }
+    sparts := split_char_preserve(sec_field, #char ".");
+    defer array_free(*sparts);
+    seconds: s64 = 0;
+    millis: s64 = 0;
+    if sparts.count == 1 {
+        if !all_digits(sparts[0]) {
+            msg := std_fmt.sprint("invalid seconds \"%\"", sparts[0]);
+            lex_err(lx, loc, msg);
+            free_str(msg);
+            return 0, false;
+        }
+        seconds = digits_to_s64(sparts[0]);
+    } else if sparts.count == 2 {
+        if !all_digits(sparts[0]) {
+            msg := std_fmt.sprint("invalid seconds \"%\"", sparts[0]);
+            lex_err(lx, loc, msg);
+            free_str(msg);
+            return 0, false;
+        }
+        seconds = digits_to_s64(sparts[0]);
+        ms_s := sparts[1];
+        for pos in 0..<3 {
+            if pos < ms_s.count {
+                d := ms_s[pos];
+                if d < 48 || d > 57 {
+                    msg := std_fmt.sprint("invalid milliseconds \"%\"", ms_s);
+                    lex_err(lx, loc, msg);
+                    free_str(msg);
+                    return 0, false;
+                }
+                dv := cast(s64) (d - 48);
+                if pos == 0 { millis += dv * 100; }
+                else if pos == 1 { millis += dv * 10; }
+                else { millis += dv; }
+            }
+        }
+    } else {
+        msg := std_fmt.sprint("Unexpected amount of components in the seconds (%): \"%\"", sparts.count, sec_field);
+        lex_err(lx, loc, msg);
+        free_str(msg);
+        return 0, false;
+    }
+    hours := digits_to_s64(hours_s);
+    minutes := digits_to_s64(mins_s);
+    return hours * 3600000 + minutes * 60000 + seconds * 1000 + millis, true;
+}
+
+lex_string :: (lx: *Lexer, start_loc: Loc, qoff: s64) -> Tok, bool {
+    z: Tok;
+    quote := lx.src[qoff];
+    lex_advance(lx);
+    begin := qoff + 1;
+    bd: std_str.Builder;
+    while true {
+        if lx.pos >= lx.src.count {
+            lx.failed = true;
+            bl: std_str.Builder;
+            std_str.append(*bl, lx.file);
+            std_str.append_byte(*bl, #char ":");
+            std_str.append_int(*bl, lx.row + 1);
+            std_str.append_byte(*bl, #char ":");
+            std_str.append_int(*bl, begin + 1);
+            std_str.append(*bl, ": ERROR: Expected '");
+            std_str.append_byte(*bl, quote);
+            std_str.append(*bl, "' at the end of this string literal");
+            lx.err = std_str.to_string(*bl);
+            std_str.free_builder(*bd);
+            return z, false;
+        }
+        c := lx.src[lx.pos];
+        if c == quote {
+            lex_advance(lx);
+            return Tok{kind = .STRING, text = std_str.to_string(*bd), ts = 0, loc = start_loc}, true;
+        }
+        if c == 92 {
+            lex_advance(lx);
+            if lx.pos >= lx.src.count {
+                lex_err(lx, Loc{file = lx.file, row = lx.row, col = lx.pos - lx.bol}, "Unfinished escape sequence");
+                std_str.free_builder(*bd);
+                return z, false;
+            }
+            e := lx.src[lx.pos];
+            if e == 48 {
+                std_str.append_byte(*bd, 0);
+                lex_advance(lx);
+                continue;
+            }
+            if e == 110 {
+                std_str.append_byte(*bd, 10);
+                lex_advance(lx);
+                continue;
+            }
+            if e == 114 {
+                std_str.append_byte(*bd, 13);
+                lex_advance(lx);
+                continue;
+            }
+            if e == 92 {
+                std_str.append_byte(*bd, 92);
+                lex_advance(lx);
+                continue;
+            }
+            if e == quote {
+                std_str.append_byte(*bd, quote);
+                lex_advance(lx);
+                continue;
+            }
+            if e == 120 {
+                lex_advance(lx);
+                got := 0;
+                val := 0;
+                while got < 2 {
+                    if lx.pos >= lx.src.count {
+                        msg := std_fmt.sprint("Unfinished hexadecimal value of a byte. Expected 2 hex digits, but got %.", got);
+                        lex_err(lx, Loc{file = lx.file, row = lx.row, col = lx.pos - lx.bol}, msg);
+                        free_str(msg);
+                        std_str.free_builder(*bd);
+                        return z, false;
+                    }
+                    dv := hex_digit_val(lx.src[lx.pos]);
+                    if dv < 0 {
+                        el := Loc{file = lx.file, row = lx.row, col = lx.pos - lx.bol};
+                        bs := byte_str(lx.src[lx.pos]);
+                        msg := std_fmt.sprint("Expected hex digit, but got `%`", bs);
+                        free_str(bs);
+                        lex_err(lx, el, msg);
+                        free_str(msg);
+                        std_str.free_builder(*bd);
+                        return z, false;
+                    }
+                    val = val * 16 + dv;
+                    got += 1;
+                    lex_advance(lx);
+                }
+                std_str.append_byte(*bd, cast(u8) val);
+                continue;
+            }
+            el := Loc{file = lx.file, row = lx.row, col = lx.pos - lx.bol};
+            bs := byte_str(e);
+            msg := std_fmt.sprint("Unknown escape sequence starting with %", bs);
+            free_str(bs);
+            lex_err(lx, el, msg);
+            free_str(msg);
+            std_str.free_builder(*bd);
+            return z, false;
+        }
+        if c == 10 {
+            std_str.append_byte(*bd, 10);
+            lex_advance(lx);
+            continue;
+        }
+        std_str.append_byte(*bd, c);
+        lex_advance(lx);
+    }
+    return z, false;
+}
+
+lex_next :: (lx: *Lexer) -> Tok, bool {
+    z: Tok;
+    if lx.failed { return z, false; }
+    lex_skip(lx);
+    start_loc := Loc{file = lx.file, row = lx.row, col = lx.pos - lx.bol};
+    if lx.pos >= lx.src.count {
+        return Tok{kind = .EOF, text = "", ts = 0, loc = start_loc}, true;
+    }
+    c := lx.src[lx.pos];
+    if c >= 48 && c <= 57 {
+        start := lx.pos;
+        while lx.pos < lx.src.count {
+            d := lx.src[lx.pos];
+            if (d >= 48 && d <= 57) || d == 58 || d == 46 {
+                lex_advance(lx);
+            } else {
+                break;
+            }
+        }
+        text := lx.src[start..<lx.pos];
+        val, ok := lex_parse_timestamp(lx, text, start_loc);
+        if !ok { return z, false; }
+        return Tok{kind = .TIMESTAMP, text = text, ts = val, loc = start_loc}, true;
+    }
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+        start := lx.pos;
+        while lx.pos < lx.src.count {
+            d := lx.src[lx.pos];
+            if (d >= 65 && d <= 90) || (d >= 97 && d <= 122) || (d >= 48 && d <= 57) || d == 95 {
+                lex_advance(lx);
+            } else {
+                break;
+            }
+        }
+        return Tok{kind = .SYMBOL, text = lx.src[start..<lx.pos], ts = 0, loc = start_loc}, true;
+    }
+    if c == 34 || c == 39 {
+        return lex_string(lx, start_loc, lx.pos);
+    }
+    if c == 91 { lex_advance(lx); return Tok{kind = .BRACKET_OPEN, text = "[", ts = 0, loc = start_loc}, true; }
+    if c == 93 { lex_advance(lx); return Tok{kind = .BRACKET_CLOSE, text = "]", ts = 0, loc = start_loc}, true; }
+    if c == 123 { lex_advance(lx); return Tok{kind = .CURLY_OPEN, text = "{", ts = 0, loc = start_loc}, true; }
+    if c == 125 { lex_advance(lx); return Tok{kind = .CURLY_CLOSE, text = "}", ts = 0, loc = start_loc}, true; }
+    if c == 40 { lex_advance(lx); return Tok{kind = .PAREN_OPEN, text = "(", ts = 0, loc = start_loc}, true; }
+    if c == 41 { lex_advance(lx); return Tok{kind = .PAREN_CLOSE, text = ")", ts = 0, loc = start_loc}, true; }
+    if c == 46 && lx.pos + 2 < lx.src.count && lx.src[lx.pos + 1] == 46 && lx.src[lx.pos + 2] == 46 {
+        lex_advance(lx); lex_advance(lx); lex_advance(lx);
+        return Tok{kind = .ELLIPSIS, text = "...", ts = 0, loc = start_loc}, true;
+    }
+    if c == 42 { lex_advance(lx); return Tok{kind = .ASTERISK, text = "*", ts = 0, loc = start_loc}, true; }
+    if c == 45 { lex_advance(lx); return Tok{kind = .DASH, text = "-", ts = 0, loc = start_loc}, true; }
+    if c == 43 { lex_advance(lx); return Tok{kind = .PLUS, text = "+", ts = 0, loc = start_loc}, true; }
+    lx.failed = true;
+    lc := loc_str(start_loc);
+    lx.err = str_concat2(lc, ": ERROR: Invalid token");
+    free_str(lc);
+    return z, false;
+}
+// --- Type checks and diagnostics for functions ---
+
+fail_typecheck :: (ctx: *Ctx, floc: Loc, name: string) -> bool {
+    lc := loc_str(floc);
+    msg := std_fmt.sprint("%: ERROR: type check failed for %", lc, name);
+    free_str(lc);
+    return diag_fail(ctx, msg);
+}
+
+fail_arity :: (ctx: *Ctx, floc: Loc, need: s64) -> bool {
+    lc := loc_str(floc);
+    msg := std_fmt.sprint("%: Expected % arguments but got %", lc, need, ctx.stack.count);
+    free_str(lc);
+    return diag_fail(ctx, msg);
+}
+
+check_args :: (ctx: *Ctx, floc: Loc, k0: TokKind, k1: TokKind, need: s64) -> bool, Tok, Tok {
+    z: Tok;
+    if ctx.stack.count < need {
+        lc := loc_str(floc);
+        msg := std_fmt.sprint("%: ERROR: Expected % arguments but got %", lc, need, ctx.stack.count);
+        free_str(lc);
+        diag_add(ctx, msg);
+        return false, z, z;
+    }
+    a0 := ctx.stack[ctx.stack.count - 1];
+    ctx.stack.count -= 1;
+    if a0.kind != k0 {
+        lc := loc_str(a0.loc);
+        msg := std_fmt.sprint("%: ERROR: Expected % but got %", lc, tok_kind_name(k0), tok_kind_name(a0.kind));
+        free_str(lc);
+        diag_add(ctx, msg);
+        free_tok(a0);
+        return false, a0, z;
+    }
+    if need == 1 {
+        return true, a0, z;
+    }
+    a1 := ctx.stack[ctx.stack.count - 1];
+    ctx.stack.count -= 1;
+    if a1.kind != k1 {
+        lc := loc_str(a1.loc);
+        msg := std_fmt.sprint("%: ERROR: Expected % but got %", lc, tok_kind_name(k1), tok_kind_name(a1.kind));
+        free_str(lc);
+        diag_add(ctx, msg);
+        free_tok(a0);
+        free_tok(a1);
+        return false, a0, a1;
+    }
+    return true, a0, a1;
+}
+
+// --- Language functions ---
+
+fn_home :: (ctx: *Ctx, floc: Loc) -> bool {
+    home_val, ok := std_os.get_env("USERPROFILE");
+    if !ok {
+        home_val, ok = std_os.get_env("HOME");
+    }
+    if !ok {
+        lc := loc_str(floc);
+        msg := str_concat2(lc, ": ERROR: could not get home folder");
+        free_str(lc);
+        return diag_fail(ctx, msg);
+    }
+    array_add(*ctx.stack, Tok{kind = .STRING, text = home_val, ts = 0, loc = floc});
+    return true;
+}
+
+fn_include_if_exists :: (ctx: *Ctx, floc: Loc) -> bool {
+    ok, path_tok, unused := check_args(ctx, floc, .STRING, .STRING, 1);
+    if !ok { return fail_typecheck(ctx, floc, "include_if_exists"); }
+    path := path_tok.text;
+    array_add(*ctx.sources, path_tok.text);
+    content, read_ok := std_os.read_file(path);
+    if !read_ok {
+        lc := loc_str(path_tok.loc);
+        msg := std_fmt.sprint("%: WARNING: could not read file \"%\"", lc, path);
+        free_str(lc);
+        diag_add(ctx, msg);
+        return true;
+    }
+    array_add(*ctx.sources, content);
+    return eval_content(ctx, content, path);
+}
+
+fn_input :: (ctx: *Ctx, floc: Loc) -> bool {
+    ok, path_tok, unused := check_args(ctx, floc, .STRING, .STRING, 1);
+    if !ok { return fail_typecheck(ctx, floc, "input"); }
+    path := path_tok.text;
+    if path.count == 0 {
+        lc := loc_str(path_tok.loc);
+        msg := str_concat2(lc, ": ERROR: cannot set empty input path");
+        free_str(lc);
+        free_tok(path_tok);
+        return diag_fail(ctx, msg);
+    }
+    ctx.input_path = path;
+    array_add(*ctx.input_path_log, path_tok);
+    ctx.chunks_defined_for_current_input = 0;
+    return true;
+}
+
+fn_chunk :: (ctx: *Ctx, floc: Loc) -> bool {
+    ok, end_tok, start_tok := check_args(ctx, floc, .TIMESTAMP, .TIMESTAMP, 2);
+    if !ok { return fail_typecheck(ctx, floc, "chunk"); }
+    if start_tok.ts < 0 {
+        lc := loc_str(start_tok.loc);
+        ts := ts_fmt(start_tok.ts);
+        msg := std_fmt.sprint("%: ERROR: the start of the chunk is negative %", lc, ts);
+        free_str(lc);
+        free_str(ts);
+        return diag_fail(ctx, msg);
+    }
+    if end_tok.ts < 0 {
+        lc := loc_str(end_tok.loc);
+        ts := ts_fmt(end_tok.ts);
+        msg := std_fmt.sprint("%: ERROR: the end of the chunk is negative %", lc, ts);
+        free_str(lc);
+        free_str(ts);
+        return diag_fail(ctx, msg);
+    }
+    if start_tok.ts > end_tok.ts {
+        lc1 := loc_str(end_tok.loc);
+        ts1 := ts_fmt(end_tok.ts);
+        ts2 := ts_fmt(start_tok.ts);
+        msg := std_fmt.sprint("%: ERROR: the end of the chunk % is earlier than its start %", lc1, ts1, ts2);
+        free_str(lc1);
+        free_str(ts1);
+        free_str(ts2);
+        diag_add(ctx, msg);
+        lc2 := loc_str(start_tok.loc);
+        msg = str_concat2(lc2, ": NOTE: the start is located here");
+        free_str(lc2);
+        diag_fail(ctx, msg);
+        return false;
+    }
+    chat_copy: [..]Group;
+    if ctx.chat_log.count > 0 {
+        lo, hi := slice_indices(ctx.chat_log, start_tok.ts, end_tok.ts);
+        for gi in lo..<hi {
+            array_add(*chat_copy, group_copy(ctx.chat_log[gi]));
+        }
+    }
+    nc := Chunk{
+        loc = floc,
+        start = start_tok.ts,
+        end = end_tok.ts,
+        input_path = ctx.input_path,
+        chat_log = chat_copy,
+        blur = false,
+        unfinished = false
+    };
+    array_add(*ctx.chunks, nc);
+    for pi in 0..<ctx.pending.count {
+        pc := ctx.pending[pi];
+        if pc.timestamp < start_tok.ts || end_tok.ts < pc.timestamp {
+            lc1 := loc_str(pc.loc);
+            ts1 := ts_fmt(pc.timestamp);
+            msg := std_fmt.sprint("%: ERROR: the timestamp % of chapter \"%\" is outside of the the current chunk", lc1, ts1, pc.label);
+            free_str(lc1);
+            free_str(ts1);
+            diag_add(ctx, msg);
+            lc2 := loc_str(start_tok.loc);
+            ts2 := ts_fmt(start_tok.ts);
+            msg = std_fmt.sprint("%: NOTE: which starts at %", lc2, ts2);
+            free_str(lc2);
+            free_str(ts2);
+            diag_add(ctx, msg);
+            lc3 := loc_str(end_tok.loc);
+            ts3 := ts_fmt(end_tok.ts);
+            msg = std_fmt.sprint("%: NOTE: and ends at %", lc3, ts3);
+            free_str(lc3);
+            free_str(ts3);
+            diag_fail(ctx, msg);
+            return false;
+        }
+        array_add(*ctx.chapters, Chapter{
+            loc = pc.loc,
+            timestamp = pc.timestamp - start_tok.ts + ctx.chap_offset,
+            label = pc.label
+        });
+        ctx.pending[pi].label = "";
+    }
+    ctx.chap_offset += end_tok.ts - start_tok.ts;
+    ctx.pending.count = 0;
+    ctx.chunks_defined_for_current_input += 1;
+    return true;
+}
+
+fn_chat :: (ctx: *Ctx, floc: Loc) -> bool {
+    ok, path_tok, unused := check_args(ctx, floc, .STRING, .STRING, 1);
+    if !ok { return fail_typecheck(ctx, floc, "chat"); }
+    groups, loaded, diag, backing := load_csv_file(path_tok.text);
+    free_tok(path_tok);
+    if !loaded {
+        if diag.count > 0 { diag_add(ctx, diag); }
+        ctx.failed = true;
+        return false;
+    }
+    free_groups(*ctx.chat_log);
+    ctx.chat_log = groups;
+    array_add(*ctx.sources, backing);
+    ctx.chat_offset = 0;
+    ctx.chats_loaded += 1;
+    return true;
+}
+
+fn_chat_pin :: (ctx: *Ctx, floc: Loc) -> bool {
+    if ctx.chats_loaded == 0 {
+        lc := loc_str(floc);
+        msg := str_concat2(lc, ": ERROR: chat pins should be applied after a `chat` command. Otherwise they are applied to nothing.");
+        free_str(lc);
+        return diag_fail(ctx, msg);
+    }
+    if ctx.chunks_defined_for_current_input > 0 {
+        lc := loc_str(floc);
+        msg := str_concat2(lc, ": ERROR: chat pins should be applied before any `chunk` commands within a single `input`. This is due to `chunk` commands making copies of the chat slices that are not affected by the consequent chat pins");
+        free_str(lc);
+        return diag_fail(ctx, msg);
+    }
+    ok, chat_tok, video_tok := check_args(ctx, floc, .TIMESTAMP, .TIMESTAMP, 2);
+    if !ok { return fail_typecheck(ctx, floc, "chat_pin"); }
+    if video_tok.ts < 0 {
+        lc := loc_str(video_tok.loc);
+        ts := ts_fmt(video_tok.ts);
+        msg := std_fmt.sprint("%: ERROR: the video timestamp of the chat pin is negative %", lc, ts);
+        free_str(lc);
+        free_str(ts);
+        return diag_fail(ctx, msg);
+    }
+    if chat_tok.ts < 0 {
+        lc := loc_str(chat_tok.loc);
+        ts := ts_fmt(chat_tok.ts);
+        msg := std_fmt.sprint("%: ERROR: the chat timestamp of the chat pin is negative %", lc, ts);
+        free_str(lc);
+        free_str(ts);
+        return diag_fail(ctx, msg);
+    }
+    if ctx.chat_log.count > 0 {
+        last := ctx.chat_log[ctx.chat_log.count - 1].time_offset;
+        chat_t := chat_tok.ts - ctx.chat_offset;
+        delta := chat_t - video_tok.ts;
+        blo, bhi := slice_indices(ctx.chat_log, 0, video_tok.ts);
+        alo, ahi := slice_indices(ctx.chat_log, chat_t, last);
+        new_log: [..]Group;
+        for gi in blo..<bhi {
+            array_add(*new_log, group_copy(ctx.chat_log[gi]));
+        }
+        for gi in alo..<ahi {
+            g := ctx.chat_log[gi];
+            ng := group_copy(g);
+            ng.time_offset = g.time_offset - delta;
+            array_add(*new_log, ng);
+        }
+        ctx.chat_offset += delta;
+        free_groups(*ctx.chat_log);
+        ctx.chat_log = new_log;
+    }
+    return true;
+}
+
+fn_cut :: (ctx: *Ctx, floc: Loc) -> bool {
+    ok, a0, unused := check_args(ctx, floc, .TIMESTAMP, .TIMESTAMP, 1);
+    if !ok { return fail_typecheck(ctx, floc, "cut"); }
+    array_add(*ctx.cuts, Cut{
+        start_loc = floc,
+        end_loc = floc,
+        start_offset = a0.ts,
+        end_offset = a0.ts,
+        start_chunk = ctx.chunks.count - 1,
+        end_chunk = ctx.chunks.count,
+        closed = true
+    });
+    return true;
+}
+
+fn_drop_chapter :: (ctx: *Ctx, floc: Loc) -> bool {
+    if ctx.pending.count > 0 {
+        idx := ctx.pending.count - 1;
+        label := ctx.pending[idx].label;
+        ctx.pending.count -= 1;
+        free_str(label);
+        return true;
+    }
+    if ctx.chapters.count > 0 {
+        idx := ctx.chapters.count - 1;
+        label := ctx.chapters[idx].label;
+        ctx.chapters.count -= 1;
+        free_str(label);
+        return true;
+    }
+    lc := loc_str(floc);
+    msg := str_concat2(lc, ": ERROR: no chapters defined for removal");
+    free_str(lc);
+    return diag_fail(ctx, msg);
+}
+
+fn_chunk_outf :: (ctx: *Ctx, floc: Loc) -> bool {
+    if ctx.chunks.count == 0 {
+        lc := loc_str(floc);
+        msg := str_concat2(lc, ": ERROR: no chunks defined to add extra output flag to");
+        free_str(lc);
+        return diag_fail(ctx, msg);
+    }
+    ok, a0, unused := check_args(ctx, floc, .STRING, .STRING, 1);
+    if !ok { return fail_typecheck(ctx, floc, "chunk_outf"); }
+    array_add(*ctx.chunks[ctx.chunks.count - 1].extra_out_flags, a0);
+    return true;
+}
+
+fn_cut_end :: (ctx: *Ctx, floc: Loc) -> bool {
+    ok, a0, unused := check_args(ctx, floc, .TIMESTAMP, .TIMESTAMP, 1);
+    if !ok { return fail_typecheck(ctx, floc, "cut_end"); }
+    if ctx.cuts.count == 0 {
+        lc := loc_str(floc);
+        msg := str_concat2(lc, NO_CUTS_CLOSE);
+        free_str(lc);
+        return diag_fail(ctx, msg);
+    }
+    last := ctx.cuts.count - 1;
+    if ctx.cuts[last].closed {
+        lc := loc_str(floc);
+        msg := str_concat2(lc, NO_CUTS_CLOSE);
+        free_str(lc);
+        diag_add(ctx, msg);
+        lc2 := loc_str(ctx.cuts[last].end_loc);
+        msg = str_concat2(lc2, ": NOTE: previous cut was closed here");
+        free_str(lc2);
+        diag_fail(ctx, msg);
+        return false;
+    }
+    ctx.cuts[last].closed = true;
+    ctx.cuts[last].end_loc = floc;
+    ctx.cuts[last].end_chunk = ctx.chunks.count;
+    ctx.cuts[last].end_offset = a0.ts;
+    return true;
+}
+
+fn_cut_start :: (ctx: *Ctx, floc: Loc) -> bool {
+    ok, a0, unused := check_args(ctx, floc, .TIMESTAMP, .TIMESTAMP, 1);
+    if !ok { return fail_typecheck(ctx, floc, "cut_start"); }
+    if ctx.cuts.count > 0 {
+        last := ctx.cuts.count - 1;
+        if !ctx.cuts[last].closed {
+            lc := loc_str(floc);
+            msg := str_concat2(lc, ": ERROR: you are starting a new cut before closing the previous one");
+            free_str(lc);
+            diag_add(ctx, msg);
+            lc2 := loc_str(ctx.cuts[last].start_loc);
+            msg = str_concat2(lc2, ": NOTE: the previous cut is started here");
+            free_str(lc2);
+            diag_fail(ctx, msg);
+            return false;
+        }
+    }
+    z: Loc;
+    array_add(*ctx.cuts, Cut{
+        start_loc = floc,
+        start_offset = a0.ts,
+        start_chunk = ctx.chunks.count - 1,
+        end_loc = z,
+        end_offset = 0,
+        end_chunk = 0,
+        closed = false
+    });
+    return true;
+}
+
+fn_include :: (ctx: *Ctx, floc: Loc) -> bool {
+    ok, path_tok, unused := check_args(ctx, floc, .STRING, .STRING, 1);
+    if !ok { return fail_typecheck(ctx, floc, "include"); }
+    path := path_tok.text;
+    array_add(*ctx.sources, path_tok.text);
+    content, read_ok := std_os.read_file(path);
+    if !read_ok {
+        lc := loc_str(path_tok.loc);
+        msg := std_fmt.sprint("%: ERROR: could not read file \"%\"", lc, path);
+        free_str(lc);
+        return diag_fail(ctx, msg);
+    }
+    array_add(*ctx.sources, content);
+    return eval_content(ctx, content, path);
+}
+
+// --- Dispatch and evaluation ---
+
+CmdFn :: (*Ctx, Loc) -> bool;
+Cmd :: struct {
+    name: string;
+    run: CmdFn;
+}
+commands: [..]Cmd;
+
+init_commands :: () {
+    array_add(*commands, Cmd{name = "home", run = fn_home});
+    array_add(*commands, Cmd{name = "concat", run = (ctx: *Ctx, floc: Loc) -> bool {
+        ok, a0, a1 := check_args(ctx, floc, .STRING, .STRING, 2);
+        if !ok { return fail_typecheck(ctx, floc, "concat"); }
+        text := str_concat2(a1.text, a0.text);
+        free_tok(a0);
+        free_tok(a1);
+        array_add(*ctx.stack, Tok{kind = .STRING, text = text, ts = 0, loc = floc});
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "include_if_exists", run = fn_include_if_exists});
+    array_add(*commands, Cmd{name = "video_bitrate", run = (ctx: *Ctx, floc: Loc) -> bool {
+        ok, a0, unused := check_args(ctx, floc, .STRING, .STRING, 1);
+        if !ok { return fail_typecheck(ctx, floc, "video_bitrate"); }
+        if ctx.video_bitrate.ok { free_tok(ctx.video_bitrate.value); }
+        ctx.video_bitrate = some(a0);
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "outf", run = (ctx: *Ctx, floc: Loc) -> bool {
+        ok, a0, unused := check_args(ctx, floc, .STRING, .STRING, 1);
+        if !ok { return fail_typecheck(ctx, floc, "outf"); }
+        array_add(*ctx.extra_out_flags, a0);
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "input", run = fn_input});
+    array_add(*commands, Cmd{name = "dup", run = (ctx: *Ctx, floc: Loc) -> bool {
+        if ctx.stack.count < 1 { return fail_arity(ctx, floc, 1); }
+        array_add(*ctx.stack, dup_tok(ctx.stack[ctx.stack.count - 1]));
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "chapter", run = (ctx: *Ctx, floc: Loc) -> bool {
+        ok, a0, a1 := check_args(ctx, floc, .STRING, .TIMESTAMP, 2);
+        if !ok { return fail_typecheck(ctx, floc, "chapter"); }
+        array_add(*ctx.pending, PendingChapter{loc = a1.loc, timestamp = a1.ts, label = a0.text});
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "chunk", run = fn_chunk});
+    array_add(*commands, Cmd{name = "chat", run = fn_chat});
+    array_add(*commands, Cmd{name = "chat_pin", run = fn_chat_pin});
+    array_add(*commands, Cmd{name = "no_chat", run = (ctx: *Ctx, floc: Loc) -> bool {
+        free_groups(*ctx.chat_log);
+        ctx.chat_offset = 0;
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "cut", run = fn_cut});
+    array_add(*commands, Cmd{name = "unfinished", run = (ctx: *Ctx, floc: Loc) -> bool {
+        if ctx.chunks.count == 0 {
+            lc := loc_str(floc);
+            msg := str_concat2(lc, ": ERROR: no chunks defined for marking as unfinished");
+            free_str(lc);
+            return diag_fail(ctx, msg);
+        }
+        ctx.chunks[ctx.chunks.count - 1].unfinished = true;
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "blur", run = (ctx: *Ctx, floc: Loc) -> bool {
+        if ctx.chunks.count == 0 {
+            lc := loc_str(floc);
+            msg := str_concat2(lc, ": ERROR: no chunks defined for a blur");
+            free_str(lc);
+            return diag_fail(ctx, msg);
+        }
+        ctx.chunks[ctx.chunks.count - 1].blur = true;
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "drop_chapter", run = fn_drop_chapter});
+    array_add(*commands, Cmd{name = "drop_chunk", run = (ctx: *Ctx, floc: Loc) -> bool {
+        if ctx.chunks.count == 0 {
+            lc := loc_str(floc);
+            msg := str_concat2(lc, ": ERROR: no chunks defined for removal");
+            free_str(lc);
+            return diag_fail(ctx, msg);
+        }
+        ck := ctx.chunks[ctx.chunks.count - 1];
+        free_tok_slice(*ck.extra_out_flags);
+        free_groups(*ck.chat_log);
+        ctx.chunks.count -= 1;
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "video_codec", run = (ctx: *Ctx, floc: Loc) -> bool {
+        ok, a0, unused := check_args(ctx, floc, .STRING, .STRING, 1);
+        if !ok { return fail_typecheck(ctx, floc, "video_codec"); }
+        if ctx.video_codec.ok { free_tok(ctx.video_codec.value); }
+        ctx.video_codec = some(a0);
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "audio_codec", run = (ctx: *Ctx, floc: Loc) -> bool {
+        ok, a0, unused := check_args(ctx, floc, .STRING, .STRING, 1);
+        if !ok { return fail_typecheck(ctx, floc, "audio_codec"); }
+        if ctx.audio_codec.ok { free_tok(ctx.audio_codec.value); }
+        ctx.audio_codec = some(a0);
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "audio_bitrate", run = (ctx: *Ctx, floc: Loc) -> bool {
+        ok, a0, unused := check_args(ctx, floc, .STRING, .STRING, 1);
+        if !ok { return fail_typecheck(ctx, floc, "audio_bitrate"); }
+        if ctx.audio_bitrate.ok { free_tok(ctx.audio_bitrate.value); }
+        ctx.audio_bitrate = some(a0);
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "chunk_outf", run = fn_chunk_outf});
+    array_add(*commands, Cmd{name = "inf", run = (ctx: *Ctx, floc: Loc) -> bool {
+        ok, a0, unused := check_args(ctx, floc, .STRING, .STRING, 1);
+        if !ok { return fail_typecheck(ctx, floc, "inf"); }
+        array_add(*ctx.extra_in_flags, a0);
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "over", run = (ctx: *Ctx, floc: Loc) -> bool {
+        if ctx.stack.count < 2 { return fail_arity(ctx, floc, 2); }
+        array_add(*ctx.stack, dup_tok(ctx.stack[ctx.stack.count - 2]));
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "swap", run = (ctx: *Ctx, floc: Loc) -> bool {
+        if ctx.stack.count < 2 { return fail_arity(ctx, floc, 2); }
+        top := ctx.stack[ctx.stack.count - 1];
+        ctx.stack[ctx.stack.count - 1] = ctx.stack[ctx.stack.count - 2];
+        ctx.stack[ctx.stack.count - 2] = top;
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "drop", run = (ctx: *Ctx, floc: Loc) -> bool {
+        if ctx.stack.count < 1 { return fail_arity(ctx, floc, 1); }
+        t := ctx.stack[ctx.stack.count - 1];
+        ctx.stack.count -= 1;
+        free_tok(t);
+        return true;
+    }});
+    array_add(*commands, Cmd{name = "cut_end", run = fn_cut_end});
+    array_add(*commands, Cmd{name = "cut_start", run = fn_cut_start});
+    array_add(*commands, Cmd{name = "include", run = fn_include});
+}
+
+free_commands :: () {
+    array_free(*commands);
+}
+
+dispatch_fn :: (ctx: *Ctx, name: string, floc: Loc) -> bool {
+    if commands.count == 0 { init_commands(); }
+    for cmd in commands {
+        if std_str.equal(cmd.name, name) { return cmd.run(ctx, floc); }
+    }
+    lc := loc_str(floc);
+    msg := std_fmt.sprint("%: ERROR: Unknown command %", lc, name);
+    free_str(lc);
+    return diag_fail(ctx, msg);
+}
+
+eval_content :: (ctx: *Ctx, content: string, filename: string) -> bool {
+    lx := Lexer{src = content, file = filename, pos = 0, row = 0, bol = 0, failed = false, err = ""};
+    while true {
+        tok, lok := lex_next(*lx);
+        if !lok {
+            diag_add(ctx, lx.err);
+            ctx.failed = true;
+            return false;
+        }
+        if tok.kind == .EOF { return true; }
+        if tok.kind == .DASH {
+            ok, a0, a1 := check_args(ctx, tok.loc, .TIMESTAMP, .TIMESTAMP, 2);
+            if !ok {
+                lc := loc_str(tok.loc);
+                msg := str_concat2(lc, ": ERROR: type check failed for subtraction");
+                free_str(lc);
+                diag_fail(ctx, msg);
+                return false;
+            }
+            array_add(*ctx.stack, Tok{kind = .TIMESTAMP, text = "", ts = a1.ts - a0.ts, loc = tok.loc});
+            continue;
+        }
+        if tok.kind == .PLUS {
+            ok, a0, a1 := check_args(ctx, tok.loc, .TIMESTAMP, .TIMESTAMP, 2);
+            if !ok {
+                lc := loc_str(tok.loc);
+                msg := str_concat2(lc, ": ERROR: type check failed for addition");
+                free_str(lc);
+                diag_fail(ctx, msg);
+                return false;
+            }
+            array_add(*ctx.stack, Tok{kind = .TIMESTAMP, text = "", ts = a1.ts + a0.ts, loc = tok.loc});
+            continue;
+        }
+        if tok.kind == .STRING || tok.kind == .TIMESTAMP {
+            array_add(*ctx.stack, tok);
+            continue;
+        }
+        if tok.kind == .SYMBOL {
+            if !dispatch_fn(ctx, tok.text, tok.loc) { return false; }
+            continue;
+        }
+        lc := loc_str(tok.loc);
+        msg := std_fmt.sprint("%: ERROR: Unexpected token %", lc, tok_kind_name(tok.kind));
+        free_str(lc);
+        diag_fail(ctx, msg);
+        return false;
+    }
+    return false;
+}
+
+eval_file_main :: (ctx: *Ctx, path: string) -> bool {
+    content, read_ok := std_os.read_file(path);
+    if !read_ok {
+        return diag_fail(ctx, std_fmt.sprint("ERROR: could not read file \"%\"", path));
+    }
+    array_add(*ctx.sources, content);
+    return eval_content(ctx, content, path);
+}
+
+finish_checks :: (ctx: *Ctx) -> bool {
+    ok := true;
+    if ctx.chapters.count >= 2 {
+        for i in 0..<ctx.chapters.count - 1 {
+            c0 := ctx.chapters[i];
+            c1 := ctx.chapters[i + 1];
+            d := c1.timestamp - c0.timestamp;
+            if d < 10000 {
+                ok = false;
+                lc := loc_str(c0.loc);
+                td := ts_fmt(d);
+                tm := ts_fmt(10000);
+                diag_add(ctx, std_fmt.sprint("%: ERROR: the chapter \"%\" has duration % which is shorter than the minimal allowed YouTube chapter duration which is % (See %)", lc, c0.label, td, tm, YT_CHAPTER_URL));
+                free_str(lc);
+                free_str(td);
+                free_str(tm);
+                lc2 := loc_str(c1.loc);
+                diag_add(ctx, str_concat2(lc2, ": NOTE: the chapter ends here"));
+                free_str(lc2);
+            }
+        }
+    }
+    if ctx.chapters.count >= 1 && ctx.chapters[0].timestamp > 0 {
+        ok = false;
+        lc := loc_str(ctx.chapters[0].loc);
+        ts := ts_fmt(ctx.chapters[0].timestamp);
+        diag_add(ctx, std_fmt.sprint("%: ERROR: first chapter must start at 0:00:00 of the output video. But this one starts at % (See %)", lc, ts, YT_CHAPTER_URL));
+        free_str(lc);
+        free_str(ts);
+    }
+    if ctx.stack.count > 0 || ctx.pending.count > 0 {
+        for i in 0..<ctx.stack.count {
+            ok = false;
+            lc := loc_str(ctx.stack[i].loc);
+            diag_add(ctx, str_concat2(lc, ": ERROR: unused argument"));
+            free_str(lc);
+        }
+        for i in 0..<ctx.pending.count {
+            ok = false;
+            lc := loc_str(ctx.pending[i].loc);
+            diag_add(ctx, str_concat2(lc, ": ERROR: unused chapter"));
+            free_str(lc);
+        }
+    }
+    for i in 0..<ctx.cuts.count {
+        if !ctx.cuts[i].closed {
+            ok = false;
+            lc := loc_str(ctx.cuts[i].start_loc);
+            diag_add(ctx, str_concat2(lc, ": ERROR: unclosed cut"));
+            free_str(lc);
+        }
+    }
+    if !ok { ctx.failed = true; }
+    return ok;
+}
+// --- CSV and chat ---
+
+normalize_crlf :: (s: string) -> string {
+    has := false;
+    i := 0;
+    while i + 1 < s.count {
+        if s[i] == 13 && s[i + 1] == 10 {
+            has = true;
+            break;
+        }
+        i += 1;
+    }
+    if !has { return s; }
+    bd: std_str.Builder;
+    i = 0;
+    while i < s.count {
+        if i + 1 < s.count && s[i] == 13 && s[i + 1] == 10 {
+            std_str.append_byte(*bd, 10);
+            i += 2;
+        } else {
+            std_str.append_byte(*bd, s[i]);
+            i += 1;
+        }
+    }
+    return std_str.to_string(*bd);
+}
+
+find_byte_from :: (s: string, ch: u8, from: s64) -> s64 {
+    i := from;
+    while i < s.count {
+        if s[i] == ch { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+parse_time_prefix :: (field: string) -> s64, bool {
+    idx := 0;
+    neg := false;
+    if field.count > 0 && (field[0] == 43 || field[0] == 45) {
+        neg = field[0] == 45;
+        idx = 1;
+    }
+    if idx >= field.count || field[idx] < 48 || field[idx] > 57 {
+        return 0, false;
+    }
+    v: s64 = 0;
+    while idx < field.count && field[idx] >= 48 && field[idx] <= 57 {
+        v = v * 10 + cast(s64) (field[idx] - 48);
+        idx += 1;
+    }
+    if neg { v = -v; }
+    return v * 1000, true;
+}
+
+parse_csv_content :: (content: string, path: string) -> [..]Group, bool, string {
+    groups: [..]Group;
+    i: s64 = 0;
+    start: s64 = 0;
+    while true {
+        nl := start;
+        while nl < content.count && content[nl] != 10 {
+            nl += 1;
+        }
+        line := content[start..<nl];
+        if i == 0 && std_str.equal(line, "time,user_name,user_color,message") {
+            // header skipped
+        } else if line.count == 0 {
+            break;
+        } else {
+            time_field: string = line;
+            nickname: string = "";
+            color: string = "";
+            text: string = "";
+            c1 := find_byte_from(line, 44, 0);
+            if c1 >= 0 {
+                time_field = line[0..<c1];
+                rest1 := line[c1 + 1..<line.count];
+                c2 := find_byte_from(rest1, 44, 0);
+                if c2 < 0 {
+                    nickname = rest1;
+                } else {
+                    nickname = rest1[0..<c2];
+                    rest2 := rest1[c2 + 1..<rest1.count];
+                    c3 := find_byte_from(rest2, 44, 0);
+                    if c3 < 0 {
+                        color = rest2;
+                    } else {
+                        color = rest2[0..<c3];
+                        text = rest2[c3 + 1..<rest2.count];
+                    }
+                }
+            }
+            t_ms, tok_ok := parse_time_prefix(time_field);
+            if !tok_ok {
+                diag := std_fmt.sprint("%:%: invalid timestamp", path, i);
+                free_groups(*groups);
+                return groups, false, diag;
+            }
+            if text.count >= 2 && text[0] == 34 && text[text.count - 1] == 34 {
+                text = text[1..<text.count - 1];
+            }
+            msgs: [..]Message;
+            array_add(*msgs, Message{nickname = nickname, color = color, text = text});
+            array_add(*groups, Group{time_offset = t_ms, messages = msgs});
+        }
+        i += 1;
+        if nl >= content.count { break; }
+        start = nl + 1;
+    }
+    // stable insertion sort by time_offset
+    for si in 1..<groups.count {
+        item := groups[si];
+        j := si;
+        while j > 0 && groups[j - 1].time_offset > item.time_offset {
+            groups[j] = groups[j - 1];
+            j -= 1;
+        }
+        groups[j] = item;
+    }
+    result: [..]Group;
+    for gi in 0..<groups.count {
+        g := groups[gi];
+        if result.count > 0 && result[result.count - 1].time_offset == g.time_offset {
+            last := result.count - 1;
+            tmp := result[last].messages;
+            for mi in 0..<g.messages.count {
+                array_add(*tmp, g.messages[mi]);
+            }
+            result[last].messages = tmp;
+            array_free(*g.messages);
+        } else {
+            array_add(*result, g);
+        }
+    }
+    array_free(*groups);
+    return result, true, "";
+}
+
+load_csv_file :: (path: string) -> [..]Group, bool, string, string {
+    content, read_ok := std_os.read_file(path);
+    if !read_ok {
+        empty: [..]Group;
+        return empty, false, "", "";
+    }
+    norm := normalize_crlf(content);
+    if norm.data != content.data { free_owned(content); }
+    groups, ok, diag := parse_csv_content(norm, path);
+    if !ok {
+        free_owned(norm);
+        empty: [..]Group;
+        return empty, false, diag, "";
+    }
+    return groups, true, diag, norm;
+}
+
+slice_indices :: (groups: []Group, start_ms: s64, end_ms: s64) -> s64, s64 {
+    n := groups.count;
+    lower := 0;
+    while lower < n && groups[lower].time_offset < start_ms {
+        lower += 1;
+    }
+    upper := lower;
+    while upper < n && groups[upper].time_offset <= end_ms {
+        upper += 1;
+    }
+    if lower < n {
+        return lower, upper;
+    }
+    return n, n;
+}
+
+// --- Summary ---
+
+join_arg :: (bd: *std_str.Builder, is_first: bool, s: string) -> bool {
+    if !is_first {
+        std_str.append_byte(bd, 10);
+    }
+    std_str.append(bd, s);
+    return false;
+}
+
+chunk_args_string :: (chunk: Chunk, ctx: *Ctx) -> string {
+    bd: std_str.Builder;
+    first := true;
+    first = join_arg(*bd, first, "-ss");
+    t := ffmpeg_secs_fmt(chunk.start);
+    first = join_arg(*bd, first, t);
+    free_str(t);
+    for i in 0..<ctx.extra_in_flags.count {
+        first = join_arg(*bd, first, ctx.extra_in_flags[i].text);
+    }
+    first = join_arg(*bd, first, "-i");
+    first = join_arg(*bd, first, chunk.input_path);
+    first = join_arg(*bd, first, "-c:v");
+    if ctx.video_codec.ok {
+        first = join_arg(*bd, first, ctx.video_codec.value.text);
+    } else {
+        first = join_arg(*bd, first, DEFAULT_VIDEO_CODEC);
+    }
+    first = join_arg(*bd, first, "-vb");
+    if ctx.video_bitrate.ok {
+        first = join_arg(*bd, first, ctx.video_bitrate.value.text);
+    } else {
+        first = join_arg(*bd, first, DEFAULT_VIDEO_BITRATE);
+    }
+    first = join_arg(*bd, first, "-c:a");
+    if ctx.audio_codec.ok {
+        first = join_arg(*bd, first, ctx.audio_codec.value.text);
+    } else {
+        first = join_arg(*bd, first, DEFAULT_AUDIO_CODEC);
+    }
+    first = join_arg(*bd, first, "-ab");
+    if ctx.audio_bitrate.ok {
+        first = join_arg(*bd, first, ctx.audio_bitrate.value.text);
+    } else {
+        first = join_arg(*bd, first, DEFAULT_AUDIO_BITRATE);
+    }
+    first = join_arg(*bd, first, "-t");
+    t = ffmpeg_secs_fmt(chunk.end - chunk.start);
+    first = join_arg(*bd, first, t);
+    free_str(t);
+    if chunk.blur {
+        first = join_arg(*bd, first, "-vf");
+        first = join_arg(*bd, first, "boxblur=50:5");
+    }
+    for i in 0..<ctx.extra_out_flags.count {
+        first = join_arg(*bd, first, ctx.extra_out_flags[i].text);
+    }
+    for i in 0..<chunk.extra_out_flags.count {
+        first = join_arg(*bd, first, chunk.extra_out_flags[i].text);
+    }
+    return std_str.to_string(*bd);
+}
+
+chunk_hash_hex :: (chunk: Chunk, ctx: *Ctx) -> string {
+    args := chunk_args_string(chunk, ctx);
+    h := sha1_hex(args);
+    free_str(args);
+    return h;
+}
+
+video_id_from_path :: (path: string) -> string {
+    n := path.count;
+    i := 0;
+    while i < n && path[i] >= 48 && path[i] <= 57 {
+        i += 1;
+    }
+    id_end := i;
+    if i >= n || path[i] != 45 {
+        return "";
+    }
+    i += 1;
+    while i < n {
+        c := path[i];
+        if (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || c == 45 {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if id_end == 0 { return ""; }
+    if n - i != 4 { return ""; }
+    if path[i] != 46 || path[i + 1] != 109 || path[i + 2] != 112 || path[i + 3] != 52 {
+        return "";
+    }
+    return path[0..<id_end];
+}
+
+flags_width :: (flags: []Tok) -> s64 {
+    w := 0;
+    for i in 0..<flags.count {
+        lc := loc_str(flags[i].loc);
+        l := lc.count + 1;
+        free_str(lc);
+        if l > w { w = l; }
+    }
+    return w;
+}
+
+chunks_width :: (chunks: []Chunk) -> s64 {
+    w := 0;
+    for i in 0..<chunks.count {
+        lc := loc_str(chunks[i].loc);
+        l := lc.count + 1;
+        free_str(lc);
+        if l > w { w = l; }
+    }
+    return w;
+}
+
+chapters_width :: (chapters: []Chapter) -> s64 {
+    w := 0;
+    for i in 0..<chapters.count {
+        lc := loc_str(chapters[i].loc);
+        l := lc.count + 1;
+        free_str(lc);
+        if l > w { w = l; }
+    }
+    return w;
+}
+
+option_line_append :: (bd: *std_str.Builder, label: string, default_text: string, opt: Maybe(Tok)) {
+    std_str.append(bd, label);
+    if opt.ok {
+        std_str.append(bd, opt.value.text);
+        std_str.append(bd, " (Defined at ");
+        lc := loc_str(opt.value.loc);
+        std_str.append(bd, lc);
+        free_str(lc);
+        std_str.append(bd, ")");
+    } else {
+        std_str.append(bd, default_text);
+        std_str.append(bd, " (Default)");
+    }
+}
+
+append_flag_line :: (bd: *std_str.Builder, tok: Tok, width: s64) {
+    padded := loc_colon_padded(tok.loc, width);
+    std_str.append(bd, padded);
+    free_str(padded);
+    std_str.append_byte(bd, #char " ");
+    std_str.append(bd, tok.text);
+    std_str.append_byte(bd, 10);
+}
+
+build_summary :: (ctx: *Ctx) -> string {
+    bd: std_str.Builder;
+    std_str.append(*bd, ">>> Main Output Parameters:\n");
+    option_line_append(*bd, "Video Codec:   ", DEFAULT_VIDEO_CODEC, ctx.video_codec);
+    std_str.append_byte(*bd, 10);
+    option_line_append(*bd, "Video Bitrate: ", DEFAULT_VIDEO_BITRATE, ctx.video_bitrate);
+    std_str.append_byte(*bd, 10);
+    option_line_append(*bd, "Audio Codec:   ", DEFAULT_AUDIO_CODEC, ctx.audio_codec);
+    std_str.append_byte(*bd, 10);
+    option_line_append(*bd, "Audio Bitrate: ", DEFAULT_AUDIO_BITRATE, ctx.audio_bitrate);
+    std_str.append_byte(*bd, 10);
+    std_str.append_byte(*bd, 10);
+
+    if ctx.extra_in_flags.count > 0 {
+        std_str.append(*bd, ">>> Extra Input Parameters:\n");
+        fw := flags_width(ctx.extra_in_flags);
+        for i in 0..<ctx.extra_in_flags.count {
+            append_flag_line(*bd, ctx.extra_in_flags[i], fw);
+        }
+        std_str.append_byte(*bd, 10);
+    }
+    if ctx.extra_out_flags.count > 0 {
+        std_str.append(*bd, ">>> Extra Output Parameters:\n");
+        fw := flags_width(ctx.extra_out_flags);
+        for i in 0..<ctx.extra_out_flags.count {
+            append_flag_line(*bd, ctx.extra_out_flags[i], fw);
+        }
+        std_str.append_byte(*bd, 10);
+    }
+
+    std_str.append(*bd, ">>> Twitch Chat Logs (Detected by regex `^([0-9]+)-[0-9a-f\\-]+\\.mp4$`)\n");
+    tw := flags_width(ctx.input_path_log);
+    for i in 0..<ctx.input_path_log.count {
+        tk := ctx.input_path_log[i];
+        padded := loc_colon_padded(tk.loc, tw);
+        std_str.append(*bd, padded);
+        free_str(padded);
+        std_str.append_byte(*bd, #char " ");
+        vid := video_id_from_path(tk.text);
+        if vid.count > 0 {
+            std_str.append(*bd, "https://www.twitchchatdownloader.com/video/");
+            std_str.append(*bd, vid);
+        } else {
+            std_str.append(*bd, "NO MATCH");
+        }
+        std_str.append_byte(*bd, 10);
+    }
+    std_str.append_byte(*bd, 10);
+
+    cut_count := ctx.chunks.count - 1;
+    if cut_count < 0 { cut_count = 0; }
+    std_str.append(*bd, ">>> Cuts (");
+    std_str.append_int(*bd, cut_count);
+    std_str.append(*bd, "):\n");
+    cw := chunks_width(ctx.chunks);
+    if ctx.chunks.count >= 2 {
+        cum: s64 = 0;
+        for i in 0..<ctx.chunks.count - 1 {
+            ck := ctx.chunks[i];
+            cum += ck.end - ck.start;
+            padded := loc_colon_padded(ck.loc, cw);
+            std_str.append(*bd, padded);
+            free_str(padded);
+            std_str.append(*bd, " Cut ");
+            num := format_uint(i, 2, #char " ");
+            std_str.append(*bd, num);
+            free_str(num);
+            std_str.append(*bd, " - ");
+            ts := ts_fmt(cum);
+            std_str.append(*bd, ts);
+            free_str(ts);
+            std_str.append_byte(*bd, 10);
+        }
+    }
+    std_str.append_byte(*bd, 10);
+
+    std_str.append(*bd, ">>> Chunks (");
+    std_str.append_int(*bd, ctx.chunks.count);
+    std_str.append(*bd, "):\n");
+    for i in 0..<ctx.chunks.count {
+        ck := ctx.chunks[i];
+        h := chunk_hash_hex(ck, ctx);
+        h11 := h[0..<11];
+        padded := loc_colon_padded(ck.loc, cw);
+        std_str.append(*bd, padded);
+        free_str(padded);
+        std_str.append(*bd, " [ ] ");
+        std_str.append(*bd, h11);
+        free_str(h);
+        std_str.append(*bd, " Chunk ");
+        num := format_uint(i, 2, #char " ");
+        std_str.append(*bd, num);
+        free_str(num);
+        std_str.append(*bd, " - ");
+        ts := ts_fmt(ck.start);
+        std_str.append(*bd, ts);
+        free_str(ts);
+        std_str.append(*bd, " -> ");
+        ts = ts_fmt(ck.end);
+        std_str.append(*bd, ts);
+        free_str(ts);
+        std_str.append(*bd, " (Duration: ");
+        ts = ts_fmt(ck.end - ck.start);
+        std_str.append(*bd, ts);
+        free_str(ts);
+        std_str.append(*bd, ")\n");
+    }
+    std_str.append_byte(*bd, 10);
+
+    std_str.append(*bd, ">>> YouTube Chapters (");
+    std_str.append_int(*bd, ctx.chapters.count);
+    std_str.append(*bd, "):\n");
+    chw := chapters_width(ctx.chapters);
+    for i in 0..<ctx.chapters.count {
+        chp := ctx.chapters[i];
+        padded := loc_colon_padded(chp.loc, chw);
+        std_str.append(*bd, padded);
+        free_str(padded);
+        std_str.append(*bd, " - ");
+        yt := youtube_ts_fmt(chp.timestamp);
+        std_str.append(*bd, yt);
+        free_str(yt);
+        std_str.append(*bd, " - ");
+        std_str.append(*bd, chp.label);
+        std_str.append_byte(*bd, 10);
+    }
+    std_str.append_byte(*bd, 10);
+
+    full_len: s64 = 0;
+    finished_len: s64 = 0;
+    for i in 0..<ctx.chunks.count {
+        d := ctx.chunks[i].end - ctx.chunks[i].start;
+        full_len += d;
+        if !ctx.chunks[i].unfinished {
+            finished_len += d;
+        }
+    }
+    std_str.append(*bd, ">>> Length:\n");
+    std_str.append(*bd, "Rendered Length: ");
+    ts := ts_fmt(0);
+    std_str.append(*bd, ts);
+    free_str(ts);
+    std_str.append_byte(*bd, 10);
+    std_str.append(*bd, "Finished Length: ");
+    ts = ts_fmt(finished_len);
+    std_str.append(*bd, ts);
+    free_str(ts);
+    std_str.append_byte(*bd, 10);
+    std_str.append(*bd, "Full Length:     ");
+    ts = ts_fmt(full_len);
+    std_str.append(*bd, ts);
+    free_str(ts);
+    std_str.append_byte(*bd, 10);
+    return std_str.to_string(*bd);
+}
+// --- Colors and subtitles ---
+
+color_eq :: (x: Color, y: Color) -> bool {
+    return x.r == y.r && x.g == y.g && x.b == y.b && x.a == y.a;
+}
+
+hex_val_upper :: (c: u8) -> s64 {
+    if c >= 48 && c <= 57 { return cast(s64) (c - 48); }
+    if c >= 65 && c <= 70 { return cast(s64) (c - 65) + 10; }
+    return 0;
+}
+
+parse_hex_color :: (hex: string) -> Color {
+    z: Color;
+    if hex.count == 0 { return z; }
+    s2 := hex;
+    if s2[0] == 35 { s2 = s2[1..<s2.count]; }
+    ub: std_str.Builder;
+    for c in s2 {
+        if c >= 97 && c <= 122 { c = cast(u8) (c - 32); }
+        std_str.append_byte(*ub, c);
+    }
+    u := std_str.to_string(*ub);
+    res: Color;
+    if u.count == 3 {
+        res = Color{
+            r = cast(u8) (hex_val_upper(u[0]) * 17),
+            g = cast(u8) (hex_val_upper(u[1]) * 17),
+            b = cast(u8) (hex_val_upper(u[2]) * 17),
+            a = 254
+        };
+    } else if u.count == 4 {
+        res = Color{
+            r = cast(u8) (hex_val_upper(u[0]) * 17),
+            g = cast(u8) (hex_val_upper(u[1]) * 17),
+            b = cast(u8) (hex_val_upper(u[2]) * 17),
+            a = cast(u8) (hex_val_upper(u[3]) * 17)
+        };
+    } else if u.count == 6 {
+        res = Color{
+            r = cast(u8) (hex_val_upper(u[0]) * 16 + hex_val_upper(u[1])),
+            g = cast(u8) (hex_val_upper(u[2]) * 16 + hex_val_upper(u[3])),
+            b = cast(u8) (hex_val_upper(u[4]) * 16 + hex_val_upper(u[5])),
+            a = 254
+        };
+    } else if u.count == 8 {
+        res = Color{
+            r = cast(u8) (hex_val_upper(u[0]) * 16 + hex_val_upper(u[1])),
+            g = cast(u8) (hex_val_upper(u[2]) * 16 + hex_val_upper(u[3])),
+            b = cast(u8) (hex_val_upper(u[4]) * 16 + hex_val_upper(u[5])),
+            a = cast(u8) (hex_val_upper(u[6]) * 16 + hex_val_upper(u[7]))
+        };
+    } else {
+        res = z;
+    }
+    free_str(u);
+    return res;
+}
+
+append_hex2 :: (bd: *std_str.Builder, v: u8) {
+    std_str.append_byte(bd, hex_digits_upper[cast(s64) (v >> 4)]);
+    std_str.append_byte(bd, hex_digits_upper[cast(s64) (v & 15)]);
+}
+
+to_hex_string :: (c: Color) -> string {
+    bd: std_str.Builder;
+    std_str.append_byte(*bd, #char "#");
+    append_hex2(*bd, c.r);
+    append_hex2(*bd, c.g);
+    append_hex2(*bd, c.b);
+    if c.a != 254 {
+        append_hex2(*bd, c.a);
+    }
+    return std_str.to_string(*bd);
+}
+
+utf8_cp_count :: (s: string) -> s64 {
+    n := 0;
+    for c in s {
+        if (c & 192) != 128 { n += 1; }
+    }
+    return n;
+}
+
+utf8_char_size :: (c: u8) -> s64 {
+    if c < 128 { return 1; }
+    if c < 224 { return 2; }
+    if c < 240 { return 3; }
+    return 4;
+}
+
+utf8_cp_offset :: (s: string, n: s64) -> s64 {
+    if n <= 0 { return 0; }
+    i := 0;
+    k := 0;
+    while i < s.count && k < n {
+        i += utf8_char_size(s[i]);
+        k += 1;
+    }
+    if i > s.count { return s.count; }
+    return i;
+}
+
+utf8_take_cp :: (s: string, n: s64) -> string {
+    if n <= 0 { return ""; }
+    if n >= utf8_cp_count(s) { return s; }
+    return s[0..<utf8_cp_offset(s, n)];
+}
+
+utf8_drop_cp :: (s: string, n: s64) -> string {
+    if n <= 0 { return s; }
+    off := utf8_cp_offset(s, n);
+    if off >= s.count { return ""; }
+    return s[off..<s.count];
+}
+
+is_ws_byte :: (c: u8) -> bool {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+
+split_words_ws :: (s: string) -> [..]string {
+    out: [..]string;
+    n := s.count;
+    i := 0;
+    while i < n {
+        while i < n && is_ws_byte(s[i]) { i += 1; }
+        if i >= n { break; }
+        st := i;
+        while i < n && !is_ws_byte(s[i]) { i += 1; }
+        array_add(*out, s[st..<i]);
+    }
+    return out;
+}
+
+wrap_line_append :: (lines: *[..]string, owned: *[..]string, part: string) {
+    if lines.count == 0 {
+        array_add(lines, part);
+        return;
+    }
+    last := lines.count - 1;
+    joined := str_concat2(lines.data[last], part);
+    lines.data[last] = joined;
+    array_add(owned, joined);
+}
+
+free_wrap :: (wr: *WrapResult) {
+    array_free(*wr.lines);
+    for i in 0..<wr.owned.count { free_str(wr.owned[i]); }
+    array_free(*wr.owned);
+}
+
+wrap_message :: (username: string, separator: string, message: string, max_width: s64 = 25) -> WrapResult {
+    lines: [..]string;
+    owned: [..]string;
+    avail := max_width;
+    uname := username;
+    if utf8_cp_count(uname) > max_width {
+        uname = utf8_take_cp(uname, max_width);
+        array_add(*lines, "");
+    } else {
+        avail -= utf8_cp_count(uname);
+    }
+    sep := separator;
+    if utf8_cp_count(sep) > avail {
+        sep = utf8_take_cp(sep, avail);
+    }
+    array_add(*lines, sep);
+    avail -= utf8_cp_count(sep);
+    words := split_words_ws(message);
+    first_word := true;
+    for wi in 0..<words.count {
+        word := words[wi];
+        big := false;
+        while utf8_cp_count(word) > max_width {
+            big = true;
+            if avail < 2 {
+                avail = max_width;
+                part := utf8_take_cp(word, avail);
+                array_add(*lines, part);
+                first_word = false;
+            } else {
+                if !first_word {
+                    wrap_line_append(*lines, *owned, " ");
+                    avail -= 1;
+                }
+                part := utf8_take_cp(word, avail);
+                wrap_line_append(*lines, *owned, part);
+                first_word = false;
+            }
+            word = utf8_drop_cp(word, avail);
+            avail = 0;
+        }
+        if big {
+            array_add(*lines, word);
+            avail = max_width - utf8_cp_count(word);
+            first_word = false;
+            continue;
+        }
+        if utf8_cp_count(word) < avail {
+            if !first_word {
+                wrap_line_append(*lines, *owned, " ");
+                avail -= 1;
+            }
+            wrap_line_append(*lines, *owned, word);
+            avail -= utf8_cp_count(word);
+        } else {
+            array_add(*lines, word);
+            avail = max_width - utf8_cp_count(word);
+        }
+        first_word = false;
+    }
+    array_free(*words);
+    return WrapResult{username = uname, lines = lines, owned = owned};
+}
+
+ring_add :: (ring: *[..]ChatLine, cap: s64, item: ChatLine) {
+    if ring.count >= cap {
+        if ring.count > 0 {
+            for i in 1..<ring.count {
+                ring.data[i - 1] = ring.data[i];
+            }
+            ring.count -= 1;
+        }
+    }
+    array_add(ring, item);
+}
+
+generate_batches :: (msgs: []SubMsg, total_lines: s64 = 13, separator: string = ": ", max_width: s64 = 25) -> [..]Batch, [..]string {
+    batches: [..]Batch;
+    ring: [..]ChatLine;
+    owned: [..]string;
+    for mi in 0..<msgs.count {
+        msg := msgs[mi];
+        wr := wrap_message(msg.user, separator, msg.message, max_width);
+        for oi in 0..<wr.owned.count {
+            array_add(*owned, wr.owned[oi]);
+        }
+        array_free(*wr.owned);
+        if wr.lines.count == 0 {
+            array_free(*wr.lines);
+            continue;
+        }
+        first_line := ChatLine{
+            user = some(wr.username),
+            color = msg.color,
+            text = wr.lines[0]
+        };
+        ring_add(*ring, total_lines, first_line);
+        for li in 1..<wr.lines.count {
+            nl := ChatLine{
+                color = msg.color,
+                text = wr.lines[li]
+            };
+            ring_add(*ring, total_lines, nl);
+        }
+        array_free(*wr.lines);
+        if batches.count > 0 && batches[batches.count - 1].time == msg.time {
+            continue;
+        }
+        snap: [..]ChatLine;
+        for ri in 0..<ring.count {
+            array_add(*snap, ring[ri]);
+        }
+        array_add(*batches, Batch{time = msg.time, lines = snap});
+    }
+    array_free(*ring);
+    return batches, owned;
+}
+
+free_batches :: (batches: *[..]Batch) {
+    for i in 0..<batches.count {
+        array_free(*batches.data[i].lines);
+    }
+    array_free(batches);
+}
+
+make_default_params :: () -> Params {
+    return Params{
+        bold = false,
+        italic = false,
+        underline = false,
+        fg = Color{r = 254, g = 254, b = 254, a = 254},
+        bg = Color{r = 254, g = 254, b = 254, a = 0},
+        edge = Color{r = 0, g = 0, b = 0, a = 254},
+        edge_type = 4,
+        font_style = 3,
+        font_size = 0,
+        alignment = 0,
+        hmargin = 71,
+        vspacing = -1,
+        separator = ": ",
+        max_width = 25,
+        total_lines = 13
+    };
+}
+
+colors_add_unique :: (colors: *[..]Color, hexes: *[..]string, c: Color) {
+    for i in 0..<colors.count {
+        if color_eq(colors.data[i], c) {
+            return;
+        }
+    }
+    array_add(colors, c);
+    array_add(hexes, to_hex_string(c));
+}
+
+color_index :: (colors: []Color, c: Color) -> s64 {
+    for i in 0..<colors.count {
+        if color_eq(colors[i], c) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool_01 :: (b: bool) -> string {
+    if b { return "1"; }
+    return "0";
+}
+
+generate_xml :: (batches: []Batch, params: Params) -> string {
+    colors: [..]Color;
+    hexes: [..]string;
+    colors_add_unique(*colors, *hexes, params.fg);
+    for bi in 0..<batches.count {
+        for li in 0..<batches[bi].lines.count {
+            ln := batches[bi].lines[li];
+            if ln.user.ok {
+                colors_add_unique(*colors, *hexes, ln.color);
+            }
+        }
+    }
+    for ci in 1..<colors.count {
+        col := colors[ci];
+        hs := hexes[ci];
+        j := ci;
+        while j > 0 && std_str.compare(hexes[j - 1], hs) > 0 {
+            colors[j] = colors[j - 1];
+            hexes[j] = hexes[j - 1];
+            j -= 1;
+        }
+        colors[j] = col;
+        hexes[j] = hs;
+    }
+    pen_ids: [..]string;
+    for ci in 0..<colors.count {
+        array_add(*pen_ids, s64_str(ci));
+    }
+    fg_idx := color_index(colors, params.fg);
+    default_pen: string = "0";
+    if fg_idx >= 0 {
+        default_pen = pen_ids[fg_idx];
+    }
+    bd: std_str.Builder;
+    std_str.append(*bd, "<timedtext format=\"3\"><head>");
+    bg_hex := to_hex_string(params.bg);
+    edge_hex := to_hex_string(params.edge);
+    fg_a_str := s64_str(cast(s64) params.fg.a);
+    bg_a_str := s64_str(cast(s64) params.bg.a);
+    et_str := s64_str(params.edge_type);
+    fs_str := s64_str(params.font_style);
+    sz_str := s64_str(params.font_size);
+    b01 := bool_01(params.bold);
+    i01 := bool_01(params.italic);
+    u01 := bool_01(params.underline);
+    for ci in 0..<colors.count {
+        std_str.append(*bd, "<pen b=\"");
+        std_str.append(*bd, b01);
+        std_str.append(*bd, "\" bc=\"");
+        std_str.append(*bd, bg_hex);
+        std_str.append(*bd, "\" bo=\"");
+        std_str.append(*bd, bg_a_str);
+        std_str.append(*bd, "\" ec=\"");
+        std_str.append(*bd, edge_hex);
+        std_str.append(*bd, "\" et=\"");
+        std_str.append(*bd, et_str);
+        std_str.append(*bd, "\" fc=\"");
+        std_str.append(*bd, hexes[ci]);
+        std_str.append(*bd, "\" fo=\"");
+        std_str.append(*bd, fg_a_str);
+        std_str.append(*bd, "\" fs=\"");
+        std_str.append(*bd, fs_str);
+        std_str.append(*bd, "\" i=\"");
+        std_str.append(*bd, i01);
+        std_str.append(*bd, "\" id=\"");
+        std_str.append(*bd, pen_ids[ci]);
+        std_str.append(*bd, "\" sz=\"");
+        std_str.append(*bd, sz_str);
+        std_str.append(*bd, "\" u=\"");
+        std_str.append(*bd, u01);
+        std_str.append(*bd, "\"/>");
+    }
+    std_str.append(*bd, "<ws id=\"1\" ju=\"");
+    std_str.append_int(*bd, params.alignment);
+    std_str.append(*bd, "\"/>");
+    for wi in 0..<13 {
+        std_str.append(*bd, "<wp ah=\"");
+        std_str.append_int(*bd, params.hmargin);
+        std_str.append(*bd, "\" ap=\"0\" av=\"");
+        std_str.append_int(*bd, cast(s64) wi * params.vspacing);
+        std_str.append(*bd, "\" id=\"");
+        std_str.append_int(*bd, wi);
+        std_str.append(*bd, "\"/>");
+    }
+    std_str.append(*bd, "</head><body>");
+    if batches.count >= 2 {
+        for bi in 0..<batches.count - 1 {
+            b1 := batches[bi];
+            b2 := batches[bi + 1];
+            dur := b2.time - b1.time;
+            if params.vspacing == -1 {
+                std_str.append(*bd, "<p d=\"");
+                std_str.append_int(*bd, dur);
+                std_str.append(*bd, "\" p=\"");
+                std_str.append(*bd, default_pen);
+                std_str.append(*bd, "\" t=\"");
+                std_str.append_int(*bd, b1.time);
+                std_str.append(*bd, "\" wp=\"0\" ws=\"1\">");
+                for li in 0..<b1.lines.count {
+                    ln := b1.lines[li];
+                    if ln.user.ok {
+                        ci := color_index(colors, ln.color);
+                        std_str.append(*bd, "<s p=\"");
+                        if ci >= 0 { std_str.append(*bd, pen_ids[ci]); }
+                        std_str.append(*bd, "\">");
+                        xml_escape_into(*bd, ln.user.value);
+                        std_str.append(*bd, "</s>");
+                        std_str.append(*bd, "\xE2\x80\x8B");
+                    }
+                    std_str.append(*bd, "<s p=\"");
+                    std_str.append(*bd, default_pen);
+                    std_str.append(*bd, "\">");
+                    xml_escape_into(*bd, ln.text);
+                    std_str.append(*bd, "</s>");
+                    std_str.append_byte(*bd, 10);
+                }
+                std_str.append(*bd, "</p>");
+            } else {
+                for li in 0..<b1.lines.count {
+                    std_str.append(*bd, "<p d=\"");
+                    std_str.append_int(*bd, dur);
+                    std_str.append(*bd, "\" p=\"");
+                    std_str.append(*bd, default_pen);
+                    std_str.append(*bd, "\" t=\"");
+                    std_str.append_int(*bd, b1.time);
+                    std_str.append(*bd, "\" wp=\"");
+                    std_str.append_int(*bd, li);
+                    std_str.append(*bd, "\" ws=\"1\">");
+                    ln := b1.lines[li];
+                    if ln.user.ok {
+                        ci := color_index(colors, ln.color);
+                        std_str.append(*bd, "<s p=\"");
+                        if ci >= 0 { std_str.append(*bd, pen_ids[ci]); }
+                        std_str.append(*bd, "\">");
+                        xml_escape_into(*bd, ln.user.value);
+                        std_str.append(*bd, "</s>");
+                        std_str.append(*bd, "\xE2\x80\x8B");
+                    }
+                    std_str.append(*bd, "<s p=\"");
+                    std_str.append(*bd, default_pen);
+                    std_str.append(*bd, "\">");
+                    xml_escape_into(*bd, ln.text);
+                    std_str.append(*bd, "</s>");
+                    std_str.append(*bd, "</p>");
+                }
+            }
+        }
+    }
+    std_str.append(*bd, "</body></timedtext>");
+    res := std_str.to_string(*bd);
+    free_str(bg_hex);
+    free_str(edge_hex);
+    free_str(fg_a_str);
+    free_str(bg_a_str);
+    free_str(et_str);
+    free_str(fs_str);
+    free_str(sz_str);
+    for ci in 0..<colors.count {
+        free_str(hexes[ci]);
+        free_str(pen_ids[ci]);
+    }
+    array_free(*hexes);
+    array_free(*pen_ids);
+    array_free(*colors);
+    return res;
+}
+
+// --- XML ---
+
+xml_escape_into :: (bd: *std_str.Builder, s: string) {
+    for c in s {
+        if c == 34 {
+            std_str.append(bd, "&quot;");
+        } else if c == 38 {
+            std_str.append(bd, "&amp;");
+        } else if c == 39 {
+            std_str.append(bd, "&apos;");
+        } else if c == 60 {
+            std_str.append(bd, "&lt;");
+        } else if c == 62 {
+            std_str.append(bd, "&gt;");
+        } else {
+            std_str.append_byte(bd, c);
+        }
+    }
+}
+
+escape_xml :: (s: string) -> string {
+    bd: std_str.Builder;
+    xml_escape_into(*bd, s);
+    return std_str.to_string(*bd);
+}
+
+xml_decode_slice :: (s: string) -> string {
+    has := false;
+    for c in s {
+        if c == 38 {
+            has = true;
+            break;
+        }
+    }
+    if !has {
+        if s.count == 0 { return s; }
+        return std_str.copy(s);
+    }
+    bd: std_str.Builder;
+    i := 0;
+    seg := 0;
+    while i < s.count {
+        if s[i] == 38 {
+            if i + 6 <= s.count && s[i + 1] == 113 && s[i + 2] == 117 && s[i + 3] == 111 && s[i + 4] == 116 && s[i + 5] == 59 {
+                std_str.append(*bd, s[seg..<i]);
+                std_str.append_byte(*bd, 34);
+                i += 6;
+                seg = i;
+                continue;
+            }
+            if i + 5 <= s.count && s[i + 1] == 97 && s[i + 2] == 109 && s[i + 3] == 112 && s[i + 4] == 59 {
+                std_str.append(*bd, s[seg..<i]);
+                std_str.append_byte(*bd, 38);
+                i += 5;
+                seg = i;
+                continue;
+            }
+            if i + 6 <= s.count && s[i + 1] == 97 && s[i + 2] == 112 && s[i + 3] == 111 && s[i + 4] == 115 && s[i + 5] == 59 {
+                std_str.append(*bd, s[seg..<i]);
+                std_str.append_byte(*bd, 39);
+                i += 6;
+                seg = i;
+                continue;
+            }
+            if i + 4 <= s.count && s[i + 1] == 108 && s[i + 2] == 116 && s[i + 3] == 59 {
+                std_str.append(*bd, s[seg..<i]);
+                std_str.append_byte(*bd, 60);
+                i += 4;
+                seg = i;
+                continue;
+            }
+            if i + 4 <= s.count && s[i + 1] == 103 && s[i + 2] == 116 && s[i + 3] == 59 {
+                std_str.append(*bd, s[seg..<i]);
+                std_str.append_byte(*bd, 62);
+                i += 4;
+                seg = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    std_str.append(*bd, s[seg..<s.count]);
+    return std_str.to_string(*bd);
+}
+
+xml_is_ws :: (c: u8) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+xml_name_char :: (c: u8) -> bool {
+    if xml_is_ws(c) { return false; }
+    if c == 47 || c == 62 || c == 61 || c == 34 || c == 39 { return false; }
+    return true;
+}
+
+xtree_free :: (tr: *XTree) {
+    for i in 0..<tr.nodes.count {
+        if tr.nodes[i].is_text { free_str(tr.nodes[i].text); }
+    }
+    for i in 0..<tr.attrs.count {
+        free_str(tr.attrs[i].value);
+    }
+    array_free(*tr.nodes);
+    array_free(*tr.attrs);
+}
+
+xtree_new_node :: (tr: *XTree, is_text: bool, text: string) -> s64 {
+    idx := tr.nodes.count;
+    array_add(*tr.nodes, XNode{
+        is_text = is_text,
+        text = text,
+        attr_start = 0,
+        attr_count = 0,
+        first_child = -1,
+        last_child = -1,
+        next_sibling = -1
+    });
+    return idx;
+}
+
+xtree_link :: (tr: *XTree, parent: s64, child: s64) {
+    if tr.nodes[parent].first_child < 0 {
+        tr.nodes[parent].first_child = child;
+    } else {
+        last := tr.nodes[parent].last_child;
+        tr.nodes[last].next_sibling = child;
+    }
+    tr.nodes[parent].last_child = child;
+}
+
+xml_parse_element :: (p: *XmlParser, tr: *XTree, parent: s64) -> s64 {
+    p.pos += 1;
+    ns := p.pos;
+    while p.pos < p.src.count && xml_name_char(p.src[p.pos]) {
+        p.pos += 1;
+    }
+    ename := p.src[ns..<p.pos];
+    idx := xtree_new_node(tr, false, ename);
+    if parent >= 0 { xtree_link(tr, parent, idx); }
+    while true {
+        while p.pos < p.src.count && xml_is_ws(p.src[p.pos]) {
+            p.pos += 1;
+        }
+        if p.pos >= p.src.count { return idx; }
+        if p.src[p.pos] == 62 {
+            p.pos += 1;
+            break;
+        }
+        if p.src[p.pos] == 47 && p.pos + 1 < p.src.count && p.src[p.pos + 1] == 62 {
+            p.pos += 2;
+            return idx;
+        }
+        ans := p.pos;
+        while p.pos < p.src.count && xml_name_char(p.src[p.pos]) {
+            p.pos += 1;
+        }
+        aname := p.src[ans..<p.pos];
+        while p.pos < p.src.count && xml_is_ws(p.src[p.pos]) {
+            p.pos += 1;
+        }
+        if p.pos < p.src.count && p.src[p.pos] == 61 { p.pos += 1; }
+        while p.pos < p.src.count && xml_is_ws(p.src[p.pos]) {
+            p.pos += 1;
+        }
+        if p.pos < p.src.count && p.src[p.pos] == 34 { p.pos += 1; }
+        avs := p.pos;
+        while p.pos < p.src.count && p.src[p.pos] != 34 {
+            p.pos += 1;
+        }
+        aval_raw := p.src[avs..<p.pos];
+        if p.pos < p.src.count && p.src[p.pos] == 34 { p.pos += 1; }
+        aval := xml_decode_slice(aval_raw);
+        ai := tr.attrs.count;
+        array_add(*tr.attrs, XAttr{name = aname, value = aval});
+        if tr.nodes[idx].attr_count == 0 { tr.nodes[idx].attr_start = ai; }
+        tr.nodes[idx].attr_count += 1;
+    }
+    while p.pos < p.src.count {
+        if p.src[p.pos] == 60 {
+            if p.pos + 1 < p.src.count && p.src[p.pos + 1] == 47 {
+                p.pos += 2;
+                while p.pos < p.src.count && p.src[p.pos] != 62 {
+                    p.pos += 1;
+                }
+                if p.pos < p.src.count { p.pos += 1; }
+                return idx;
+            }
+            child := xml_parse_element(p, tr, idx);
+        } else {
+            ts := p.pos;
+            while p.pos < p.src.count && p.src[p.pos] != 60 {
+                p.pos += 1;
+            }
+            raw := p.src[ts..<p.pos];
+            dec := xml_decode_slice(raw);
+            if raw.count > 0 {
+                ti := xtree_new_node(tr, true, dec);
+                xtree_link(tr, idx, ti);
+            }
+        }
+    }
+    return idx;
+}
+
+xml_parse_doc :: (src: string) -> XTree, s64 {
+    tr: XTree;
+    p := XmlParser{src = src, pos = 0, fail = false};
+    while p.pos < p.src.count && xml_is_ws(p.src[p.pos]) {
+        p.pos += 1;
+    }
+    root: s64 = -1;
+    if p.pos < p.src.count && p.src[p.pos] == 60 {
+        root = xml_parse_element(*p, *tr, -1);
+    }
+    return tr, root;
+}
+
+xml_serialize_into :: (bd: *std_str.Builder, tr: *XTree, idx: s64) {
+    nd := tr.nodes[idx];
+    if nd.is_text {
+        xml_escape_into(bd, nd.text);
+        return;
+    }
+    std_str.append_byte(bd, 60);
+    std_str.append(bd, nd.text);
+    a_idx: [..]s64;
+    for i in 0..<nd.attr_count {
+        array_add(*a_idx, nd.attr_start + i);
+    }
+    for i in 1..<a_idx.count {
+        item := a_idx[i];
+        j := i;
+        while j > 0 && std_str.compare(tr.attrs[a_idx[j - 1]].name, tr.attrs[item].name) > 0 {
+            a_idx[j] = a_idx[j - 1];
+            j -= 1;
+        }
+        a_idx[j] = item;
+    }
+    for i in 0..<a_idx.count {
+        at := tr.attrs[a_idx[i]];
+        std_str.append_byte(bd, 32);
+        std_str.append(bd, at.name);
+        std_str.append(bd, "=\"");
+        xml_escape_into(bd, at.value);
+        std_str.append_byte(bd, 34);
+    }
+    if nd.first_child < 0 {
+        std_str.append(bd, "/>");
+        array_free(*a_idx);
+        return;
+    }
+    std_str.append_byte(bd, 62);
+    c := nd.first_child;
+    while c >= 0 {
+        xml_serialize_into(bd, tr, c);
+        c = tr.nodes[c].next_sibling;
+    }
+    std_str.append(bd, "</");
+    std_str.append(bd, nd.text);
+    std_str.append_byte(bd, 62);
+    array_free(*a_idx);
+}
+
+canonical_xml :: (tr: *XTree, root: s64) -> string {
+    bd: std_str.Builder;
+    xml_serialize_into(*bd, tr, root);
+    return std_str.to_string(*bd);
+}
+
+xml_stats_walk :: (tr: *XTree, idx: s64, st: *XmlStats) {
+    nd := tr.nodes[idx];
+    if nd.is_text {
+        st.text_nodes += 1;
+        st.text_chars += utf8_cp_count(nd.text);
+        return;
+    }
+    st.elements += 1;
+    st.attributes += nd.attr_count;
+    found: s64 = -1;
+    for i in 0..<st.names.count {
+        if std_str.equal(st.names[i], nd.text) {
+            found = i;
+            break;
+        }
+    }
+    if found >= 0 {
+        st.counts[found] += 1;
+    } else {
+        array_add(*st.names, nd.text);
+        array_add(*st.counts, 1);
+    }
+    c := nd.first_child;
+    while c >= 0 {
+        xml_stats_walk(tr, c, st);
+        c = tr.nodes[c].next_sibling;
+    }
+}
+
+root_attrs_string :: (tr: *XTree, root: s64) -> string {
+    nd := tr.nodes[root];
+    bd: std_str.Builder;
+    std_str.append(*bd, nd.text);
+    for k in 0..<nd.attr_count {
+        at := tr.attrs[nd.attr_start + k];
+        std_str.append_byte(*bd, 32);
+        std_str.append(*bd, at.name);
+        std_str.append(*bd, "=\"");
+        std_str.append(*bd, at.value);
+        std_str.append_byte(*bd, 34);
+    }
+    return std_str.to_string(*bd);
+}
+
+counts_string :: (st: *XmlStats) -> string {
+    bd: std_str.Builder;
+    for i in 0..<st.names.count {
+        if i > 0 { std_str.append_byte(*bd, 44); }
+        std_str.append(*bd, st.names[i]);
+        std_str.append_byte(*bd, 58);
+        std_str.append_int(*bd, st.counts[i]);
+    }
+    return std_str.to_string(*bd);
+}
+
+escape_chat_text :: (s: string) -> string {
+    bd: std_str.Builder;
+    for c in s {
+        if c == 92 {
+            std_str.append_byte(*bd, 92);
+            std_str.append_byte(*bd, 92);
+        } else if c == 34 {
+            std_str.append_byte(*bd, 92);
+            std_str.append_byte(*bd, 34);
+        } else if c == 10 {
+            std_str.append_byte(*bd, 92);
+            std_str.append_byte(*bd, 110);
+        } else if c == 13 {
+            std_str.append_byte(*bd, 92);
+            std_str.append_byte(*bd, 114);
+        } else if c == 9 {
+            std_str.append_byte(*bd, 92);
+            std_str.append_byte(*bd, 116);
+        } else {
+            std_str.append_byte(*bd, c);
+        }
+    }
+    return std_str.to_string(*bd);
+}
+
+// --- Main sections ---
+
+run_inputs_section :: () {
+    print("=== inputs ===\n");
+    names, dok := std_os.list_directory("inputs");
+    markut_names: [..]string;
+    if dok {
+        for ni in 0..<names.count {
+            nm := names[ni];
+            if std_str.ends_with(nm, ".markut") {
+                array_add(*markut_names, nm);
+            }
+        }
+    }
+    for si in 1..<markut_names.count {
+        item := markut_names[si];
+        j := si;
+        while j > 0 && std_str.compare(markut_names[j - 1], item) > 0 {
+            markut_names[j] = markut_names[j - 1];
+            j -= 1;
+        }
+        markut_names[j] = item;
+    }
+    for ni in 0..<markut_names.count {
+        nm := markut_names[ni];
+        path := str_concat2("inputs/", nm);
+        print("=== % ===\n", path);
+        ctx: Ctx;
+        ok_eval := eval_file_main(*ctx, path);
+        ok_finish := false;
+        if ok_eval {
+            ok_finish = finish_checks(*ctx);
+        }
+        out: std_str.Builder;
+        for di in 0..<ctx.diagnostics.count {
+            msg := ctx.diagnostics[di];
+            std_str.append(*out, msg);
+            if msg.count == 0 || msg[msg.count - 1] != 10 {
+                std_str.append_byte(*out, 10);
+            }
+        }
+        if ok_eval && ok_finish {
+            summary := build_summary(*ctx);
+            std_str.append(*out, summary);
+            free_str(summary);
+        }
+        res := std_str.to_string(*out);
+        print("%", res);
+        if res.count == 0 || res[res.count - 1] != 10 {
+            print("\n");
+        }
+        print("\n");
+        free_owned(res);
+        ctx_free(*ctx);
+        free_str(path);
+    }
+    for ni in 0..<names.count {
+        free_owned(names[ni]);
+    }
+    free(cast(*u8) names.data);
+    array_free(*markut_names);
+}
+
+print_slice :: (groups: []Group, start_ms: s64, end_ms: s64) {
+    lo, hi := slice_indices(groups, start_ms, end_ms);
+    total := 0;
+    for gi in lo..<hi {
+        total += groups[gi].messages.count;
+    }
+    print("slice % %\n", start_ms, end_ms);
+    print("groups=% messages=%\n", hi - lo, total);
+    for gi in lo..<hi {
+        g := groups[gi];
+        print("  group time=% messages=%\n", g.time_offset, g.messages.count);
+        for mi in 0..<g.messages.count {
+            m := g.messages[mi];
+            esc := escape_chat_text(m.text);
+            print("    message nick=% color=% text=\"%\"\n", m.nickname, m.color, esc);
+            free_str(esc);
+        }
+    }
+}
+
+run_analysis_section :: () {
+    ytt_raw, yok := std_os.read_file("chat-test.ytt");
+    ytt_norm := normalize_crlf(ytt_raw);
+    if ytt_norm.data != ytt_raw.data { free_owned(ytt_raw); }
+    tr, root := xml_parse_doc(ytt_norm);
+    st: XmlStats;
+    xml_stats_walk(*tr, root, *st);
+    canon := canonical_xml(*tr, root);
+    canon_sha := sha1_hex(canon);
+    print("=== chat-test.ytt ===\n");
+    root_str := root_attrs_string(*tr, root);
+    print("root=%\n", root_str);
+    free_str(root_str);
+    print("elements=% attributes=% text_nodes=% text_chars=%\n", st.elements, st.attributes, st.text_nodes, st.text_chars);
+    counts_str := counts_string(*st);
+    print("counts=%\n", counts_str);
+    free_str(counts_str);
+    print("canonical_sha1=%\n", canon_sha);
+
+    groups, cok, cdiag, cbacking := load_csv_file("twitch-2846972015.csv");
+    msgs: [..]SubMsg;
+    for gi in 0..<groups.count {
+        g := groups[gi];
+        for mi in 0..<g.messages.count {
+            m := g.messages[mi];
+            array_add(*msgs, SubMsg{
+                time = g.time_offset,
+                user = m.nickname,
+                color = parse_hex_color(m.color),
+                message = m.text
+            });
+        }
+    }
+    params := make_default_params();
+    batches, wrap_owned := generate_batches(msgs, params.total_lines, params.separator, params.max_width);
+    gen := generate_xml(batches, params);
+    gen_sha := sha1_hex(gen);
+    same := std_str.equal(gen, canon);
+    print("=== generated from CSV ===\n");
+    if same {
+        print("xml_bytes=% xml_sha1=% matches_chat_test=yes\n", gen.count, gen_sha);
+    } else {
+        print("xml_bytes=% xml_sha1=% matches_chat_test=no\n", gen.count, gen_sha);
+    }
+
+    print("=== twitch CSV ===\n");
+    msg_total := 0;
+    for gi in 0..<groups.count {
+        msg_total += groups[gi].messages.count;
+    }
+    first_t: s64 = 0;
+    last_t: s64 = 0;
+    if groups.count > 0 {
+        first_t = groups[0].time_offset;
+        last_t = groups[groups.count - 1].time_offset;
+    }
+    print("csv_groups=% csv_messages=% first_time=% last_time=%\n", groups.count, msg_total, first_t, last_t);
+    print_slice(groups, 8000, 75000);
+    print_slice(groups, 387000, 403000);
+    print_slice(groups, 10433000, 10434000);
+    print_slice(groups, 1000, 7000);
+    free_str(gen);
+    free_str(gen_sha);
+    free_str(canon);
+    free_str(canon_sha);
+    for i in 0..<wrap_owned.count { free_str(wrap_owned[i]); }
+    array_free(*wrap_owned);
+    free_batches(*batches);
+    array_free(*msgs);
+    free_groups(*groups);
+    if cok {
+        free_owned(cbacking);
+    } else if cdiag.count > 0 {
+        free_str(cdiag);
+    }
+    array_free(*st.names);
+    array_free(*st.counts);
+    xtree_free(*tr);
+    free_owned(ytt_norm);
+}
+
+main :: () -> s64 {
+    run_inputs_section();
+    run_analysis_section();
+    free_commands();
+    return 0;
+}
+
+// --- Tests ---
+
+test_lex_err :: (content: string) -> string {
+    lx := Lexer{src = content, file = "f", pos = 0, row = 0, bol = 0, failed = false, err = ""};
+    while true {
+        tok, lok := lex_next(*lx);
+        if !lok { return lx.err; }
+        if tok.kind == .EOF { return ""; }
+    }
+    return "";
+}
+
+ts_parse_check :: (text: string) -> s64, bool, string {
+    lx := Lexer{src = "", file = "f", pos = 0, row = 0, bol = 0, failed = false, err = ""};
+    v, vok := lex_parse_timestamp(*lx, text, Loc{file = "f", row = 0, col = 0});
+    return v, vok, lx.err;
+}
+
+test_lexer_tokens :: () @test {
+    src := "1:02 'a\\n\\x41' sym\n[ ] ... * - +\n// c\nfoo";
+    lx := Lexer{src = src, file = "t.joy", pos = 0, row = 0, bol = 0, failed = false, err = ""};
+    kinds: [11]TokKind;
+    texts: [11]string;
+    k := 0;
+    while k < 11 {
+        tok, tok_ok := lex_next(*lx);
+        assert(tok_ok, "lex ok");
+        kinds[k] = tok.kind;
+        texts[k] = tok.text;
+        if k == 0 {
+            assert(tok.kind == .TIMESTAMP && tok.ts == 62000, "timestamp token");
+            lc := loc_str(tok.loc);
+            assert(std_str.equal(lc, "t.joy:1:1"), "loc ts");
+            free_str(lc);
+        }
+        if k == 1 {
+            assert(tok.kind == .STRING && tok.text.count == 3, "string token");
+            assert(tok.text[0] == 97 && tok.text[1] == 10 && tok.text[2] == 65, "string bytes");
+            lc := loc_str(tok.loc);
+            assert(std_str.equal(lc, "t.joy:1:6"), "loc string");
+            free_str(lc);
+        }
+        k += 1;
+    }
+    assert(kinds[2] == .SYMBOL && std_str.equal(texts[2], "sym"), "symbol");
+    assert(kinds[3] == .BRACKET_OPEN && kinds[4] == .BRACKET_CLOSE, "brackets");
+    assert(kinds[5] == .ELLIPSIS && kinds[6] == .ASTERISK, "ellipsis star");
+    assert(kinds[7] == .DASH && kinds[8] == .PLUS, "dash plus");
+    assert(kinds[9] == .SYMBOL && std_str.equal(texts[9], "foo"), "line comment then foo");
+    assert(kinds[10] == .EOF, "eof");
+    free_str(texts[1]);
+}
+
+test_lexer_string_escapes :: () @test {
+    src := "'a\\nb\\rc\\0d\\\\e\\'f\\x41g'";
+    lx := Lexer{src = src, file = "s", pos = 0, row = 0, bol = 0, failed = false, err = ""};
+    tok, tok_ok := lex_next(*lx);
+    assert(tok_ok && tok.kind == .STRING, "string lexed");
+    assert(tok.text.count == 13, "decoded count");
+    assert(tok.text[0] == 97 && tok.text[1] == 10 && tok.text[2] == 98, "a nl b");
+    assert(tok.text[3] == 13 && tok.text[4] == 99 && tok.text[5] == 0, "cr c nul");
+    assert(tok.text[6] == 100 && tok.text[7] == 92 && tok.text[8] == 101, "d backslash e");
+    assert(tok.text[9] == 39 && tok.text[10] == 102 && tok.text[11] == 65 && tok.text[12] == 103, "quote f A g");
+    free_tok(tok);
+
+    src2 := "\"x\ny\" z";
+    lx2 := Lexer{src = src2, file = "f", pos = 0, row = 0, bol = 0, failed = false, err = ""};
+    t1, ok1 := lex_next(*lx2);
+    t2, ok2 := lex_next(*lx2);
+    assert(ok1 && ok2 && t1.kind == .STRING && t1.text.count == 3, "raw lf string");
+    assert(t2.kind == .SYMBOL && t2.loc.row == 1 && t2.loc.col == 3, "row after raw lf");
+    free_tok(t1);
+}
+
+test_lexer_errors :: () @test {
+    got := test_lex_err("\"\\q\"");
+    assert(std_str.equal(got, "f:1:3: ERROR: Unknown escape sequence starting with q"), "E2");
+    free_str(got);
+    got = test_lex_err("\"\\xG\"");
+    assert(std_str.equal(got, "f:1:4: ERROR: Expected hex digit, but got `G`"), "E9");
+    free_str(got);
+    got = test_lex_err("\"\\x");
+    assert(std_str.equal(got, "f:1:4: ERROR: Unfinished hexadecimal value of a byte. Expected 2 hex digits, but got 0."), "E10 zero");
+    free_str(got);
+    got = test_lex_err("\"\\xA");
+    assert(std_str.equal(got, "f:1:5: ERROR: Unfinished hexadecimal value of a byte. Expected 2 hex digits, but got 1."), "E10 one");
+    free_str(got);
+    got = test_lex_err("\"\\");
+    assert(std_str.equal(got, "f:1:3: ERROR: Unfinished escape sequence"), "E1");
+    free_str(got);
+    got = test_lex_err("\"ab");
+    assert(std_str.equal(got, "f:1:2: ERROR: Expected '\"' at the end of this string literal"), "E11");
+    free_str(got);
+    got = test_lex_err("\"a\nb");
+    assert(std_str.equal(got, "f:2:2: ERROR: Expected '\"' at the end of this string literal"), "E11 lf");
+    free_str(got);
+    got = test_lex_err("@");
+    assert(std_str.equal(got, "f:1:1: ERROR: Invalid token"), "E12");
+    free_str(got);
+}
+
+test_timestamp_errors :: () @test {
+    v, ok, err := ts_parse_check("1:2:3:4");
+    assert(!ok && v == 0, "E7 fail");
+    assert(std_str.equal(err, "f:1:1: ERROR: Unexpected amount of components in the timestamp (4): \"1:2:3:4\""), "E7 msg");
+    free_str(err);
+    v, ok, err = ts_parse_check("1::2");
+    assert(!ok && std_str.equal(err, "f:1:1: ERROR: invalid minutes \"\""), "E6");
+    free_str(err);
+    v, ok, err = ts_parse_check("1.2:3:4");
+    assert(!ok && std_str.equal(err, "f:1:1: ERROR: invalid hours \"1.2\""), "E5");
+    free_str(err);
+    v, ok, err = ts_parse_check("1:2:");
+    assert(!ok && std_str.equal(err, "f:1:1: ERROR: invalid seconds \"\""), "E3");
+    free_str(err);
+    v, ok, err = ts_parse_check("1:2:3.4x");
+    assert(!ok && std_str.equal(err, "f:1:1: ERROR: invalid milliseconds \"4x\""), "E4");
+    free_str(err);
+    v, ok, err = ts_parse_check("1:2:3.4.5");
+    assert(!ok && std_str.equal(err, "f:1:1: ERROR: Unexpected amount of components in the seconds (3): \"3.4.5\""), "E8");
+    free_str(err);
+}
+
+test_timestamp_values :: () @test {
+    v, ok, err := ts_parse_check("0");
+    assert(ok && v == 0, "0");
+    v, ok, err = ts_parse_check("5");
+    assert(ok && v == 5000, "5");
+    v, ok, err = ts_parse_check("1:30");
+    assert(ok && v == 90000, "1:30");
+    v, ok, err = ts_parse_check("1:02:03.4");
+    assert(ok && v == 3723400, "1:02:03.4");
+    v, ok, err = ts_parse_check("1.");
+    assert(ok && v == 1000, "1.");
+    v, ok, err = ts_parse_check("1:99:69.999");
+    assert(ok && v == 9609999, "no range limit");
+    v, ok, err = ts_parse_check("1.420x");
+    assert(ok && v == 1420, "ignore after third ms digit");
+    v, ok, err = ts_parse_check("1.4");
+    assert(ok && v == 1400, "one ms digit");
+}
+
+test_timestamp_formats :: () @test {
+    got := ts_fmt(0);
+    assert(std_str.equal(got, "00:00:00.000"), "ts 0");
+    free_str(got);
+    got = ts_fmt(10000);
+    assert(std_str.equal(got, "00:00:10.000"), "ts 10000");
+    free_str(got);
+    got = ts_fmt(-690);
+    assert(std_str.equal(got, "-00:00:00.690"), "ts -690");
+    free_str(got);
+    got = ts_fmt(3723400);
+    assert(std_str.equal(got, "01:02:03.400"), "ts 3723400");
+    free_str(got);
+    got = youtube_ts_fmt(0);
+    assert(std_str.equal(got, "00:00:00"), "yt 0");
+    free_str(got);
+    got = youtube_ts_fmt(3723400);
+    assert(std_str.equal(got, "01:02:03"), "yt 3723400");
+    free_str(got);
+    got = youtube_ts_fmt(-690);
+    assert(std_str.equal(got, "-00:00:00"), "yt -690");
+    free_str(got);
+    got = ffmpeg_secs_fmt(690);
+    assert(std_str.equal(got, "0.690"), "ff 690");
+    free_str(got);
+    got = ffmpeg_secs_fmt(69420);
+    assert(std_str.equal(got, "69.420"), "ff 69420");
+    free_str(got);
+    got = format_uint(7, 2, #char "0");
+    assert(std_str.equal(got, "07"), "zero pad");
+    free_str(got);
+    got = format_uint(123, 2, #char " ");
+    assert(std_str.equal(got, "123"), "no trunc pad");
+    free_str(got);
+    got = format_uint(7, 2, #char " ");
+    assert(std_str.equal(got, " 7"), "space pad");
+    free_str(got);
+}
+
+test_stack_functions :: () @test {
+    ctx: Ctx;
+    ok := eval_content(*ctx, "\"a\" \"b\" concat", "f");
+    assert(ok && ctx.stack.count == 1 && std_str.equal(ctx.stack[0].text, "ab"), "concat");
+    ok = eval_content(*ctx, "drop", "f");
+    assert(ok && ctx.stack.count == 0, "drop");
+    ok = eval_content(*ctx, "1 2 -", "f");
+    assert(ok && ctx.stack.count == 1 && ctx.stack[0].ts == -1000 && ctx.stack[0].text.count == 0, "minus");
+    ok = eval_content(*ctx, "drop 1 2 swap -", "f");
+    assert(ok && ctx.stack.count == 1 && ctx.stack[0].ts == 1000, "swap minus");
+    ok = eval_content(*ctx, "drop 1 2 over + +", "f");
+    assert(ok && ctx.stack.count == 1 && ctx.stack[0].ts == 4000, "over plus plus");
+    ok = eval_content(*ctx, "drop 3 dup +", "f");
+    assert(ok && ctx.stack.count == 1 && ctx.stack[0].ts == 6000, "dup plus");
+    ok = eval_content(*ctx, "drop 1 2 swap", "f");
+    assert(ok && ctx.stack.count == 2 && ctx.stack[0].ts == 2000 && ctx.stack[1].ts == 1000, "swap order");
+    ctx_free(*ctx);
+    free_commands();
+}
+
+test_stack_errors :: () @test {
+    ctx: Ctx;
+    ok := eval_content(*ctx, "\"x\" 1 +", "f");
+    assert(!ok && ctx.failed && ctx.stack.count == 0 && ctx.diagnostics.count == 2, "type mismatch");
+    assert(std_str.contains(ctx.diagnostics[0], "Expected timestamp but got string literal"), "type msg");
+    assert(std_str.contains(ctx.diagnostics[1], "type check failed for addition"), "addition msg");
+    diag_clear(*ctx);
+    ctx.failed = false;
+    ok = eval_content(*ctx, "dup", "f");
+    assert(!ok && ctx.failed && ctx.diagnostics.count == 1, "arity fail");
+    assert(std_str.equal(ctx.diagnostics[0], "f:1:1: Expected 1 arguments but got 0"), "arity msg");
+    diag_clear(*ctx);
+    ctx.failed = false;
+    ok = eval_content(*ctx, "frobnicate", "f");
+    assert(!ok && std_str.equal(ctx.diagnostics[0], "f:1:1: ERROR: Unknown command frobnicate"), "unknown command");
+    diag_clear(*ctx);
+    ctx.failed = false;
+    ok = eval_content(*ctx, "[", "f");
+    assert(!ok && std_str.equal(ctx.diagnostics[0], "f:1:1: ERROR: Unexpected token open bracket"), "unexpected token");
+    ctx_free(*ctx);
+    free_commands();
+}
+
+test_state_chapter_chunk :: () @test {
+    ctx: Ctx;
+    ok := eval_content(*ctx, "\"vid.mp4\" input\n0 \"Intro\" chapter\n0 10 chunk\nunfinished\nblur\n\"-x\" chunk_outf", "f");
+    assert(ok && !ctx.failed, "snippet ok");
+    assert(ctx.chunks.count == 1 && ctx.chunks[0].start == 0 && ctx.chunks[0].end == 10000, "chunk times");
+    assert(std_str.equal(ctx.chunks[0].input_path, "vid.mp4"), "chunk input");
+    assert(ctx.chunks[0].unfinished && ctx.chunks[0].blur, "flags");
+    assert(ctx.chunks[0].extra_out_flags.count == 1 && std_str.equal(ctx.chunks[0].extra_out_flags[0].text, "-x"), "chunk flag");
+    assert(ctx.chapters.count == 1 && ctx.chapters[0].timestamp == 0 && std_str.equal(ctx.chapters[0].label, "Intro"), "chapter emitted");
+    assert(ctx.pending.count == 0 && ctx.stack.count == 0, "clean state");
+    assert(finish_checks(*ctx), "finish ok");
+    assert(std_str.equal(ctx.chunks[0].input_path, "vid.mp4"), "still there");
+    ctx_free(*ctx);
+    free_commands();
+}
+
+test_sha1_and_chunk_hash :: () @test {
+    h := sha1_hex("abc");
+    assert(std_str.equal(h, "a9993e364706816aba3e25717850c26c9cd0d89d"), "sha1 abc");
+    free_str(h);
+    h = sha1_hex("");
+    assert(std_str.equal(h, "da39a3ee5e6b4b0d3255bfef95601890afd80709"), "sha1 empty");
+    free_str(h);
+    ctx: Ctx;
+    ck := Chunk{start = 0, end = 0};
+    h = chunk_hash_hex(ck, *ctx);
+    assert(std_str.equal(h, "9833988157cc9f49367297054c2ef2085b57c6cc"), "default chunk hash");
+    free_str(h);
+}
+
+test_csv_parse :: () @test {
+    content := "time,user_name,user_color,message\n5,alice,#FF0000,\"hello, world\"\n5,bob,#00FF00,second\n-2,carol,#0000FF,\n";
+    groups, ok, diag := parse_csv_content(content, "csv");
+    assert(ok && diag.count == 0, "parse ok");
+    assert(groups.count == 2, "two groups");
+    assert(groups[0].time_offset == -2000 && groups[0].messages.count == 1, "negative first");
+    assert(std_str.equal(groups[0].messages[0].nickname, "carol"), "carol nick");
+    assert(std_str.equal(groups[0].messages[0].color, "#0000FF"), "carol color");
+    assert(groups[0].messages[0].text.count == 0, "carol empty text");
+    assert(groups[1].time_offset == 5000 && groups[1].messages.count == 2, "compressed group");
+    assert(std_str.equal(groups[1].messages[0].nickname, "alice"), "alice first");
+    assert(std_str.equal(groups[1].messages[0].text, "hello, world"), "alice unquote");
+    assert(std_str.equal(groups[1].messages[1].nickname, "bob"), "bob second");
+    assert(std_str.equal(groups[1].messages[1].text, "second"), "bob text");
+    free_groups(*groups);
+
+    content2 := "time,user_name,user_color,message\n7,nick\n\n9,after,blank\n";
+    groups2, ok2, diag2 := parse_csv_content(content2, "csv");
+    assert(ok2 && groups2.count == 1 && groups2[0].time_offset == 7000, "blank stops");
+    assert(std_str.equal(groups2[0].messages[0].nickname, "nick"), "nick");
+    assert(std_str.equal(groups2[0].messages[0].color, ""), "missing color empty");
+    assert(std_str.equal(groups2[0].messages[0].text, ""), "missing text empty");
+    free_groups(*groups2);
+}
+
+test_csv_invalid_and_time_prefix :: () @test {
+    v, ok := parse_time_prefix("+12xyz");
+    assert(ok && v == 12000, "plus prefix");
+    v, ok = parse_time_prefix("-3");
+    assert(ok && v == -3000, "minus");
+    v, ok = parse_time_prefix("x5");
+    assert(!ok, "bad start");
+    v, ok = parse_time_prefix("");
+    assert(!ok, "empty");
+    v, ok = parse_time_prefix("+");
+    assert(!ok, "sign only");
+    groups, gok, diag := parse_csv_content("time,user_name,user_color,message\nabc,#000000,msg\n", "csvfile.csv");
+    assert(!gok && groups.count == 0, "invalid timestamp fails");
+    assert(std_str.equal(diag, "csvfile.csv:1: invalid timestamp"), "invalid timestamp diag");
+    free_str(diag);
+    free_groups(*groups);
+    groups2, gok2, diag2 := parse_csv_content("time,user_name,user_color,message\n", "csvfile.csv");
+    assert(gok2 && diag2.count == 0 && groups2.count == 0, "header only");
+    free_groups(*groups2);
+}
+
+test_slice_bounds :: () @test {
+    content := "time,user_name,user_color,message\n1,a,#000000,one\n2,b,#000000,two\n3,c,#000000,three\n";
+    groups, ok, diag := parse_csv_content(content, "c");
+    assert(ok && groups.count == 3, "groups");
+    lo, hi := slice_indices(groups, 1000, 3000);
+    assert(lo == 0 && hi == 3, "full inclusive");
+    lo, hi = slice_indices(groups, 1500, 2500);
+    assert(lo == 1 && hi == 2, "middle");
+    lo, hi = slice_indices(groups, 1000, 1000);
+    assert(lo == 0 && hi == 1, "start boundary");
+    lo, hi = slice_indices(groups, 3000, 3000);
+    assert(lo == 2 && hi == 3, "end boundary");
+    lo, hi = slice_indices(groups, 3001, 4000);
+    assert(lo == 3 && hi == 3, "past end");
+    lo, hi = slice_indices(groups, 0, 500);
+    assert(lo == 0 && hi == 0, "before start");
+    lo, hi = slice_indices(groups, 500, 1000);
+    assert(lo == 0 && hi == 1, "lower inclusive");
+    free_groups(*groups);
+}
+
+test_xml_escape :: () @test {
+    orig := "a\"b&c'd<e>\xE2\x80\x8B\n\t";
+    esc := escape_xml(orig);
+    expected := "a&quot;b&amp;c&apos;d&lt;e&gt;\xE2\x80\x8B\n\t";
+    assert(std_str.equal(esc, expected), "escape xml");
+    dec := xml_decode_slice(esc);
+    assert(std_str.equal(dec, orig), "decode roundtrip");
+    free_str(dec);
+    dec = xml_decode_slice("&amp;lt;");
+    assert(std_str.equal(dec, "&lt;"), "single pass");
+    free_str(dec);
+    dec = xml_decode_slice("plain text");
+    assert(std_str.equal(dec, "plain text"), "plain");
+    free_str(dec);
+    free_str(esc);
+}
+
+test_colors :: () @test {
+    c := parse_hex_color("");
+    assert(c.r == 0 && c.g == 0 && c.b == 0 && c.a == 0, "empty color");
+    c = parse_hex_color("#0000FF");
+    assert(c.r == 0 && c.g == 0 && c.b == 255 && c.a == 254, "blue");
+    h := to_hex_string(c);
+    assert(std_str.equal(h, "#0000FF"), "blue hex");
+    free_str(h);
+    c = parse_hex_color("#abc");
+    assert(c.r == 170 && c.g == 187 && c.b == 204 && c.a == 254, "short rgb");
+    h = to_hex_string(c);
+    assert(std_str.equal(h, "#AABBCC"), "short rgb hex");
+    free_str(h);
+    c = parse_hex_color("#abcd");
+    assert(c.r == 170 && c.g == 187 && c.b == 204 && c.a == 221, "short rgba");
+    h = to_hex_string(c);
+    assert(std_str.equal(h, "#AABBCCDD"), "short rgba hex");
+    free_str(h);
+    c = parse_hex_color("#12");
+    assert(c.r == 0 && c.g == 0 && c.b == 0 && c.a == 0, "bad length");
+    h = to_hex_string(Color{r = 254, g = 254, b = 254, a = 254});
+    assert(std_str.equal(h, "#FEFEFE"), "opaque white");
+    free_str(h);
+    h = to_hex_string(Color{r = 254, g = 254, b = 254, a = 0});
+    assert(std_str.equal(h, "#FEFEFE00"), "transparent white");
+    free_str(h);
+    h = to_hex_string(Color{r = 0, g = 0, b = 0, a = 254});
+    assert(std_str.equal(h, "#000000"), "black");
+    free_str(h);
+    h = to_hex_string(parse_hex_color("#1dbedb"));
+    assert(std_str.equal(h, "#1DBEDB"), "lowercase");
+    free_str(h);
+}
+
+test_wrap :: () @test {
+    wr := wrap_message("user", ": ", "hello world", 25);
+    assert(std_str.equal(wr.username, "user"), "wrap user");
+    assert(wr.lines.count == 1 && std_str.equal(wr.lines[0], ": hello world"), "wrap simple");
+    free_wrap(*wr);
+    wr = wrap_message("abcdefghij", ": ", "hi", 5);
+    assert(std_str.equal(wr.username, "abcde"), "wrap long user");
+    assert(wr.lines.count == 2 && std_str.equal(wr.lines[0], "") && std_str.equal(wr.lines[1], ": hi"), "wrap long user lines");
+    free_wrap(*wr);
+    wr = wrap_message("u", "-", "abcdef", 4);
+    assert(wr.lines.count == 2 && std_str.equal(wr.lines[0], "-ab") && std_str.equal(wr.lines[1], "cdef"), "wrap long word");
+    free_wrap(*wr);
+}
+
+run_all :: () {
+    test_lexer_tokens();
+    test_lexer_string_escapes();
+    test_lexer_errors();
+    test_timestamp_errors();
+    test_timestamp_values();
+    test_timestamp_formats();
+    test_stack_functions();
+    test_stack_errors();
+    test_state_chapter_chunk();
+    test_sha1_and_chunk_hash();
+    test_csv_parse();
+    test_csv_invalid_and_time_prefix();
+    test_slice_bounds();
+    test_xml_escape();
+    test_colors();
+    test_wrap();
+}
+
+#run run_all();

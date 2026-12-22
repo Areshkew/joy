@@ -1,0 +1,377 @@
+// check_build: tests of build.joy and the build module.
+//
+// Each folder of tests/joy2/build/ is a project: a build.joy, its source
+// files and test.txt, which says what "joyc build" (no input files, run in
+// a copy of the folder) must give:
+//
+//     exe: <name>      the .exe it must write, which must exit with
+//     exit: <n>        this code (and print expected.out's bytes and write
+//                      expected.err's to standard error, if the folder has
+//                      those files)
+//     linux: <name>    the same for a program for Linux x64, run in WSL
+//     dll: <name>      the .dll it must write, which must export
+//     exports: <names> these names, in this order
+//     obj: <name>      the x64 COFF .obj it must write
+//     so: <name>       the ELF shared library it must write (tests/abi/check_so.joy tests what is in one)
+//     wasm: <name>     the WebAssembly module it must write (tests/wasm runs modules)
+//     error: E0801     joyc exits with 1 and reports this code
+//     joyc-exit: <n>   joyc exits with this code
+//
+// Usage: joy run tests/joyc/check_build.joy [-- --joyc <exe>]
+// Work files go to tests/work/check_build/.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+map :: #import "std/map";
+
+absolute_path :: (p: string) -> string {
+    if kit.is_absolute(p) { return p; }
+    return os.join(os.current_directory(), p);
+}
+
+head :: (s: string, n: s64) -> string {
+    if n < s.count { return s[0..<n]; }
+    return s;
+}
+
+join_two :: (a: string, b: string) -> string {
+    text: str.Builder;
+    str.append(*text, a);
+    str.append(*text, b);
+    return str.to_string(*text);
+}
+
+py_str_repr :: (s: string) -> string {
+    has_single := false;
+    has_double := false;
+    for c in s {
+        if c == #char "'" { has_single = true; }
+        if c == #char "\"" { has_double = true; }
+    }
+    use_double := has_single && !has_double;
+    quote: u8 = #char "'";
+    if use_double { quote = #char "\""; }
+    out: str.Builder;
+    str.append_byte(*out, quote);
+    digits := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" {
+            str.append(*out, "\\\\");
+        } else if c == quote {
+            str.append_byte(*out, #char "\\");
+            str.append_byte(*out, quote);
+        } else if c == 9 {
+            str.append(*out, "\\t");
+        } else if c == 10 {
+            str.append(*out, "\\n");
+        } else if c == 13 {
+            str.append(*out, "\\r");
+        } else if c < 32 || c == 127 {
+            str.append(*out, "\\x");
+            str.append_byte(*out, digits[c >> 4]);
+            str.append_byte(*out, digits[c & 15]);
+        } else {
+            str.append_byte(*out, c);
+        }
+    }
+    str.append_byte(*out, quote);
+    return str.to_string(*out);
+}
+
+py_bytes_repr :: (s: string) -> string {
+    has_single := false;
+    has_double := false;
+    for c in s {
+        if c == #char "'" { has_single = true; }
+        if c == #char "\"" { has_double = true; }
+    }
+    use_double := has_single && !has_double;
+    quote: u8 = #char "'";
+    if use_double { quote = #char "\""; }
+    out: str.Builder;
+    str.append(*out, "b");
+    str.append_byte(*out, quote);
+    digits := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" {
+            str.append(*out, "\\\\");
+        } else if c == quote {
+            str.append_byte(*out, #char "\\");
+            str.append_byte(*out, quote);
+        } else if c == 9 {
+            str.append(*out, "\\t");
+        } else if c == 10 {
+            str.append(*out, "\\n");
+        } else if c == 13 {
+            str.append(*out, "\\r");
+        } else if c >= 32 && c < 127 {
+            str.append_byte(*out, c);
+        } else {
+            str.append(*out, "\\x");
+            str.append_byte(*out, digits[c >> 4]);
+            str.append_byte(*out, digits[c & 15]);
+        }
+    }
+    str.append_byte(*out, quote);
+    return str.to_string(*out);
+}
+
+py_list_repr :: (items: []string) -> string {
+    out: str.Builder;
+    str.append(*out, "[");
+    for item, i in items {
+        if i > 0 { str.append(*out, ", "); }
+        str.append(*out, py_str_repr(item));
+    }
+    str.append(*out, "]");
+    return str.to_string(*out);
+}
+
+split_whitespace :: (text: string) -> [..]string {
+    out: [..]string;
+    i := 0;
+    while i < text.count {
+        while i < text.count && str.is_space(text[i]) { i += 1; }
+        start := i;
+        while i < text.count && !str.is_space(text[i]) { i += 1; }
+        if i > start { array_add(*out, text[start..<i]); }
+    }
+    return out;
+}
+
+string_list_equal :: (a: []string, b: []string) -> bool {
+    if a.count != b.count { return false; }
+    for x, i in a {
+        if !str.equal(x, b[i]) { return false; }
+    }
+    return true;
+}
+
+norm_crlf :: (s: string) -> string {
+    return kit.replace(s, "\r\n", "\n");
+}
+
+read_u :: (b: string, pos: s64, n: s64) -> s64 {
+    value := 0;
+    for i in 0..<n {
+        idx := pos + i;
+        part: u64 = 0;
+        if idx >= 0 && idx < b.count { part = cast(u64) b[idx]; }
+        value = value | cast(s64) (part << cast(u64) (8 * i));
+    }
+    return value;
+}
+
+slice_equals :: (b: string, pos: s64, want: string) -> bool {
+    if pos < 0 || pos + want.count > b.count { return false; }
+    return str.equal(b[pos..<pos + want.count], want);
+}
+
+rva_to_offset :: (b: string, pe: s64, sections: s64, rva: s64) -> s64 {
+    section_count := read_u(b, pe + 6, 2);
+    for i in 0..<section_count {
+        s := sections + 40 * i;
+        va := read_u(b, s + 12, 4);
+        if rva >= va && rva < va + read_u(b, s + 8, 4) {
+            return rva - va + read_u(b, s + 20, 4);
+        }
+    }
+    return -1;
+}
+
+read_cstr :: (b: string, pos: s64) -> string {
+    if pos < 0 || pos >= b.count { return ""; }
+    end_idx := pos;
+    while end_idx < b.count && b[end_idx] != 0 { end_idx += 1; }
+    return b[pos..<end_idx];
+}
+
+dll_exports :: (b: string) -> [..]string, bool {
+    none: [..]string;
+    pe := read_u(b, 0x3C, 4);
+    if !slice_equals(b, pe, "PE\0\0") { return none, false; }
+    if (read_u(b, pe + 0x16, 2) & 0x2000) == 0 { return none, false; }
+    opt := pe + 24;
+    sections := opt + read_u(b, pe + 20, 2);
+    d_rva := read_u(b, opt + 112, 4);
+    d := rva_to_offset(b, pe, sections, d_rva);
+    if d < 0 { return none, false; }
+    names_rva := read_u(b, d + 32, 4);
+    names := rva_to_offset(b, pe, sections, names_rva);
+    if names < 0 { return none, false; }
+    count := read_u(b, d + 24, 4);
+    out: [..]string;
+    for i in 0..<count {
+        name_rva := read_u(b, names + 4 * i, 4);
+        name_off := rva_to_offset(b, pe, sections, name_rva);
+        array_add(*out, read_cstr(b, name_off));
+    }
+    return out, true;
+}
+
+has_key :: (m: *map.Map(string, string), key: string) -> bool {
+    v, found := map.get(m, key);
+    return found;
+}
+
+run_case :: (joyc: string, folder: string, work_base: string) -> string {
+    want: map.Map(string, string);
+    text := kit.read(kit.path(folder, "test.txt"));
+    for line in kit.lines(text) {
+        if str.trim(line).count == 0 { continue; }
+        colon := str.find_byte(line, #char ":");
+        if colon < 0 { continue; }
+        key_text := str.trim(line[0..<colon]);
+        val_text := str.trim(line[colon + 1..<line.count]);
+        map.put(*want, key_text, val_text);
+    }
+    folder_name := os.base_name(folder);
+    work := kit.path(work_base, folder_name);
+    kit.remove_tree(work);
+    kit.copy_tree(folder, work);
+    exe_rel, has_exe := map.get(*want, "exe");
+    system := kit.host();
+    if !has_exe {
+        exe_rel, has_exe = map.get(*want, "linux");
+        if kit.on_windows() { system = .LINUX; }
+    }
+    command := kit.words(joyc, "build");
+    if !kit.on_windows() {
+        // The .dll and the .obj are for Windows; a program is one of the host.
+        if has_key(*want, "dll") || has_key(*want, "obj") {
+            array_add(*command, "--target");
+            array_add(*command, "windows-x64");
+        }
+    }
+    joyc_res := kit.run(command, work, "", 120000);
+    err_text := join_two(joyc_res.errors, joyc_res.output);
+
+    exit_val, has_jc_exit := map.get(*want, "joyc-exit");
+    if has_jc_exit {
+        want_code, code_ok := str.to_int(exit_val);
+        if !code_ok || joyc_res.exit_code != want_code {
+            return fmt.sprint("joyc exit %, want %: %", joyc_res.exit_code, exit_val, head(err_text, 300));
+        }
+        return "";
+    }
+    err_val, has_error := map.get(*want, "error");
+    if has_error {
+        marker := fmt.sprint("error %:", err_val);
+        if joyc_res.exit_code != 1 || !str.contains(err_text, marker) {
+            return fmt.sprint("joyc exit %, want 1 with %: %", joyc_res.exit_code, err_val, head(err_text, 300));
+        }
+        return "";
+    }
+    if joyc_res.exit_code != 0 {
+        return fmt.sprint("joyc exit %: %", joyc_res.exit_code, head(err_text, 300));
+    }
+    obj_rel, has_obj := map.get(*want, "obj");
+    if has_obj {
+        obj_path := kit.path(work, obj_rel);
+        if !os.exists(obj_path) {
+            return fmt.sprint("no x64 % was written", obj_rel);
+        }
+        obj_data, obj_ok := os.read_file(obj_path);
+        if !obj_ok || obj_data.count < 2 || obj_data[0] != 0x64 || obj_data[1] != 0x86 {
+            return fmt.sprint("no x64 % was written", obj_rel);
+        }
+        return "";
+    }
+    so_rel, has_so := map.get(*want, "so");
+    if has_so {
+        so_data, so_ok := os.read_file(kit.path(work, so_rel));
+        // "\x7FELF", and the type ET_DYN at byte 16.
+        if !so_ok || so_data.count < 64 || so_data[0] != 0x7F || !str.equal(so_data[1..<4], "ELF") || so_data[16] != 3 {
+            return fmt.sprint("no ELF shared library % was written", so_rel);
+        }
+        return "";
+    }
+    wasm_rel, has_wasm := map.get(*want, "wasm");
+    if has_wasm {
+        wasm_data, wasm_ok := os.read_file(kit.path(work, wasm_rel));
+        if !wasm_ok || wasm_data.count < 8 || wasm_data[0] != 0 || !str.equal(wasm_data[1..<4], "asm") {
+            return fmt.sprint("no WebAssembly module % was written", wasm_rel);
+        }
+        return "";
+    }
+    dll_rel, has_dll := map.get(*want, "dll");
+    if has_dll {
+        dll_path := kit.path(work, dll_rel);
+        if !os.exists(dll_path) {
+            return fmt.sprint("no % was written", dll_rel);
+        }
+        dll_data, dll_ok := os.read_file(dll_path);
+        if !dll_ok { dll_data = ""; }
+        export_names, is_dll := dll_exports(dll_data);
+        export_val, has_exports := map.get(*want, "exports");
+        want_names: [..]string;
+        if has_exports { want_names = split_whitespace(export_val); }
+        if !is_dll {
+            return fmt.sprint("% exports None", dll_rel);
+        }
+        if !string_list_equal(export_names, want_names) {
+            return fmt.sprint("% exports %", dll_rel, py_list_repr(export_names));
+        }
+        return "";
+    }
+    if !has_exe { return fmt.sprint("no exe in test.txt"); }
+    exe_path := kit.path(work, exe_rel);
+    if !os.exists(exe_path) && !kit.on_windows() && str.ends_with(exe_rel, ".exe") {
+        exe_path = exe_path[0..<exe_path.count - 4];     // the name that joyc gives it
+    }
+    if !os.exists(exe_path) {
+        return fmt.sprint("no % was written", exe_rel);
+    }
+    exe_res := kit.run(kit.program(exe_path, system), work, "", 60000);
+    exe_exit_val, has_exit := map.get(*want, "exit");
+    want_exit, exit_ok := str.to_int(exe_exit_val);
+    if !exit_ok || exe_res.exit_code != want_exit {
+        return fmt.sprint("% exit %, want %", exe_rel, exe_res.exit_code, exe_exit_val);
+    }
+    out_file := kit.path(folder, "expected.out");
+    if os.exists(out_file) {
+        out_bytes, out_ok := os.read_file(out_file);
+        if out_ok && !str.equal(exe_res.output, out_bytes) {
+            return fmt.sprint("% printed %", exe_rel, py_bytes_repr(head(exe_res.output, 200)));
+        }
+    }
+    err_file := kit.path(folder, "expected.err");
+    if os.exists(err_file) {
+        err_bytes, err_ok := os.read_file(err_file);
+        if err_ok && !str.equal(norm_crlf(exe_res.errors), norm_crlf(err_bytes)) {
+            return fmt.sprint("% wrote % to standard error", exe_rel, py_bytes_repr(head(exe_res.errors, 200)));
+        }
+    }
+    return "";
+}
+
+main :: () -> s64 {
+    root_dir := kit.root();
+    opts := kit.options();
+    joyc_arg := kit.option(*opts, "--joyc", kit.path(root_dir, "build", "joyc", kit.exe_name("joyc")));
+    kit.rest(*opts);
+    joyc := absolute_path(joyc_arg);
+    work_base := kit.path(root_dir, "tests", "work", "check_build");
+    kit.make_dirs(work_base);
+    cases_dir := kit.path(root_dir, "tests", "joy2", "build");
+    failed_count := 0;
+    total_count := 0;
+    for one_name in kit.names(cases_dir) {
+        one_folder := kit.path(cases_dir, one_name);
+        if !os.is_directory(one_folder) { continue; }
+        if !os.exists(kit.path(one_folder, "test.txt")) { continue; }
+        total_count += 1;
+        problem := run_case(joyc, one_folder, work_base);
+        if problem.count == 0 {
+            print("PASS %\n", one_name);
+        } else {
+            print("FAIL %: %\n", one_name, problem);
+            failed_count += 1;
+        }
+    }
+    print("check_build: % projects, % failed\n", total_count, failed_count);
+    if failed_count > 0 { return 1; }
+    return 0;
+}

@@ -1,0 +1,834 @@
+// gen_expr.joy: code for expressions. See gen.joy for how values are
+// kept.
+
+// State of the procedure being written.
+g_proc: *Decl;
+g_locals: s64;          // L: bytes of locals, a multiple of 8
+g_depth: s64;           // value slots in use
+g_max_depth: s64;
+g_agg: s64;             // bytes of struct memory in use by this statement
+g_max_agg: s64;
+g_max_args: s64;        // most argument slots of one call
+
+// A failed bounds check jumps to a stub at the end of the procedure.
+FailStub :: struct {
+    label: s64;
+    str: s64;
+    len: s64;
+}
+g_fails: List;          // *FailStub
+
+// --- Value slots and struct memory ---
+
+emit_slot :: (k: s64) {
+    emit_rbp(g_locals + 8 * (k + 1));
+}
+
+// Saves rax in a new value slot and returns its number.
+temp_push :: () -> s64 {
+    k := g_depth;
+    g_depth = g_depth + 1;
+    if g_depth > g_max_depth { g_max_depth = g_depth; }
+    emit_ins("mov ");
+    emit_slot(k);
+    emit(", rax\n");
+    return k;
+}
+
+// "\t<ins>, <slot k>\n", for example "mov rcx" and a slot.
+emit_from_slot :: (ins: *u8, k: s64) {
+    emit_ins(ins);
+    emit(", ");
+    emit_slot(k);
+    emit_nl();
+}
+
+// Takes n bytes of struct memory for this statement. Returns X: the
+// memory is at [rbp-.A-X].
+agg_alloc :: (n: s64) -> s64 {
+    g_agg = g_agg + round_up(n, 8);
+    if g_agg > g_max_agg { g_max_agg = g_agg; }
+    return g_agg;
+}
+
+// [rbp-.A-X+off]
+emit_agg :: (x: s64, off: s64) {
+    emit("[rbp-.A-");
+    emit_dec(x);
+    if off != 0 {
+        emit("+");
+        emit_dec(off);
+    }
+    emit("]");
+}
+
+// "\tlea <reg>, [rbp-.A-X]\n"
+emit_agg_lea :: (reg: *u8, x: s64) {
+    emit_ins("lea ");
+    emit(reg);
+    emit(", ");
+    emit_agg(x, 0);
+    emit_nl();
+}
+
+// "\t<ins><v>\n" with a number.
+emit_ins_dec :: (ins: *u8, v: s64) {
+    emit_ins(ins);
+    emit_dec(v);
+    emit_nl();
+}
+
+// --- Loads, stores and normal form ---
+
+type_signed :: (t: *Type) -> bool {
+    return (t.kind == TY_INT || t.kind == TY_ENUM) && t.signed;
+}
+
+// Puts rax in normal form for type t after an operation.
+e_normalize :: (t: *Type) {
+    k := t.kind;
+    if k == TY_BOOL {
+        emit_line("movzx eax, al");
+        return;
+    }
+    if k != TY_INT && k != TY_ENUM { return; }
+    s := t.size;
+    if t.signed {
+        if s == 1 { emit_line("movsx rax, al"); }
+        else if s == 2 { emit_line("movsx rax, ax"); }
+        else if s == 4 { emit_line("movsxd rax, eax"); }
+    } else {
+        if s == 1 { emit_line("movzx eax, al"); }
+        else if s == 2 { emit_line("movzx eax, ax"); }
+        else if s == 4 { emit_line("mov eax, eax"); }
+    }
+}
+
+// rax = the value of type t at address rax. A struct value stays an
+// address.
+e_load :: (t: *Type) {
+    if is_aggregate(t) { return; }
+    s := t.size;
+    if type_signed(t) {
+        if s == 1 { emit_line("movsx rax, byte [rax]"); }
+        else if s == 2 { emit_line("movsx rax, word [rax]"); }
+        else if s == 4 { emit_line("movsxd rax, dword [rax]"); }
+        else { emit_line("mov rax, [rax]"); }
+        return;
+    }
+    e_load_bytes(s);
+}
+
+// rax = the s bytes at address rax, zero-extended.
+e_load_bytes :: (s: s64) {
+    if s == 1 { emit_line("movzx eax, byte [rax]"); }
+    else if s == 2 { emit_line("movzx eax, word [rax]"); }
+    else if s == 4 { emit_line("mov eax, [rax]"); }
+    else { emit_line("mov rax, [rax]"); }
+}
+
+// Stores the value rax of type t at address rcx. A struct value is
+// copied from address rax.
+e_store :: (t: *Type) {
+    if is_aggregate(t) {
+        e_copy(t.size);
+        return;
+    }
+    e_store_bytes(t.size);
+}
+
+e_store_bytes :: (s: s64) {
+    if s == 1 { emit_line("mov [rcx], al"); }
+    else if s == 2 { emit_line("mov [rcx], ax"); }
+    else if s == 4 { emit_line("mov [rcx], eax"); }
+    else { emit_line("mov [rcx], rax"); }
+}
+
+// Copies n bytes from address rax to address rcx. rsi and rdi keep
+// their values.
+e_copy :: (n: s64) {
+    if n % 8 == 0 && n <= 64 {
+        i: s64 = 0;
+        while i < n {
+            emit_ins("mov rdx, [rax+");
+            emit_dec(i);
+            emit("]\n");
+            emit_ins("mov [rcx+");
+            emit_dec(i);
+            emit("], rdx\n");
+            i = i + 8;
+        }
+        return;
+    }
+    emit_line("mov r10, rsi");
+    emit_line("mov r11, rdi");
+    emit_line("mov rsi, rax");
+    emit_line("mov rdi, rcx");
+    emit_ins_dec("mov ecx, ", n);
+    emit_line("rep movsb");
+    emit_line("mov rsi, r10");
+    emit_line("mov rdi, r11");
+}
+
+// Sets n bytes at address rcx to zero. rdi keeps its value.
+e_zero :: (n: s64) {
+    if n == 1 { emit_line("mov byte [rcx], 0"); return; }
+    if n == 2 { emit_line("mov word [rcx], 0"); return; }
+    if n == 4 { emit_line("mov dword [rcx], 0"); return; }
+    if n % 8 == 0 && n <= 64 {
+        i: s64 = 0;
+        while i < n {
+            emit_ins("mov qword [rcx+");
+            emit_dec(i);
+            emit("], 0\n");
+            i = i + 8;
+        }
+        return;
+    }
+    emit_line("mov r11, rdi");
+    emit_line("mov rdi, rcx");
+    emit_line("xor eax, eax");
+    emit_ins_dec("mov ecx, ", n);
+    emit_line("rep stosb");
+    emit_line("mov rdi, r11");
+}
+
+// --- Places ---
+
+// "\t<ins> <reg>, <address of variable d>\n": lea for a local, global or
+// parameter, or mov for a parameter that holds a pointer to its value.
+emit_var_addr :: (reg: *u8, d: *Decl) {
+    k := d.kind;
+    if k == DK_PARAM && d.indirect { emit_ins("mov "); } else { emit_ins("lea "); }
+    emit(reg);
+    emit(", ");
+    if k == DK_LOCAL {
+        emit_rbp(d.offset);
+    } else if k == DK_PARAM {
+        emit_rbp(0 - 16 - 8 * d.offset);
+    } else {
+        emit("[");
+        emit_sym("G", d);
+        emit("]");
+    }
+    emit_nl();
+}
+
+// rax = the address of place e. For a struct value that is not a place
+// (a call result, a literal), the address of its memory.
+gen_addr :: (e: *Node) {
+    k := e.kind;
+    if k == N_NAME {
+        emit_var_addr("rax", e.decl);
+    } else if k == N_FIELD {
+        gen_expr(e.a);
+        if e.ival != 0 { emit_ins_dec("add rax, ", e.ival); }
+    } else if k == N_INDEX {
+        gen_index_addr(e);
+    } else if k == N_DEREF {
+        gen_expr(e.a);
+    } else {
+        gen_expr(e);
+    }
+}
+
+// A stub that reports a failed bounds check at pos. Returns its label.
+bounds_fail_label :: (pos: s64) -> s64 {
+    text: Buf;
+    buf_init(*text, 128, null);
+    buf_pos(*text, pos);
+    buf_cstr(*text, ": bounds check failed\n");
+    f := cast(*FailStub) mem_alloc(size_of(FailStub));
+    f.label = new_label();
+    f.str = add_str(text.data, text.len, false);
+    f.len = text.len;
+    list_push(*g_fails, cast(s64) f);
+    return f.label;
+}
+
+// rax = rax + rcx * size.
+e_scale_add :: (size: s64) {
+    if size == 1 || size == 2 || size == 4 || size == 8 {
+        emit_ins("lea rax, [rax+rcx*");
+        emit_dec(size);
+        emit("]\n");
+    } else {
+        emit_ins("imul rcx, rcx, ");
+        emit_dec(size);
+        emit_nl();
+        emit_line("add rax, rcx");
+    }
+}
+
+// Evaluates a, then b. Leaves a in rax and b in rcx.
+gen_operands :: (a: *Node, b: *Node) {
+    gen_expr(a);
+    if b.kind == N_CONST {
+        emit_ins("mov rcx, ");
+        emit_dec(const_value_bits(b));
+        emit_nl();
+        return;
+    }
+    k := temp_push();
+    gen_expr(b);
+    emit_line("mov rcx, rax");
+    emit_from_slot("mov rax", k);
+    g_depth = g_depth - 1;
+}
+
+// The 64 bits of a constant node in normal form.
+const_value_bits :: (e: *Node) -> s64 {
+    if is_float(e.ty) { return e.ival; }
+    return const_bits(e.neg, e.ival);
+}
+
+// rax = the address of element a[b]. Slices and fixed arrays check
+// 0 <= b < count (joy1.md section 5).
+gen_index_addr :: (e: *Node) {
+    bt := e.a.ty;
+    gen_operands(e.a, e.b);
+    if bt.kind == TY_SLICE {
+        emit_line("cmp rcx, [rax+8]");
+        emit_jump("jae", bounds_fail_label(e.pos));
+        emit_line("mov rax, [rax]");
+    } else if bt.kind == TY_ARRAY {
+        emit_ins_dec("cmp rcx, ", bt.count);
+        emit_jump("jae", bounds_fail_label(e.pos));
+    }
+    e_scale_add(bt.elem.size);
+}
+
+// --- Expressions ---
+
+gen_expr :: (e: *Node) {
+    k := e.kind;
+    if k == N_CONST {
+        v := const_value_bits(e);
+        if v == 0 {
+            emit_line("xor eax, eax");
+        } else {
+            emit_ins("mov rax, ");
+            emit_dec(v);
+            emit_nl();
+        }
+    } else if k == N_STRING {
+        label := add_str(e.str, e.str_len, e.ty == ty_string);
+        if e.ty == ty_string { emit_ins("lea rax, [SL"); } else { emit_ins("lea rax, [S"); }
+        emit_dec(label);
+        emit("]\n");
+    } else if k == N_BOOL {
+        if e.ival == 0 { emit_line("xor eax, eax"); } else { emit_line("mov eax, 1"); }
+    } else if k == N_NULL {
+        emit_line("xor eax, eax");
+    } else if k == N_NAME {
+        d := e.decl;
+        if d.kind == DK_PROC {
+            emit_ins("lea rax, [");
+            emit_sym("P", d);
+            emit("]\n");
+        } else if d.kind == DK_FOREIGN {
+            emit_ins("mov rax, [");
+            emit_sym("F", d);
+            emit("]\n");
+        } else {
+            emit_var_addr("rax", d);
+            e_load(e.ty);
+        }
+    } else if k == N_FIELD || k == N_INDEX || k == N_DEREF {
+        gen_addr(e);
+        e_load(e.ty);
+    } else if k == N_SLICING {
+        gen_slicing(e);
+    } else if k == N_TO_SLICE {
+        gen_expr(e.a);
+        x := agg_alloc(16);
+        emit_ins("mov ");
+        emit_agg(x, 0);
+        emit(", rax\n");
+        emit_ins("mov qword ");
+        emit_agg(x, 8);
+        emit(", ");
+        emit_dec(e.a.ty.count);
+        emit_nl();
+        emit_agg_lea("rax", x);
+    } else if k == N_UNARY {
+        gen_unary(e);
+    } else if k == N_BINARY {
+        gen_binary(e);
+    } else if k == N_CALL {
+        gen_call(e);
+    } else if k == N_CAST {
+        gen_cast(e);
+    } else if k == N_LITERAL {
+        gen_literal(e);
+    }
+}
+
+gen_unary :: (e: *Node) {
+    op := e.op;
+    if op == #char "*" {
+        gen_addr(e.a);
+        return;
+    }
+    gen_expr(e.a);
+    t := e.ty;
+    if op == #char "!" {
+        emit_line("xor eax, 1");
+    } else if op == #char "~" {
+        emit_line("not rax");
+        e_normalize(t);
+    } else if is_float(t) {
+        if t.size == 4 { emit_line("btc eax, 31"); } else { emit_line("btc rax, 63"); }
+    } else {
+        emit_line("neg rax");
+        e_normalize(t);
+    }
+}
+
+// The condition code of a comparison: signed, unsigned (b, a), or as
+// left by ucomisd (above means greater).
+cc_of :: (op: s64, signed: bool) -> *u8 {
+    if op == P_EQ { return "e"; }
+    if op == P_NE { return "ne"; }
+    if signed {
+        if op == #char "<" { return "l"; }
+        if op == P_LE { return "le"; }
+        if op == #char ">" { return "g"; }
+        return "ge";
+    }
+    if op == #char "<" { return "b"; }
+    if op == P_LE { return "be"; }
+    if op == #char ">" { return "a"; }
+    return "ae";
+}
+
+// The comparison that is true exactly when op is false (for integers).
+inverse_op :: (op: s64) -> s64 {
+    if op == P_EQ { return P_NE; }
+    if op == P_NE { return P_EQ; }
+    if op == #char "<" { return P_GE; }
+    if op == P_LE { return #char ">"; }
+    if op == #char ">" { return P_LE; }
+    return #char "<";
+}
+
+// "movq xmm0, rax" and "movq xmm1, rcx" (movd for f32).
+e_to_xmm :: (size: s64) {
+    if size == 4 {
+        emit_line("movd xmm0, eax");
+        emit_line("movd xmm1, ecx");
+    } else {
+        emit_line("movq xmm0, rax");
+        emit_line("movq xmm1, rcx");
+    }
+}
+
+e_from_xmm0 :: (size: s64) {
+    if size == 4 { emit_line("movd eax, xmm0"); } else { emit_line("movq rax, xmm0"); }
+}
+
+gen_binary :: (e: *Node) {
+    op := e.op;
+    if op == P_ANDAND || op == P_OROR {
+        // The left value, 0 or 1, is the result when the right side is
+        // not needed.
+        done := new_label();
+        gen_expr(e.a);
+        emit_line("test eax, eax");
+        if op == P_ANDAND { emit_jump("jz", done); } else { emit_jump("jnz", done); }
+        gen_expr(e.b);
+        emit_label(done);
+        return;
+    }
+    t := e.a.ty;
+    gen_operands(e.a, e.b);
+    if is_comparison(op) {
+        if is_float(t) {
+            gen_float_compare(op, t.size);
+            return;
+        }
+        emit_line("cmp rax, rcx");
+        emit_ins("set");
+        emit(cc_of(op, type_signed(t)));
+        emit(" al\n");
+        emit_line("movzx eax, al");
+        return;
+    }
+    if is_float(t) {
+        e_to_xmm(t.size);
+        emit_ins("");
+        if op == #char "+" { emit("add"); }
+        else if op == #char "-" { emit("sub"); }
+        else if op == #char "*" { emit("mul"); }
+        else { emit("div"); }
+        if t.size == 4 { emit("ss xmm0, xmm1\n"); } else { emit("sd xmm0, xmm1\n"); }
+        e_from_xmm0(t.size);
+        return;
+    }
+    if op == #char "+" { emit_line("add rax, rcx"); }
+    else if op == #char "-" { emit_line("sub rax, rcx"); }
+    else if op == #char "*" { emit_line("imul rax, rcx"); }
+    else if op == #char "&" { emit_line("and rax, rcx"); }
+    else if op == #char "|" { emit_line("or rax, rcx"); }
+    else if op == #char "^" { emit_line("xor rax, rcx"); }
+    else if op == P_SHL { emit_line("shl rax, cl"); }
+    else if op == P_SHR {
+        if t.signed { emit_line("sar rax, cl"); } else { emit_line("shr rax, cl"); }
+    } else {
+        gen_divide(op == #char "%", t);
+    }
+    e_normalize(t);
+}
+
+// rax = rax / rcx or rax % rcx. / truncates toward zero; % has the sign
+// of the left side. For s64, the minimum value / -1 wraps to the minimum
+// value and % -1 gives 0 (idiv would fault). Smaller types are computed
+// in 64 bits, where this cannot happen.
+gen_divide :: (remainder: bool, t: *Type) {
+    if !t.signed {
+        emit_line("xor edx, edx");
+        emit_line("div rcx");
+    } else if t.size == 8 {
+        other := new_label();
+        done := new_label();
+        emit_line("cmp rcx, -1");
+        emit_jump("jne", other);
+        if remainder { emit_line("xor eax, eax"); } else { emit_line("neg rax"); }
+        emit_jump("jmp", done);
+        emit_label(other);
+        emit_line("cqo");
+        emit_line("idiv rcx");
+        if remainder { emit_line("mov rax, rdx"); }
+        emit_label(done);
+        return;
+    } else {
+        emit_line("cqo");
+        emit_line("idiv rcx");
+    }
+    if remainder { emit_line("mov rax, rdx"); }
+}
+
+// IEEE comparisons: with NaN every comparison is false except !=.
+gen_float_compare :: (op: s64, size: s64) {
+    e_to_xmm(size);
+    ins: *u8 = "ucomisd ";
+    if size == 4 { ins = "ucomiss "; }
+    emit_ins(ins);
+    if op == #char "<" || op == P_LE { emit("xmm1, xmm0\n"); } else { emit("xmm0, xmm1\n"); }
+    if op == #char "<" || op == #char ">" {
+        emit_line("seta al");
+    } else if op == P_LE || op == P_GE {
+        emit_line("setae al");
+    } else if op == P_EQ {
+        emit_line("sete al");
+        emit_line("setnp cl");
+        emit_line("and al, cl");
+    } else {
+        emit_line("setne al");
+        emit_line("setp cl");
+        emit_line("or al, cl");
+    }
+    emit_line("movzx eax, al");
+}
+
+// Jumps to label when e is when; falls through otherwise.
+gen_branch :: (e: *Node, label: s64, when: bool) {
+    k := e.kind;
+    if k == N_BOOL {
+        if (e.ival == 1) == when { emit_jump("jmp", label); }
+        return;
+    }
+    if k == N_UNARY && e.op == #char "!" {
+        gen_branch(e.a, label, !when);
+        return;
+    }
+    if k == N_BINARY {
+        op := e.op;
+        if op == P_ANDAND || op == P_OROR {
+            if (op == P_ANDAND) != when {
+                // && jumping when false, || jumping when true: either side
+                // decides alone.
+                gen_branch(e.a, label, when);
+                gen_branch(e.b, label, when);
+            } else {
+                skip := new_label();
+                gen_branch(e.a, skip, !when);
+                gen_branch(e.b, label, when);
+                emit_label(skip);
+            }
+            return;
+        }
+        t := e.a.ty;
+        if is_comparison(op) && !is_float(t) {
+            gen_operands(e.a, e.b);
+            emit_line("cmp rax, rcx");
+            if !when { op = inverse_op(op); }
+            emit_ins("j");
+            emit(cc_of(op, type_signed(t)));
+            emit(" ");
+            emit_label_ref(label);
+            emit_nl();
+            return;
+        }
+    }
+    gen_expr(e);
+    emit_line("test eax, eax");
+    if when { emit_jump("jnz", label); } else { emit_jump("jz", label); }
+}
+
+// cast(T) x (joy0.md section 5, joy1.md section 3).
+gen_cast :: (e: *Node) {
+    gen_expr(e.a);
+    s := e.a.ty;
+    t := e.ty;
+    if s == t { return; }
+    if is_float(t) {
+        if is_float(s) {
+            if s.size == 4 {
+                emit_line("movd xmm0, eax");
+                emit_line("cvtss2sd xmm0, xmm0");
+                emit_line("movq rax, xmm0");
+            } else {
+                emit_line("movq xmm0, rax");
+                emit_line("cvtsd2ss xmm0, xmm0");
+                emit_line("movd eax, xmm0");
+            }
+            return;
+        }
+        gen_int_to_float(s, t.size);
+        return;
+    }
+    if is_float(s) {
+        gen_float_to_int(s.size, t);
+        e_normalize(t);
+        return;
+    }
+    if t.kind == TY_INT || t.kind == TY_ENUM { e_normalize(t); }
+}
+
+// An integer in rax to the nearest float of size bytes, in rax. Every
+// integer type but u64 fits a signed 64-bit conversion. A u64 of 2^63 or
+// more is halved first, keeping its low bit so the rounding is right.
+gen_int_to_float :: (s: *Type, size: s64) {
+    conv: *u8 = "cvtsi2sd xmm0, ";
+    add: *u8 = "addsd xmm0, xmm0";
+    if size == 4 {
+        conv = "cvtsi2ss xmm0, ";
+        add = "addss xmm0, xmm0";
+    }
+    if s.size == 8 && !type_signed(s) {
+        big := new_label();
+        done := new_label();
+        emit_line("test rax, rax");
+        emit_jump("js", big);
+        emit_ins(conv);
+        emit("rax\n");
+        emit_jump("jmp", done);
+        emit_label(big);
+        emit_line("mov rcx, rax");
+        emit_line("shr rcx, 1");
+        emit_line("and eax, 1");
+        emit_line("or rcx, rax");
+        emit_ins(conv);
+        emit("rcx\n");
+        emit_line(add);
+        emit_label(done);
+    } else {
+        emit_ins(conv);
+        emit("rax\n");
+    }
+    e_from_xmm0(size);
+}
+
+// A float of size bytes in rax to an integer, truncating toward zero.
+// For u64, values of 2^63 or more have 2^63 taken off first.
+gen_float_to_int :: (size: s64, t: *Type) {
+    conv: *u8 = "cvttsd2si rax, xmm0";
+    if size == 4 {
+        emit_line("movd xmm0, eax");
+        conv = "cvttss2si rax, xmm0";
+    } else {
+        emit_line("movq xmm0, rax");
+    }
+    if t.size == 8 && !type_signed(t) {
+        big := new_label();
+        done := new_label();
+        if size == 4 {
+            emit_line("mov ecx, 5F000000h");
+            emit_line("movd xmm1, ecx");
+            emit_line("ucomiss xmm0, xmm1");
+        } else {
+            emit_line("mov rcx, 43E0000000000000h");
+            emit_line("movq xmm1, rcx");
+            emit_line("ucomisd xmm0, xmm1");
+        }
+        emit_jump("jae", big);
+        emit_line(conv);
+        emit_jump("jmp", done);
+        emit_label(big);
+        if size == 4 { emit_line("subss xmm0, xmm1"); } else { emit_line("subsd xmm0, xmm1"); }
+        emit_line(conv);
+        emit_line("btc rax, 63");
+        emit_label(done);
+    } else {
+        emit_line(conv);
+    }
+}
+
+// s[lo..<hi]: checks 0 <= lo <= hi <= count, then makes the slice in
+// struct memory.
+gen_slicing :: (e: *Node) {
+    bt := e.a.ty;
+    gen_expr(e.a);
+    k0 := temp_push();
+    gen_expr(e.b);
+    k1 := temp_push();
+    gen_expr(e.c);
+    emit_line("mov rdx, rax");
+    emit_from_slot("mov rcx", k1);
+    emit_from_slot("mov rax", k0);
+    g_depth = g_depth - 2;
+    if bt.kind == TY_ARRAY {
+        emit_ins_dec("mov r8, ", bt.count);
+    } else {
+        emit_line("mov r8, [rax+8]");
+        emit_line("mov rax, [rax]");
+    }
+    fail_label := bounds_fail_label(e.pos);
+    emit_line("cmp rdx, r8");
+    emit_jump("ja", fail_label);
+    emit_line("cmp rcx, rdx");
+    emit_jump("ja", fail_label);
+    emit_line("sub rdx, rcx");
+    e_scale_add(bt.elem.size);
+    x := agg_alloc(16);
+    emit_ins("mov ");
+    emit_agg(x, 0);
+    emit(", rax\n");
+    emit_ins("mov ");
+    emit_agg(x, 8);
+    emit(", rdx\n");
+    emit_agg_lea("rax", x);
+}
+
+// T{...}: zeroes struct memory, then stores each given member.
+gen_literal :: (e: *Node) {
+    t := e.ty;
+    x := agg_alloc(t.size);
+    emit_agg_lea("rcx", x);
+    e_zero(t.size);
+    item := e.list;
+    while item != null {
+        gen_expr(item.a);
+        emit_ins("lea rcx, ");
+        emit_agg(x, item.ival);
+        emit_nl();
+        e_store(item.ty);
+        item = item.next;
+    }
+    emit_agg_lea("rax", x);
+}
+
+// The register of argument slot j (0 to 3).
+arg_reg :: (j: s64, float: bool) -> *u8 {
+    if float {
+        if j == 0 { return "xmm0"; }
+        if j == 1 { return "xmm1"; }
+        if j == 2 { return "xmm2"; }
+        return "xmm3";
+    }
+    if j == 0 { return "rcx"; }
+    if j == 1 { return "rdx"; }
+    if j == 2 { return "r8"; }
+    return "r9";
+}
+
+// A call (Windows x64 convention). The arguments are computed left to
+// right into value slots, then moved to their registers and stack slots.
+gen_call :: (e: *Node) {
+    callee := e.a;
+    pt := callee.ty;
+    direct := callee.kind == N_NAME && (callee.decl.kind == DK_PROC || callee.decl.kind == DK_FOREIGN);
+    hidden: s64 = 0;
+    if hidden_return(pt) { hidden = 1; }
+    ret := pt.ret;
+    rx: s64 = 0;
+    if hidden == 1 { rx = agg_alloc(ret.size); }
+    base := g_depth;
+    if !direct {
+        gen_expr(callee);
+        temp_push();
+    }
+    first := g_depth;
+    n: s64 = 0;
+    f := pt.fields;
+    arg := e.list;
+    while arg != null {
+        gen_expr(arg);
+        at := f.ty;
+        if is_aggregate(at) {
+            if in_register(at) {
+                e_load_bytes(at.size);
+            } else {
+                // The callee gets a pointer to a copy.
+                x := agg_alloc(at.size);
+                emit_agg_lea("rcx", x);
+                e_copy(at.size);
+                emit_agg_lea("rax", x);
+            }
+        }
+        temp_push();
+        n = n + 1;
+        f = f.next;
+        arg = arg.next;
+    }
+    if n + hidden > g_max_args { g_max_args = n + hidden; }
+    i: s64 = 0;
+    f = pt.fields;
+    while i < n {
+        j := i + hidden;
+        if j >= 4 {
+            emit_from_slot("mov rax", first + i);
+            emit_ins("mov [rsp+");
+            emit_dec(8 * j);
+            emit("], rax\n");
+        } else {
+            emit_ins("");
+            if is_float(f.ty) { emit("movq "); } else { emit("mov "); }
+            emit(arg_reg(j, is_float(f.ty)));
+            emit(", ");
+            emit_slot(first + i);
+            emit_nl();
+        }
+        f = f.next;
+        i = i + 1;
+    }
+    if hidden == 1 { emit_agg_lea("rcx", rx); }
+    if !direct {
+        emit_ins("call qword ");
+        emit_slot(base);
+        emit_nl();
+    } else if callee.decl.kind == DK_FOREIGN {
+        emit_ins("call [");
+        emit_sym("F", callee.decl);
+        emit("]\n");
+    } else {
+        emit_ins("call ");
+        emit_sym("P", callee.decl);
+        emit_nl();
+    }
+    g_depth = base;
+    if ret == null { return; }
+    if hidden == 1 {
+        emit_agg_lea("rax", rx);
+    } else if is_float(ret) {
+        e_from_xmm0(ret.size);
+    } else if is_aggregate(ret) {
+        x := agg_alloc(ret.size);
+        emit_agg_lea("rcx", x);
+        e_store_bytes(ret.size);
+        emit_agg_lea("rax", x);
+    } else {
+        e_normalize(ret);
+    }
+}

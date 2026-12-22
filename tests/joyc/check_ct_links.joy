@@ -1,0 +1,124 @@
+// check_ct_links: links cannot take compile-time file reads outside the folder.
+//
+// run_joy2.joy cannot make a junction, so this runner does: in
+// tests/work/ct_links/ it makes a folder "project" with a junction "outside"
+// to a folder next to it, "secret", which holds a file. A program in
+// "project" reads a file of its own folder (allowed: the #run prints it) and,
+// in a second program, the secret file through the junction (E0801: the path
+// text is inside the folder, but the file is not). Exit code 0 when both
+// behave so.
+//
+// Usage: joy run tests/joyc/check_ct_links.joy [-- --joyc <exe>]
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+json :: #import "std/json";
+
+READER :: #string END
+kernel32 :: #library "kernel32.dll";
+GetStdHandle :: (which: s32) -> *u8 #foreign kernel32;
+WriteFile :: (h: *u8, bytes: *u8, n: u32, done: *u32, ov: *u8) -> s32 #foreign kernel32;
+CreateFileA :: (path: *u8, access: u32, share: u32, sec: *u8, mode: u32, flags: u32, t: *u8) -> *u8 #foreign kernel32;
+ReadFile :: (h: *u8, buf: *u8, n: u32, got: *u32, ov: *u8) -> s32 #foreign kernel32;
+CloseHandle :: (h: *u8) -> s32 #foreign kernel32;
+read_all :: (path: *u8) -> s64 {
+    h := CreateFileA(path, 0x80000000, 7, null, 3, 0x80, null);
+    if cast(s64) h == -1 { return -1; }
+    buf := cast(*u8) alloc(64);
+    got: u32 = 0;
+    ReadFile(h, buf, 64, *got, null);
+    CloseHandle(h);
+    WriteFile(GetStdHandle(-11), buf, got, null, null);
+    return cast(s64) got;
+}
+R :: #run read_all("PATH");
+main :: () -> s64 { return 0; }
+
+END;
+
+absolute_path :: (p: string) -> string {
+    if kit.is_absolute(p) { return p; }
+    return os.join(os.current_directory(), p);
+}
+
+translate_newlines :: (s: string) -> string {
+    t := kit.replace(s, "\r\n", "\n");
+    return kit.replace(t, "\r", "\n");
+}
+
+main :: () -> s64 {
+    root_dir := kit.root();
+    opts := kit.options();
+    joyc_arg := kit.option(*opts, "--joyc", kit.path(root_dir, "build", "joyc", kit.exe_name("joyc")));
+    kit.rest(*opts);
+    joyc := absolute_path(joyc_arg);
+    work := kit.path(root_dir, "tests", "work", "ct_links");
+    if os.exists(work) {
+        link := kit.path(work, "project", "outside");
+        if os.exists(link) {
+            remove_res := kit.run(kit.words("cmd", "/c", "rmdir", link));
+            if remove_res.exit_code != 0 {
+                fmt.eprint("check_ct_links: cannot remove the junction\n");
+                return 1;
+            }
+        }
+        kit.remove_tree(work);
+    }
+    project := kit.path(work, "project");
+    secret := kit.path(work, "secret");
+    kit.make_dirs(project);
+    kit.make_dirs(secret);
+    kit.write(kit.path(secret, "secret.txt"), "SECRET");
+    kit.write(kit.path(project, "mine.txt"), "MINE");
+    link_res := kit.run(kit.words("cmd", "/c", "mklink", "/J", kit.path(project, "outside"), secret));
+    if link_res.exit_code != 0 {
+        fmt.eprint("check_ct_links: cannot make the junction\n");
+        return 1;
+    }
+    probe, probe_ok := os.read_file(kit.path(project, "outside", "secret.txt"));
+    if !probe_ok || !str.equal(probe, "SECRET") {
+        fmt.eprint("check_ct_links: the junction does not work\n");
+        return 1;
+    }
+    kit.write(kit.path(project, "own.joy"), kit.replace(READER, "PATH", "mine.txt"));
+    kit.write(kit.path(project, "link.joy"), kit.replace(READER, "PATH", "outside/secret.txt"));
+
+    ok := true;
+    own_res := kit.run(kit.words(joyc, "check", "own.joy"), project);
+    own_out := translate_newlines(own_res.output);
+    own_err := translate_newlines(own_res.errors);
+    if own_res.exit_code != 0 || !str.contains(own_out, "MINE") {
+        print("FAIL own.joy: a file of its own folder: exit %\n", own_res.exit_code);
+        print("%", own_out);
+        print("%\n", own_err);
+        ok = false;
+    }
+    link_check := kit.run(kit.words(joyc, "check", "--json", "link.joy"), project);
+    link_out := translate_newlines(link_check.output);
+    link_err := translate_newlines(link_check.errors);
+    json_lines: [..]string;
+    for line in kit.lines(link_err) {
+        if str.starts_with(line, "{") { array_add(*json_lines, line); }
+    }
+    code_ok := false;
+    if json_lines.count > 0 {
+        parsed_val, parsed := json.parse(json_lines[0]);
+        if parsed {
+            code_ok = str.equal(json.get(parsed_val, "code").text, "E0801");
+        }
+    }
+    if link_check.exit_code != 1 || json_lines.count == 0 || !code_ok || str.contains(link_out, "SECRET") {
+        print("FAIL link.joy: a file through a junction: exit %\n", link_check.exit_code);
+        print("%", link_out);
+        print("%\n", link_err);
+        ok = false;
+    }
+    if ok {
+        print("check_ct_links: passed\n");
+        return 0;
+    }
+    print("check_ct_links: FAILED\n");
+    return 1;
+}

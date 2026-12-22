@@ -1,0 +1,113 @@
+// Speed and memory of "joyc build" on big100k (milestone 2.2, SPEED-1 and
+// MEM-2).
+//
+// Rows, each process in a Windows job object (os.run_process), 3 warmups
+// then --runs runs, median:
+//   b_build    joyc-b build big100k.joy  (joyc built by joyc: tests/joyc/selfhost.joy)
+//   a_build    joyc-a build big100k.joy  (joyc built by joy1 and fasm)
+//   b_check    joyc-b check big100k.joy
+//   a_check    joyc-a check big100k.joy
+//   tcc        tcc -g big100k.c, in the same session
+// Each build's .exe must print the checksum of expected.json. SPEED-1:
+// b_build at most 3 times tcc. MEM-2: at most 64 MB of peak commit.
+//
+// Usage: joy run tests/joyc/cg_bench.joy [-- --runs 10] [--work DIR]
+// It runs tests/joyc/selfhost.joy first, in the work folder (default
+// build/cg_bench), with the joyc that runs this program's own folder's
+// build/joyc/joyc.exe.
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+json :: #import "std/json";
+fmt :: #import "std/fmt";
+
+main :: () -> s64 {
+    root := kit.root();
+    o := kit.options();
+    runs := kit.int_option(*o, "--runs", 10);
+    work := kit.absolute(kit.option(*o, "--work", kit.path(root, "build", "cg_bench")));
+    kit.rest(*o);
+    kit.make_dirs(kit.path(work, "tmp"));
+    selfhost := kit.run(kit.words(kit.path(root, "build", "joyc", "joyc.exe"), "run", kit.path(root, "tests", "joyc", "selfhost.joy"), "--", "--work", work));
+    print("%", selfhost.output);
+    if selfhost.exit_code != 0 {
+        print("%", selfhost.errors);
+        return 1;
+    }
+    os.set_env("TEMP", kit.path(work, "tmp"));
+    os.set_env("TMP", kit.path(work, "tmp"));
+    src := kit.bench_src();
+    big := kit.path(src, "big100k", "big100k.joy");
+    expected, ok := json.parse(kit.read(kit.path(src, "big100k", "expected.json")));
+    want := json.get(expected, "checksum").text;
+    names := kit.words("b_build", "a_build", "b_check", "a_check", "tcc");
+    walls: [5]f64;
+    commits: [5]f64;
+    sets: [5]f64;
+    for name, n in names {
+        w_s: [..]f64;
+        c_s: [..]f64;
+        ws_s: [..]f64;
+        for k in 0..<3 + runs {
+            out := kit.path(work, fmt.sprint("%_%.exe", name, k));
+            exe := "joyc-b";
+            if name[0] == #char "a" { exe = "joyc-a"; }
+            building := str.ends_with(name, "build");
+            w: [..]string;
+            if str.equal(name, "tcc") {
+                w = kit.words(kit.tcc(), "-g", kit.path(src, "big100k", "big100k.c"), "-o", out);
+            } else if building {
+                w = kit.words(kit.path(work, fmt.sprint("%.exe", exe)), "build", "-o", out, big);
+            } else {
+                w = kit.words(kit.path(work, fmt.sprint("%.exe", exe)), "check", big);
+            }
+            m := kit.run(w, work);
+            if m.exit_code != 0 || m.timed_out {
+                text := kit.join(kit.words(m.output, m.errors), "");
+                if text.count > 300 { text = text[0..<300]; }
+                print("%: failed: %\n", name, text);
+                return 1;
+            }
+            if building && k == 0 {
+                got := str.trim(kit.run(kit.words(out)).output);
+                if !str.equal(got, want) {
+                    print("%: the .exe printed '%', want %\n", name, got, want);
+                    return 1;
+                }
+            }
+            if k >= 3 {
+                array_add(*w_s, cast(f64) m.wall_ns / 1000000000.0);
+                array_add(*c_s, cast(f64) m.peak_memory / 1048576.0);
+                array_add(*ws_s, cast(f64) m.peak_working_set / 1048576.0);
+            }
+        }
+        walls[n] = kit.median(w_s);
+        commits[n] = kit.median(c_s);
+        sets[n] = kit.median(ws_s);
+    }
+    print("big100k, median of % runs after 3 warmups\n", runs);
+    print("row        wall s  commit MB    ws MB\n");
+    rows := json.new_object();
+    for name, n in names {
+        print("% % % %\n", fmt.pad_right(name, 8), fmt.pad_left(kit.fixed(walls[n], 3), 8), fmt.pad_left(kit.fixed(commits[n], 1), 10),
+              fmt.pad_left(kit.fixed(sets[n], 1), 8));
+        r := json.new_object();
+        json.set(*r, "wall_s", json.from_f64(walls[n]));
+        json.set(*r, "commit_mb", json.from_f64(commits[n]));
+        json.set(*r, "ws_mb", json.from_f64(sets[n]));
+        json.set(*rows, name, r);
+    }
+    ratio := walls[0] / walls[4];
+    verdict := "pass";
+    if ratio > 3.0 { verdict = "FAIL"; }
+    print("SPEED-1: joyc-b build / tcc = % (limit 3.0): %\n", kit.fixed(ratio, 2), verdict);
+    mem := commits[0];
+    verdict = "pass";
+    if mem > 64.0 { verdict = "FAIL"; }
+    print("MEM-2: joyc-b build peak commit % MB (limit 64): %\n", kit.fixed(mem, 1), verdict);
+    print("check: joyc-b / joyc-a = %; build: joyc-b / joyc-a = %\n", kit.fixed(walls[2] / walls[3], 2), kit.fixed(walls[0] / walls[1], 2));
+    kit.write(kit.path(work, "cg_bench.json"), json.write(rows, 2));
+    if ratio <= 3.0 && mem <= 64.0 { return 0; }
+    return 1;
+}

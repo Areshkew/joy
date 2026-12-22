@@ -1,0 +1,120 @@
+// file.joy: reading and writing whole files, paths and folder listings.
+// Part of boot0, the support library of joy1.
+
+GENERIC_READ :: 0x80000000;
+GENERIC_WRITE :: 0x40000000;
+FILE_SHARE_READ :: 1;
+CREATE_ALWAYS :: 2;
+OPEN_EXISTING :: 3;
+FILE_ATTRIBUTE_NORMAL :: 0x80;
+FILE_ATTRIBUTE_DIRECTORY :: 0x10;
+INVALID_HANDLE :: -1;
+FIND_DATA_SIZE :: 320;       // WIN32_FIND_DATAA
+FIND_DATA_NAME :: 44;        // offset of cFileName in it
+
+// Reads the whole file at path. Returns its bytes, followed by 0 bytes,
+// and stores the size at *size. Returns null if the file cannot be read.
+file_read :: (path: *u8, size: *s64) -> *u8 {
+    h := CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+    if cast(s64) h == INVALID_HANDLE { return null; }
+    n: s64;
+    if GetFileSizeEx(h, *n) == 0 || n > 0x7FFFFFF0 {
+        CloseHandle(h);
+        return null;
+    }
+    data := mem_alloc(n + 4);
+    got: s64 = 0;
+    while got < n {
+        done: u32;
+        if ReadFile(h, *data[got], cast(u32) (n - got), *done, null) == 0 || done == 0 {
+            CloseHandle(h);
+            return null;
+        }
+        got = got + cast(s64) done;
+    }
+    CloseHandle(h);
+    size.* = n;
+    return data;
+}
+
+// Creates (or empties) the file at path for writing. Returns null on
+// failure.
+file_create :: (path: *u8) -> *u8 {
+    h := CreateFileA(path, GENERIC_WRITE, 0, null, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null);
+    if cast(s64) h == INVALID_HANDLE { return null; }
+    return h;
+}
+
+// Returns the full path of path, as Windows gives it, or null.
+path_full :: (path: *u8) -> *u8 {
+    full := mem_alloc(1024);
+    n := GetFullPathNameA(path, 1024, full, null);
+    if n == 0 || n >= 1024 { return null; }
+    return full;
+}
+
+// Returns the length of the folder part of path, with its last '/' or '\'.
+path_dir_len :: (path: *u8) -> s64 {
+    n := cstr_len(path);
+    while n > 0 && path[n - 1] != #char "/" && path[n - 1] != #char "\\" { n = n - 1; }
+    return n;
+}
+
+// Returns a new text: the folder part of base followed by name.
+path_join :: (base: *u8, name: *u8) -> *u8 {
+    d := path_dir_len(base);
+    n := cstr_len(name);
+    result := mem_alloc(d + n + 1);
+    mem_copy(result, base, d);
+    mem_copy(*result[d], name, n);
+    return result;
+}
+
+// Adds to files the paths "dir/<name>" of every file in folder dir whose
+// name ends in ".joy", sorted by name byte by byte. Returns false if the
+// folder cannot be read.
+dir_list_joy :: (dir: *u8, files: *List) -> bool {
+    d := cstr_len(dir);
+    pattern := mem_alloc(d + 8);
+    mem_copy(pattern, dir, d);
+    mem_copy(*pattern[d], "/*.joy", 6);
+    found := mem_alloc(FIND_DATA_SIZE);
+    h := FindFirstFileA(pattern, found);
+    if cast(s64) h == INVALID_HANDLE { return false; }
+    names: List;
+    while true {
+        attributes := cast(*u32) found;
+        name := *found[FIND_DATA_NAME];
+        n := cstr_len(name);
+        // "*.joy" also matches longer endings such as ".joyx"; skip them.
+        if (attributes.* & FILE_ATTRIBUTE_DIRECTORY) == 0 && n > 4 && mem_eq(*name[n - 4], ".joy", 4) {
+            list_push(*names, cast(s64) cstr_copy(name, n));
+        }
+        if FindNextFileA(h, found) == 0 { break; }
+    }
+    FindClose(h);
+    // Insertion sort: folders hold few files.
+    i: s64 = 1;
+    while i < names.count {
+        j := i;
+        while j > 0 && cstr_compare(cast(*u8) names.items[j - 1], cast(*u8) names.items[j]) > 0 {
+            t := names.items[j];
+            names.items[j] = names.items[j - 1];
+            names.items[j - 1] = t;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < names.count {
+        name := cast(*u8) names.items[i];
+        n := cstr_len(name);
+        path := mem_alloc(d + n + 2);
+        mem_copy(path, dir, d);
+        path[d] = #char "/";
+        mem_copy(*path[d + 1], name, n);
+        list_push(files, cast(s64) path);
+        i = i + 1;
+    }
+    return true;
+}

@@ -1,0 +1,508 @@
+// main.joy: the command line of joyc (docs/plan/joyc-front-end.md). The
+// user command is joy (joy.exe in the release folder, decisions.md D35);
+// the compiler built from src/joyc is joyc.exe, the same program.
+//
+//     joy help                        print the usage, exit code 0
+//     joy test <input.joy> ...
+//         build the program with lib/test/runner into <name>.test.exe,
+//         starting at joy_test_main, which calls the procedures noted
+//         @test; run it once per test and print PASS or FAIL for each
+//         (main_test). The exit code is 1 if a test fails.
+//     joyc check [--json] [--dll | --obj] <input.joy> [<input.joy> ...]
+//         load, lex, parse and check the program; errors only. --dll and
+//         --obj check it as joyc build does with them: it needs no main
+//     joyc parse <input.joy>          lex and parse one file; errors only
+//     joyc tree <input.joy>           print its syntax tree (tree.joy)
+//     joyc bench <input.joy> [lex]    time the steps (below)
+//     joyc build [-o <out.exe>] [--ir] [--verify] [--map <file>] [--no-debug | --guard] [--dll | --obj]
+//                [--run-steps <n> --run-memory <bytes>] <input.joy> ...
+//         check the program, build the IR of every procedure (ir*.joy)
+//         and its machine code (cg*.joy), and write the .exe: out.exe, or
+//         the first input's name with .exe in the current folder. --ir
+//         prints the IR, --verify checks it; with either and no -o, no
+//         .exe is written. --map writes each procedure's calls and the
+//         procedures whose address it takes (cg_prog.joy, cg_map_proc).
+//         --dll writes a .dll that exports the #export procedures (pe.joy),
+//         with the name ending in .dll; it needs no main. --obj writes a
+//         COFF .obj for a C program to link (coff.joy), likewise.
+//         --no-debug leaves out the trace table (dbg.joy), so a failure
+//         prints no stack trace and no leak report. --guard puts each
+//         block on pages of its own (spec 31.8). --run-steps and
+//         --run-memory set the limits of each #run.
+//     joyc build [options]
+//         with no input files: run configure() of build.joy in the
+//         current folder, then build the files it names (bld.joy)
+//
+// Every program gets the runtime module, lib/runtime, found from the
+// folder of joyc.exe up (load.joy, load_runtime).
+//     joyc run <input.joy> ... [-- <argument> ...]
+//         check the program, build its IR and run main in the IR
+//         interpreter (ir_run.joy); the exit code is main's result
+//     joy get | update [--accept] [--min-age <days>] [<package> ...] | vendor
+//         the packages of joy.pkg and joy.lock: lib/pkg, run as joyc run
+//         does (main_package)
+//
+// Exit codes: 0 no error, 1 compile errors, 2 a file named on the command
+// line cannot be read or the command line is wrong.
+//
+// bench prints one line, in the form of
+// docs/measurements/scripts/front_bench.joy:
+//     lines <n> tokens <n> bytes <n> freq <n> read <ticks> lex <ticks> parse <ticks> nodes <n>
+// Ticks are QueryPerformanceCounter units; freq is ticks per second.
+// tokens does not count the EOF token; nodes does not count node 0.
+
+usage_text: *u8 = "usage: joy build [-o <out.exe>] [--ir] [--verify] [--time] [--map <file>] [--no-debug | --guard] [--no-check <group>] [--dll | --obj] [--target <target>] [--run-steps <n> --run-memory <bytes>] [<input.joy> ...]\n       joy run <input.joy> ... [-- <argument> ...]\n       joy test <input.joy> ...\n       joy check [--json] [--dll | --obj] [--target <target>] <input.joy> [<input.joy> ...]\n       joy get | update [--accept] [--min-age <days>] [<package> ...] | vendor\n       joy help\n       joy parse|tree|bench <input.joy> [lex]\n";
+
+// The parser, the checker and the tree printer recurse once per nesting
+// level; their limits (MAX_NESTING, CK_MAX_DEPTH, MAX_TREE_DEPTH) are set
+// for this stack size.
+JOYC_STACK :: 0x4000000;                    // 64 MB
+
+// The program: joyc_main on a stack of JOYC_STACK bytes.
+main :: () -> s64 { return run_on_stack(JOYC_STACK, joyc_main); }
+
+// The joy command: build, run, test and check, or help, or the old
+// parse, tree and bench of one file.
+joyc_main :: () -> s64 {
+    arena_init(*misc);
+    args_split();
+    if arg_count >= 2 && same_cstr(arg_words[1], "check") { return main_check(); }
+    if arg_count >= 2 && same_cstr(arg_words[1], "build") { return main_build(); }
+    if arg_count >= 2 && same_cstr(arg_words[1], "run") { return main_run(); }
+    if arg_count >= 2 && same_cstr(arg_words[1], "test") { return main_test(); }
+    if arg_count >= 2 && (same_cstr(arg_words[1], "get") || same_cstr(arg_words[1], "update") || same_cstr(arg_words[1], "vendor")) {
+        return main_package();
+    }
+    if arg_count == 2 && same_cstr(arg_words[1], "help") { return main_help(); }
+    mode := arg_words[1];
+    usage_ok := false;
+    if arg_count == 3 {
+        usage_ok = same_cstr(mode, "parse") || same_cstr(mode, "tree") || same_cstr(mode, "bench");
+    } else if arg_count == 4 {
+        usage_ok = same_cstr(mode, "bench") && same_cstr(arg_words[3], "lex");
+    }
+    if !usage_ok {
+        write_error(usage_text);
+        return EXIT_FILE_ERROR;
+    }
+    path := arg_words[2];
+    lexer_init();
+    parser_init();
+    module_count = 1;
+
+    freq: s64;
+    t_start: s64;
+    t_read: s64;
+    t_lex: s64;
+    t_parse: s64;
+    QueryPerformanceFrequency(*freq);
+    QueryPerformanceCounter(*t_start);
+
+    f := cast(*SrcFile) arena_alloc(*misc, size_of(SrcFile));
+    f.path = path;
+    f.full = path;
+    f.text, f.len = file_read(path);
+    if f.text == null { fail_read(path); }
+    src_files[0] = f;
+    src_count = 1;
+    QueryPerformanceCounter(*t_read);
+
+    lex_file(0);
+    QueryPerformanceCounter(*t_lex);
+
+    if arg_count == 3 { parse_file(0); }
+    QueryPerformanceCounter(*t_parse);
+
+    if same_cstr(mode, "bench") {
+        main_bench_print(f, freq, t_read - t_start, t_lex - t_read, t_parse - t_lex);
+        return 0;
+    }
+    if error_count > 0 { return EXIT_COMPILE_ERROR; }
+    if same_cstr(mode, "tree") { tree_print_file(0); }
+    return 0;
+}
+
+// The line of joy bench for file f: its size, then the times to read,
+// lex and parse it in counts of freq per second.
+main_bench_print :: (f: *SrcFile, freq: s64, read: s64, lex: s64, parse: s64) {
+    lines := 0;
+    for i in 0..<f.len {
+        if f.text[i] == 10 { lines += 1; }
+    }
+    o: Out;
+    out_init(*o, STD_OUTPUT);
+    out_field(*o, "lines ", lines);
+    out_field(*o, " tokens ", f.token_count - 1);
+    out_field(*o, " bytes ", f.len);
+    out_field(*o, " freq ", freq);
+    out_field(*o, " read ", read);
+    out_field(*o, " lex ", lex);
+    out_field(*o, " parse ", parse);
+    out_field(*o, " nodes ", node_count - 1);
+    out_byte(*o, 10);
+    out_flush(*o);
+}
+
+// joy help: the usage text, on standard output.
+main_help :: () -> s64 {
+    o: Out;
+    out_init(*o, STD_OUTPUT);
+    out_cstr(*o, usage_text);
+    out_flush(*o);
+    return 0;
+}
+
+// The build's target (--target, build.set_target), as values of the
+// runtime's TargetOS and TargetArch (check.joy, ck_target_value).
+target_os: s64 = HOST_OS;
+target_arch: s64 = HOST_ARCH;
+TARGET_WINDOWS :: 0;
+TARGET_LINUX :: 1;
+TARGET_MACOS :: 2;
+TARGET_WASI :: 3;
+TARGET_X64 :: 0;
+TARGET_ARM64 :: 1;
+TARGET_WASM32 :: 2;
+target_ptr: s64 = 8;            // bytes of a pointer
+
+// Sets the build's target, which is the host without --target, from the
+// name that it gives: windows-x64, linux-x64, macos-arm64 or wasm32-wasi.
+// False, after a message, for another name.
+target_set :: (name: *u8) -> bool {
+    target_arch = TARGET_X64;
+    target_ptr = 8;
+    if same_cstr(name, "windows-x64") {
+        target_os = TARGET_WINDOWS;
+    } else if same_cstr(name, "linux-x64") {
+        target_os = TARGET_LINUX;
+    } else if same_cstr(name, "macos-arm64") {
+        target_os = TARGET_MACOS;
+        target_arch = TARGET_ARM64;
+    } else if same_cstr(name, "wasm32-wasi") {
+        target_os = TARGET_WASI;
+        target_arch = TARGET_WASM32;
+        target_ptr = 4;
+    } else {
+        write_error("joy: error: --target takes windows-x64, linux-x64, macos-arm64 or wasm32-wasi\n");
+        return false;
+    }
+    return true;
+}
+
+// joyc check [--json] [--dll | --obj] [--target <target>] <input.joy> ...
+main_check :: () -> s64 {
+    first := 2;
+    while arg_count > first && (same_cstr(arg_words[first], "--json") || same_cstr(arg_words[first], "--dll") || same_cstr(arg_words[first], "--obj") || same_cstr(arg_words[first], "--target")) {
+        if same_cstr(arg_words[first], "--json") {
+            err_json = true;
+        } else if same_cstr(arg_words[first], "--dll") {
+            out_kind = OUT_DLL;
+        } else if same_cstr(arg_words[first], "--obj") {
+            out_kind = OUT_OBJ;
+        } else {
+            first += 1;
+            if first == arg_count || !target_set(arg_words[first]) { return EXIT_FILE_ERROR; }
+        }
+        first += 1;
+    }
+    if arg_count <= first {
+        write_error(usage_text);
+        return EXIT_FILE_ERROR;
+    }
+    lexer_init();
+    parser_init();
+    load_program(*arg_words[first], arg_count - first);
+    if error_count > 0 { return EXIT_COMPILE_ERROR; }
+    check_program();
+    if error_count > 0 { return EXIT_COMPILE_ERROR; }
+    return 0;
+}
+
+// Loads, lexes, parses and checks the files arg_words[first ..< stop].
+// Returns 0, or the exit code of the errors.
+main_load_check :: (first: s64, stop: s64) -> s64 {
+    if stop <= first {
+        write_error(usage_text);
+        return EXIT_FILE_ERROR;
+    }
+    lexer_init();
+    parser_init();
+    load_program(*arg_words[first], stop - first);
+    if error_count > 0 { return EXIT_COMPILE_ERROR; }
+    t0 := tm_now();
+    check_program();
+    tm_add(TM_CHECK, t0);
+    if error_count > 0 { return EXIT_COMPILE_ERROR; }
+    return 0;
+}
+
+// Do --guard and the target, if given, go with the other options? Else
+// writes why not.
+options_fit :: () -> bool {
+    if cg_guard && !dbg_on {
+        write_error("joy build: error: --guard needs a debug build; it cannot go with --no-debug\n");
+        return false;
+    }
+    if cg_guard && (ir_checks_off & IR_CHECK_MEMORY) != 0 {
+        write_error("joy build: error: --guard needs the memory checks; it cannot go with --no-check memory\n");
+        return false;
+    }
+    if cg_guard && out_kind != OUT_EXE {
+        write_error("joy build: error: --guard needs an .exe; it cannot go with --dll or --obj\n");
+        return false;
+    }
+    if target_arch == TARGET_WASM32 && (cg_guard || out_kind != OUT_EXE) {
+        write_error("joy build: error: --dll, --obj and --guard cannot go with --target wasm32-wasi\n");
+        return false;
+    }
+    return true;
+}
+
+// The bit of IR_CHECK_ for the name of a group of run-time checks, or 0.
+check_bit :: (name: *u8) -> s64 {
+    if same_cstr(name, "bounds") { return IR_CHECK_BOUNDS; }
+    if same_cstr(name, "casts") { return IR_CHECK_CASTS; }
+    if same_cstr(name, "memory") { return IR_CHECK_MEMORY; }
+    if same_cstr(name, "escapes") { return IR_CHECK_ESCAPES; }
+    return 0;
+}
+
+// joyc build [-o <out.exe>] [--ir] [--verify] <input.joy> ...
+main_build :: () -> s64 {
+    first := 2;
+    want_ir := false;
+    want_verify := false;
+    out: *u8 = null;
+    map_path: *u8 = null;
+    dbg_on = true;
+    while first < arg_count && arg_words[first][0] == #char "-" {
+        if same_cstr(arg_words[first], "--ir") {
+            want_ir = true;
+        } else if same_cstr(arg_words[first], "--no-debug") {
+            dbg_on = false;
+        } else if same_cstr(arg_words[first], "--guard") {
+            cg_guard = true;
+        } else if same_cstr(arg_words[first], "--no-check") && first + 1 < arg_count {
+            first += 1;
+            bit := check_bit(arg_words[first]);
+            if bit == 0 {
+                write_error("joy build: error: --no-check takes bounds, casts, memory or escapes\n");
+                return EXIT_FILE_ERROR;
+            }
+            ir_checks_off = ir_checks_off | bit;
+        } else if same_cstr(arg_words[first], "--dll") {
+            out_kind = OUT_DLL;
+        } else if same_cstr(arg_words[first], "--obj") {
+            out_kind = OUT_OBJ;
+        } else if same_cstr(arg_words[first], "--target") && first + 1 < arg_count && target_set(arg_words[first + 1]) {
+            first += 1;
+        } else if same_cstr(arg_words[first], "--time") {
+            tm_on = true;
+        } else if same_cstr(arg_words[first], "--verify") {
+            want_verify = true;
+        } else if same_cstr(arg_words[first], "-o") && first + 1 < arg_count {
+            first += 1;
+            out = arg_words[first];
+        } else if same_cstr(arg_words[first], "--map") && first + 1 < arg_count {
+            first += 1;
+            map_path = arg_words[first];
+        } else if same_cstr(arg_words[first], "--run-steps") && first + 1 < arg_count && bld_parse(arg_words[first + 1]) > 0 {
+            first += 1;
+            ir_ct_step_limit = bld_parse(arg_words[first]);
+        } else if same_cstr(arg_words[first], "--run-memory") && first + 1 < arg_count && bld_parse(arg_words[first + 1]) > 0 {
+            first += 1;
+            ir_ct_mem_limit = bld_parse(arg_words[first]);
+        } else {
+            write_error(usage_text);
+            return EXIT_FILE_ERROR;
+        }
+        first += 1;
+    }
+    if !options_fit() { return EXIT_FILE_ERROR; }
+    if first == arg_count { return bld_main(out, want_ir, want_verify, map_path); }
+    t_start := tm_now();
+    code := main_load_check(first, arg_count);
+    if code != 0 { return code; }
+    if out == null && !want_ir && !want_verify { out = main_exe_name(arg_words[first]); }
+    code = cg_build_program(out, want_ir, want_verify, map_path);
+    if tm_on { tm_print(tm_now() - t_start); }
+    return code;
+}
+
+// The name of path without its folders and a ".joy" ending, with ".exe",
+// ".dll" for a .dll or ".obj" for an .obj. For Linux: with no ending,
+// "lib<name>.so" for a .so or ".o" for an .o. For WASI: with ".wasm".
+main_exe_name :: (path: *u8) -> *u8 {
+    start := 0;
+    n := 0;
+    while path[n] != 0 {
+        if path[n] == #char "/" || path[n] == #char "\\" || path[n] == #char ":" { start = n + 1; }
+        n += 1;
+    }
+    stop := n;
+    if n - start > 4 && path[n - 4] == #char "." && path[n - 3] == #char "j" && path[n - 2] == #char "o" && path[n - 1] == #char "y" {
+        stop = n - 4;
+    }
+    name := arena_alloc(*misc, stop - start + 5);
+    for i in start..<stop { name[i - start] = path[i]; }
+    k := stop - start;
+    name[k] = #char ".";
+    name[k + 1] = #char "e";
+    name[k + 2] = #char "x";
+    name[k + 3] = #char "e";
+    if out_kind == OUT_DLL {
+        name[k + 1] = #char "d";
+        name[k + 2] = #char "l";
+        name[k + 3] = #char "l";
+    }
+    if out_kind == OUT_OBJ {
+        name[k + 1] = #char "o";
+        name[k + 2] = #char "b";
+        name[k + 3] = #char "j";
+    }
+    name[k + 4] = 0;
+    if target_os == TARGET_WASI {
+        name[k] = 0;
+        return pkg_cat(name, ".wasm");
+    }
+    if target_os != TARGET_WINDOWS {
+        name[k] = 0;
+        if out_kind == OUT_DLL && target_os == TARGET_MACOS { return pkg_cat(pkg_cat("lib", name), ".dylib"); }
+        if out_kind == OUT_DLL { return sysv64_library(name); }
+        if out_kind == OUT_OBJ { return pkg_cat(name, ".o"); }
+    }
+    return name;
+}
+
+// joyc run <input.joy> ... [-- <argument> ...]
+main_run :: () -> s64 {
+    stop := 2;
+    while stop < arg_count && !same_cstr(arg_words[stop], "--") { stop += 1; }
+    code := main_load_check(2, stop);
+    if code != 0 { return code; }
+    return ir_run_program(stop);
+}
+
+// joy get, joy update [...], joy vendor: the package tool, lib/pkg, a Joy
+// program that this joyc runs in its interpreter as "joyc run <lib/pkg
+// files> -- <command> ...".
+main_package :: () -> s64 {
+    dir := lib_find("pkg");
+    if dir == null {
+        write_error("joy: error: cannot find lib/pkg in the folder of joy or a folder above it\n");
+        return EXIT_FILE_ERROR;
+    }
+    paths, count := list_joy_files(dir);
+    words := cast(**u8) arena_alloc(*misc, (arg_count + count + 3) * 8);
+    n := 0;
+    words[0] = arg_words[0];
+    words[1] = "run";
+    n = 2;
+    for i in 0..<count {
+        words[n] = paths[i];
+        n += 1;
+    }
+    words[n] = "--";
+    n += 1;
+    for i in 1..<arg_count {
+        words[n] = arg_words[i];
+        n += 1;
+    }
+    arg_words = words;
+    arg_count = n;
+    return main_run();
+}
+
+// joy test <input.joy> ...
+main_test :: () -> s64 {
+    if arg_count <= 2 {
+        write_error(usage_text);
+        return EXIT_FILE_ERROR;
+    }
+    dir := lib_find("test/runner");
+    if dir == null {
+        write_error("joy test: error: cannot find lib/test/runner in the folder of joy or a folder above it\n");
+        return EXIT_FILE_ERROR;
+    }
+    count := arg_count - 2;
+    paths := cast(**u8) arena_alloc(*misc, (count + 1) * size_of(*u8));
+    for i in 0..<count { paths[i] = arg_words[2 + i]; }
+    paths[count] = bld_join(dir, "/runner.joy");
+    ck_main_name = "joy_test_main";
+    dbg_on = true;
+    lexer_init();
+    parser_init();
+    load_program(paths, count + 1);
+    if error_count > 0 { return EXIT_COMPILE_ERROR; }
+    check_program();
+    if error_count > 0 { return EXIT_COMPILE_ERROR; }
+    exe := main_exe_name(arg_words[2]);
+    if target_os != TARGET_WINDOWS {
+        exe = bld_join(exe, ".test");
+    } else {
+        exe[cstr_len(exe) - 4] = 0;
+        exe = bld_join(exe, ".test.exe");
+    }
+    code := cg_build_program(exe, false, false, null);
+    if code != 0 { return code; }
+
+    // The tests, in the order of runner_text in lib/test.
+    nt_collect("test");
+    o: Out;
+    out_init(*o, STD_OUTPUT);
+    failed := 0;
+    for i in 0..<nt_found {
+        code = main_test_one(*o, exe, i);
+        if code < 0 { return EXIT_FILE_ERROR; }
+        if code != 0 { failed += 1; }
+    }
+    out_field(*o, "", nt_found);
+    out_field(*o, " tests, ", nt_found - failed);
+    out_field(*o, " passed, ", failed);
+    out_cstr(*o, " failed\n");
+    out_flush(*o);
+    if failed > 0 { return EXIT_COMPILE_ERROR; }
+    return 0;
+}
+
+// Runs test i of exe and writes its PASS or FAIL line to o. Returns its
+// exit code, or a negative number when it cannot start.
+main_test_one :: (o: *Out, exe: *u8, i: s64) -> s64 {
+    nm := *names[nt_list[i]];
+    out_flush(o);
+    bld_words_init();
+    bld_word(exe);
+    bld_word(bld_dec(i));
+    code := process_run(exe, bld_words, bld_nwords);
+    if code < 0 {
+        write_error("joy test: error: cannot start ");
+        write_error(exe);
+        write_error("\n");
+        return code;
+    }
+    if code == 0 {
+        out_cstr(o, "PASS ");
+    } else {
+        out_cstr(o, "FAIL ");
+    }
+    out_bytes(o, string{nm.text, cast(s64) nm.len});
+    if code != 0 { out_field(o, ", exit code ", code); }
+    out_byte(o, 10);
+    return code;
+}
+
+// Writes the text label and then the decimal number v to o.
+out_field :: (o: *Out, label: *u8, v: s64) {
+    out_cstr(o, label);
+    out_dec(o, v);
+}
+
+// Are the zero-ended strings a and b equal?
+same_cstr :: (a: *u8, b: *u8) -> bool {
+    i := 0;
+    while a[i] == b[i] {
+        if a[i] == 0 { return true; }
+        i += 1;
+    }
+    return false;
+}

@@ -1,0 +1,69 @@
+// check_real: the Joy `real` program (docs/plan/joyc-std.md, step 2.6.5)
+// built for Linux x64 (docs/plan/phase3.md, 3.2) or macOS arm64 (3.8) and
+// run there, or in WSL (kit.joy). A debug build and one with --no-debug must
+// both print the checksum of gen_real.py's Python model, and each file for
+// Linux must be a static ELF program: no segment for a dynamic linker.
+//
+// Usage: joy run tests/real/check_real.joy -- [--joyc <exe>] --target linux-x64
+// Run gen_real.py first. Work files go to tests/work/real-linux/ or -macos/.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+json :: #import "std/json";
+
+PT_DYNAMIC :: 2;
+PT_INTERP :: 3;
+
+main :: () -> s64 {
+    root := kit.root();
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(root, "build", "joyc", kit.exe_name("joyc"))));
+    system := kit.target_option(*o);
+    kit.rest(*o);
+    source := kit.path(kit.bench_src(), "real");
+    expected, ok := json.parse(kit.read(kit.path(source, "expected.json")));
+    want := json.get(expected, "checksum").text;
+    work := kit.path(root, "tests", "work", fmt.sprint("real%", kit.target_suffix(system)));
+    kit.make_dirs(work);
+    failed := 0;
+    for name in kit.words("real", "real_no_debug") {
+        exe := kit.path(work, name);
+        w := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe);
+        if str.equal(name, "real_no_debug") { array_add(*w, "--no-debug"); }
+        array_add(*w, kit.path(source, "real.joy"));
+        b := kit.run(w, work);
+        if b.exit_code != 0 {
+            print("FAIL %: joyc exit %: %\n", name, b.exit_code, b.errors);
+            failed += 1;
+            continue;
+        }
+        r := kit.run(kit.program(exe, system), work);
+        got := str.trim(r.output);
+        elf := kit.read(exe);
+        if r.exit_code != 0 || !str.equal(got, want) {
+            print("FAIL %: exit %, printed '%', want '%'\n", name, r.exit_code, got, want);
+            failed += 1;
+        } else if system == .LINUX && !is_static(elf) {
+            print("FAIL %: not a static ELF program\n", name);
+            failed += 1;
+        } else {
+            print("PASS %: % bytes\n", name, elf.count);
+        }
+    }
+    print("check_real: 2 programs, % failed\n", failed);
+    if failed > 0 { return 1; }
+    return 0;
+}
+
+// Is elf an ELF file with no segment for a dynamic linker?
+is_static :: (elf: string) -> bool {
+    if elf.count < 64 || !str.starts_with(elf, "\x7FELF") { return false; }
+    first := cast(s64) (cast(*u64) *elf[32]).*;
+    count := cast(s64) (cast(*u16) *elf[56]).*;
+    for i in 0..<count {
+        kind := (cast(*u32) *elf[first + 56 * i]).*;
+        if kind == PT_DYNAMIC || kind == PT_INTERP { return false; }
+    }
+    return true;
+}

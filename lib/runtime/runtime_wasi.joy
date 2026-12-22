@@ -1,0 +1,207 @@
+// runtime_wasi.joy: what the runtime (runtime.joy) needs of WASI preview1
+// on wasm32: https://github.com/WebAssembly/WASI, branch wasi-0.1,
+// preview1/. A #foreign procedure of the library "wasi_snapshot_preview1"
+// is an import of the program; its result is an errno, 0 for none. A
+// program imports only what it can reach, so printing and memory use no
+// import but fd_write and proc_exit.
+
+rt_wasi :: #library "wasi_snapshot_preview1";
+rt_exit :: (code: u32) #foreign rt_wasi "proc_exit";
+rt_fd_write :: (fd: s32, parts: *RtBytes, count: s32, written: *u32) -> s32 #foreign rt_wasi "fd_write";
+
+// joyc makes these itself: the size of the memory in pages of 64 KB, more
+// of them (the old size, or -1), the innermost frame record, and the heap
+// of compile-time code.
+rt_wasm :: #library "wasm";
+rt_memory_size :: () -> s32 #foreign rt_wasm "memory_size";
+rt_memory_grow :: (pages: s32) -> s32 #foreign rt_wasm "memory_grow";
+rt_frame :: () -> *RtFrame #foreign rt_wasm "joy_frame";
+rt_run_heap :: (mode: s64, size: s64, old_memory: *u8) -> *u8 #foreign rt_wasm "joy_heap";
+
+RT_ERRNO_INTR :: 27;
+
+// Bytes to write: a ciovec of WASI.
+RtBytes :: struct {
+    data: *u8;
+    count: u32;
+}
+
+// Writes all n bytes at p to file fd; stops at an error.
+rt_write_all :: (fd: s32, p: *u8, n: s64) {
+    done := 0;
+    while done < n {
+        part := RtBytes{*p[done], cast(u32) (n - done)};
+        written: u32;
+        error := rt_fd_write(fd, *part, 1, *written);
+        if error == RT_ERRNO_INTR { continue; }
+        if error != 0 || written == 0 { return; }
+        done += cast(s64) written;
+    }
+}
+
+runtime_write :: (p: *u8, n: s64) { rt_write_all(2, p, n); }
+
+rt_out :: (p: *u8, n: s64) { rt_write_all(1, p, n); }
+
+// There is one thread, so a lock has nothing to do.
+rt_lock :: (lock: **u8) { }
+rt_unlock :: (lock: **u8) { }
+
+// --- Pages ---
+//
+// The memory of a program grows and never shrinks, so pages that are given
+// back wait here for the next use. A run is a number of 4 KB pages one
+// after the other. The free runs are a list by address, each in its own
+// first bytes; two that touch become one.
+
+RtRun :: struct {
+    size: s64;
+    next: *RtRun;
+}
+
+RT_PAGE :: 4096;
+RT_WASM_PAGE :: 65536;          // what the memory grows by
+rt_runs: *RtRun;                // the free runs
+rt_pages_end: s64;              // the end of the highest pages given so far
+
+// size bytes of zeroed memory on pages of its own, or null: from the first
+// free run with room for them, or from new memory.
+rt_pages_get :: (size: s64) -> *u8 {
+    if #is_compile_time { return rt_run_heap(cast(s64) AllocatorMode.ALLOCATE, size, null); }
+    if size <= 0 || size > 0xFFFF0000 { return null; }
+    n := (size + RT_PAGE - 1) / RT_PAGE * RT_PAGE;
+    link := rt_run_find(n);
+    if link.* == null {
+        if !rt_memory_more(n) { return null; }
+        link = rt_run_find(n);
+    }
+    run := link.*;
+    rest := run.next;
+    if run.size > n {
+        rest = cast(*RtRun) *(cast(*u8) run)[n];
+        rest.size = run.size - n;
+        rest.next = run.next;
+    }
+    link.* = rest;
+    // Above rt_pages_end a free run is zero, but for its RtRun.
+    start := cast(s64) run;
+    used := rt_pages_end - start;
+    if used < size_of(RtRun) { used = size_of(RtRun); }
+    if used > n { used = n; }
+    rt_zero(cast(*u8) run, used);
+    if start + n > rt_pages_end { rt_pages_end = start + n; }
+    return cast(*u8) run;
+}
+
+// Gives the pages at p, from rt_pages_get(size), back.
+rt_pages_free :: (p: *u8, size: s64) {
+    if #is_compile_time {
+        rt_run_heap(cast(s64) AllocatorMode.FREE, 0, p);
+        return;
+    }
+    rt_run_add(p, (size + RT_PAGE - 1) / RT_PAGE * RT_PAGE);
+}
+
+// WebAssembly cannot make a use of a page stop the program.
+rt_page_guard :: (p: *u8) { }
+
+// The pages at p are never given again; a use of them is not found.
+rt_pages_drop :: (p: *u8, size: s64) { }
+
+// The link to the first free run of at least n bytes, or to the null at
+// the end of the list.
+rt_run_find :: (n: s64) -> **RtRun {
+    link := *rt_runs;
+    while link.* != null && link.*.size < n { link = *link.*.next; }
+    return link;
+}
+
+// Puts the n bytes at p in the list of free runs.
+rt_run_add :: (p: *u8, n: s64) {
+    before: *RtRun = null;
+    link := *rt_runs;
+    while link.* != null && cast(s64) link.* < cast(s64) p {
+        before = link.*;
+        link = *before.next;
+    }
+    run := cast(*RtRun) p;
+    run.size = n;
+    run.next = link.*;
+    link.* = run;
+    rt_run_join(run);
+    if before != null { rt_run_join(before); }
+}
+
+// Makes free run a and the one after it one run, if they touch.
+rt_run_join :: (a: *RtRun) {
+    b := a.next;
+    if b == null || cast(s64) a + a.size != cast(s64) b { return; }
+    a.size += b.size;
+    a.next = b.next;
+    b.size = 0;         // see rt_pages_get: only the start of a run is not zero
+    b.next = null;
+}
+
+// Grows the memory until there is a free run of n bytes at its end; gives
+// whether that worked.
+rt_memory_more :: (n: s64) -> bool {
+    end := cast(s64) rt_memory_size() * RT_WASM_PAGE;
+    need := n;
+    run := rt_runs;
+    while run != null {
+        if cast(s64) run + run.size == end { need = n - run.size; }
+        run = run.next;
+    }
+    pages := (need + RT_WASM_PAGE - 1) / RT_WASM_PAGE;
+    old := rt_memory_grow(cast(s32) pages);
+    if old < 0 { return false; }
+    rt_run_add(cast(*u8) (cast(s64) old * RT_WASM_PAGE), pages * RT_WASM_PAGE);
+    return true;
+}
+
+// --- Stack traces ---
+
+// WebAssembly code cannot read its own stack. In a debug build each
+// procedure of the program that calls others has this record in memory
+// while it runs; the procedures of the runtime have none.
+RtFrame :: struct {
+    caller: *RtFrame;       // of the procedure around it, or null
+    pc: u32;                // the code offset after the call it is making
+}
+
+// Puts in frames the return addresses of the procedures of the program
+// that led to an allocation, innermost first, 0 for none.
+rt_track_stack :: (frames: *u64) {
+    for f in 0..<RT_TRACK_FRAMES { frames[f] = 0; }
+    if runtime_trace == null { return; }
+    r := rt_frame();
+    for f in 0..<RT_TRACK_FRAMES {
+        if r == null { return; }
+        frames[f] = cast(u64) r.pc;
+        r = r.caller;
+    }
+}
+
+// Writes the stack trace on standard error, as runtime_linux.joy does: a
+// line "  <file>:<line>: <procedure>" for each frame of a procedure of the
+// program, innermost first, at most RT_TRACE_MAX of them and then "  ..."
+// if there are more.
+runtime_trace_print :: () {
+    if runtime_trace == null { return; }
+    shown := 0;
+    r := rt_frame();
+    while r != null {
+        if rt_trace_frame(cast(u64) r.pc - 1, shown < RT_TRACE_MAX) {
+            if shown == RT_TRACE_MAX {
+                runtime_write_text("  ...\n");
+                return;
+            }
+            shown += 1;
+        }
+        r = r.caller;
+    }
+}
+
+// joyc looks this name up. A trap ends the program and the host reports it,
+// so there is nothing to set up, and the start code does not call it.
+runtime_crash_setup :: () #c_abi { }

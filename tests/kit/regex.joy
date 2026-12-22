@@ -1,0 +1,691 @@
+// Regular expressions for the test runners: the part of Python's `re`
+// that they use, with Python's meaning, matched by backtracking over a
+// small program with an explicit stack (no recursion over the text, so a
+// long text cannot overflow the stack).
+//
+// Syntax: literal bytes; `.`; classes `[...]` with ranges, `^` and the
+// escapes below; `\d \D \w \W \s \S`, `\b \B \A \Z`, `\n \r \t` and an
+// escaped punctuation byte; `^` and `$`; groups `( )`, `(?: )`, and the
+// lookaheads `(?= )` and `(?! )`; `|`; `* + ? {n} {n,} {n,m}`, each also
+// lazy with a `?` after it. Flags: MULTILINE, DOTALL, IGNORECASE (ASCII).
+// Text is bytes; a byte from 0x80 up counts as a word byte, as the letters
+// of non-ASCII text do in Python. A repeat of something that can match
+// nothing stops when an iteration matched nothing.
+
+MULTILINE :: 1;
+DOTALL :: 2;
+IGNORECASE :: 4;
+MAX_GROUPS :: 10;
+
+Op :: enum { BYTE; ANY; CLASS; SPLIT; JUMP; SAVE; BOL; EOL; START; END; WORD_EDGE; NOT_WORD_EDGE; LOOK; NOT_LOOK; MARK; CHECK; MATCH; }
+
+Inst :: struct {
+    op: Op;
+    a: s64;     // BYTE: the byte; CLASS: the class; SPLIT, JUMP: a target; SAVE: the slot; LOOK: first of the sub-program; MARK, CHECK: the counter
+    b: s64;     // SPLIT: the other target; LOOK: one after the sub-program
+}
+
+Regex :: struct {
+    code: [..]Inst;
+    classes: [..]ByteSet;
+    groups: s64;            // capture groups, group 0 included
+    flags: s64;
+    marks: s64;             // counters of repeats that may match nothing
+}
+
+// 256 bits, one for each byte.
+ByteSet :: struct {
+    bits: [32]u8;
+}
+
+Match :: struct {
+    ok: bool;
+    start: [MAX_GROUPS]s64;     // -1 for a group that did not take part
+    end: [MAX_GROUPS]s64;
+}
+
+// The pattern compiled; a pattern this module cannot read stops the
+// program with a message (the patterns are the runners' own constants).
+regex :: (pattern: string, flags: s64 = 0) -> Regex {
+    p: ReParser;
+    p.text = pattern;
+    p.re.flags = flags;
+    p.re.groups = 1;
+    re_emit(*p.re, .SAVE, 0, 0);
+    re_alternation(*p);
+    if p.at < pattern.count { re_bad(*p, "unexpected ')'"); }
+    re_emit(*p.re, .SAVE, 1, 0);
+    re_emit(*p.re, .MATCH, 0, 0);
+    assert(p.re.groups <= MAX_GROUPS, "regex: too many groups");
+    return p.re;
+}
+
+// The first match in text at or after from, as Python's search.
+search :: (re: Regex, text: string, from: s64 = 0) -> Match {
+    st: ReState;
+    m := re_search(re, text, from, *st, false);
+    re_free(*st);
+    return m;
+}
+
+// A match that starts at from, as Python's match.
+match :: (re: Regex, text: string, from: s64 = 0) -> Match {
+    st: ReState;
+    m: Match;
+    if re_try(re, text, from, *st, false, false) { m = re_result(*st); }
+    re_free(*st);
+    return m;
+}
+
+// A match of all of text, as Python's fullmatch.
+full_match :: (re: Regex, text: string) -> Match {
+    st: ReState;
+    m: Match;
+    if re_try(re, text, 0, *st, true, false) { m = re_result(*st); }
+    re_free(*st);
+    return m;
+}
+
+// The matches in text, each starting where the one before ended, as
+// Python's finditer: after an empty match, a match at the same place must
+// not be empty.
+find_all :: (re: Regex, text: string) -> [..]Match {
+    all: [..]Match;
+    st: ReState;
+    at := 0;
+    must_advance := false;
+    while at <= text.count {
+        m := re_search(re, text, at, *st, must_advance);
+        if !m.ok { break; }
+        array_add(*all, m);
+        at = m.end[0];
+        must_advance = m.end[0] == m.start[0];
+    }
+    re_free(*st);
+    return all;
+}
+
+// Group i of m in text, or "" when it did not take part.
+group :: (m: Match, text: string, i: s64 = 0) -> string {
+    if !m.ok || m.start[i] < 0 { return ""; }
+    return text[m.start[i]..<m.end[i]];
+}
+
+// Whether group i of m took part in the match.
+has_group :: (m: Match, i: s64) -> bool {
+    return m.ok && m.start[i] >= 0;
+}
+
+// text with every match replaced by replacement, in which \1 to \9 stand
+// for groups, as Python's sub.
+replace_all :: (re: Regex, text: string, replacement: string) -> string {
+    b: str.Builder;
+    last := 0;
+    for m in find_all(re, text) {
+        str.append(*b, text[last..<m.start[0]]);
+        i := 0;
+        while i < replacement.count {
+            c := replacement[i];
+            if c == #char "\\" && i + 1 < replacement.count && replacement[i + 1] >= #char "1" && replacement[i + 1] <= #char "9" {
+                str.append(*b, group(m, text, cast(s64) (replacement[i + 1] - #char "0")));
+                i += 2;
+            } else {
+                str.append_byte(*b, c);
+                i += 1;
+            }
+        }
+        last = m.end[0];
+    }
+    str.append(*b, text[last..<text.count]);
+    return str.to_string(*b);
+}
+
+// The parts of text between the matches, as Python's split for a pattern
+// with no groups (empty matches split too).
+split_by :: (re: Regex, text: string) -> [..]string {
+    parts: [..]string;
+    last := 0;
+    for m in find_all(re, text) {
+        array_add(*parts, text[last..<m.start[0]]);
+        last = m.end[0];
+    }
+    array_add(*parts, text[last..<text.count]);
+    return parts;
+}
+
+#private
+
+ReParser :: struct {
+    text: string;
+    at: s64;
+    re: Regex;
+}
+
+re_bad :: (p: *ReParser, why: string) {
+    print("regex: % at % in [%]\n", why, p.at, p.text);
+    assert(false, "regex: a pattern the kit cannot read");
+}
+
+re_emit :: (re: *Regex, op: Op, a: s64, b: s64) -> s64 {
+    i: Inst;
+    i.op = op;
+    i.a = a;
+    i.b = b;
+    array_add(*re.code, i);
+    return re.code.count - 1;
+}
+
+// alternation := re_sequence ('|' re_sequence)*. For a|b|c:
+//   SPLIT L1, L2; L1: a; JUMP end; L2: SPLIT L2a, L3; L2a: b; JUMP end; L3: c; end:
+re_alternation :: (p: *ReParser) {
+    split_at := p.re.code.count;
+    re_sequence(p);
+    jumps: [..]s64;
+    while p.at < p.text.count && p.text[p.at] == #char "|" {
+        p.at += 1;
+        re_insert(*p.re, split_at, .SPLIT, split_at + 1, 0);
+        array_add(*jumps, re_emit(*p.re, .JUMP, 0, 0));
+        p.re.code[split_at].b = p.re.code.count;
+        split_at = p.re.code.count;
+        re_sequence(p);
+    }
+    end := p.re.code.count;
+    for j in jumps { p.re.code[j].a = end; }
+    array_free(*jumps);
+}
+
+// Puts an instruction at index at, moving the code after it by one and
+// fixing the targets: a target past at moves; a target at at moves when
+// it is in the moved code (a loop of the first alternative), and stays,
+// so it reaches the new instruction, when it is in the code before.
+re_insert :: (re: *Regex, at: s64, op: Op, a: s64, b: s64) {
+    i: Inst;
+    array_add(*re.code, i);
+    k := re.code.count - 1;
+    while k > at {
+        re.code[k] = re.code[k - 1];
+        k -= 1;
+    }
+    for *x, n in re.code {
+        if n == at { continue; }
+        limit := at + 1;
+        if n > at { limit = at; }
+        if x.op == .SPLIT || x.op == .JUMP || x.op == .LOOK || x.op == .NOT_LOOK {
+            if x.a >= limit { x.a += 1; }
+            if x.op != .JUMP && x.b >= limit { x.b += 1; }
+        }
+    }
+    re.code[at].op = op;
+    re.code[at].a = a;
+    re.code[at].b = b;
+}
+
+// sequence := (atom quantifier?)*
+re_sequence :: (p: *ReParser) {
+    while p.at < p.text.count {
+        c := p.text[p.at];
+        if c == #char "|" || c == #char ")" { return; }
+        start := p.re.code.count;
+        re_atom(p);
+        re_quantifier(p, start);
+    }
+}
+
+re_atom :: (p: *ReParser) {
+    re := *p.re;
+    c := p.text[p.at];
+    p.at += 1;
+    if c == #char "." { re_emit(re, .ANY, 0, 0); return; }
+    if c == #char "^" { re_emit(re, .BOL, 0, 0); return; }
+    if c == #char "$" { re_emit(re, .EOL, 0, 0); return; }
+    if c == #char "[" { re_emit(re, .CLASS, re_class(p), 0); return; }
+    if c == #char "(" {
+        if p.at + 1 < p.text.count && p.text[p.at] == #char "?" {
+            kind := p.text[p.at + 1];
+            p.at += 2;
+            if kind == #char ":" {
+                re_alternation(p);
+            } else if kind == #char "=" || kind == #char "!" {
+                op: Op = .LOOK;
+                if kind == #char "!" { op = .NOT_LOOK; }
+                look := re_emit(re, op, 0, 0);
+                re_alternation(p);
+                re_emit(re, .MATCH, 0, 0);
+                re.code[look].a = look + 1;
+                re.code[look].b = re.code.count;
+            } else {
+                re_bad(p, "unknown group");
+            }
+        } else {
+            n := re.groups;
+            re.groups += 1;
+            re_emit(re, .SAVE, 2 * n, 0);
+            re_alternation(p);
+            re_emit(re, .SAVE, 2 * n + 1, 0);
+        }
+        if p.at >= p.text.count || p.text[p.at] != #char ")" { re_bad(p, "missing ')'"); }
+        p.at += 1;
+        return;
+    }
+    if c == #char "\\" {
+        if p.at >= p.text.count { re_bad(p, "'\\' at the end"); }
+        e := p.text[p.at];
+        p.at += 1;
+        if e == #char "A" { re_emit(re, .START, 0, 0); return; }
+        if e == #char "Z" { re_emit(re, .END, 0, 0); return; }
+        if e == #char "b" { re_emit(re, .WORD_EDGE, 0, 0); return; }
+        if e == #char "B" { re_emit(re, .NOT_WORD_EDGE, 0, 0); return; }
+        set: ByteSet;
+        if re_escape_class(e, *set) {
+            re_emit(re, .CLASS, re_add_class(re, *set), 0);
+            return;
+        }
+        re_emit_byte(re, re_escape_byte(p, e));
+        return;
+    }
+    if c == #char "*" || c == #char "+" || c == #char "?" { re_bad(p, "nothing to repeat"); }
+    re_emit_byte(re, c);
+}
+
+re_emit_byte :: (re: *Regex, c: u8) {
+    if (re.flags & IGNORECASE) != 0 && re_is_letter(c) {
+        set: ByteSet;
+        re_put(*set, re_lower(c));
+        re_put(*set, re_upper(c));
+        re_emit(re, .CLASS, re_add_class(re, *set), 0);
+        return;
+    }
+    re_emit(re, .BYTE, cast(s64) c, 0);
+}
+
+re_escape_byte :: (p: *ReParser, e: u8) -> u8 {
+    if e == #char "n" { return 10; }
+    if e == #char "r" { return 13; }
+    if e == #char "t" { return 9; }
+    if re_is_word(e) && e < 0x80 { re_bad(p, "unknown escape"); }
+    return e;
+}
+
+// Fills set for \d \D \w \W \s \S; gives whether e is one of them.
+re_escape_class :: (e: u8, set: *ByteSet) -> bool {
+    lo := e;
+    if lo >= #char "A" && lo <= #char "Z" { lo = lo + 32; }
+    if lo != #char "d" && lo != #char "w" && lo != #char "s" { return false; }
+    for i in 0..<256 {
+        c := cast(u8) i;
+        inside := false;
+        if lo == #char "d" { inside = c >= #char "0" && c <= #char "9"; }
+        if lo == #char "w" { inside = re_is_word(c); }
+        if lo == #char "s" { inside = c == #char " " || (c >= 9 && c <= 13) || (c >= 28 && c <= 31); }
+        if e != lo { inside = !inside; }
+        if inside { re_put(set, c); }
+    }
+    return true;
+}
+
+// [...] after its '[': gives the new class.
+re_class :: (p: *ReParser) -> s64 {
+    set: ByteSet;
+    negate := false;
+    if p.at < p.text.count && p.text[p.at] == #char "^" {
+        negate = true;
+        p.at += 1;
+    }
+    first := true;
+    while true {
+        if p.at >= p.text.count { re_bad(p, "missing ']'"); }
+        c := p.text[p.at];
+        if c == #char "]" && !first { break; }
+        first = false;
+        p.at += 1;
+        lo := c;
+        if c == #char "\\" {
+            e := p.text[p.at];
+            p.at += 1;
+            if re_escape_class(e, *set) { continue; }
+            lo = re_escape_byte(p, e);
+        }
+        hi := lo;
+        if p.at + 1 < p.text.count && p.text[p.at] == #char "-" && p.text[p.at + 1] != #char "]" {
+            p.at += 1;
+            hi = p.text[p.at];
+            p.at += 1;
+            if hi == #char "\\" {
+                hi = re_escape_byte(p, p.text[p.at]);
+                p.at += 1;
+            }
+        }
+        for i in cast(s64) lo..cast(s64) hi {
+            b := cast(u8) i;
+            re_put(*set, b);
+            if (p.re.flags & IGNORECASE) != 0 && re_is_letter(b) {
+                re_put(*set, re_lower(b));
+                re_put(*set, re_upper(b));
+            }
+        }
+    }
+    p.at += 1;
+    if negate {
+        for i in 0..<32 { set.bits[i] = ~set.bits[i]; }
+    }
+    return re_add_class(*p.re, *set);
+}
+
+re_add_class :: (re: *Regex, set: *ByteSet) -> s64 {
+    array_add(*re.classes, set.*);
+    return re.classes.count - 1;
+}
+
+re_put :: (set: *ByteSet, c: u8) {
+    set.bits[c >> 3] = set.bits[c >> 3] | cast(u8) (1 << (c & 7));
+}
+
+re_has :: (set: *ByteSet, c: u8) -> bool {
+    return (set.bits[c >> 3] & cast(u8) (1 << (c & 7))) != 0;
+}
+
+// Wraps the code from start (one re_atom) in the repeat that follows it, if any.
+re_quantifier :: (p: *ReParser, start: s64) {
+    if p.at >= p.text.count { return; }
+    c := p.text[p.at];
+    lo := 0;
+    hi := -1;      // no limit
+    if c == #char "*" {
+        p.at += 1;
+    } else if c == #char "+" {
+        lo = 1;
+        p.at += 1;
+    } else if c == #char "?" {
+        hi = 1;
+        p.at += 1;
+    } else if c == #char "{" && re_is_repeat(p.text, p.at) {
+        p.at += 1;
+        lo = re_number(p);
+        hi = lo;
+        if p.text[p.at] == #char "," {
+            p.at += 1;
+            hi = -1;
+            if re_is_digit(p.text[p.at]) { hi = re_number(p); }
+        }
+        p.at += 1;
+    } else {
+        return;
+    }
+    lazy := false;
+    if p.at < p.text.count && p.text[p.at] == #char "?" {
+        lazy = true;
+        p.at += 1;
+    }
+    // Take the atom's code out, then write lo copies, then the optional rest.
+    atom_code: [..]Inst;
+    for i in start..<p.re.code.count { array_add(*atom_code, p.re.code[i]); }
+    p.re.code.count = start;
+    for k in 0..<lo { re_copy_atom(*p.re, atom_code, start); }
+    if hi < 0 {
+        // L: SPLIT body, out; MARK; body; CHECK; JUMP L
+        mark := p.re.marks;
+        p.re.marks += 1;
+        loop := re_emit(*p.re, .SPLIT, 0, 0);
+        re_emit(*p.re, .MARK, mark, 0);
+        re_copy_atom(*p.re, atom_code, start);
+        re_emit(*p.re, .CHECK, mark, 0);
+        re_emit(*p.re, .JUMP, loop, 0);
+        out := p.re.code.count;
+        re_set_split(*p.re, loop, loop + 1, out, lazy);
+    } else {
+        splits: [..]s64;
+        for k in lo..<hi {
+            array_add(*splits, re_emit(*p.re, .SPLIT, 0, 0));
+            re_copy_atom(*p.re, atom_code, start);
+        }
+        out := p.re.code.count;
+        for s in splits { re_set_split(*p.re, s, s + 1, out, lazy); }
+        array_free(*splits);
+    }
+    array_free(*atom_code);
+}
+
+// Whether text at at holds a repeat {m}, {m,} or {m,n}; any other '{' is
+// a literal byte, as in Python.
+re_is_repeat :: (text: string, at: s64) -> bool {
+    i := at + 1;
+    digits := 0;
+    while i < text.count && re_is_digit(text[i]) {
+        i += 1;
+        digits += 1;
+    }
+    if digits == 0 { return false; }
+    if i < text.count && text[i] == #char "," {
+        i += 1;
+        while i < text.count && re_is_digit(text[i]) { i += 1; }
+    }
+    return i < text.count && text[i] == #char "}";
+}
+
+re_set_split :: (re: *Regex, at: s64, body: s64, out: s64, lazy: bool) {
+    if lazy {
+        re.code[at].a = out;
+        re.code[at].b = body;
+    } else {
+        re.code[at].a = body;
+        re.code[at].b = out;
+    }
+}
+
+// Appends a copy of code, which was written at index from, moving its
+// targets to where the copy goes. A copy of a group saves to the same
+// slots, as Python's last iteration does.
+re_copy_atom :: (re: *Regex, code: []Inst, from: s64) {
+    shift := re.code.count - from;
+    for x in code {
+        y := x;
+        if y.op == .SPLIT || y.op == .JUMP {
+            y.a += shift;
+            if y.op == .SPLIT { y.b += shift; }
+        }
+        if y.op == .LOOK || y.op == .NOT_LOOK {
+            y.a += shift;
+            y.b += shift;
+        }
+        array_add(*re.code, y);
+    }
+}
+
+re_number :: (p: *ReParser) -> s64 {
+    n := 0;
+    while p.at < p.text.count && re_is_digit(p.text[p.at]) {
+        n = n * 10 + cast(s64) (p.text[p.at] - #char "0");
+        p.at += 1;
+    }
+    return n;
+}
+
+re_is_digit :: (c: u8) -> bool { return c >= #char "0" && c <= #char "9"; }
+re_is_letter :: (c: u8) -> bool { return (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z"); }
+re_is_word :: (c: u8) -> bool { return re_is_letter(c) || re_is_digit(c) || c == #char "_" || c >= 0x80; }
+re_lower :: (c: u8) -> u8 { if c >= #char "A" && c <= #char "Z" { return c + 32; } return c; }
+re_upper :: (c: u8) -> u8 { if c >= #char "a" && c <= #char "z" { return c - 32; } return c; }
+
+// One entry of the backtracking stack: a branch to try (pc, at), or a
+// slot to set back (slot, old) when the branch after it fails.
+ReBack :: struct {
+    pc: s64;        // -1: an undo entry
+    at: s64;
+    slot: s64;      // SAVE slot, or MAX_GROUPS * 2 + counter for a MARK
+    old: s64;
+}
+
+// The memory of one search, used again at each place it tries.
+ReState :: struct {
+    regs: [..]s64;      // group slots, then the repeat counters
+    stack: [..]ReBack;
+}
+
+re_free :: (st: *ReState) {
+    array_free(*st.regs);
+    array_free(*st.stack);
+}
+
+// The first match at or after from. With must_advance, a match at from
+// must not be empty.
+re_search :: (re: Regex, text: string, from: s64, st: *ReState, must_advance: bool) -> Match {
+    m: Match;
+    // What the code starts with (after SAVE 0) says where a match can start.
+    first := re.code[1];
+    at := from;
+    while at <= text.count {
+        if first.op == .BYTE {
+            while at < text.count && cast(s64) text[at] != first.a { at += 1; }
+            if at >= text.count { return m; }
+        } else if first.op == .START || (first.op == .BOL && (re.flags & MULTILINE) == 0) {
+            if at > 0 { return m; }
+        } else if first.op == .BOL {
+            if at > 0 && text[at - 1] != 10 {
+                while at < text.count && text[at - 1] != 10 { at += 1; }
+                if at > 0 && text[at - 1] != 10 { return m; }
+            }
+        }
+        if re_try(re, text, at, st, false, must_advance && at == from) { return re_result(st); }
+        at += 1;
+    }
+    return m;
+}
+
+// Whether the code matches at at; the slots are in st.
+re_try :: (re: Regex, text: string, at: s64, st: *ReState, to_end: bool, non_empty: bool) -> bool {
+    st.regs.count = 0;
+    for i in 0..<(MAX_GROUPS * 2 + re.marks) { array_add(*st.regs, -1); }
+    st.stack.count = 0;
+    return re_run(re, text, 0, at, st, to_end, non_empty);
+}
+
+re_result :: (st: *ReState) -> Match {
+    m: Match;
+    m.ok = true;
+    for i in 0..<MAX_GROUPS {
+        m.start[i] = st.regs[2 * i];
+        m.end[i] = st.regs[2 * i + 1];
+        if m.start[i] < 0 || m.end[i] < 0 {
+            m.start[i] = -1;
+            m.end[i] = -1;
+        }
+    }
+    return m;
+}
+
+// Runs the code from first_pc at text position first_at with the slots
+// and stack of st. MATCH counts only at the end with to_end, and only
+// after at least one byte with non_empty.
+re_run :: (re: Regex, text: string, first_pc: s64, first_at: s64, st: *ReState, to_end: bool, non_empty: bool) -> bool {
+    pc := first_pc;
+    at := first_at;
+    multiline := (re.flags & MULTILINE) != 0;
+    regs := *st.regs;
+    stack := *st.stack;
+    base := stack.count;
+    while true {
+        x := re.code[pc];
+        ok := true;
+        switch x.op {
+        case .BYTE:
+            ok = at < text.count && cast(s64) text[at] == x.a;
+            if ok { at += 1; pc += 1; }
+        case .ANY:
+            ok = at < text.count && (text[at] != 10 || (re.flags & DOTALL) != 0);
+            if ok { at += 1; pc += 1; }
+        case .CLASS:
+            ok = at < text.count && re_has(*re.classes[x.a], text[at]);
+            if ok { at += 1; pc += 1; }
+        case .SPLIT:
+            b: ReBack;
+            b.pc = x.b;
+            b.at = at;
+            array_add(stack, b);
+            pc = x.a;
+        case .JUMP:
+            pc = x.a;
+        case .SAVE:
+            re_save(stack, regs, x.a, at);
+            pc += 1;
+        case .MARK:
+            re_save(stack, regs, MAX_GROUPS * 2 + x.a, at);
+            pc += 1;
+        case .CHECK:
+            // An iteration that matched nothing ends the repeat.
+            ok = regs.*[MAX_GROUPS * 2 + x.a] != at;
+            pc += 1;
+        case .BOL:
+            ok = at == 0 || (multiline && text[at - 1] == 10);
+            pc += 1;
+        case .EOL:
+            ok = at == text.count || (at == text.count - 1 && text[at] == 10) || (multiline && text[at] == 10);
+            pc += 1;
+        case .START:
+            ok = at == 0;
+            pc += 1;
+        case .END:
+            ok = at == text.count;
+            pc += 1;
+        case .WORD_EDGE:
+            ok = re_word_before(text, at) != re_word_after(text, at);
+            pc += 1;
+        case .NOT_WORD_EDGE:
+            ok = re_word_before(text, at) == re_word_after(text, at);
+            pc += 1;
+        case .LOOK:
+            ok = re_look(re, text, x.a, at, regs, stack);
+            pc = x.b;
+        case .NOT_LOOK:
+            ok = !re_look(re, text, x.a, at, regs, null);
+            pc = x.b;
+        case .MATCH:
+            if (!to_end || at == text.count) && (!non_empty || at != first_at) { return true; }
+            ok = false;
+        }
+        if ok { continue; }
+        // Back up to the last branch, setting slots back on the way.
+        found := false;
+        while stack.count > base {
+            b := stack.*[stack.count - 1];
+            stack.count -= 1;
+            if b.pc < 0 {
+                regs.*[b.slot] = b.old;
+                continue;
+            }
+            pc = b.pc;
+            at = b.at;
+            found = true;
+            break;
+        }
+        if !found { return false; }
+    }
+    return false;
+}
+
+re_save :: (stack: *[..]ReBack, regs: *[..]s64, slot: s64, at: s64) {
+    b: ReBack;
+    b.pc = -1;
+    b.slot = slot;
+    b.old = regs.*[slot];
+    array_add(stack, b);
+    regs.*[slot] = at;
+}
+
+// A lookahead's sub-program at pc, on a copy of the slots with a stack of
+// its own; the slots it sets are kept when it matches (Python keeps groups
+// set in a lookahead), with undo entries on stack.
+re_look :: (re: Regex, text: string, pc: s64, at: s64, regs: *[..]s64, stack: *[..]ReBack) -> bool {
+    st: ReState;
+    for r in regs.* { array_add(*st.regs, r); }
+    ok := re_run(re, text, pc, at, *st, false, false);
+    if ok && stack != null {
+        for i in 0..<regs.count {
+            if st.regs[i] != regs.*[i] { re_save(stack, regs, i, st.regs[i]); }
+        }
+    }
+    re_free(*st);
+    return ok;
+}
+
+re_word_before :: (text: string, at: s64) -> bool { return at > 0 && re_is_word(text[at - 1]); }
+re_word_after :: (text: string, at: s64) -> bool { return at < text.count && re_is_word(text[at]); }

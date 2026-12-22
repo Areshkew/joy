@@ -1,0 +1,548 @@
+// kit: what the test runners share (docs/plan/joyc-std.md, step 2.6.9):
+// the project's folders, command-line options, files and folders, text,
+// processes (this file) and regular expressions (regex.joy). A runner
+// imports it from its folder's parent:
+//
+//     kit :: #import "../kit";
+//
+// and runs with "joy run tests/<folder>/<runner>.joy -- <options>".
+
+str :: #import "std/str";
+os :: #import "std/os";
+hash :: #import "std/hash";
+sort :: #import "std/sort";
+fmt :: #import "std/fmt";
+
+// The systems that runners run on, and that joyc builds their programs for.
+System :: enum { WINDOWS; LINUX; MACOS; }
+
+// The system the runner runs on: joy run builds it for its host.
+host :: () -> System {
+    if TARGET_OS == .LINUX { return .LINUX; }
+    if TARGET_OS == .MACOS { return .MACOS; }
+    return .WINDOWS;
+}
+
+on_windows :: () -> bool { return host() == .WINDOWS; }
+on_linux :: () -> bool { return host() == .LINUX; }
+
+// The file name of the program name on the host: with ".exe" on Windows.
+exe_name :: (name: string) -> string {
+    if !on_windows() { return name; }
+    return fmt.sprint("%.exe", name);
+}
+
+// The Python of the host.
+python :: () -> string {
+    if !on_windows() { return "python3"; }
+    return "py";
+}
+
+// --- Folders ---
+
+// The project's folder: the first folder, from the runner's own up, that
+// holds src/joyc and tests. A runner started from elsewhere still finds it.
+root :: () -> string {
+    start := os.args()[0];
+    if !is_absolute(start) { start = os.join(os.current_directory(), start); }
+    dir := os.dir_name(start);
+    while dir.count > 0 {
+        if os.is_directory(path(dir, "src", "joyc")) && os.is_directory(os.join(dir, "tests")) { return dir; }
+        up := os.dir_name(dir);
+        if up.count == dir.count { break; }
+        dir = up;
+    }
+    print("kit: cannot find the project folder from %\n", start);
+    os.exit(2);
+    return "";
+}
+
+// The path of root's parts joined: path(root(), "tests", "work").
+path :: (parts: ..string) -> string {
+    p := parts[0];
+    for i in 1..<parts.count { p = os.join(p, parts[i]); }
+    return p;
+}
+
+// p as a full path with the host's separator between its parts, "." and
+// ".." worked out, as Python's pathlib resolve() gives it (links are not
+// followed).
+absolute :: (p: string) -> string {
+    full := p;
+    if !is_absolute(p) { full = os.join(os.current_directory(), p); }
+    parts: [..]string;
+    start := 0;
+    for i in 0..full.count {
+        if i == full.count || full[i] == #char "\\" || full[i] == #char "/" {
+            part := full[start..<i];
+            start = i + 1;
+            if part.count == 0 || str.equal(part, ".") { continue; }
+            if str.equal(part, "..") {
+                if parts.count > 1 || !on_windows() && parts.count > 0 { parts.count -= 1; }
+                continue;
+            }
+            array_add(*parts, part);
+        }
+    }
+    if !on_windows() { return join(words("/", join(parts, "/")), ""); }
+    return join(parts, "\\");
+}
+
+is_absolute :: (p: string) -> bool {
+    return (p.count >= 2 && p[1] == #char ":") || (p.count >= 1 && (p[0] == #char "\\" || p[0] == #char "/"));
+}
+
+// --- Command-line options ---
+
+// The words after the runner's name ("joy run x.joy -- <words>"), taken
+// one by one with flag, option and rest.
+Options :: struct {
+    words: [..]string;
+}
+
+options :: () -> Options {
+    o: Options;
+    all := os.args();
+    for i in 1..<all.count { array_add(*o.words, all[i]); }
+    return o;
+}
+
+// Whether name ("--full") is among the words; takes it out.
+flag :: (o: *Options, name: string) -> bool {
+    for w, i in o.words {
+        if str.equal(w, name) {
+            take(o, i, 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+// The word after name ("--joyc build/joyc/joyc.exe"), or otherwise; takes
+// both out. "--joyc=x" is taken too.
+option :: (o: *Options, name: string, otherwise: string = "") -> string {
+    for w, i in o.words {
+        if str.equal(w, name) && i + 1 < o.words.count {
+            v := o.words[i + 1];
+            take(o, i, 2);
+            return v;
+        }
+        if str.starts_with(w, name) && w.count > name.count && w[name.count] == #char "=" {
+            v := w[name.count + 1..<w.count];
+            take(o, i, 1);
+            return v;
+        }
+    }
+    return otherwise;
+}
+
+// option as an integer; a word that is not one stops the runner.
+int_option :: (o: *Options, name: string, otherwise: s64) -> s64 {
+    v := option(o, name, "");
+    if v.count == 0 { return otherwise; }
+    n, ok := str.to_int(v);
+    if !ok {
+        print("% needs a number, not %\n", name, v);
+        os.exit(2);
+    }
+    return n;
+}
+
+// The words left; a word that starts with "--" is an unknown option and
+// stops the runner.
+rest :: (o: *Options) -> []string {
+    for w in o.words {
+        if str.starts_with(w, "--") {
+            print("unknown option %\n", w);
+            os.exit(2);
+        }
+    }
+    return o.words;
+}
+
+take :: (o: *Options, at: s64, n: s64) {
+    for i in at..<o.words.count - n { o.words[i] = o.words[i + n]; }
+    o.words.count -= n;
+}
+
+// --- Files and folders ---
+
+// The text of a file; a file that cannot be read stops the runner.
+read :: (p: string) -> string {
+    text, ok := os.read_file(p);
+    if !ok {
+        print("cannot read %\n", p);
+        os.exit(2);
+    }
+    return text;
+}
+
+// Writes text to a file, making its folder first; failing stops the runner.
+write :: (p: string, text: string) {
+    make_dirs(os.dir_name(p));
+    if !os.write_file(p, text) {
+        print("cannot write %\n", p);
+        os.exit(2);
+    }
+}
+
+// Makes a folder and the folders above it that are missing.
+make_dirs :: (p: string) {
+    if p.count == 0 || os.is_directory(p) { return; }
+    up := os.dir_name(p);
+    if up.count < p.count { make_dirs(up); }
+    os.make_directory(p);
+}
+
+// Deletes a folder with everything in it, or a file, read-only files too
+// (Git's); nothing when there is none.
+remove_tree :: (p: string) {
+    if !os.exists(p) { return; }
+    if (os.attributes(p) & 0x400) != 0 {    // a link or junction: remove it, not what it points to
+        if !os.remove_directory(p) { os.delete_file(p); }
+        return;
+    }
+    if !os.is_directory(p) {
+        if !os.delete_file(p) && os.make_writable(p) { os.delete_file(p); }
+        return;
+    }
+    inside, ok := os.list_directory(p);
+    for n in inside { remove_tree(os.join(p, n)); }
+    os.remove_directory(p);
+}
+
+// Copies a file; failing stops the runner.
+copy_file :: (from: string, to: string) {
+    write(to, read(from));
+}
+
+// Copies a program, one that can run: on Linux and macOS, with the permission
+// for it. macOS does not run a file that got other bytes in place, so the old
+// one goes first.
+copy_program :: (from: string, to: string) {
+    os.delete_file(to);
+    copy_file(from, to);
+    if !on_windows() { run(words("chmod", "+x", to)); }
+}
+
+// Copies a folder with everything in it.
+copy_tree :: (from: string, to: string) {
+    make_dirs(to);
+    inside, ok := os.list_directory(from);
+    for n in inside {
+        a := os.join(from, n);
+        b := os.join(to, n);
+        if os.is_directory(a) { copy_tree(a, b); } else { copy_file(a, b); }
+    }
+}
+
+// The names in folder p that end with suffix (all when it is ""), files
+// and folders, sorted by their bytes.
+names :: (p: string, suffix: string = "") -> [..]string {
+    out: [..]string;
+    all, ok := os.list_directory(p);
+    for n in all {
+        if str.ends_with(n, suffix) { array_add(*out, n); }
+    }
+    sort.sort(out);
+    return out;
+}
+
+// The paths of the files under folder p, in every folder below it, whose
+// names end with suffix, sorted by their bytes as Python's
+// sorted(p.rglob("*" + suffix)) sorts them.
+files_under :: (p: string, suffix: string = "") -> [..]string {
+    out: [..]string;
+    collect(p, suffix, *out);
+    sort.sort(out);
+    return out;
+}
+
+collect :: (p: string, suffix: string, out: *[..]string) {
+    all, ok := os.list_directory(p);
+    for n in all {
+        q := os.join(p, n);
+        if os.is_directory(q) {
+            collect(q, suffix, out);
+        } else if str.ends_with(n, suffix) {
+            array_add(out, q);
+        }
+    }
+}
+
+// The names of the files of joyc's source, in the folder src/joyc at dir,
+// for the joyc of one system: not those of the others (_windows.joy,
+// _linux.joy and _macos.joy).
+joyc_files :: (dir: string, system: System = .WINDOWS) -> [..]string {
+    out: [..]string;
+    for n in names(dir, ".joy") {
+        if str.ends_with(n, "_windows.joy") && system != .WINDOWS { continue; }
+        if str.ends_with(n, "_linux.joy") && system != .LINUX { continue; }
+        if str.ends_with(n, "_macos.joy") && system != .MACOS { continue; }
+        array_add(*out, n);
+    }
+    return out;
+}
+
+// The lowercase hex SHA-256 of a file's bytes.
+sha256_file :: (p: string) -> string {
+    return hash.digest_hex(hash.sha256(read(p)));
+}
+
+// Stops the runner unless the assembler at fasm has the SHA-256 pinned in
+// bootstrap/fasm.sha256 (TOOL-1).
+check_fasm :: (fasm: string) {
+    pins := lines(read(path(root(), "bootstrap", "fasm.sha256")));
+    pinned := str.split(pins[cast(s64) on_linux()], " ")[0];
+    got := sha256_file(fasm);
+    if !str.equal(got, pinned) {
+        print("kit: % has SHA-256 %, not the pinned % (bootstrap/fasm.sha256)\n", fasm, got, pinned);
+        os.exit(1);
+    }
+}
+
+// The assembler of this system, next to the project folder.
+fasm_path :: () -> string {
+    name := "FASM.EXE";
+    if on_linux() { name = "fasm"; }
+    return path(os.dir_name(root()), "joy-tools", "fasm", name);
+}
+
+// The command that makes program out of the fasm text asm, which joy0 or
+// joy1 wrote. On Linux src/seed/linux.asm of this project folder does it; a
+// relative asm counts from src/seed, then from where the command runs.
+fasm_command :: (asm: string, out: string, project: string = root()) -> [..]string {
+    if !on_linux() { return words(fasm_path(), asm, out); }
+    return words(fasm_path(), "-m", "262144", "-d", fmt.sprint("PROGRAM='%'", asm), path(project, "src", "seed", "linux.asm"), out);
+}
+
+// --- Text ---
+
+// The lines of text without their line ends, as Python's splitlines for
+// "\n" and "\r\n" ends: no last empty line.
+lines :: (text: string) -> [..]string {
+    out: [..]string;
+    start := 0;
+    for i in 0..<text.count {
+        if text[i] == #char "\n" {
+            end := i;
+            if end > start && text[end - 1] == #char "\r" { end -= 1; }
+            array_add(*out, text[start..<end]);
+            start = i + 1;
+        }
+    }
+    if start < text.count {
+        end := text.count;
+        if text[end - 1] == #char "\r" { end -= 1; }
+        array_add(*out, text[start..<end]);
+    }
+    return out;
+}
+
+// text with each "\r\n" made "\n".
+unix_lines :: (text: string) -> string {
+    return replace(text, "\r\n", "\n");
+}
+
+// text with every old replaced by new, as Python's str.replace.
+replace :: (text: string, old: string, new: string) -> string {
+    b: str.Builder;
+    i := 0;
+    while i < text.count {
+        if old.count > 0 && i + old.count <= text.count && str.equal(text[i..<i + old.count], old) {
+            str.append(*b, new);
+            i += old.count;
+        } else {
+            str.append_byte(*b, text[i]);
+            i += 1;
+        }
+    }
+    return str.to_string(*b);
+}
+
+// The parts with sep between them, as Python's sep.join(parts).
+join :: (parts: []string, sep: string) -> string {
+    b: str.Builder;
+    for p, i in parts {
+        if i > 0 { str.append(*b, sep); }
+        str.append(*b, p);
+    }
+    return str.to_string(*b);
+}
+
+// text in lowercase, ASCII letters only.
+lower :: (text: string) -> string {
+    b: str.Builder;
+    for c in text {
+        if c >= #char "A" && c <= #char "Z" { str.append_byte(*b, c + 32); } else { str.append_byte(*b, c); }
+    }
+    return str.to_string(*b);
+}
+
+// --- Processes ---
+
+// The words of a command.
+words :: (w: ..string) -> [..]string {
+    out: [..]string;
+    for x in w { array_add(*out, x); }
+    return out;
+}
+
+// Runs a program (os.run_process); a program that cannot start gives
+// exit code -1 and a message in errors.
+run :: (w: []string, directory: string = "", input: string = "", timeout_ms: s64 = -1) -> os.ProcessResult {
+    r, started := os.run_process(w, input, timeout_ms, directory);
+    if !started {
+        r.exit_code = -1;
+        r.errors = fmt.sprint("cannot start %", w[0]);
+    }
+    return r;
+}
+
+// The leak report in errors, the standard error of a program, or "". A
+// debug .exe writes one when main returns with memory not freed
+// (milestone 2.9).
+leak_report :: (errors: string) -> string {
+    if str.starts_with(errors, "leak: ") { return errors; }
+    for i in 0..<errors.count {
+        if errors[i] == 10 && str.starts_with(errors[i + 1..<errors.count], "leak: ") { return errors[i + 1..<errors.count]; }
+    }
+    return "";
+}
+
+// --- Programs for Linux and macOS ---
+//
+// A runner with the option "--target linux-x64" builds its programs for
+// Linux x64 and runs them, in WSL when the runner runs on Windows
+// (docs/plan/phase3.md, 3.2). With "--target macos-arm64" they are for macOS
+// arm64, and on Windows the loader of tests/macos runs them, in WSL too (3.8).
+// On Linux and macOS that system is the only target. The expected output is
+// the Windows one, but for what target_text and target_code change.
+
+WSL_NAME :: "Ubuntu-24.04";
+
+// The name of a system's target.
+target_name :: (system: System) -> string {
+    if system == .LINUX { return "linux-x64"; }
+    if system == .MACOS { return "macos-arm64"; }
+    return "windows-x64";
+}
+
+// Takes "--target <name>" out of the options. The host is the default.
+target_option :: (o: *Options) -> System {
+    t := option(o, "--target", target_name(host()));
+    if str.equal(t, "linux-x64") { return .LINUX; }
+    if str.equal(t, "macos-arm64") { return .MACOS; }
+    if !str.equal(t, "windows-x64") {
+        print("--target takes windows-x64, linux-x64 or macos-arm64, not %\n", t);
+        os.exit(2);
+    }
+    return .WINDOWS;
+}
+
+// "" for a target of Windows, else "-linux" or "-macos", for the name of the
+// folder with the work files.
+target_suffix :: (system: System) -> string {
+    if system == .LINUX { return "-linux"; }
+    if system == .MACOS { return "-macos"; }
+    return "";
+}
+
+// "F:\a\b" as WSL names it: "/mnt/f/a/b".
+linux_path :: (p: string) -> string {
+    full := absolute(p);
+    if !on_windows() { return full; }
+    return join(words("/mnt/", lower(full[0..<1]), replace(full[2..<full.count], "\\", "/")), "");
+}
+
+// The words that run program exe of a system. On Linux, prlimit keeps a crash
+// from writing a core file.
+program :: (exe: string, system: System) -> [..]string {
+    if system == .WINDOWS { return words(exe); }
+    line: [..]string;
+    if system == .LINUX { line = words("prlimit", "--core=1"); }
+    for w in loader(system) { array_add(*line, w); }
+    array_add(*line, linux_path(exe));
+    return wsl(line);
+}
+
+// The words before a program of a system in WSL: on Windows, the loader for
+// one of macOS.
+loader :: (system: System) -> [..]string {
+    if system == .MACOS && on_windows() { return words("bash", linux_path(path(root(), "tests", "macos", "run.sh"))); }
+    none: [..]string;
+    return none;
+}
+
+// The words that run command (a program and its arguments): in WSL on
+// Windows, or as they are.
+wsl :: (command: []string) -> [..]string {
+    line: [..]string;
+    if on_windows() { line = words("wsl", "-d", WSL_NAME, "-e"); }
+    for w in command { array_add(*line, w); }
+    return line;
+}
+
+// The words that start the C compiler for a system but Windows: gcc, or
+// Apple's clang. On Windows, LLVM's clang with the headers of tests/macos
+// makes what the loader runs.
+c_compiler :: (system: System) -> [..]string {
+    if system == .LINUX { return wsl(words("gcc")); }
+    if !on_windows() { return words("cc"); }
+    here := path(root(), "tests", "macos");
+    return words("C:\\Program Files\\LLVM\\bin\\clang.exe", "--target=arm64-apple-macos11", "-ffreestanding", "-fno-stack-protector", "-fuse-ld=lld",
+        "-nostdlib", "-Wl,-undefined,dynamic_lookup", path(here, "libSystem.tbd"), "-isystem", path(here, "include"));
+}
+
+// The name of a shared library of a system, such as "libx.so".
+library_name :: (name: string, system: System) -> string {
+    if system == .WINDOWS { return fmt.sprint("%.dll", name); }
+    if system == .MACOS { return fmt.sprint("lib%.dylib", name); }
+    return fmt.sprint("lib%.so", name);
+}
+
+// What a program of a system writes on standard error where a Windows one
+// writes text: a signal for an exception, and "/" in paths.
+target_text :: (text: string, system: System) -> string {
+    if system == .WINDOWS { return text; }
+    t := replace(text, "(exception 0xC0000005)", "(signal 11)");
+    t = replace(t, "(exception 0xC00000FD)", "(signal 11)");
+    t = replace(t, "(exception 0xC0000094)", fmt.sprint("(signal %)", divide_signal(system)));
+    return replace(t, "\\", "/");
+}
+
+// The exit code of a program of a system where a Windows one ends with code:
+// for an exception the signal as WSL gives it, and 128 more on the system
+// itself.
+target_code :: (code: s64, system: System) -> s64 {
+    if system == .WINDOWS { return code; }
+    base := 0;
+    if !on_windows() { base = 128; }
+    if code == 0xC0000005 || code == 0xC00000FD { return base + 11; }
+    if code == 0xC0000094 { return base + divide_signal(system); }
+    return code;
+}
+
+// The signal of an integer division by zero. arm64 has none: joyc makes a brk.
+divide_signal :: (system: System) -> s64 {
+    if system == .MACOS { return 5; }
+    return 8;
+}
+
+// The number of logical processors, as Python's os.cpu_count().
+cpu_count :: () -> s64 {
+    n := 0;
+    if !on_windows() {
+        command := words("nproc");
+        if !on_linux() { command = words("sysctl", "-n", "hw.logicalcpu"); }
+        count, ok := str.to_int(str.trim(run(command).output));
+        n = count;
+    } else {
+        n = cast(s64) GetActiveProcessorCount(0xFFFF);
+    }
+    if n < 1 { n = 1; }
+    return n;
+}
+
+kernel32 :: #library "kernel32";
+GetActiveProcessorCount :: (group: u16) -> u32 #foreign kernel32;

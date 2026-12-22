@@ -1,0 +1,775 @@
+// check_args.joy: the arguments of a call to a procedure named by a
+// declaration (docs/plan/joyc-language.md, "The rest of scope.md";
+// docs/language/spec.md, section 28): default values, named arguments,
+// varargs and overloading.
+//
+// A call's arguments are put in parameter order before they are checked
+// (ck_arrange): "name = x" goes to the parameter of that name, a parameter
+// the call leaves out gets an ARG_DEFAULT node for its default value, and
+// the arguments of a varargs parameter "args: ..T" become one VARARGS node
+// of type []T. "..x" passes a slice or array x as all the varargs. After
+// that the call's list has one argument per parameter, so the IR builder,
+// the interpreter and the code generator see an ordinary call. The IR
+// builder computes the arguments in the order they are written, and the
+// default values after them (ir_call_args_written).
+//
+// A default value is checked once, with the procedure's signature, in the
+// procedure's module and with no locals (ck_check_defaults); every call
+// that leaves it out builds it again. "#caller_location" as a default
+// value is the place of the call (a SourceLocation of the runtime).
+//
+// Overloading: procedures of one name in one module form a declaration of
+// kind OVERLOAD (ck_overload_add). A call of it checks the arguments whose
+// type does not depend on the context first, then gives each procedure
+// that can take the arguments a cost per argument (ck_arg_cost): 0 for
+// the same type, more for a conversion. An integer constant costs the
+// size of the integer type it goes to, so the smallest type that holds it
+// wins. A procedure wins if each of its costs is at most the other's and
+// one is smaller, against every other procedure; with no such winner the
+// call is an error, so the order of the declarations does not matter.
+// Polymorphs in a set are tried only when no plain procedure fits.
+
+CkPlan :: struct {
+    slots: s64;         // ck_args_buf index of the parameters' arguments
+    np: s64;            // parameters
+    vparam: s64;        // index of the varargs parameter, or -1
+    vbase: s64;         // ck_args_buf index of the varargs' arguments
+    vcount: s64;
+    spread: bool;       // the varargs parameter gets a slice: "..x" or "args = x"
+    trivial: bool;      // the arguments are in parameter order already
+}
+
+// Argument kinds for overloading: what decides an argument's type.
+CK_ARG_TYPED :: 0;      // its own type, checked before the choice
+CK_ARG_INT :: 1;        // an integer constant
+CK_ARG_FLOAT :: 2;      // a float literal
+CK_ARG_NULL :: 3;
+CK_ARG_ENUM :: 4;       // .NAME
+CK_ARG_STRING :: 5;     // a string literal: string or *u8
+CK_ARG_LITERAL :: 6;    // .{...}
+CK_ARG_MADE :: 7;       // VARARGS or ARG_DEFAULT, made by ck_apply_args
+
+CK_COST_NONE :: 1000000;
+
+ck_args_arena: Arena;
+ck_args_buf: *u32;
+ck_args_top: s64;
+ck_plan: CkPlan;
+ck_ovl_arena: Arena;
+ck_ovl_next: *u32;          // per declaration: the next procedure of its overload set
+
+// Makes room in ck_args_arena for n + 1 entries of 8 bytes. Starts the
+// arena and sets ck_args_buf on first use.
+ck_args_room :: (n: s64) {
+    if ck_args_arena.base == null {
+        arena_init(*ck_args_arena);
+        ck_args_buf = cast(*u32) ck_args_arena.base;
+    }
+    arena_commit(*ck_args_arena, (n + 1) * 8);
+}
+
+// The parameter of procedure node n named like NAMED node a, or -1.
+ck_param_index :: (n: u32, a: u32) -> s64 {
+    want := ck_nm(a);
+    p := nodes[n].a;
+    i := 0;
+    while p != 0 {
+        if ck_nm(p) == want { return i; }
+        p = nodes[p].next;
+        i += 1;
+    }
+    return -1;
+}
+
+// Reports error code at token t about procedure proc_name:
+// 'name' before [name k] after. Skips k when it is 0.
+ck_fail_args :: (t: s64, code: s64, proc_name: u32, before: *u8, k: u32, after: *u8) {
+    ck_begin(t, code);
+    err_text("'");
+    ck_name(proc_name);
+    err_text("' ");
+    err_text(before);
+    if k != 0 { ck_name(k); }
+    err_text(after);
+    err_finish();
+}
+
+// Works out which argument of call e goes to which parameter of procedure
+// node n, into ck_plan and ck_args_buf from ck_args_top. Reports nothing
+// when report is false. False if the arguments do not fit.
+ck_plan_args :: (e: u32, n: u32, proc_name: u32, report: bool) -> bool {
+    t := ck_tok(e);
+    np := ck_list_count(nodes[n].a);
+    ck_plan.np = np;
+    ck_plan.slots = ck_args_top;
+    ck_plan.vparam = -1;
+    ck_plan.vcount = 0;
+    ck_plan.spread = false;
+    special, nargs := ck_plan_scan(e, n);
+    ck_plan.trivial = !special;
+    if !special {
+        if nargs == np { return true; }
+        if report {
+            ck_begin(t, 520);
+            err_text("'");
+            ck_name(proc_name);
+            err_text("' takes ");
+            err_dec(np);
+            err_text(" arguments, got ");
+            err_dec(nargs);
+            err_finish();
+        }
+        return false;
+    }
+    base := ck_args_top;
+    ck_args_room(base + np + nargs);
+    for j in 0..<np { ck_args_buf[base + j] = 0; }
+    ck_plan.vbase = base + np;
+    if !ck_plan_place(e, n, proc_name, report, base, nargs) { return false; }
+    // Every parameter without a default value needs an argument.
+    p := nodes[n].a;
+    i := 0;
+    while p != 0 {
+        if ck_args_buf[base + i] == 0 && i != ck_plan.vparam && nodes[p].a == 0 {
+            if report { ck_fail_args(t, 520, proc_name, "needs an argument for '", ck_nm(p), "'"); }
+            return false;
+        }
+        p = nodes[p].next;
+        i += 1;
+    }
+    return true;
+}
+
+// Whether call e of procedure node n needs more than one argument per
+// parameter in order (a varargs parameter, a default value, a named
+// argument or a ".."), and its number of arguments. Sets ck_plan.vparam.
+ck_plan_scan :: (e: u32, n: u32) -> bool, s64 {
+    special := false;
+    p := nodes[n].a;
+    i := 0;
+    while p != 0 {
+        if ck_flag(p, F_VARARGS) {
+            ck_plan.vparam = i;
+            special = true;
+        }
+        if nodes[p].a != 0 { special = true; }
+        p = nodes[p].next;
+        i += 1;
+    }
+    nargs := 0;
+    a := nodes[e].b;
+    while a != 0 {
+        if nodes[a].kind == .NAMED || nodes[a].kind == .SPREAD { special = true; }
+        nargs += 1;
+        a = nodes[a].next;
+    }
+    return special, nargs;
+}
+
+// Puts each of the nargs arguments of call e in the slot of its
+// parameter (ck_args_buf from base) or among the varargs (from
+// ck_plan.vbase). False if an argument does not fit.
+ck_plan_place :: (e: u32, n: u32, proc_name: u32, report: bool, base: s64, nargs: s64) -> bool {
+    np := ck_plan.np;
+    vp := ck_plan.vparam;
+    named := false;
+    pi := 0;
+    a := nodes[e].b;
+    while a != 0 {
+        k := nodes[a].kind;
+        if k == .NAMED {
+            named = true;
+            if !ck_plan_named(a, n, proc_name, report, base) { return false; }
+        } else if named {
+            if report { ck_fail(ck_tok(a), 537, "an argument without a name cannot follow a named one"); }
+            return false;
+        } else if k == .SPREAD {
+            if !ck_plan_spread(a, n, proc_name, report, base, pi) { return false; }
+            pi = np;
+        } else if pi == vp {
+            ck_args_buf[ck_plan.vbase + ck_plan.vcount] = a;
+            ck_plan.vcount += 1;
+        } else if pi < np {
+            ck_args_buf[base + pi] = a;
+            pi += 1;
+        } else {
+            if report {
+                ck_begin(ck_tok(a), 520);
+                err_text("'");
+                ck_name(proc_name);
+                err_text("' takes at most ");
+                err_dec(np);
+                err_text(" arguments, got ");
+                err_dec(nargs);
+                err_finish();
+            }
+            return false;
+        }
+        a = nodes[a].next;
+    }
+    return true;
+}
+
+// Named argument a of a call of procedure node n into the slot of its
+// parameter. False if there is no such parameter or it has an argument.
+ck_plan_named :: (a: u32, n: u32, proc_name: u32, report: bool, base: s64) -> bool {
+    vp := ck_plan.vparam;
+    idx := ck_param_index(n, a);
+    if idx < 0 {
+        if report { ck_fail_args(ck_tok(a), 535, proc_name, "has no parameter named '", ck_nm(a), "'"); }
+        return false;
+    }
+    if ck_args_buf[base + idx] != 0 || (idx == vp && ck_plan.vcount > 0) {
+        if report { ck_fail_name(ck_tok(a), 536, "parameter '", ck_nm(a), "' gets two arguments"); }
+        return false;
+    }
+    if idx == vp && ck_flag(n, F_FOREIGN) {
+        if report { ck_fail(ck_tok(a), 552, "C varargs take their arguments one by one, not by name"); }
+        return false;
+    }
+    ck_args_buf[base + idx] = a;
+    if idx == vp { ck_plan.spread = true; }
+    return true;
+}
+
+// "..slice", argument a at parameter place pi of a call of procedure node
+// n: the slice is all the varargs. False if it cannot be.
+ck_plan_spread :: (a: u32, n: u32, proc_name: u32, report: bool, base: s64, pi: s64) -> bool {
+    vp := ck_plan.vparam;
+    if vp >= 0 && ck_flag(n, F_FOREIGN) {
+        if report { ck_fail(ck_tok(a), 552, "'..' cannot pass a slice as C varargs: C has no slices; pass the values one by one"); }
+        return false;
+    }
+    if vp < 0 || pi != vp || ck_plan.vcount > 0 {
+        if report {
+            if vp < 0 {
+                ck_fail_args(ck_tok(a), 541, proc_name, "has no varargs parameter, so '..' cannot pass a slice to it", 0, "");
+            } else {
+                ck_fail(ck_tok(a), 541, "'..' passes a slice as all the varargs, so it must be the only argument for them");
+            }
+        }
+        return false;
+    }
+    ck_args_buf[base + vp] = a;
+    ck_plan.spread = true;
+    return true;
+}
+
+// Puts the arguments of call e in parameter order as ck_plan says.
+ck_apply_args :: (e: u32, n: u32) {
+    if ck_plan.trivial { return; }
+    t := ck_tok(e);
+    base := ck_plan.slots;
+    first: u32 = 0;
+    last: u32 = 0;
+    p := nodes[n].a;
+    i := 0;
+    while p != 0 {
+        x: u32 = 0;
+        if i == ck_plan.vparam && !ck_plan.spread {
+            x = new_node(.VARARGS, t);
+            if ck_flag(n, F_FOREIGN) { nodes[x].flags = nodes[x].flags | F_CK_CVARARGS; }
+            vfirst: u32 = 0;
+            vlast: u32 = 0;
+            for j in 0..<ck_plan.vcount {
+                v := ck_args_buf[ck_plan.vbase + j];
+                nodes[v].next = 0;
+                append(*vfirst, *vlast, v);
+            }
+            nodes[x].a = vfirst;
+        } else if ck_args_buf[base + i] != 0 {
+            x = ck_args_buf[base + i];
+            if nodes[x].kind == .NAMED || nodes[x].kind == .SPREAD { x = nodes[x].a; }
+        } else {
+            x = new_node(.ARG_DEFAULT, t);
+            nodes[x].a = nodes[p].a;
+        }
+        nodes[x].next = 0;
+        append(*first, *last, x);
+        if nodes[x].kind == .ARG_DEFAULT {
+            ck_nodes_room();
+            node_ref[x] = node_ref[p];
+        }
+        p = nodes[p].next;
+        i += 1;
+    }
+    ck_nodes_room();
+    nodes[e].b = first;
+}
+
+// Puts the arguments of call e of the procedure with node n in parameter
+// order. False after an error.
+ck_arrange :: (e: u32, n: u32, proc_name: u32) -> bool {
+    if !ck_plan_args(e, n, proc_name, true) { return false; }
+    ck_apply_args(e, n);
+    return true;
+}
+
+// Has call e a named argument or "..x"? A procedure value has no
+// parameter names, defaults or varargs.
+ck_has_named :: (e: u32) -> bool {
+    a := nodes[e].b;
+    while a != 0 {
+        if nodes[a].kind == .NAMED || nodes[a].kind == .SPREAD { return true; }
+        a = nodes[a].next;
+    }
+    return false;
+}
+
+// The varargs of a call, against []T.
+ck_varargs :: (e: u32, expected: u32) -> u32 {
+    if ck_flag(e, F_CK_CVARARGS) { return ck_c_varargs_args(e, expected); }
+    if expected == 0 || ty_table[expected].kind != .SLICE {
+        ck_failed();
+        return ty_err;
+    }
+    elem := ty_table[expected].elem;
+    count := 0;
+    a := nodes[e].a;
+    while a != 0 {
+        if !ck_expect_arg(a, elem) { return ty_err; }
+        count += 1;
+        a = nodes[a].next;
+    }
+    // The IR keeps them in a frame object of this array type.
+    if count > 0 { node_ref[e] = array_of(elem, count); }
+    return expected;
+}
+
+// The C varargs of a call of a #foreign procedure (spec 31.4): each
+// argument keeps its own type, and a string literal is a C string.
+ck_c_varargs_args :: (e: u32, expected: u32) -> u32 {
+    if target_arch == TARGET_WASM32 {
+        ck_fail(ck_tok(e), 552, "a wasm32 program cannot call a procedure with C varargs");
+        return ty_err;
+    }
+    a := nodes[e].a;
+    while a != 0 {
+        if nodes[a].kind == .STRING {
+            if !ck_expect(a, pointer_to(ty_u8)) { return ty_err; }
+        } else {
+            ty := ck_value(a, 0);
+            if ty == ty_err { return ty_err; }
+            k := ty_table[ty].kind;
+            ok := k == .INT || k == .FLOAT || k == .BOOL || k == .POINTER || k == .ENUM || k == .PROC;
+            if k == .STRUCT && ty_table[ty].decl != ck_rt_any { ok = true; }
+            if !ok {
+                after: *u8 = "";
+                if ty == ty_string { after = "; for a C string pass its .data"; }
+                ck_fail_type(ck_tok(a), 552, "C varargs take integers, floats, bools, enums, pointers, procedures and structs, not ", ty, after);
+                return ty_err;
+            }
+        }
+        a = nodes[a].next;
+    }
+    return expected;
+}
+
+// ck_expect for an argument; an argument that overloading checked
+// already (it has a type) is not checked again.
+ck_expect_arg :: (a: u32, ty: u32) -> bool {
+    if node_type[a] != 0 && ck_arg_kind(a) == CK_ARG_TYPED {
+        return ck_expect_type(a, node_type[a], ty);
+    }
+    return ck_expect(a, ty);
+}
+
+// The default values of the parameters of procedure node n, against
+// their types (from ck_signature_now). False after an error.
+ck_check_defaults :: (n: u32, foreign: bool) -> bool {
+    p := nodes[n].a;
+    while p != 0 {
+        if ck_flag(p, F_VARARGS) {
+            elem := ty_table[ck_decls[node_ref[p]].ty].elem;
+            if foreign && (ty_table[elem].kind != .STRUCT || ty_table[elem].decl != ck_rt_any) {
+                ck_fail(ck_tok(p), 540, "the varargs of a #foreign procedure are C varargs, written 'args: ..Any'");
+                return false;
+            }
+            if nodes[p].next != 0 {
+                ck_fail(ck_tok(p), 540, "the varargs parameter must be the last parameter");
+                return false;
+            }
+            if nodes[p].a != 0 {
+                ck_fail(ck_tok(nodes[p].a), 540, "a varargs parameter cannot have a default value");
+                return false;
+            }
+        }
+        dv := nodes[p].a;
+        if dv != 0 {
+            ty := ck_decls[node_ref[p]].ty;
+            if nodes[dv].kind == .CALLER_LOCATION {
+                lt := ck_decl_type(ck_rt_location);
+                if ty != lt {
+                    ck_fail_type(ck_tok(dv), 545, "#caller_location is a SourceLocation; this parameter is of type ", ty, "");
+                    return false;
+                }
+                node_type[dv] = lt;
+            } else if !ck_expect(dv, ty) {
+                return false;
+            }
+        }
+        p = nodes[p].next;
+    }
+    return true;
+}
+
+// --- Overloading ---
+
+// Adds procedure declaration d to the overload set of its name, whose
+// scope slot holds old. False if one of them is not a procedure: then the
+// name is declared twice.
+ck_overload_add :: (slot: s64, old: u32, d: u32) -> bool {
+    if !ck_is_proc_kind(ck_decls[d].kind) { return false; }
+    ok := ck_decls[old].kind;
+    if ok != .OVERLOAD && !ck_is_proc_kind(ok) { return false; }
+    if ck_ovl_arena.base == null {
+        arena_init(*ck_ovl_arena);
+        ck_ovl_next = cast(*u32) ck_ovl_arena.base;
+    }
+    arena_commit(*ck_ovl_arena, (ck_decl_count + 1) * 4);
+    set := old;
+    if ok != .OVERLOAD {
+        set = ck_new_decl(.OVERLOAD, ck_decls[old].name, ck_decls[old].node, ck_decls[old].module);
+        arena_commit(*ck_ovl_arena, (ck_decl_count + 1) * 4);
+        ck_decls[set].target = old;
+        ck_decls[set].state = 2;
+        ck_scope_vals[slot] = set;
+    }
+    x := ck_decls[set].target;
+    while ck_ovl_next[x] != 0 { x = ck_ovl_next[x]; }
+    ck_ovl_next[x] = d;
+    return true;
+}
+
+// Is declaration kind k a procedure: normal, foreign or polymorphic?
+ck_is_proc_kind :: (k: Dk) -> bool {
+    return k == .PROC || k == .FOREIGN || k == .POLY;
+}
+
+// What decides the type of argument a (NAMED and SPREAD: of the value).
+ck_arg_kind :: (a: u32) -> s64 {
+    x := a;
+    if nodes[x].kind == .NAMED || nodes[x].kind == .SPREAD { x = nodes[x].a; }
+    k := nodes[x].kind;
+    if k == .VARARGS || k == .ARG_DEFAULT { return CK_ARG_MADE; }
+    if k == .NULL { return CK_ARG_NULL; }
+    if k == .ENUM_DOT { return CK_ARG_ENUM; }
+    if k == .STRING { return CK_ARG_STRING; }
+    if k == .LITERAL && nodes[x].b == 0 { return CK_ARG_LITERAL; }
+    if ck_is_float_literal(x) { return CK_ARG_FLOAT; }
+    if ck_is_constant(x) { return CK_ARG_INT; }
+    return CK_ARG_TYPED;
+}
+
+// Is type ty the runtime struct Any?
+ck_is_any :: (ty: u32) -> bool {
+    return ty_table[ty].kind == .STRUCT && ty_table[ty].decl == ck_rt_any;
+}
+
+// The cost of passing argument a (kind k) as type want.
+ck_arg_cost :: (a: u32, k: s64, want: u32) -> s64 {
+    x := a;
+    if nodes[x].kind == .NAMED || nodes[x].kind == .SPREAD { x = nodes[x].a; }
+    if want == ty_err { return CK_COST_NONE; }
+    wk := ty_table[want].kind;
+    if k == CK_ARG_TYPED {
+        got := node_type[x];
+        if got == want { return 0; }
+        if got == 0 || got == ty_err || ty_table[got].kind == .TUPLE { return CK_COST_NONE; }
+        if wk == .SLICE && ty_table[got].kind == .ARRAY && ty_table[got].elem == ty_table[want].elem { return 1; }
+        if wk == .SLICE && ty_table[got].kind == .RESIZABLE && ty_table[got].elem == ty_table[want].elem { return 1; }
+        if wk == .PROC && ty_table[want].c_abi && ty_table[got].kind == .PROC && c_abi_of(got) == want { return 1; }
+        if ck_is_any(want) { return 3; }
+        return CK_COST_NONE;
+    }
+    if k == CK_ARG_INT {
+        if !ck_fold(x) { return CK_COST_NONE; }
+        if wk == .INT {
+            if ty_fits(cv_neg, cv_mag, want) { return ty_table[want].size; }
+            return CK_COST_NONE;
+        }
+        if wk == .FLOAT { return 16; }
+        if ck_is_any(want) { return 32; }
+        return CK_COST_NONE;
+    }
+    if k == CK_ARG_FLOAT {
+        if want == ty_f64 { return 0; }
+        if want == ty_f32 { return 1; }
+        if ck_is_any(want) { return 32; }
+        return CK_COST_NONE;
+    }
+    if k == CK_ARG_NULL {
+        if wk == .POINTER || wk == .PROC { return 0; }
+        return CK_COST_NONE;
+    }
+    if k == CK_ARG_ENUM {
+        if wk == .ENUM { return 0; }
+        return CK_COST_NONE;
+    }
+    if k == CK_ARG_STRING {
+        if want == ty_string { return 0; }
+        if want == ty_ptr_u8 { return 1; }
+        if ck_is_any(want) { return 3; }
+        return CK_COST_NONE;
+    }
+    // .{...}
+    if wk == .STRUCT || wk == .ARRAY { return 0; }
+    return CK_COST_NONE;
+}
+
+// The costs of candidate d for the arguments of call e, into
+// ck_args_buf[out ..< out + nargs] by argument position. False if d
+// cannot take them.
+ck_candidate_costs :: (e: u32, d: u32, out: s64, nargs: s64) -> bool {
+    n := ck_decls[d].node;
+    if !ck_plan_args(e, n, ck_decls[d].name, false) { return false; }
+    pt := ck_decls[d].ty;
+    // Each argument's position and the type it goes to.
+    f := ty_table[pt].fields;
+    i := 0;
+    while f != 0 {
+        want := ty_fields[f].ty;
+        if i == ck_plan.vparam && !ck_plan.spread {
+            elem := ty_table[want].elem;
+            for j in 0..<ck_plan.vcount {
+                a := ck_args_buf[ck_plan.vbase + j];
+                c := ck_arg_cost(a, ck_arg_kind(a), elem);
+                if c >= CK_COST_NONE { return false; }
+                ck_args_buf[out + ck_arg_position(e, a)] = cast(u32) (c + 1);
+            }
+        } else {
+            a := ck_args_buf[ck_plan.slots + i];
+            if ck_plan.trivial { a = ck_nth_arg(e, i); }
+            if a != 0 {
+                c := ck_arg_cost(a, ck_arg_kind(a), want);
+                if c >= CK_COST_NONE { return false; }
+                ck_args_buf[out + ck_arg_position(e, a)] = cast(u32) c;
+            }
+        }
+        f = ty_fields[f].next;
+        i += 1;
+    }
+    return true;
+}
+
+// The argument node number i (from 0) of call e.
+ck_nth_arg :: (e: u32, i: s64) -> u32 {
+    a := nodes[e].b;
+    for j in 0..<i { a = nodes[a].next; }
+    return a;
+}
+
+// The position (from 0) of argument node a in the arguments of call e.
+ck_arg_position :: (e: u32, a: u32) -> s64 {
+    x := nodes[e].b;
+    i := 0;
+    while x != a {
+        x = nodes[x].next;
+        i += 1;
+    }
+    return i;
+}
+
+// Is cost row a (at ck_args_buf[a ..< a + n]) at most row b everywhere?
+ck_costs_le :: (a: s64, b: s64, n: s64) -> bool {
+    for i in 0..<n {
+        if ck_args_buf[a + i] > ck_args_buf[b + i] { return false; }
+    }
+    return true;
+}
+
+// Are cost rows a and b (n entries each, in ck_args_buf) equal?
+ck_costs_same :: (a: s64, b: s64, n: s64) -> bool {
+    for i in 0..<n {
+        if ck_args_buf[a + i] != ck_args_buf[b + i] { return false; }
+    }
+    return true;
+}
+
+// A call e of overload set s.
+ck_call_overload :: (e: u32, s: u32) -> u32 {
+    t := ck_tok(e);
+    callee := nodes[e].a;
+    set_name := ck_decls[s].name;
+    nargs := ck_overload_args(e);
+    if nargs < 0 { return ty_err; }
+    nproc, hidden := ck_overload_procs(s);
+    if nproc < 0 { return ty_err; }
+    saved_top := ck_args_top;
+    count := ck_overload_costs(e, s, nargs, nproc);
+    if count == 0 { return ck_call_overload_poly(e, s, hidden); }
+    chosen := ck_overload_best(saved_top, nargs, count);
+    ck_args_top = saved_top;
+    if chosen == 0 {
+        ck_fail_name(t, 542, "this call fits several procedures named '", set_name, "' equally well; give an argument a type, for example with cast");
+        return ty_err;
+    }
+    node_ref[callee] = chosen;
+    pt := ck_decls[chosen].ty;
+    node_type[callee] = pt;
+    if !ck_arrange(e, ck_decls[chosen].node, set_name) { return ty_err; }
+    f := ty_table[pt].fields;
+    a := nodes[e].b;
+    ok := true;
+    while a != 0 && ok {
+        if !ck_expect_arg(a, ty_fields[f].ty) { ok = false; }
+        f = ty_fields[f].next;
+        a = nodes[a].next;
+    }
+    if !ok { return ty_err; }
+    return ty_table[pt].ret;
+}
+
+// Checks the arguments of call e whose type does not depend on the
+// parameter. Returns the number of arguments, or -1 after an error.
+ck_overload_args :: (e: u32) -> s64 {
+    nargs := 0;
+    a := nodes[e].b;
+    while a != 0 {
+        if ck_arg_kind(a) == CK_ARG_TYPED {
+            x := a;
+            if nodes[x].kind == .NAMED || nodes[x].kind == .SPREAD { x = nodes[x].a; }
+            if ck_value(x, 0) == ty_err { return -1; }
+        }
+        nargs += 1;
+        a = nodes[a].next;
+    }
+    return nargs;
+}
+
+// The plain procedures of overload set s, with their signatures: their
+// number (-1 after an error), and the last one left out because it is
+// after #private in another file (spec 30.6), or 0.
+ck_overload_procs :: (s: u32) -> s64, u32 {
+    hidden: u32 = 0;
+    nproc := 0;
+    d := ck_decls[s].target;
+    while d != 0 {
+        if !ck_visible_file(d) {
+            hidden = d;
+        } else if ck_decls[d].kind != .POLY {
+            if !ck_signature(d) { return -1, hidden; }
+            nproc += 1;
+        }
+        d = ck_ovl_next[d];
+    }
+    return nproc, hidden;
+}
+
+// One row per plain procedure of set s that takes call e, from
+// ck_args_top: the declaration, then a cost per argument. Planning a
+// procedure uses the room after its row. Returns the number of rows.
+ck_overload_costs :: (e: u32, s: u32, nargs: s64, nproc: s64) -> s64 {
+    saved_top := ck_args_top;
+    rows := saved_top;
+    width := nargs + 1;
+    ck_args_room(rows + width * (nproc + 1));
+    count := 0;
+    d := ck_decls[s].target;
+    while d != 0 {
+        if ck_decls[d].kind != .POLY && ck_visible_file(d) {
+            r := rows + count * width;
+            ck_args_buf[r] = d;
+            for i in 0..<nargs { ck_args_buf[r + 1 + i] = 0; }
+            ck_args_top = r + width;
+            if ck_candidate_costs(e, d, r + 1, nargs) { count += 1; }
+            ck_args_top = saved_top;
+        }
+        d = ck_ovl_next[d];
+    }
+    return count;
+}
+
+// The procedure of the count rows at ck_args_buf[rows] whose costs are
+// no higher than every other row's and not the same as any: the best
+// fit, or 0 if none is.
+ck_overload_best :: (rows: s64, nargs: s64, count: s64) -> u32 {
+    width := nargs + 1;
+    chosen: u32 = 0;
+    for i in 0..<count {
+        ri := rows + i * width + 1;
+        best := true;
+        for j in 0..<count {
+            if j != i {
+                rj := rows + j * width + 1;
+                if !ck_costs_le(ri, rj, nargs) || ck_costs_same(ri, rj, nargs) { best = false; }
+            }
+        }
+        if best { chosen = ck_args_buf[ri - 1]; }
+    }
+    return chosen;
+}
+
+// Call e of overload set s that no plain procedure takes: a polymorph,
+// when exactly one takes this many arguments. hidden: a procedure left
+// out by #private, for the error.
+ck_call_overload_poly :: (e: u32, s: u32, hidden: u32) -> u32 {
+    t := ck_tok(e);
+    set_name := ck_decls[s].name;
+    saved_top := ck_args_top;
+    chosen: u32 = 0;
+    d := ck_decls[s].target;
+    while d != 0 {
+        if ck_decls[d].kind == .POLY && ck_visible_file(d) && ck_plan_args(e, ck_decls[d].node, set_name, false) {
+            if chosen != 0 {
+                ck_args_top = saved_top;
+                ck_fail_name(t, 542, "this call fits several polymorphic procedures named '", set_name, "'; give an argument a type, for example with cast");
+                return ty_err;
+            }
+            chosen = d;
+        }
+        d = ck_ovl_next[d];
+    }
+    ck_args_top = saved_top;
+    if chosen == 0 && hidden != 0 {
+        ck_private_miss = hidden;
+        ck_fail_private(t, set_name);
+        return ty_err;
+    }
+    if chosen == 0 {
+        ck_fail_name(t, 543, "no procedure named '", set_name, "' takes these arguments");
+        return ty_err;
+    }
+    return ck_call_poly(e, chosen);
+}
+
+// Two procedures of an overload set with the same parameter types: the
+// name is declared twice (E0402), at the one declared later. d's
+// signature is just made.
+ck_overload_same :: (d: u32) {
+    s := ck_lookup_in(ck_decls[d].module, ck_decls[d].name);
+    if s == 0 || ck_decls[s].kind != .OVERLOAD { return; }
+    x := ck_decls[s].target;
+    while x != 0 {
+        if x != d && ck_decls[x].kind != .POLY && ck_decls[x].state == 2 && ck_same_params(ck_decls[x].ty, ck_decls[d].ty) {
+            first := x;
+            later := d;
+            if x > d {
+                first = d;
+                later = x;
+            }
+            ck_begin(ck_tok(ck_decls[later].node), 402);
+            err_text("'");
+            ck_name(ck_decls[d].name);
+            err_text("' is already declared with the same parameter types at ");
+            ck_pos(ck_tok(ck_decls[first].node));
+            err_finish();
+            return;
+        }
+        x = ck_ovl_next[x];
+    }
+}
+
+// Do procedure types a and b have the same number of parameters, with
+// the same type at each position?
+ck_same_params :: (a: u32, b: u32) -> bool {
+    if ty_table[a].count != ty_table[b].count { return false; }
+    fa := ty_table[a].fields;
+    fb := ty_table[b].fields;
+    while fa != 0 {
+        if ty_fields[fa].ty != ty_fields[fb].ty { return false; }
+        fa = ty_fields[fa].next;
+        fb = ty_fields[fb].next;
+    }
+    return true;
+}

@@ -1,0 +1,830 @@
+// TYPE-4: the order of top-level declarations does not change a program.
+//
+// Usage: joy run tests/joyc/shuffle.joy [--joyc <exe>] [--seeds N]
+//        [--jobs N] [<folder> ...]
+//
+// Default folders: tests/joy0, tests/joy1 and tests/joy2 (if it has
+// tests). For every test (first line "// exit: N" or "// error: L"), the
+// script cuts the file into its top-level declarations and writes it
+// again in other orders: reversed, and N random orders (fixed seeds 1 to
+// N, default 3). Then joyc must give the same exit code and standard
+// output as the test expects (run tests), or the same errors (error
+// tests). The random orders are those of Python's random.Random with the
+// same seeds (std/random), so they are the orders of the Python runner
+// this one replaced.
+//
+// Each suite folder is copied to tests/work/shuffle/<suite>/ so that
+// #load and #import paths still work; the new files are written next to
+// the copies.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+random :: #import "std/random";
+fmt :: #import "std/fmt";
+json :: #import "std/json";
+sort :: #import "std/sort";
+
+ROOT_PATH: string;
+WORK_DIR: string;
+JOYC_PATH: string;
+SEEDS_COUNT: s64;
+WORKERS_COUNT: s64;
+HEADER_RE: kit.Regex;
+HERE_RE: kit.Regex;
+PLACE_RE: kit.Regex;
+
+ErrKey :: struct {
+    code: string;
+    message: string;
+    text: string;
+}
+
+Order :: struct {
+    name: string;
+    idx: [..]s64;
+}
+
+Step :: struct {
+    name: string;
+    idx: [..]s64;
+    new_name: string;
+    new_path: string;
+    exe: string;
+    build_ok: bool;
+    build_err: string;
+    phase: s64;     // 0 pending, 1 built, 2 exe run, -1 build failed
+    run_code: s64;
+    run_out: string;
+    check_done: bool;
+    check_exit: s64;
+    check_errs: [..]ErrKey;
+}
+
+Job :: struct {
+    copy: string;
+    stem: string;
+    work: string;
+    kind: s64;      // 0 exit, 1 error
+    value: s64;
+    active: bool;
+    stdin_data: string;
+    want: string;
+    head: string;
+    chunks: [..]string;
+    steps: [..]Step;
+    base_done: bool;
+    base_bad: bool;
+    base_exit: s64;
+    base_errs: [..]ErrKey;
+    fails: [..]string;
+}
+
+Decl :: struct {
+    lines: [..]string;
+    starts: [..]s64;
+}
+
+CutText :: struct {
+    head: string;
+    chunks: [..]string;
+}
+
+Group :: struct {
+    idxs: [..]s64;
+    private: bool;
+}
+
+ascii_lower :: (c: u8) -> u8 {
+    if c >= #char "A" && c <= #char "Z" { return c + 32; }
+    return c;
+}
+
+// Python pathlib.Path order on Windows: compare path components, case
+// folded, one component at a time.
+path_less :: (a: string, b: string) -> bool {
+    ia := 0;
+    ib := 0;
+    while true {
+        while ia < a.count && os.is_separator(a[ia]) { ia += 1; }
+        while ib < b.count && os.is_separator(b[ib]) { ib += 1; }
+        if ia >= a.count || ib >= b.count {
+            if ia >= a.count && ib >= b.count { return false; }
+            return ia >= a.count;
+        }
+        sa := ia;
+        while ia < a.count && !os.is_separator(a[ia]) { ia += 1; }
+        sb := ib;
+        while ib < b.count && !os.is_separator(b[ib]) { ib += 1; }
+        la := ia - sa;
+        lb := ib - sb;
+        k := 0;
+        while k < la && k < lb {
+            ca := ascii_lower(a[sa + k]);
+            cb := ascii_lower(b[sb + k]);
+            if ca != cb { return ca < cb; }
+            k += 1;
+        }
+        if la != lb { return la < lb; }
+    }
+    return false;
+}
+
+err_less :: (a: ErrKey, b: ErrKey) -> bool {
+    c := str.compare(a.code, b.code);
+    if c != 0 { return c < 0; }
+    c = str.compare(a.message, b.message);
+    if c != 0 { return c < 0; }
+    return str.compare(a.text, b.text) < 0;
+}
+
+path_stem :: (p: string) -> string {
+    base := os.base_name(p);
+    dot := str.find_last(base, ".");
+    if dot > 0 { return base[0..<dot]; }
+    return base;
+}
+
+relative_to_work :: (p: string, base: string) -> string {
+    if p.count > base.count && str.starts_with(p, base) && os.is_separator(p[base.count]) {
+        return p[base.count + 1..<p.count];
+    }
+    return p;
+}
+
+bytes_split_newline :: (text: string) -> [..]string {
+    out: [..]string;
+    start := 0;
+    for i in 0..<text.count {
+        if text[i] == 10 {
+            array_add(*out, text[start..<i]);
+            start = i + 1;
+        }
+    }
+    array_add(*out, text[start..<text.count]);
+    return out;
+}
+
+is_ascii_space :: (c: u8) -> bool {
+    return c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31);
+}
+
+trim_ws :: (s: string) -> string {
+    a := 0;
+    while a < s.count && is_ascii_space(s[a]) { a += 1; }
+    b := s.count;
+    while b > a && is_ascii_space(s[b - 1]) { b -= 1; }
+    return s[a..<b];
+}
+
+// Python bytes.decode("utf-8", "replace") followed by re-encoding.
+utf8_replace :: (s: string) -> string {
+    out: str.Builder;
+    i := 0;
+    while i < s.count {
+        b := s[i];
+        if b < 0x80 {
+            str.append_byte(*out, b);
+            i += 1;
+            continue;
+        }
+        need := 0;
+        lo: u8 = 0x80;
+        hi: u8 = 0xBF;
+        if b >= 0xC2 && b <= 0xDF { need = 1; }
+        else if b == 0xE0 { need = 2; lo = 0xA0; }
+        else if (b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF) { need = 2; }
+        else if b == 0xED { need = 2; hi = 0x9F; }
+        else if b == 0xF0 { need = 3; lo = 0x90; }
+        else if b >= 0xF1 && b <= 0xF3 { need = 3; }
+        else if b == 0xF4 { need = 3; hi = 0x8F; }
+        else {
+            str.append(*out, "\xEF\xBF\xBD");
+            i += 1;
+            continue;
+        }
+        j := i + 1;
+        if j >= s.count {
+            str.append(*out, "\xEF\xBF\xBD");
+            i += 1;
+            continue;
+        }
+        c := s[j];
+        if c < lo || c > hi {
+            str.append(*out, "\xEF\xBF\xBD");
+            i += 1;
+            continue;
+        }
+        got := 2;
+        while got <= need {
+            j += 1;
+            if j >= s.count { break; }
+            c = s[j];
+            if c < 0x80 || c > 0xBF { break; }
+            got += 1;
+        }
+        if got == need + 1 {
+            for q in i..<i + got { str.append_byte(*out, s[q]); }
+            i += got;
+        } else {
+            str.append(*out, "\xEF\xBF\xBD");
+            i += got;
+        }
+    }
+    return str.to_string(*out);
+}
+
+is_name_char :: (c: u8) -> bool {
+    return (c >= #char "A" && c <= #char "Z") || (c >= #char "a" && c <= #char "z") ||
+           (c >= #char "0" && c <= #char "9") || c == #char "_";
+}
+
+decl_starts :: (text: string) -> Decl {
+    text_lines := bytes_split_newline(text);
+    starts: [..]s64;
+    depth := 0;
+    comment := 0;
+    here := "";
+    has_here := false;
+    for n in 0..<text_lines.count {
+        line := text_lines[n];
+        i := 0;
+        if has_here {
+            ws := 0;
+            while ws < line.count && (line[ws] == #char " " || line[ws] == 9) { ws += 1; }
+            close_ok := false;
+            if line.count - ws >= here.count && str.equal(line[ws..<ws + here.count], here) {
+                pos := ws + here.count;
+                if pos >= line.count { close_ok = true; }
+                else if !is_name_char(line[pos]) { close_ok = true; }
+            }
+            if !close_ok { continue; }
+            i = ws + here.count;
+            has_here = false;
+        }
+        if i == 0 && depth == 0 && comment == 0 && line.count > 0 {
+            c0 := line[0];
+            alpha := (c0 >= #char "A" && c0 <= #char "Z") || (c0 >= #char "a" && c0 <= #char "z");
+            if alpha || c0 == #char "_" || c0 == #char "#" { array_add(*starts, n); }
+        }
+        while i < line.count {
+            ch := line[i];
+            next := cast(u8) 0;
+            has_next := i + 1 < line.count;
+            if has_next { next = line[i + 1]; }
+            if comment > 0 {
+                if has_next && ch == #char "/" && next == #char "*" { comment += 1; i += 2; }
+                else if has_next && ch == #char "*" && next == #char "/" { comment -= 1; i += 2; }
+                else { i += 1; }
+            } else if has_next && ch == #char "/" && next == #char "/" { break; }
+            else if i + 7 <= line.count && str.equal(line[i..<i + 7], "#string") {
+                hm := kit.match(HERE_RE, line, i);
+                if hm.ok {
+                    here = kit.group(hm, line, 1);
+                    has_here = true;
+                    break;
+                } else {
+                    i += 1;
+                }
+            } else if has_next && ch == #char "/" && next == #char "*" { comment += 1; i += 2; }
+            else if ch == #char "\"" {
+                i += 1;
+                while i < line.count && line[i] != #char "\"" {
+                    if line[i] == #char "\\" { i += 2; } else { i += 1; }
+                }
+                i += 1;
+            } else {
+                if ch == #char "{" { depth += 1; }
+                else if ch == #char "}" { depth -= 1; }
+                i += 1;
+            }
+        }
+    }
+    d: Decl;
+    d.lines = text_lines;
+    d.starts = starts;
+    return d;
+}
+
+cut_text :: (text: string) -> CutText {
+    d := decl_starts(text);
+    lines := d.lines;
+    if lines.count > 0 && lines[lines.count - 1].count == 0 { lines.count -= 1; }
+    ct: CutText;
+    if d.starts.count == 0 {
+        ct.head = text;
+        return ct;
+    }
+    hb: str.Builder;
+    for j in 0..<d.starts[0] {
+        str.append(*hb, lines[j]);
+        str.append_byte(*hb, 10);
+    }
+    ct.head = str.to_string(*hb);
+    for k in 0..<d.starts.count {
+        s := d.starts[k];
+        e := lines.count;
+        if k + 1 < d.starts.count { e = d.starts[k + 1]; }
+        cb: str.Builder;
+        for j in s..<e {
+            str.append(*cb, lines[j]);
+            str.append_byte(*cb, 10);
+        }
+        array_add(*ct.chunks, str.to_string(*cb));
+    }
+    return ct;
+}
+
+orders_for :: (chunks: []string, seeds: s64) -> [..]Order {
+    groups: [..]Group;
+    g0: Group;
+    array_add(*groups, g0);
+    for k in 0..<chunks.count {
+        if str.starts_with(chunks[k], "#private") {
+            gp: Group;
+            gp.private = true;
+            array_add(*gp.idxs, k);
+            array_add(*groups, gp);
+            ge: Group;
+            array_add(*groups, ge);
+        } else {
+            gi := groups.count - 1;
+            tmp := groups[gi];
+            array_add(*tmp.idxs, k);
+            groups[gi] = tmp;
+        }
+    }
+    out: [..]Order;
+    rev: Order;
+    rev.name = "rev";
+    for g in groups {
+        if g.private {
+            for x in g.idxs { array_add(*rev.idx, x); }
+        } else {
+            j := g.idxs.count - 1;
+            while j >= 0 {
+                array_add(*rev.idx, g.idxs[j]);
+                j -= 1;
+            }
+        }
+    }
+    array_add(*out, rev);
+    for si in 0..<seeds {
+        s := si + 1;
+        rng := random.make(s);
+        rp := *rng;
+        ord: Order;
+        ord.name = fmt.sprint("s%", s);
+        for g in groups {
+            temp: [..]s64;
+            for x in g.idxs { array_add(*temp, x); }
+            if !g.private { random.shuffle(rp, temp); }
+            for x in temp { array_add(*ord.idx, x); }
+        }
+        array_add(*out, ord);
+    }
+    return out;
+}
+
+py_bytes_repr :: (s: string) -> string {
+    has_s := false;
+    has_d := false;
+    for c in s {
+        if c == #char "'" { has_s = true; }
+        if c == #char "\"" { has_d = true; }
+    }
+    q: u8 = #char "'";
+    if has_s && !has_d { q = #char "\""; }
+    b: str.Builder;
+    str.append_byte(*b, #char "b");
+    str.append_byte(*b, q);
+    hexd := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" { str.append(*b, "\\\\"); }
+        else if c == q { str.append_byte(*b, #char "\\"); str.append_byte(*b, q); }
+        else if c == 9 { str.append(*b, "\\t"); }
+        else if c == 10 { str.append(*b, "\\n"); }
+        else if c == 13 { str.append(*b, "\\r"); }
+        else if c >= 32 && c < 127 { str.append_byte(*b, c); }
+        else {
+            str.append(*b, "\\x");
+            str.append_byte(*b, hexd[c >> 4]);
+            str.append_byte(*b, hexd[c & 15]);
+        }
+    }
+    str.append_byte(*b, q);
+    return str.to_string(*b);
+}
+
+py_str_repr :: (s: string) -> string {
+    has_s := false;
+    has_d := false;
+    for c in s {
+        if c == #char "'" { has_s = true; }
+        if c == #char "\"" { has_d = true; }
+    }
+    q: u8 = #char "'";
+    if has_s && !has_d { q = #char "\""; }
+    b: str.Builder;
+    str.append_byte(*b, q);
+    hexd := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" { str.append(*b, "\\\\"); }
+        else if c == q { str.append_byte(*b, #char "\\"); str.append_byte(*b, q); }
+        else if c == 9 { str.append(*b, "\\t"); }
+        else if c == 10 { str.append(*b, "\\n"); }
+        else if c == 13 { str.append(*b, "\\r"); }
+        else if c >= 32 && c < 127 { str.append_byte(*b, c); }
+        else if c >= 128 { str.append_byte(*b, c); }
+        else {
+            str.append(*b, "\\x");
+            str.append_byte(*b, hexd[c >> 4]);
+            str.append_byte(*b, hexd[c & 15]);
+        }
+    }
+    str.append_byte(*b, q);
+    return str.to_string(*b);
+}
+
+slice_up_to :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[0..<n];
+}
+
+append_errs_list :: (b: *str.Builder, errs: []ErrKey) {
+    str.append_byte(b, #char "[");
+    for e, i in errs {
+        if i > 0 { str.append(b, ", "); }
+        str.append_byte(b, #char "(");
+        str.append(b, py_str_repr(e.code));
+        str.append(b, ", ");
+        str.append(b, py_str_repr(e.message));
+        str.append(b, ", ");
+        str.append(b, py_str_repr(e.text));
+        str.append_byte(b, #char ")");
+    }
+    str.append_byte(b, #char "]");
+}
+
+repr_err_result :: (code: s64, errs: []ErrKey) -> string {
+    b: str.Builder;
+    str.append_byte(*b, #char "(");
+    str.append_int(*b, code);
+    str.append(*b, ", ");
+    append_errs_list(*b, errs);
+    str.append_byte(*b, #char ")");
+    return str.to_string(*b);
+}
+
+errs_equal :: (a: []ErrKey, b: []ErrKey) -> bool {
+    if a.count != b.count { return false; }
+    for x, i in a {
+        if !str.equal(x.code, b[i].code) || !str.equal(x.message, b[i].message) ||
+           !str.equal(x.text, b[i].text) { return false; }
+    }
+    return true;
+}
+
+parse_errors :: (r: os.ProcessResult) -> s64, [..]ErrKey {
+    out: [..]ErrKey;
+    parts := str.split(r.errors, "\n");
+    for raw in parts {
+        ln := raw;
+        if ln.count > 0 && ln[ln.count - 1] == 13 { ln = ln[0..<ln.count - 1]; }
+        if ln.count == 0 { continue; }
+        v, ok := json.parse(ln);
+        if !ok { continue; }
+        code := json.get(v, "code").text;
+        file := json.get(v, "file").text;
+        line_v, line_ok := json.as_int(json.get(v, "line"));
+        if !line_ok { line_v = 0; }
+        msg := json.get(v, "message").text;
+        text := "";
+        if line_v > 0 && os.exists(file) {
+            src := bytes_split_newline(kit.read(file));
+            if line_v <= src.count {
+                decoded := utf8_replace(src[line_v - 1]);
+                text = trim_ws(decoded);
+            }
+        }
+        ek: ErrKey;
+        ek.code = code;
+        ek.message = kit.replace_all(PLACE_RE, msg, "<place>");
+        ek.text = text;
+        array_add(*out, ek);
+    }
+    sort.sort(out, err_less);
+    return r.exit_code, out;
+}
+
+write_step_file :: (jb: *Job, st: *Step) {
+    b: str.Builder;
+    str.append(*b, jb.head);
+    for k in st.idx { str.append(*b, jb.chunks[k]); }
+    kit.write(st.new_path, str.to_string(*b));
+}
+
+discover_jobs :: (folders: []string) -> [..]Job {
+    jobs: [..]Job;
+    for fw in folders {
+        folder := kit.absolute(fw);
+        copy := os.join(WORK_DIR, os.base_name(folder));
+        kit.remove_tree(copy);
+        kit.copy_tree(folder, copy);
+        files := kit.files_under(copy, ".joy");
+        sort.sort(files, path_less);
+        for f in files {
+            data := kit.read(f);
+            hm := kit.match(HEADER_RE, data, 0);
+            if !hm.ok { continue; }
+            nl := str.find_byte(data, 10);
+            second := "";
+            if nl >= 0 {
+                start := nl + 1;
+                if start <= data.count {
+                    rest := data[start..<data.count];
+                    nl2 := str.find_byte(rest, 10);
+                    if nl2 >= 0 { second = rest[0..<nl2]; } else { second = rest; }
+                }
+            }
+            if str.starts_with(second, "// Joy-0 only:") { continue; }
+            at := str.find(data, "\n// target: ");
+            if at >= 0 && !str.starts_with(data[at + 12..<data.count], kit.target_name(kit.host())) {
+                if !str.starts_with(data[at + 12..<data.count], "x64") || kit.host() == .MACOS { continue; }
+            }
+            jb: Job;
+            jb.copy = f;
+            jb.stem = path_stem(f);
+            kind_name := kit.group(hm, data, 1);
+            if str.equal(kind_name, "error") { jb.kind = 1; } else { jb.kind = 0; }
+            vv, vok := str.to_int(kit.group(hm, data, 2));
+            if vok { jb.value = vv; }
+            if jb.kind == 0 { jb.value = kit.target_code(vv, kit.host()); }
+            ct := cut_text(data);
+            if ct.chunks.count >= 2 {
+                jb.active = true;
+                jb.head = ct.head;
+                jb.chunks = ct.chunks;
+                parent := os.dir_name(f);
+                jb.work = os.join(parent, fmt.sprint("_%", jb.stem));
+                kit.remove_tree(jb.work);
+                kit.make_dirs(jb.work);
+                in_path := os.join(parent, fmt.sprint("%.in", jb.stem));
+                if os.exists(in_path) { jb.stdin_data = kit.read(in_path); }
+                out_path := os.join(parent, fmt.sprint("%.out", jb.stem));
+                if os.exists(out_path) { jb.want = kit.read(out_path); }
+                ods := orders_for(ct.chunks, SEEDS_COUNT);
+                for od in ods {
+                    identity := od.idx.count == ct.chunks.count;
+                    if identity {
+                        for x, xi in od.idx {
+                            if x != cast(s64) xi { identity = false; break; }
+                        }
+                    }
+                    if identity { continue; }
+                    st: Step;
+                    st.name = od.name;
+                    st.idx = od.idx;
+                    st.new_name = fmt.sprint("%__%.joy", jb.stem, od.name);
+                    st.new_path = os.join(parent, st.new_name);
+                    st.exe = os.join(jb.work, fmt.sprint("%__%.exe", jb.stem, od.name));
+                    array_add(*jb.steps, st);
+                }
+            }
+            array_add(*jobs, jb);
+        }
+    }
+    return jobs;
+}
+
+phase_work :: (jobs: [..]Job) {
+    cmds: [..]os.Command;
+    cmd_kind: [..]s64;
+    cmd_job: [..]s64;
+    cmd_step: [..]s64;
+    for ji in 0..<jobs.count {
+        if !jobs[ji].active { continue; }
+        if jobs[ji].kind == 0 {
+            for si in 0..<jobs[ji].steps.count {
+                b: str.Builder;
+                str.append(*b, jobs[ji].head);
+                for k in jobs[ji].steps[si].idx {
+                    str.append(*b, jobs[ji].chunks[k]);
+                }
+                kit.write(jobs[ji].steps[si].new_path, str.to_string(*b));
+                c: os.Command;
+                cw: [..]string;
+                array_add(*cw, JOYC_PATH);
+                array_add(*cw, "build");
+                array_add(*cw, "-o");
+                array_add(*cw, jobs[ji].steps[si].exe);
+                array_add(*cw, jobs[ji].steps[si].new_path);
+                c.words = cw;
+                c.directory = jobs[ji].work;
+                c.timeout_ms = 60000;
+                c.input = "";
+                array_add(*cmds, c);
+                array_add(*cmd_kind, 0);
+                array_add(*cmd_job, ji);
+                array_add(*cmd_step, si);
+            }
+        } else {
+            c: os.Command;
+            cw: [..]string;
+            array_add(*cw, JOYC_PATH);
+            array_add(*cw, "check");
+            array_add(*cw, "--json");
+            array_add(*cw, jobs[ji].copy);
+            c.words = cw;
+            c.directory = jobs[ji].work;
+            c.timeout_ms = 60000;
+            c.input = "";
+            array_add(*cmds, c);
+            array_add(*cmd_kind, 1);
+            array_add(*cmd_job, ji);
+            array_add(*cmd_step, 0);
+        }
+    }
+    if cmds.count > 0 {
+        res := os.run_processes(cmds, WORKERS_COUNT);
+        for r, ci in res {
+            ki := cmd_kind[ci];
+            ji := cmd_job[ci];
+            si := cmd_step[ci];
+            if ki == 0 {
+                if r.exit_code != 0 {
+                    jobs[ji].steps[si].build_ok = false;
+                    jobs[ji].steps[si].build_err = slice_up_to(r.errors, 300);
+                    jobs[ji].steps[si].phase = -1;
+                } else {
+                    jobs[ji].steps[si].build_ok = true;
+                    jobs[ji].steps[si].phase = 1;
+                }
+            } else {
+                ex, es := parse_errors(r);
+                jobs[ji].base_done = true;
+                jobs[ji].base_exit = ex;
+                jobs[ji].base_errs = es;
+                if ex != 1 {
+                    jobs[ji].base_bad = true;
+                    array_add(*jobs[ji].fails, fmt.sprint("original: check exit %, want 1", ex));
+                }
+            }
+        }
+    }
+
+    cmds2: [..]os.Command;
+    kind2: [..]s64;
+    job2: [..]s64;
+    step2: [..]s64;
+    for ji in 0..<jobs.count {
+        if !jobs[ji].active { continue; }
+        if jobs[ji].kind == 0 {
+            for si in 0..<jobs[ji].steps.count {
+                if jobs[ji].steps[si].phase != 1 { continue; }
+                c: os.Command;
+                c.words = kit.program(jobs[ji].steps[si].exe, kit.host());
+                c.directory = jobs[ji].work;
+                c.timeout_ms = 60000;
+                c.input = jobs[ji].stdin_data;
+                array_add(*cmds2, c);
+                array_add(*kind2, 0);
+                array_add(*job2, ji);
+                array_add(*step2, si);
+            }
+        } else if jobs[ji].base_done && !jobs[ji].base_bad {
+            for si in 0..<jobs[ji].steps.count {
+                b: str.Builder;
+                str.append(*b, jobs[ji].head);
+                for k in jobs[ji].steps[si].idx {
+                    str.append(*b, jobs[ji].chunks[k]);
+                }
+                kit.write(jobs[ji].steps[si].new_path, str.to_string(*b));
+                c: os.Command;
+                cw: [..]string;
+                array_add(*cw, JOYC_PATH);
+                array_add(*cw, "check");
+                array_add(*cw, "--json");
+                array_add(*cw, jobs[ji].steps[si].new_path);
+                c.words = cw;
+                c.directory = jobs[ji].work;
+                c.timeout_ms = 60000;
+                c.input = "";
+                array_add(*cmds2, c);
+                array_add(*kind2, 1);
+                array_add(*job2, ji);
+                array_add(*step2, si);
+            }
+        }
+    }
+    if cmds2.count > 0 {
+        res2 := os.run_processes(cmds2, WORKERS_COUNT);
+        for r, ci in res2 {
+            ki := kind2[ci];
+            ji := job2[ci];
+            si := step2[ci];
+            if ki == 0 {
+                jobs[ji].steps[si].run_code = r.exit_code;
+                jobs[ji].steps[si].run_out = r.output;
+                jobs[ji].steps[si].phase = 2;
+            } else {
+                ex, es := parse_errors(r);
+                jobs[ji].steps[si].check_done = true;
+                jobs[ji].steps[si].check_exit = ex;
+                jobs[ji].steps[si].check_errs = es;
+            }
+        }
+    }
+}
+
+assemble_fails :: (jobs: [..]Job) {
+    for ji in 0..<jobs.count {
+        if !jobs[ji].active { continue; }
+        if jobs[ji].kind == 0 {
+            for si in 0..<jobs[ji].steps.count {
+                if !jobs[ji].steps[si].build_ok {
+                    out_s := jobs[ji].steps[si].build_err;
+                    msg := fmt.sprint("%: exit None, want %; stdout %", jobs[ji].steps[si].new_name,
+                                     jobs[ji].value, py_bytes_repr(slice_up_to(out_s, 80)));
+                    array_add(*jobs[ji].fails, msg);
+                } else if jobs[ji].steps[si].run_code != jobs[ji].value ||
+                          !str.equal(jobs[ji].steps[si].run_out, jobs[ji].want) {
+                    msg := fmt.sprint("%: exit %, want %; stdout %", jobs[ji].steps[si].new_name,
+                                     jobs[ji].steps[si].run_code, jobs[ji].value,
+                                     py_bytes_repr(slice_up_to(jobs[ji].steps[si].run_out, 80)));
+                    array_add(*jobs[ji].fails, msg);
+                }
+            }
+        } else if !jobs[ji].base_bad {
+            for si in 0..<jobs[ji].steps.count {
+                if jobs[ji].steps[si].check_exit != jobs[ji].base_exit ||
+                   !errs_equal(jobs[ji].steps[si].check_errs, jobs[ji].base_errs) {
+                    msg := fmt.sprint("%: errors %, want %", jobs[ji].steps[si].new_name,
+                                     repr_err_result(jobs[ji].steps[si].check_exit, jobs[ji].steps[si].check_errs),
+                                     repr_err_result(jobs[ji].base_exit, jobs[ji].base_errs));
+                    array_add(*jobs[ji].fails, msg);
+                }
+            }
+        }
+    }
+}
+
+main :: () -> s64 {
+    ROOT_PATH = kit.root();
+    WORK_DIR = kit.path(ROOT_PATH, "tests", "work", "shuffle");
+    HEADER_RE = kit.regex("// (exit|error): (\\d+)");
+    HERE_RE = kit.regex("#string[ \\t]+([A-Za-z_][A-Za-z0-9_]*)[ \\t\\r]*$");
+    PLACE_RE = kit.regex("\\S*\\.joy(@\\d+)?:\\d+:\\d+");
+    o := kit.options();
+    joyc_opt := kit.option(*o, "--joyc", "");
+    SEEDS_COUNT = kit.int_option(*o, "--seeds", 3);
+    jobs_opt := kit.int_option(*o, "--jobs", -1);
+    fwords := kit.rest(*o);
+    WORKERS_COUNT = jobs_opt;
+    if WORKERS_COUNT < 0 { WORKERS_COUNT = kit.cpu_count(); }
+    JOYC_PATH = joyc_opt;
+    if JOYC_PATH.count == 0 {
+        JOYC_PATH = kit.path(ROOT_PATH, "build", "joyc", kit.exe_name("joyc"));
+    } else if !kit.is_absolute(JOYC_PATH) {
+        JOYC_PATH = os.join(os.current_directory(), JOYC_PATH);
+    }
+    folders: [..]string;
+    if fwords.count == 0 {
+        if kit.on_windows() {       // they call kernel32
+            array_add(*folders, kit.path(ROOT_PATH, "tests", "joy0"));
+            array_add(*folders, kit.path(ROOT_PATH, "tests", "joy1"));
+        }
+        joy2 := kit.path(ROOT_PATH, "tests", "joy2");
+        has_joy2 := false;
+        if os.is_directory(joy2) {
+            fs := kit.files_under(joy2, ".joy");
+            if fs.count > 0 { has_joy2 = true; }
+        }
+        if has_joy2 { array_add(*folders, joy2); }
+    } else {
+        for w in fwords { array_add(*folders, w); }
+    }
+    jobs := discover_jobs(folders);
+    phase_work(jobs);
+    assemble_fails(jobs);
+    total := 0;
+    failed := 0;
+    for ji in 0..<jobs.count {
+        if !jobs[ji].active { continue; }
+        tried := 0;
+        if jobs[ji].kind == 0 {
+            tried = jobs[ji].steps.count;
+        } else if !jobs[ji].base_bad {
+            tried = jobs[ji].steps.count;
+        }
+        total += tried;
+        rel := relative_to_work(jobs[ji].copy, WORK_DIR);
+        for fmsg in jobs[ji].fails {
+            failed += 1;
+            print("FAIL %: %\n", rel, fmsg);
+        }
+    }
+    print("shuffle: % tests, % reordered files, % failed\n", jobs.count, total, failed);
+    if failed == 0 && total > 0 { return 0; }
+    return 1;
+}

@@ -1,0 +1,489 @@
+// check_dir.joy: #if and #insert (docs/plan/joyc-language.md, "#if and
+// #insert"; spec.md, section 23).
+//
+// "#if cond { ... } else { ... }": cond is a constant bool. The branch
+// taken is spliced into the list the #if is in, right after it, and the
+// #if node stays there with no effect; the branch not taken is parsed but
+// never checked, and no IR is made for it. At top level its declarations
+// join the module; in a body its statements join the block around it
+// (an #if makes no scope of its own).
+//
+// "#insert text;": text is a constant string. It becomes a source file of
+// its own, named after the file and line of the #insert ("a.joy@12"), is
+// lexed and parsed as declarations (top level) or statements (body), and
+// spliced in the same way.
+//
+// Top-level directives are declarations of kind DIRECTIVE. They are
+// decided after every module's names are known and before any declaration
+// is checked, in source order. A name that is not found waits for them
+// (decision C): ck_lookup_in decides first the directives of that module
+// that may declare it, in source order, and looks again. If the #if being
+// decided declares the name its condition needs, that is one error, E0809.
+// After a directive failed, unknown names of its module are not reported:
+// it may have declared them.
+
+CK_MAX_INSERTS :: 1000;
+
+ck_dirs_ready: bool;                    // the top-level directives may be decided now
+ck_dir_pending: [MAX_MODULES]s64;       // per module: directives not decided yet
+ck_dir_work: [MAX_MODULES]s64;          // per module: not decided yet or being decided
+ck_dir_failed: [MAX_MODULES]bool;       // per module: a directive failed
+ck_cycle_dir: u32;                      // E0809: the #if whose condition needs ck_cycle_name
+ck_cycle_name: u32;
+ck_insert_count: s64;
+
+// --- Waiting for directives ---
+
+// Name was not found in module m, which has directives not decided yet
+// or being decided.
+ck_lookup_wait :: (m: u32, name: u32) -> u32 {
+    if !ck_dirs_ready { return 0; }
+    mi := cast(s64) m;
+    if ck_dir_pending[mi] > 0 {
+        ck_decide_module(m, name);
+        d := ck_scope_vals[ck_scope_slot(ck_scope_key(m, name))];
+        if d != 0 { return d; }
+    }
+    if ck_dir_work[mi] > ck_dir_pending[mi] { ck_find_cycle(m, name); }
+    return 0;
+}
+
+// Decides the top-level directives of module m that are not decided yet,
+// in source order: all of them when name is 0, else those that may
+// declare name, until it is declared.
+ck_decide_module :: (m: u32, name: u32) {
+    for i in 0..<src_count {
+        f := src_files[i];
+        if f.module != m { continue; }
+        x := f.decls;
+        while x != 0 {
+            k := nodes[x].kind;
+            if (k == .D_IF || k == .D_INSERT) && node_ref[x] != 0 && ck_decls[node_ref[x]].state == 0 {
+                if name == 0 {
+                    // The declarations phase: a clean place for each.
+                    ck_module = m;
+                    ck_cur = 0;
+                    ck_proc = 0;
+                    ck_silent = false;
+                    ck_local_count = 0;
+                    ck_local_base = 0;
+                    ck_decide(node_ref[x]);
+                } else if ck_may_declare(x, name, true) {
+                    ck_decide(node_ref[x]);
+                    if ck_scope_vals[ck_scope_slot(ck_scope_key(m, name))] != 0 { return; }
+                }
+            }
+            x = nodes[x].next;
+        }
+    }
+}
+
+// May directive node x declare name? An #insert may declare anything when
+// any is true; else only names written in an #if's branches count.
+ck_may_declare :: (x: u32, name: u32, any: bool) -> bool {
+    if nodes[x].kind == .D_INSERT { return any; }
+    return ck_list_declares(nodes[x].b, name, any) || ck_list_declares(nodes[x].c, name, any);
+}
+
+// Does the statement list from first declare name? A plain declaration
+// counts if its name is name; #if and #insert count by ck_may_declare.
+ck_list_declares :: (first: u32, name: u32, any: bool) -> bool {
+    x := first;
+    while x != 0 {
+        k := nodes[x].kind;
+        if k == .D_IF || k == .D_INSERT {
+            if ck_may_declare(x, name, any) { return true; }
+        } else if k != .D_LOAD && k != .D_RUN {
+            if ck_nm(x) == name { return true; }
+        }
+        x = nodes[x].next;
+    }
+    return false;
+}
+
+// Name is still not found while a directive of module m is being decided.
+// If an #if being decided declares it, its condition needs a name that
+// the #if itself declares: ck_fail_unknown reports that (E0809).
+ck_find_cycle :: (m: u32, name: u32) {
+    for i in 0..<src_count {
+        f := src_files[i];
+        if f.module != m { continue; }
+        x := f.decls;
+        while x != 0 {
+            if nodes[x].kind == .D_IF && node_ref[x] != 0 && ck_decls[node_ref[x]].state == 1 && ck_may_declare(x, name, false) {
+                ck_cycle_dir = node_ref[x];
+                ck_cycle_name = name;
+                return;
+            }
+            x = nodes[x].next;
+        }
+    }
+}
+
+// Reports an unknown name or type at token t: "<before>name'". Quiet when
+// a directive of the module failed; E0809 when an #if needs a name that
+// it declares itself.
+ck_fail_unknown :: (t: s64, code: s64, before: *u8, name: u32) {
+    if ck_private_miss != 0 && ck_decls[ck_private_miss].name == name {
+        ck_fail_private(t, name);
+        return;
+    }
+    if ck_cycle_dir != 0 && ck_cycle_name == name {
+        d := ck_cycle_dir;
+        ck_cycle_dir = 0;
+        ck_begin(t, 809);
+        err_text("'");
+        ck_name(name);
+        err_text("' is declared inside the #if at ");
+        ck_pos(ck_tok(ck_decls[d].node));
+        err_text(", so the condition of that #if cannot use it");
+        err_finish();
+        return;
+    }
+    if ck_dir_failed[cast(s64) ck_module] {
+        ck_failed();
+        return;
+    }
+    ck_fail_name(t, code, before, name, "'");
+}
+
+// E0427: name is a declaration after #private in another file
+// (ck_private_miss).
+ck_fail_private :: (t: s64, name: u32) {
+    ck_begin(t, 427);
+    err_text("'");
+    ck_name(name);
+    err_text("' is #private to ");
+    err_text(src_files[token_file(ck_tok(ck_decls[ck_private_miss].node))].path);
+    err_finish();
+}
+
+// --- Deciding a top-level directive ---
+
+// Decides top-level directive declaration d once. An #if picks its
+// branch by its static condition; an #insert gives its text. The chosen
+// declarations are spliced in. State 2 when done, else the module is
+// marked as failed.
+ck_decide :: (d: u32) {
+    dd := *ck_decls[d];
+    if dd.state != 0 { return; }
+    m := cast(s64) dd.module;
+    n := dd.node;
+    saved := ck_enter(d);
+    dd.state = 1;
+    ck_dir_pending[m] -= 1;
+    list: u32 = 0;
+    if nodes[n].kind == .D_IF {
+        v := ck_static_cond(nodes[n].a);
+        if v == 1 { list = nodes[n].b; }
+        if v == 0 { list = nodes[n].c; }
+    } else {
+        list = ck_insert_text(n, true);
+    }
+    if dd.state == 1 && list != 0 { ck_splice_decls(n, list, d); }
+    ck_dir_work[m] -= 1;
+    if ck_cycle_dir == d { ck_cycle_dir = 0; }
+    if dd.state == 1 {
+        dd.state = 2;
+    } else {
+        ck_dir_failed[m] = true;
+    }
+    ck_leave(saved);
+}
+
+// Puts the declarations of list after directive node n and adds them to
+// the module (d is the directive's declaration).
+ck_splice_decls :: (n: u32, list: u32, d: u32) {
+    last: u32 = 0;
+    x := list;
+    while x != 0 {
+        k := nodes[x].kind;
+        if k == .D_LOAD || k == .D_IMPORT {
+            ck_fail(ck_tok(x), 810, "#load and #import cannot be inside #if or #insert; files and modules are loaded before anything is decided");
+            return;
+        }
+        last = x;
+        x = nodes[x].next;
+    }
+    after := nodes[n].next;
+    nodes[last].next = after;
+    nodes[n].next = list;
+    m := ck_module;
+    silent := ck_silent;
+    x = list;
+    while x != after {
+        ck_module = m;
+        ck_add_top_decl(x);
+        x = nodes[x].next;
+    }
+    ck_module = m;
+    ck_cur = d;
+    ck_silent = silent;
+}
+
+// --- In a body ---
+
+// "#if" in a body: its condition, then the statements of the branch taken
+// after it.
+ck_static_if :: (s: u32) {
+    v := ck_static_cond(nodes[s].a);
+    if v < 0 { return; }
+    taken := nodes[s].b;
+    if v == 0 { taken = nodes[s].c; }
+    if taken == 0 { return; }
+    list := taken;
+    if nodes[taken].kind == .S_BLOCK { list = nodes[taken].a; }
+    ck_splice_stmts(s, list);
+}
+
+// "#insert" in a body. The procedure literals of its text become
+// procedures of the module, as those of a top-level declaration do.
+ck_insert_stmt :: (s: u32) {
+    list := ck_insert_text(s, false);
+    p := ps_lifted_first;
+    ps_lifted_first = 0;
+    ps_lifted_last = 0;
+    if list == 0 { return; }
+    m := ck_module;
+    d := ck_cur;
+    silent := ck_silent;
+    while p != 0 {
+        next := nodes[p].next;
+        // A declaration of the text's file, so its body is checked and built.
+        f := src_files[token_file(ck_tok(p))];
+        nodes[p].next = f.decls;
+        f.decls = p;
+        ck_module = m;
+        ck_add_top_decl(p);
+        p = next;
+    }
+    ck_module = m;
+    ck_cur = d;
+    ck_silent = silent;
+    ck_splice_stmts(s, list);
+}
+
+// Inserts statement list list after statement s in its block.
+ck_splice_stmts :: (s: u32, list: u32) {
+    if list == 0 { return; }
+    last := list;
+    while nodes[last].next != 0 { last = nodes[last].next; }
+    nodes[last].next = nodes[s].next;
+    nodes[s].next = list;
+}
+
+// --- The condition ---
+
+// Checks the condition e of an #if: 1 true, 0 false, -1 after an error.
+// The right side of && and || is checked, and its #run run, only when
+// the left side does not decide the result (spec 8.2).
+ck_static_cond :: (e: u32) -> s64 {
+    op := nodes[e].op;
+    if nodes[e].kind == .BINARY && (op == .ANDAND || op == .OROR) {
+        a := ck_static_cond(nodes[e].a);
+        if a < 0 { return -1; }
+        if op == .ANDAND && a == 0 { return 0; }
+        if op == .OROR && a == 1 { return 1; }
+        return ck_static_cond(nodes[e].b);
+    }
+    if nodes[e].kind == .UNARY && op == .BANG {
+        b := ck_static_cond(nodes[e].a);
+        if b < 0 { return -1; }
+        return 1 - b;
+    }
+    if !ck_expect(e, ty_bool) { return -1; }
+    ck_not_const = 0;
+    v := ck_static_bool(e);
+    if v < 0 {
+        ck_fail(ck_tok(ck_not_const), 807, "the condition of #if must be a constant: this is not known at compile time; use constants, or #run");
+    }
+    return v;
+}
+
+ck_not_const: u32;      // the part of a condition that is not a constant
+
+// The value of checked bool expression e if it is a constant: 1 or 0;
+// else -1, with ck_not_const set.
+ck_static_bool :: (e: u32) -> s64 {
+    k := nodes[e].kind;
+    if ck_flag(e, F_CK_CONST) {
+        if ck_consts[node_ref[e]].bits != 0 { return 1; }
+        return 0;
+    }
+    if k == .BOOL {
+        if tk_kinds[ck_tok(e)] == .TRUE { return 1; }
+        return 0;
+    }
+    op := nodes[e].op;
+    if k == .UNARY && op == .BANG {
+        v := ck_static_bool(nodes[e].a);
+        if v < 0 { return -1; }
+        return 1 - v;
+    }
+    if k == .BINARY && (op == .ANDAND || op == .OROR) {
+        a := ck_static_bool(nodes[e].a);
+        if a < 0 { return -1; }
+        b := ck_static_bool(nodes[e].b);
+        if b < 0 { return -1; }
+        if op == .ANDAND { return a * b; }
+        if a + b > 0 { return 1; }
+        return 0;
+    }
+    if k == .BINARY && ck_is_comparison(op) { return ck_static_compare(e); }
+    ck_not_const = e;
+    return -1;
+}
+
+// The value of comparison e, as for ck_static_bool.
+ck_static_compare :: (e: u32) -> s64 {
+    op := nodes[e].op;
+    ty := node_type[nodes[e].a];
+    x: u64 = 0;
+    y: u64 = 0;
+    if ty == ty_bool {
+        a := ck_static_bool(nodes[e].a);
+        if a < 0 { return -1; }
+        b := ck_static_bool(nodes[e].b);
+        if b < 0 { return -1; }
+        x = cast(u64) a;
+        y = cast(u64) b;
+    } else {
+        tk := ty_table[ty].kind;
+        if tk != .INT && tk != .ENUM && tk != .TYPE {
+            ck_not_const = e;
+            return -1;
+        }
+        if !ck_const_bits(nodes[e].a, ty) { return -1; }
+        x = ck_cb;
+        if !ck_const_bits(nodes[e].b, ty) { return -1; }
+        y = ck_cb;
+    }
+    r := false;
+    if op == .EQ { r = x == y; }
+    else if op == .NE { r = x != y; }
+    else if ty_table[ty].signed {
+        sx := cast(s64) x;
+        sy := cast(s64) y;
+        if op == .LT { r = sx < sy; }
+        else if op == .LE { r = sx <= sy; }
+        else if op == .GT { r = sx > sy; }
+        else { r = sx >= sy; }
+    } else {
+        if op == .LT { r = x < y; }
+        else if op == .LE { r = x <= y; }
+        else if op == .GT { r = x > y; }
+        else { r = x >= y; }
+    }
+    if r { return 1; }
+    return 0;
+}
+
+ck_cb: u64;
+
+// The value of constant node e of integer, enum or Type type ty, as 64
+// bits extended from the type's size, into ck_cb.
+ck_const_bits :: (e: u32, ty: u32) -> bool {
+    if !ck_flag(e, F_CK_CONST) {
+        ck_not_const = e;
+        return false;
+    }
+    c := ck_consts[node_ref[e]];
+    v := c.bits;
+    if c.neg { v = 0 - v; }
+    size := ty_table[ty].size;
+    if size < 8 {
+        bits := size * 8;
+        mask := (cast(u64) 1 << cast(u64) bits) - 1;
+        v = v & mask;
+        if ty_table[ty].signed && (v >> cast(u64) (bits - 1)) != 0 { v = v | ~mask; }
+    }
+    ck_cb = v;
+    return true;
+}
+
+// --- The text of an #insert ---
+
+// Checks the text of #insert node n, makes it a file and parses it:
+// declarations when top is true, else statements. Returns the first; 0
+// for an empty text or after an error.
+ck_insert_text :: (n: u32, top: bool) -> u32 {
+    a := nodes[n].a;
+    ty := ck_value(a, ty_string);
+    if ty == ty_err { return 0; }
+    if ty != ty_string {
+        ck_fail_type(ck_tok(a), 808, "the text of #insert must be a string, not ", ty, "");
+        return 0;
+    }
+    s: Str;
+    if nodes[a].kind == .STRING {
+        s = strings[tokens[nodes[a].tok].val];
+    } else if ck_flag(a, F_CK_BLOB) {
+        s = strings[node_ref[a]];
+    } else {
+        ck_fail(ck_tok(a), 808, "the text of #insert must be a constant string: a string literal, or a string made by #run");
+        return 0;
+    }
+    if ck_insert_count == CK_MAX_INSERTS {
+        ck_fail(ck_tok(n), 808, "too many #insert: a program may have at most 1000");
+        return 0;
+    }
+    ck_insert_count += 1;
+    errors := error_count;
+    index := ck_insert_file(ck_tok(n), s);
+    list: u32 = 0;
+    if top {
+        list = parse_file(index);
+        src_files[index].decls = 0;
+    } else {
+        list = parse_text_statements(index);
+    }
+    ck_nodes_room();
+    if error_count != errors {
+        // The errors in the text were reported; they point into it.
+        ck_failed();
+        return 0;
+    }
+    return list;
+}
+
+// A new source file with the bytes of s, named after the file and line of
+// token t ("a.joy@12"), lexed. Returns its index.
+ck_insert_file :: (t: s64, s: Str) -> s64 {
+    of := src_files[token_file(t)];
+    line, column := line_column(of, cast(s64) tokens[t].start);
+    if src_count == MAX_FILES {
+        write_error("joy: error: too many files\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    text := arena_alloc(*misc, s.len + 4);
+    for i in 0..<s.len { text[i] = s.data[i]; }
+    f := cast(*SrcFile) arena_alloc(*misc, size_of(SrcFile));
+    f.path = ck_at_line(of.path, line);
+    f.full = ck_at_line(of.full, line);
+    f.text = text;
+    f.len = s.len;
+    f.module = of.module;
+    src_files[src_count] = f;
+    src_count += 1;
+    lex_file(src_count - 1);
+    return src_count - 1;
+}
+
+// "<path>@<line>".
+ck_at_line :: (path: *u8, line: s64) -> *u8 {
+    n := cstr_len(path);
+    r := arena_alloc(*misc, n + 24);
+    for i in 0..<n { r[i] = path[i]; }
+    r[n] = #char "@";
+    digits: [24]u8;
+    k := 0;
+    v := line;
+    while true {
+        digits[k] = cast(u8) (v % 10) + #char "0";
+        k += 1;
+        v /= 10;
+        if v == 0 { break; }
+    }
+    for i in 0..<k { r[n + 1 + i] = digits[k - 1 - i]; }
+    return r;
+}

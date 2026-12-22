@@ -1,0 +1,729 @@
+// ir.joy: joyc's IR (docs/plan/joyc-backend.md, "IR" and "IR reference"):
+// its data, the blocks and instructions of one procedure, and SSA
+// construction by the method of Braun et al. 2013 (P10), as in the 1.5
+// prototype (src/proto/ir/ir.joy).
+//
+// The IR is typed SSA. An instruction is 16 bytes (IrIns); the value it
+// makes is its index. Index 0 is "no value". Values have one of the
+// types of IrTy; a value of type i8, i16 or i32 means its low 8, 16 or
+// 32 bits. Signedness is in the operation. Structs, arrays, slices and
+// tuples live in memory and are handled through pointers.
+//
+// One procedure is built at a time. Its instructions, blocks, edges and
+// tables live in arenas that are reset for the next procedure (MEM-2), so
+// memory stays near the size of the largest procedure.
+//
+// Blocks are numbered from 1; block 1 is the entry. A block has a list of
+// phis and a list of other instructions, linked through ir_next, and a
+// terminator kept in the block: jmp, br, ret or fail. Constants, allocs
+// and parameters are made in the entry block.
+
+IrTy :: enum u8 { NONE; I8; I16; I32; I64; F32; F64; PTR; }
+
+// What a, b and c of an instruction hold (values unless said otherwise):
+//   CONST           a: low 32 bits, b: high 32 bits of the value
+//   PARAM           a: the index of the parameter (after the ABI rules);
+//                   aux: IR_AUX_STACK (ir_build.joy), with b: its size
+//   ALLOC           a: size in bytes, b: alignment (entry block only);
+//                   aux: 0, or an IR_AUX_ of an argument
+//   GLOBAL, FUNC    a: the declaration (ck_decls) of the global or procedure
+//   STR             a: the index of the string (lexer.joy strings)
+//   binary ops      a, b
+//   unary ops, conversions, LOAD    a
+//   STORE           a: address, b: value
+//   COPY            a: destination, b: source, c: size in bytes
+//   ZERO            a: destination, c: size in bytes
+//   CALL            a: the procedure's declaration, b: first argument in
+//                   ir_args, c: argument count; aux: ir_pair_aux or 0
+//   CALLI           a: the procedure value, b and c as CALL
+//   PHI             a: first operand in ir_phiops, b: count, in the
+//                   order of the block's predecessors; c: its variable
+// Shifts use the count's low 6 bits, on the value made 64 bits wide by
+// sign (SHRS) or zero (SHL, SHRU) extension. MOV, JMP, BR, RET and FAIL
+// are only used in the interpreter's flat code (ir_run.joy).
+IrOp :: enum u8 {
+    NOP; CONST; PARAM; ALLOC; GLOBAL; STR; FUNC;
+    ADD; SUB; MUL; DIVS; DIVU; REMS; REMU; AND; OR; XOR; SHL; SHRS; SHRU; NEG; NOT;
+    FADD; FSUB; FMUL; FDIV; FNEG;
+    EQ; NE; LTS; LES; GTS; GES; LTU; LEU; GTU; GEU;
+    FEQ; FNE; FLT; FLE; FGT; FGE;
+    SEXT; ZEXT; TRUNC; FEXT; FTRUNC; STOF; UTOF; FTOS; FTOU; BITS;
+    LOAD; STORE; COPY; ZERO;
+    CALL; CALLI; PHI;
+    MOV; JMP; BR; RET; FAIL;
+    LINE;
+    OUT_OF_FRAME;   // i8: 1 if pointer a is not in the frame of the procedure (debug builds)
+}
+
+IrTerm :: enum u8 { NONE; JMP; BR; RET; FAIL; }
+
+IrIns :: struct {
+    op: IrOp;
+    ty: IrTy;
+    aux: u16;
+    a: u32;
+    b: u32;
+    c: u32;
+}
+
+IrBlock :: struct {
+    first: u32;         // instructions, linked through ir_next
+    last: u32;
+    phis: u32;          // phis, linked through ir_next
+    pred: u32;          // first incoming edge (ir_edges), 0: none
+    pred_last: u32;
+    npreds: u32;
+    term: IrTerm;
+    sealed: bool;
+    dead: bool;         // not reachable from the entry (after ir_finish)
+    cond: u32;          // BR: the condition; RET: the value or 0; FAIL: the position
+    t1: u32;            // JMP: the target; BR: the target when true
+    t2: u32;            // BR: the target when false
+    inc: u32;           // incomplete phis (ir_incs), 0: none
+}
+
+IrEdge :: struct {
+    from: u32;
+    next: u32;
+}
+
+IrIncomplete :: struct {
+    var: u32;
+    phi: u32;
+    next: u32;
+}
+
+// --- The procedure being built ---
+
+ir_ins_arena: Arena;
+ir_ins: *IrIns;
+ir_nins: s64;
+ir_meta_arena: Arena;   // per instruction: next, block, alias (3 u32)
+ir_meta: *u32;
+ir_block_arena: Arena;
+ir_blocks: *IrBlock;
+ir_nblocks: s64;        // blocks are 1 ..< ir_nblocks
+ir_edge_arena: Arena;
+ir_edges: *IrEdge;
+ir_nedges: s64;
+ir_phiop_arena: Arena;
+ir_phiops: *u32;
+ir_nphiops: s64;
+ir_arg_arena: Arena;
+ir_args: *u32;
+ir_nargs: s64;
+ir_inc_arena: Arena;
+ir_incs: *IrIncomplete;
+ir_nincs: s64;
+ir_var_arena: Arena;
+ir_var_ty: *IrTy;
+ir_nvars: s64;
+ir_stk_arena: Arena;    // a stack of u32 for the builder
+ir_stk: *u32;
+ir_nstk: s64;
+ir_tmp: Arena;          // hash tables; reset per procedure
+
+ir_cur: u32;            // the current block, 0 after a jump or return
+
+// Current definitions of variables: (block, variable) -> value, open
+// addressing. A key is block << 32 | variable, plus 1; 0 is empty.
+ir_def_keys: *u64;
+ir_def_vals: *u32;
+ir_def_mask: s64;
+ir_def_used: s64;
+
+// The constants of the procedure: (type, bits) -> CONST instruction.
+ir_k_bits: *u64;
+ir_k_ins: *u32;
+ir_k_mask: s64;
+ir_k_used: s64;
+
+ir_proc_count: s64;     // procedures built
+ir_ins_total: s64;      // instructions made, all procedures
+
+// Starts a new procedure. The first call makes the arenas. Resets the
+// counts and tables, makes instruction 0 (NOP, "no value") and the
+// entry block 1, which is sealed and current.
+ir_init_proc :: () {
+    if ir_ins_arena.base == null {
+        for i in 0..<256 { ir_uses_tab[i] = cast(u8) ir_uses_of(cast(IrOp) cast(u8) i); }
+        arena_init(*ir_ins_arena);
+        arena_init(*ir_meta_arena);
+        arena_init(*ir_block_arena);
+        arena_init(*ir_edge_arena);
+        arena_init(*ir_phiop_arena);
+        arena_init(*ir_arg_arena);
+        arena_init(*ir_inc_arena);
+        arena_init(*ir_var_arena);
+        arena_init(*ir_stk_arena);
+        arena_init(*ir_tmp);
+        ir_ins = cast(*IrIns) ir_ins_arena.base;
+        ir_meta = cast(*u32) ir_meta_arena.base;
+        ir_blocks = cast(*IrBlock) ir_block_arena.base;
+        ir_edges = cast(*IrEdge) ir_edge_arena.base;
+        ir_phiops = cast(*u32) ir_phiop_arena.base;
+        ir_args = cast(*u32) ir_arg_arena.base;
+        ir_incs = cast(*IrIncomplete) ir_inc_arena.base;
+        ir_var_ty = cast(*IrTy) ir_var_arena.base;
+        ir_stk = cast(*u32) ir_stk_arena.base;
+    }
+    arena_clear(*ir_tmp, 0);
+    ir_nins = 0;
+    ir_new_ins(.NOP, .NONE, 0, 0, 0);
+    ir_nblocks = 1;
+    ir_nedges = 1;
+    ir_nphiops = 0;
+    ir_nargs = 0;
+    ir_nincs = 1;
+    ir_nvars = 0;
+    ir_nstk = 0;
+    ir_def_mask = 255;
+    ir_def_used = 0;
+    ir_def_keys = cast(*u64) ir_tmp_alloc((ir_def_mask + 1) * 8);
+    ir_def_vals = cast(*u32) ir_tmp_alloc((ir_def_mask + 1) * 4);
+    ir_k_mask = 63;
+    ir_k_used = 0;
+    ir_k_bits = cast(*u64) ir_tmp_alloc((ir_k_mask + 1) * 8);
+    ir_k_ins = cast(*u32) ir_tmp_alloc((ir_k_mask + 1) * 4);
+    ir_cur = ir_new_block();
+    ir_blocks[ir_cur].sealed = true;
+    ir_proc_count += 1;
+}
+
+// Makes room for count + 1 items of size bytes in arena a.
+ir_room :: (a: *Arena, count: s64, size: s64) {
+    if (count + 1) * size > a.committed { arena_commit(a, (count + 1) * size); }
+}
+
+// n bytes of zero memory from ir_tmp (see arena_clear).
+ir_tmp_alloc :: (n: s64) -> *u8 { return arena_alloc(*ir_tmp, n); }
+
+// Pushes v on the builder stack ir_stk.
+ir_stk_push :: (v: u32) {
+    ir_room(*ir_stk_arena, ir_nstk, 4);
+    ir_stk[ir_nstk] = v;
+    ir_nstk += 1;
+}
+
+// The instruction after i in its block's list, or 0 at the end.
+ir_next :: (i: u32) -> u32 { return ir_meta[cast(s64) i * 3]; }
+// The block that holds instruction i.
+ir_blk :: (i: u32) -> u32 { return ir_meta[cast(s64) i * 3 + 1]; }
+// The value that stands for removed phi i, or 0 if i is not removed.
+ir_alias :: (i: u32) -> u32 { return ir_meta[cast(s64) i * 3 + 2]; }
+// Sets the instruction after i in its list to v.
+ir_set_next :: (i: u32, v: u32) { ir_meta[cast(s64) i * 3] = v; }
+// Makes value v stand for instruction i (a removed trivial phi).
+ir_set_alias :: (i: u32, v: u32) { ir_meta[cast(s64) i * 3 + 2] = v; }
+
+// --- Types ---
+
+// Is IR type t an integer type (i8 to i64)?
+ir_is_int_ty :: (t: IrTy) -> bool { return t == .I8 || t == .I16 || t == .I32 || t == .I64; }
+// Is IR type t f32 or f64?
+ir_is_float_ty :: (t: IrTy) -> bool { return t == .F32 || t == .F64; }
+
+// The size in bytes of IR type t (for ptr, that of the target).
+ir_size_of_ty :: (t: IrTy) -> s64 {
+    if t == .I8 { return 1; }
+    if t == .I16 { return 2; }
+    if t == .I32 || t == .F32 { return 4; }
+    if t == .PTR { return target_ptr; }
+    return 8;
+}
+
+// The integer type of n bytes (1, 2, 4 or 8).
+ir_int_ty :: (n: s64) -> IrTy {
+    if n == 1 { return .I8; }
+    if n == 2 { return .I16; }
+    if n == 4 { return .I32; }
+    return .I64;
+}
+
+// The value type of checker type t; NONE for an aggregate.
+ir_ty_of :: (t: u32) -> IrTy {
+    k := ty_table[t].kind;
+    if k == .INT || k == .ENUM { return ir_int_ty(ty_table[t].size); }
+    if k == .BOOL { return .I8; }
+    if k == .TYPE { return .I32; }
+    if k == .FLOAT {
+        if ty_table[t].size == 4 { return .F32; }
+        return .F64;
+    }
+    if k == .POINTER || k == .PROC { return .PTR; }
+    return .NONE;
+}
+
+// Keeps the bits of v that a value of type t has.
+ir_trunc_bits :: (v: u64, t: IrTy) -> u64 {
+    if t == .I8 { return v & 0xFF; }
+    if t == .I16 { return v & 0xFFFF; }
+    if t == .I32 || t == .F32 { return v & 0xFFFFFFFF; }
+    return v;
+}
+
+// --- Blocks, edges, instructions ---
+
+// Makes an empty block that is not sealed. Returns its number.
+ir_new_block :: () -> u32 {
+    ir_room(*ir_block_arena, ir_nblocks, size_of(IrBlock));
+    b := *ir_blocks[ir_nblocks];
+    b.first = 0;
+    b.last = 0;
+    b.phis = 0;
+    b.pred = 0;
+    b.pred_last = 0;
+    b.npreds = 0;
+    b.term = .NONE;
+    b.sealed = false;
+    b.dead = false;
+    b.cond = 0;
+    b.t1 = 0;
+    b.t2 = 0;
+    b.inc = 0;
+    ir_nblocks += 1;
+    return cast(u32) (ir_nblocks - 1);
+}
+
+// Adds an edge from block from to block to, at the end of the
+// predecessor list of to.
+ir_add_edge :: (from: u32, to: u32) {
+    ir_room(*ir_edge_arena, ir_nedges, size_of(IrEdge));
+    e := cast(u32) ir_nedges;
+    ir_edges[e].from = from;
+    ir_edges[e].next = 0;
+    b := *ir_blocks[to];
+    if b.pred_last == 0 { b.pred = e; } else { ir_edges[b.pred_last].next = e; }
+    b.pred_last = e;
+    b.npreds += 1;
+    ir_nedges += 1;
+}
+
+// A new instruction in no block.
+ir_new_ins :: (op: IrOp, t: IrTy, a: u32, b: u32, c: u32) -> u32 {
+    // ir_room for both arenas, written out: this runs for every instruction.
+    if (ir_nins + 1) * size_of(IrIns) > ir_ins_arena.committed { arena_commit(*ir_ins_arena, (ir_nins + 1) * size_of(IrIns)); }
+    if (ir_nins * 3 + 3) * 4 > ir_meta_arena.committed { arena_commit(*ir_meta_arena, (ir_nins * 3 + 3) * 4); }
+    i := *ir_ins[ir_nins];
+    i.op = op;
+    i.ty = t;
+    i.aux = 0;
+    i.a = a;
+    i.b = b;
+    i.c = c;
+    v := cast(u32) ir_nins;
+    ir_meta[ir_nins * 3] = 0;
+    ir_meta[ir_nins * 3 + 1] = 0;
+    ir_meta[ir_nins * 3 + 2] = 0;
+    ir_nins += 1;
+    ir_ins_total += 1;
+    return v;
+}
+
+// An instruction at the end of block blk. Returns its value.
+ir_emit_in :: (blk: u32, op: IrOp, t: IrTy, a: u32, b: u32, c: u32) -> u32 {
+    v := ir_new_ins(op, t, a, b, c);
+    ir_meta[cast(s64) v * 3 + 1] = blk;
+    bb := *ir_blocks[blk];
+    if bb.last == 0 { bb.first = v; } else { ir_set_next(bb.last, v); }
+    bb.last = v;
+    return v;
+}
+
+// A phi at the start of block blk, for variable var.
+ir_new_phi :: (blk: u32, var: u32) -> u32 {
+    v := ir_new_ins(.PHI, ir_var_ty[var], 0, 0, var);
+    ir_meta[cast(s64) v * 3 + 1] = blk;
+    ir_set_next(v, ir_blocks[blk].phis);
+    ir_blocks[blk].phis = v;
+    return v;
+}
+
+// Code after a jump or return goes to a new block that nothing reaches.
+ir_need_block :: () {
+    if ir_cur == 0 {
+        ir_cur = ir_new_block();
+        ir_blocks[ir_cur].sealed = true;
+    }
+}
+
+// Adds an instruction at the end of the current block, which is
+// made first if there is none. Returns its value.
+ir_emit :: (op: IrOp, t: IrTy, a: u32, b: u32, c: u32) -> u32 {
+    ir_need_block();
+    return ir_emit_in(ir_cur, op, t, a, b, c);
+}
+
+// ir_emit of an instruction with two operands a and b.
+ir_emit2 :: (op: IrOp, t: IrTy, a: u32, b: u32) -> u32 { return ir_emit(op, t, a, b, 0); }
+
+// A constant of type t: made once per procedure, in the entry block.
+ir_const :: (t: IrTy, bits: u64) -> u32 {
+    v := ir_trunc_bits(bits, t);
+    if (ir_k_used + 1) * 2 > ir_k_mask + 1 { ir_k_grow(); }
+    i := ir_k_slot(v, t);
+    while ir_k_ins[i] != 0 {
+        k := ir_k_ins[i];
+        if ir_k_bits[i] == v && ir_ins[k].ty == t { return k; }
+        i = (i + 1) & ir_k_mask;
+    }
+    x := ir_emit_in(1, .CONST, t, cast(u32) (v & 0xFFFFFFFF), cast(u32) (v >> 32), 0);
+    ir_k_bits[i] = v;
+    ir_k_ins[i] = x;
+    ir_k_used += 1;
+    return x;
+}
+
+// The first table slot to try for constant (v, t) in ir_k_bits.
+ir_k_slot :: (v: u64, t: IrTy) -> s64 {
+    h := (v + cast(u64) t) * 0x9E3779B97F4A7C15;
+    return cast(s64) (h >> 40) & ir_k_mask;
+}
+
+// Doubles the constant table and puts the constants in it again.
+ir_k_grow :: () {
+    old_bits := ir_k_bits;
+    old_ins := ir_k_ins;
+    old_cap := ir_k_mask + 1;
+    ir_k_mask = old_cap * 2 - 1;
+    ir_k_bits = cast(*u64) ir_tmp_alloc(old_cap * 16);
+    ir_k_ins = cast(*u32) ir_tmp_alloc(old_cap * 8);
+    for j in 0..<old_cap {
+        if old_ins[j] != 0 {
+            i := ir_k_slot(old_bits[j], ir_ins[old_ins[j]].ty);
+            while ir_k_ins[i] != 0 { i = (i + 1) & ir_k_mask; }
+            ir_k_bits[i] = old_bits[j];
+            ir_k_ins[i] = old_ins[j];
+        }
+    }
+}
+
+// The constant zero of IR type t.
+ir_zero_of :: (t: IrTy) -> u32 { return ir_const(t, 0); }
+
+// Ends the current block with a jump to target. There is no
+// current block after it.
+ir_jump :: (target: u32) {
+    ir_need_block();
+    b := *ir_blocks[ir_cur];
+    b.term = .JMP;
+    b.t1 = target;
+    ir_add_edge(ir_cur, target);
+    ir_cur = 0;
+}
+
+// Ends the current block with a branch on cond to yes or no. It is
+// a jump if yes and no are the same. No current block after it.
+ir_branch :: (cond: u32, yes: u32, no: u32) {
+    if yes == no {
+        ir_jump(yes);
+        return;
+    }
+    ir_need_block();
+    b := *ir_blocks[ir_cur];
+    b.term = .BR;
+    b.cond = cond;
+    b.t1 = yes;
+    b.t2 = no;
+    ir_add_edge(ir_cur, yes);
+    ir_add_edge(ir_cur, no);
+    ir_cur = 0;
+}
+
+// Ends the current block with a return of value v (0 for none).
+// There is no current block after it.
+ir_return :: (v: u32) {
+    ir_need_block();
+    ir_blocks[ir_cur].term = .RET;
+    ir_blocks[ir_cur].cond = v;
+    ir_cur = 0;
+}
+
+// Continues in block b, sealed.
+ir_enter_sealed :: (b: u32) {
+    ir_seal(b);
+    ir_cur = b;
+}
+
+// --- Variables (Braun et al. 2013, algorithms 1 to 4) ---
+
+// Makes an SSA variable of IR type t. Returns its number.
+ir_new_var :: (t: IrTy) -> u32 {
+    ir_room(*ir_var_arena, ir_nvars, 1);
+    ir_var_ty[ir_nvars] = t;
+    ir_nvars += 1;
+    return cast(u32) (ir_nvars - 1);
+}
+
+// Follows the aliases from value v to the value that stands for it.
+ir_find :: (v: u32) -> u32 {
+    x := v;
+    while ir_alias(x) != 0 { x = ir_alias(x); }
+    return x;
+}
+
+// The first table slot to try for key in the definitions table.
+ir_def_slot :: (key: u64) -> s64 {
+    h := key * 0x9E3779B97F4A7C15;
+    return cast(s64) (h >> 40) & ir_def_mask;
+}
+
+// Sets the value of variable var in block blk to v.
+ir_write :: (var: u32, blk: u32, v: u32) {
+    if (ir_def_used + 1) * 2 > ir_def_mask + 1 { ir_def_grow(); }
+    key := (cast(u64) blk << 32 | cast(u64) var) + 1;
+    i := ir_def_slot(key);
+    while ir_def_keys[i] != 0 && ir_def_keys[i] != key { i = (i + 1) & ir_def_mask; }
+    if ir_def_keys[i] == 0 {
+        ir_def_keys[i] = key;
+        ir_def_used += 1;
+    }
+    ir_def_vals[i] = v;
+}
+
+// Doubles the definitions table and puts the entries in it again.
+ir_def_grow :: () {
+    old_keys := ir_def_keys;
+    old_vals := ir_def_vals;
+    old_cap := ir_def_mask + 1;
+    ir_def_mask = old_cap * 2 - 1;
+    ir_def_keys = cast(*u64) ir_tmp_alloc(old_cap * 16);
+    ir_def_vals = cast(*u32) ir_tmp_alloc(old_cap * 8);
+    for j in 0..<old_cap {
+        if old_keys[j] != 0 {
+            i := ir_def_slot(old_keys[j]);
+            while ir_def_keys[i] != 0 { i = (i + 1) & ir_def_mask; }
+            ir_def_keys[i] = old_keys[j];
+            ir_def_vals[i] = old_vals[j];
+        }
+    }
+}
+
+// The value of variable var at the end of block blk. It looks in
+// the definitions first, else uses ir_read_rec.
+ir_read :: (var: u32, blk: u32) -> u32 {
+    key := (cast(u64) blk << 32 | cast(u64) var) + 1;
+    i := ir_def_slot(key);
+    while ir_def_keys[i] != 0 {
+        if ir_def_keys[i] == key { return ir_find(ir_def_vals[i]); }
+        i = (i + 1) & ir_def_mask;
+    }
+    return ir_read_rec(var, blk);
+}
+
+// Finds the value of var in blk when it is not defined there. An
+// unsealed block gets an incomplete phi; no predecessor gives zero;
+// one predecessor reads there; more get a phi with operands. The
+// result is written as the definition in blk.
+ir_read_rec :: (var: u32, blk: u32) -> u32 {
+    b := *ir_blocks[blk];
+    v: u32 = 0;
+    if !b.sealed {
+        v = ir_new_phi(blk, var);
+        ir_room(*ir_inc_arena, ir_nincs, size_of(IrIncomplete));
+        n := *ir_incs[ir_nincs];
+        n.var = var;
+        n.phi = v;
+        n.next = b.inc;
+        b.inc = cast(u32) ir_nincs;
+        ir_nincs += 1;
+    } else if b.npreds == 0 {
+        v = ir_zero_of(ir_var_ty[var]);     // every variable starts as zero
+    } else if b.npreds == 1 {
+        v = ir_read(var, ir_edges[b.pred].from);
+    } else {
+        v = ir_new_phi(blk, var);
+        ir_write(var, blk, v);
+        v = ir_phi_operands(var, v);
+    }
+    ir_write(var, blk, v);
+    return v;
+}
+
+// Fills the operands of phi from the predecessors of its block, then
+// removes it if it is trivial. Returns the value that stands for it.
+ir_phi_operands :: (var: u32, phi: u32) -> u32 {
+    blk := ir_blk(phi);
+    n := cast(s64) ir_blocks[blk].npreds;
+    start := ir_nphiops;
+    ir_room(*ir_phiop_arena, start + n, 4);
+    ir_nphiops = start + n;
+    ir_ins[phi].a = cast(u32) start;
+    ir_ins[phi].b = cast(u32) n;
+    e := ir_blocks[blk].pred;
+    i := start;
+    while e != 0 {
+        ir_phiops[i] = ir_read(var, ir_edges[e].from);
+        i += 1;
+        e = ir_edges[e].next;
+    }
+    return ir_try_trivial(phi);
+}
+
+// If all operands of phi are one value (or phi itself), makes that
+// value stand for phi and returns it; else returns phi. A phi with
+// no other operand gets zero.
+ir_try_trivial :: (phi: u32) -> u32 {
+    same: u32 = 0;
+    start := cast(s64) ir_ins[phi].a;
+    n := cast(s64) ir_ins[phi].b;
+    for i in start..<start + n {
+        o := ir_find(ir_phiops[i]);
+        if o != same && o != phi {
+            if same != 0 { return phi; }
+            same = o;
+        }
+    }
+    if same == 0 { same = ir_zero_of(ir_ins[phi].ty); }
+    ir_set_alias(phi, same);
+    return same;
+}
+
+// Seals block blk: its predecessors are all known, so the operands
+// of its incomplete phis are filled in now.
+ir_seal :: (blk: u32) {
+    if ir_blocks[blk].sealed { return; }
+    i := ir_blocks[blk].inc;
+    while i != 0 {
+        ir_phi_operands(ir_incs[i].var, ir_incs[i].phi);
+        i = ir_incs[i].next;
+    }
+    ir_blocks[blk].inc = 0;
+    ir_blocks[blk].sealed = true;
+}
+
+// Removing one phi can make another trivial (Braun et al., algorithm 3
+// follows the users; here a pass over all phis is repeated instead).
+ir_remove_trivial :: () {
+    changed := true;
+    while changed {
+        changed = false;
+        for blk in 1..<ir_nblocks {
+            p := ir_blocks[blk].phis;
+            while p != 0 {
+                if ir_alias(p) == 0 && ir_try_trivial(p) != p { changed = true; }
+                p = ir_next(p);
+            }
+        }
+    }
+}
+
+// --- After a procedure is built ---
+
+// Which operands of an instruction are values: 1 a, 2 b; calls and phis
+// have their lists.
+ir_uses :: (op: IrOp) -> s64 { return cast(s64) ir_uses_tab[cast(s64) op]; }
+
+ir_uses_tab: [256]u8;       // ir_uses_of of each op, made by ir_init_proc
+
+// ir_uses, worked out.
+ir_uses_of :: (op: IrOp) -> s64 {
+    if op == .NOP || op == .CONST || op == .PARAM || op == .ALLOC || op == .GLOBAL || op == .STR || op == .FUNC
+            || op == .CALL || op == .PHI || op == .LINE {
+        return 0;
+    }
+    if op == .NEG || op == .NOT || op == .FNEG || op == .LOAD || op == .ZERO || op == .CALLI
+            || (op >= .SEXT && op <= .BITS) || op == .OUT_OF_FRAME {
+        return 1;
+    }
+    return 3;
+}
+
+// Marks the blocks the entry does not reach as dead, takes their edges
+// out of the predecessor lists and the phis, removes the phis that
+// became trivial, and puts the final values in place of removed phis.
+ir_finish :: () {
+    ir_remove_trivial();
+    ir_mark_reachable();
+    ir_drop_dead_edges();
+    ir_remove_trivial();
+    // Final values in every operand; removed phis leave the lists.
+    for i in 1..<ir_nins {
+        x := *ir_ins[i];
+        u := ir_uses(x.op);
+        if (u & 1) != 0 { x.a = ir_find(x.a); }
+        if (u & 2) != 0 { x.b = ir_find(x.b); }
+        if x.op == .CALL || x.op == .CALLI {
+            if x.op == .CALLI { x.a = ir_find(x.a); }
+            for j in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c { ir_args[j] = ir_find(ir_args[j]); }
+        } else if x.op == .PHI && ir_alias(cast(u32) i) == 0 {
+            for j in cast(s64) x.a..<cast(s64) x.a + cast(s64) x.b { ir_phiops[j] = ir_find(ir_phiops[j]); }
+        }
+    }
+    for blk in 1..<ir_nblocks {
+        b := *ir_blocks[blk];
+        if b.cond != 0 { b.cond = ir_find(b.cond); }
+        prev: u32 = 0;
+        p := b.phis;
+        while p != 0 {
+            next_phi := ir_next(p);
+            if ir_alias(p) != 0 {
+                if prev == 0 { b.phis = next_phi; } else { ir_set_next(prev, next_phi); }
+            } else {
+                prev = p;
+            }
+            p = next_phi;
+        }
+    }
+}
+
+// Marks the blocks that the entry reaches live and the others dead, by a
+// depth-first walk with ir_stk.
+ir_mark_reachable :: () {
+    for blk in 1..<ir_nblocks { ir_blocks[blk].dead = true; }
+    base := ir_nstk;
+    ir_blocks[1].dead = false;
+    ir_stk_push(1);
+    while ir_nstk > base {
+        ir_nstk -= 1;
+        b := *ir_blocks[ir_stk[ir_nstk]];
+        if b.term == .JMP || b.term == .BR {
+            if ir_blocks[b.t1].dead {
+                ir_blocks[b.t1].dead = false;
+                ir_stk_push(b.t1);
+            }
+        }
+        if b.term == .BR && ir_blocks[b.t2].dead {
+            ir_blocks[b.t2].dead = false;
+            ir_stk_push(b.t2);
+        }
+    }
+}
+
+// Takes the edges from dead blocks out of the predecessor lists of live
+// blocks, with their phi operands.
+ir_drop_dead_edges :: () {
+    for blk in 1..<ir_nblocks {
+        b := *ir_blocks[blk];
+        if !b.dead {
+            e := b.pred;
+            keep_last: u32 = 0;
+            pos := 0;
+            kept := 0;
+            b.pred = 0;
+            while e != 0 {
+                next_edge := ir_edges[e].next;
+                if !ir_blocks[ir_edges[e].from].dead {
+                    p := b.phis;
+                    while p != 0 {
+                        ir_phiops[cast(s64) ir_ins[p].a + kept] = ir_phiops[cast(s64) ir_ins[p].a + pos];
+                        p = ir_next(p);
+                    }
+                    if keep_last == 0 { b.pred = e; } else { ir_edges[keep_last].next = e; }
+                    ir_edges[e].next = 0;
+                    keep_last = e;
+                    kept += 1;
+                }
+                pos += 1;
+                e = next_edge;
+            }
+            b.pred_last = keep_last;
+            b.npreds = cast(u32) kept;
+            p := b.phis;
+            while p != 0 {
+                ir_ins[p].b = cast(u32) kept;
+                p = ir_next(p);
+            }
+        }
+    }
+}

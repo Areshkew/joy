@@ -1,0 +1,289 @@
+// SPEED-3: run time of the same programs built from C and from Joy
+// (docs/plan/joyc-std.md, step 2.6.8; docs/requirements.md).
+//
+//   programs  hello (process start, the floor of every row), real (the
+//             program of baseline-v2.md), qoa and fuzzy-match (the ports
+//             with a C version: qoa.h through tests/bench/speed3/qoa_main.c,
+//             and tests/bench/speed3/fuzzy_main.c, a C copy of the Joy
+//             port's algorithm). fuzzy-match-philj56 is the same Joy
+//             program against the original C matcher (the port's
+//             ref/driver.c), which recurses where the port uses a dynamic
+//             program: an algorithm, not a compiler, comparison, recorded
+//             beside the others.
+//   builds    joyc build (debug, the default), tcc -g (the reference of the
+//             requirement), clang -O2 (an optimizing compiler, recorded
+//             beside it). Every exe must print the expected output.
+//   sessions  3 sessions of hyperfine 2.0.0 (-N, --warmup 3, --runs 10),
+//             --gap seconds apart, with JOY_ENV_PAD at 0, 1,024 and 4,096
+//             characters, as baseline-v2.md.
+//   report    The runs of all sessions pooled: median and 95% bootstrap
+//             interval of the median; joy over tcc and over clang per
+//             session, and the median of the three. "Work" is a row's
+//             median less hello's median for the same compiler.
+//   check     SPEED-3 (requirements.md, D39): on qoa and fuzzy-match, joy
+//             over tcc at most 1.25; the exit code is 1 when a row fails.
+//
+// Writes build/speed3.json. Work files:
+// tests/work/speed3/.
+//
+// Usage: joy run tests/bench/run_speed3.joy [-- --joyc build/joyc/joyc.exe] [--gap 300]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+json :: #import "std/json";
+fmt :: #import "std/fmt";
+random :: #import "std/random";
+time :: #import "std/time";
+
+ROOT: string;
+WORK: string;
+CLANG :: "C:\\Program Files\\LLVM\\bin\\clang.exe";
+LIMIT :: #run 1.25;                // SPEED-3: joy over tcc (D39)
+
+Program :: struct {
+    name: string;
+    joy: string;
+    c: [..]string;
+    includes: [..]string;
+    directory: string;
+    want: string;
+}
+
+PROGRAMS: [..]Program;
+COMPILERS: [3]string;
+RNG: random.Random;
+
+add_program :: (name: string, joy: string, c: string, include: string, directory: string, want: string) {
+    p: Program;
+    p.name = name;
+    p.joy = joy;
+    array_add(*p.c, c);
+    if include.count > 0 { array_add(*p.includes, include); }
+    p.directory = directory;
+    p.want = kit.unix_lines(want);
+    array_add(*PROGRAMS, p);
+}
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    WORK = kit.path(ROOT, "tests", "work", "speed3");
+    COMPILERS[0] = "joy";
+    COMPILERS[1] = "tcc";
+    COMPILERS[2] = "clang";
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(ROOT, "build", "joyc", "joyc.exe")));
+    gap := kit.int_option(*o, "--gap", 300);
+    kit.rest(*o);
+    kit.remove_tree(WORK);
+    kit.make_dirs(WORK);
+    src := kit.bench_src();
+    ports := kit.path(ROOT, "tests", "ports");
+    expected, ok := json.parse(kit.read(kit.path(src, "real", "expected.json")));
+    fuzzy := kit.read(kit.path(ports, "fuzzy-match", "expected.txt"));
+    add_program("hello", kit.path(src, "hello", "hello.joy"), kit.path(src, "hello", "hello.c"), "", WORK, "Hello, world!\n");
+    add_program("real", kit.path(src, "real", "real.joy"), kit.path(src, "real", "real.c"), "", WORK,
+                fmt.sprint("%\n", json.get(expected, "checksum").text));
+    add_program("qoa", kit.path(ports, "qoa", "qoa.joy"), kit.path(ROOT, "tests", "bench", "speed3", "qoa_main.c"), "", WORK,
+                kit.read(kit.path(ports, "qoa", "expected.txt")));
+    add_program("fuzzy-match", kit.path(ports, "fuzzy-match", "fuzzy-match.joy"), kit.path(ROOT, "tests", "bench", "speed3", "fuzzy_main.c"),
+                "", kit.path(ports, "fuzzy-match"), fuzzy);
+    add_program("fuzzy-match-philj56", kit.path(ports, "fuzzy-match", "fuzzy-match.joy"), kit.path(ports, "fuzzy-match", "ref", "driver.c"),
+                kit.path(os.dir_name(ROOT), "joy-ref", "c-ref", "philj56__fuzzy-match"), kit.path(ports, "fuzzy-match"), fuzzy);
+    built := build(joyc);
+    sessions: [..]json.Value;
+    for k in 1..3 {
+        if k > 1 { time.sleep_ms(gap * 1000); }
+        array_add(*sessions, session(k));
+        print("session % done\n", k);
+    }
+    result := json.new_object();
+    json.set(*result, "date", json.from_string(kit.today_text()));
+    json.set(*result, "joyc", json.from_string(joyc));
+    json.set(*result, "joyc_head", json.from_string(str.trim(kit.run(kit.words("git", "rev-parse", "HEAD"), ROOT).output)));
+    json.set(*result, "clang", json.from_string(kit.lines(kit.run(kit.words(CLANG, "--version")).output)[0]));
+    json.set(*result, "machine", kit.machine_info());
+    rows := report(built, sessions);
+    json.set(*result, "rows", rows);
+    all := json.new_array();
+    for s in sessions { json.add(*all, s); }
+    json.set(*result, "sessions", all);
+    kit.write(kit.path(ROOT, "build", "speed3.json"), json.write(result, 2));
+    for p in PROGRAMS {
+        r := json.get(rows, p.name);
+        cells: [..]string;
+        for c in COMPILERS {
+            x := json.get(r, c);
+            array_add(*cells, fmt.sprint("% % ms (work %)", c, kit.fixed(num(x, "median_s") * 1000.0, 1), kit.fixed(num(x, "work_s") * 1000.0, 1)));
+        }
+        print("%: %; joy/tcc %, joy/clang %\n", p.name, kit.join(cells, ", "), kit.fixed(num(r, "joy_over_tcc"), 2), kit.fixed(num(r, "joy_over_clang"), 2));
+    }
+    failed := false;
+    for name in kit.words("qoa", "fuzzy-match") {
+        x := num(json.get(rows, name), "joy_over_tcc");
+        verdict := "pass";
+        if x > LIMIT {
+            verdict = "FAIL";
+            failed = true;
+        }
+        print("SPEED-3: % joy/tcc % (limit 1.25): %\n", name, kit.fixed(x, 2), verdict);
+    }
+    if failed { return 1; }
+    return 0;
+}
+
+num :: (v: json.Value, key: string) -> f64 {
+    return json.get(v, key).number;
+}
+
+exe :: (name: string, comp: string) -> string {
+    return kit.path(WORK, fmt.sprint("%_%.exe", name, comp));
+}
+
+build :: (joyc: string) -> json.Value {
+    kit.bench_env(0);
+    out := json.new_object();
+    for p in PROGRAMS {
+        include: [..]string;
+        for d in p.includes {
+            array_add(*include, "-I");
+            array_add(*include, d);
+        }
+        row := json.new_object();
+        for comp in COMPILERS {
+            w: [..]string;
+            if str.equal(comp, "joy") {
+                w = kit.words(joyc, "build", "-o", exe(p.name, "joy"), p.joy);
+            } else if str.equal(comp, "tcc") {
+                w = kit.words(kit.tcc(), "-g");
+                for x in include { array_add(*w, x); }
+                array_add(*w, "-o");
+                array_add(*w, exe(p.name, "tcc"));
+                for x in p.c { array_add(*w, x); }
+            } else {
+                w = kit.words(CLANG, "-O2", "-D_CRT_SECURE_NO_WARNINGS", "-w");
+                for x in include { array_add(*w, x); }
+                array_add(*w, "-o");
+                array_add(*w, exe(p.name, "clang"));
+                for x in p.c { array_add(*w, x); }
+            }
+            r := kit.run(w, WORK);
+            if r.exit_code != 0 {
+                text := kit.join(kit.words(r.output, r.errors), "");
+                if text.count > 400 { text = text[0..<400]; }
+                print("run_speed3: % % build failed: %\n", p.name, comp, text);
+                os.exit(1);
+            }
+            got := kit.unix_lines(kit.run(kit.words(exe(p.name, comp)), p.directory).output);
+            if !str.equal(got, p.want) {
+                if got.count > 300 { got = got[0..<300]; }
+                print("run_speed3: % % printed other output:\n%\n", p.name, comp, got);
+                os.exit(1);
+            }
+            info, info_ok := os.file_info(exe(p.name, comp));
+            c := json.new_object();
+            json.set(*c, "command", json.from_string(kit.to_cmdline(w)));
+            json.set(*c, "exe_bytes", json.from_int(info.size));
+            json.set(*row, comp, c);
+        }
+        json.set(*out, p.name, row);
+        print("built %\n", p.name);
+    }
+    return out;
+}
+
+session :: (k: s64) -> json.Value {
+    kit.bench_env(kit.env_pad(k));
+    times := json.new_object();
+    for p in PROGRAMS {
+        js := kit.path(WORK, fmt.sprint("s%_%.json", k, p.name));
+        w := kit.words(kit.hyperfine(), "-N", "--style", "basic", "--runs", "10", "--warmup", "3", "--output", "null",
+                       "--export-json", js);
+        for c in COMPILERS { array_add(*w, kit.quote_path(exe(p.name, c))); }
+        r := kit.run(w, p.directory);
+        if r.exit_code != 0 {
+            print("run_speed3: hyperfine failed on %\n", p.name);
+            os.exit(1);
+        }
+        v, ok := json.parse(kit.read(js));
+        row := json.new_object();
+        for c, i in COMPILERS {
+            ts := json.new_array();
+            for m in json.get(json.get(v, "results").items[i], "measurements").items {
+                json.add(*ts, json.get(json.get(m, "time_wall_clock"), "value"));
+            }
+            json.set(*row, c, ts);
+        }
+        json.set(*times, p.name, row);
+    }
+    s := json.new_object();
+    json.set(*s, "time", json.from_string(kit.now_text("T")));
+    json.set(*s, "env_pad_chars", json.from_int(kit.env_pad(k)));
+    json.set(*s, "machine", kit.machine_state());
+    json.set(*s, "times_s", times);
+    return s;
+}
+
+floats :: (v: json.Value) -> [..]f64 {
+    out: [..]f64;
+    for x in v.items { array_add(*out, x.number); }
+    return out;
+}
+
+times_of :: (s: json.Value, name: string, comp: string) -> [..]f64 {
+    return floats(json.get(json.get(json.get(s, "times_s"), name), comp));
+}
+
+report :: (built: json.Value, sessions: []json.Value) -> json.Value {
+    random.set_seed(*RNG, 1);
+    out := json.new_object();
+    for p in PROGRAMS {
+        row := json.new_object();
+        for c in COMPILERS {
+            xs: [..]f64;
+            medians := json.new_array();
+            for s in sessions {
+                t := times_of(s, p.name, c);
+                for x in t { array_add(*xs, x); }
+                json.add(*medians, json.from_f64(kit.median(t)));
+            }
+            lo, hi := kit.boot_ci(xs, *RNG);
+            x := json.get(json.get(built, p.name), c);
+            json.set(*x, "runs", json.from_int(xs.count));
+            json.set(*x, "median_s", json.from_f64(kit.median(xs)));
+            json.set(*x, "ci_low_s", json.from_f64(lo));
+            json.set(*x, "ci_high_s", json.from_f64(hi));
+            json.set(*x, "session_medians_s", medians);
+            json.set(*row, c, x);
+        }
+        for ref in kit.words("tcc", "clang") {
+            rs: [..]f64;
+            per := json.new_array();
+            for s in sessions {
+                q := kit.median(times_of(s, p.name, "joy")) / kit.median(times_of(s, p.name, ref));
+                array_add(*rs, q);
+                json.add(*per, json.from_f64(q));
+            }
+            json.set(*row, fmt.sprint("joy_over_%_per_session", ref), per);
+            json.set(*row, fmt.sprint("joy_over_%", ref), json.from_f64(kit.median(rs)));
+        }
+        json.set(*out, p.name, row);
+    }
+    hello := json.get(out, "hello");
+    for p in PROGRAMS {
+        row := json.get(out, p.name);
+        for c in COMPILERS {
+            x := json.get(row, c);
+            json.set(*x, "work_s", json.from_f64(num(x, "median_s") - num(json.get(hello, c), "median_s")));
+            json.set(*row, c, x);
+        }
+        for ref in kit.words("tcc", "clang") {
+            work_ref := num(json.get(row, ref), "work_s");
+            v: json.Value;
+            if work_ref > 0.0 { v = json.from_f64(num(json.get(row, "joy"), "work_s") / work_ref); }
+            json.set(*row, fmt.sprint("work_joy_over_%", ref), v);
+        }
+        json.set(*out, p.name, row);
+    }
+    return out;
+}

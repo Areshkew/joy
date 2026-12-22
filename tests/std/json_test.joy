@@ -1,0 +1,180 @@
+// Tests of std/json: fixed cases (@test); random trees written and read
+// back; the trees of the file data.json, which tests/std/model.py writes
+// with Python's json.dumps (ensure_ascii, so with "\u" escapes); and
+// random text of JSON characters. model.py gives what Python's json
+// module makes of the same trees and text.
+
+#load "common/common.joy";
+json :: #import "std/json";
+os :: #import "std/os";
+math :: #import "std/math";
+
+test_parse :: () @test {
+    v, ok := json.parse(" {\"name\": \"joy\", \"n\": [1, 2.5, -0, 1e2, true, null], \"s\": \"a\\u00e9\\ud83d\\ude00\\n\"} ");
+    defer json.free_value(*v);
+    assert(ok && v.kind == .OBJECT && v.keys.count == 3, "object");
+    assert(str.equal(json.get(v, "name").text, "joy"), "string member");
+    n := json.get(v, "n");
+    assert(n.kind == .ARRAY && n.items.count == 6, "array");
+    a, ok2 := json.as_int(n.items[0]);
+    assert(ok2 && a == 1, "as_int 1");
+    assert(n.items[1].number == 2.5, "2.5");
+    a, ok2 = json.as_int(n.items[3]);
+    assert(ok2 && a == 100, "as_int 1e2");
+    a, ok2 = json.as_int(n.items[1]);
+    assert(!ok2, "2.5 is no int");
+    assert(n.items[4].kind == .BOOL && n.items[4].b && n.items[5].kind == .NULL, "true, null");
+    assert(str.equal(json.get(v, "s").text, "a\xc3\xa9\xf0\x9f\x98\x80\n"), "escapes");
+    assert(json.get(v, "none").kind == .NULL && !json.has(v, "none") && json.has(v, "n"), "missing member");
+    w := json.write(v);
+    defer free(w.data);
+    assert(str.equal(w, "{\"name\":\"joy\",\"n\":[1,2.5,0,100.0,true,null],\"s\":\"a\xc3\xa9\xf0\x9f\x98\x80\\n\"}"), "write");
+    twice, ok3 := json.parse("{\"a\": 1, \"a\": 2}");
+    defer json.free_value(*twice);
+    a, ok2 = json.as_int(json.get(twice, "a"));
+    assert(ok3 && twice.keys.count == 2 && a == 2, "the last of a key");
+}
+
+test_not_json :: () @test {
+    bad := str.split("|[|[1,]|{\"a\"}|{\"a\":1,}|01|1.|.5|-|+1|1e|tru|nul|\"a|\"\\x\"|\"\\u12\"|\"\\ud800\"|\"\\udc00\"|\"\\ud800\\u0041\"|NaN|Infinity|[1] 2|'a'|\"\t\"|\xff", "|");
+    defer free(cast(*u8) bad.data);
+    for t in bad {
+        v, ok := json.parse(t);
+        assert(!ok, t);
+    }
+    deep: str.Builder;
+    for k in 0..<257 { str.append_byte(*deep, #char "["); }
+    for k in 0..<257 { str.append_byte(*deep, #char "]"); }
+    v, ok := json.parse(str.to_string(*deep));
+    assert(!ok, "257 deep");
+    str.reset(*deep);
+    for k in 0..<256 { str.append_byte(*deep, #char "["); }
+    for k in 0..<256 { str.append_byte(*deep, #char "]"); }
+    v, ok = json.parse(str.to_string(*deep));
+    assert(ok, "256 deep");
+    json.free_value(*v);
+    str.free_builder(*deep);
+}
+
+test_build :: () @test {
+    o := json.new_object();
+    defer json.free_value(*o);
+    json.set(*o, "x", json.from_int(-7));
+    json.set(*o, "y", json.from_f64(0.1));
+    list := json.new_array();
+    json.add(*list, json.from_string("q\"\\\x01"));
+    json.add(*list, json.from_bool(false));
+    json.add(*list, json.new_object());
+    json.set(*o, "list", list);
+    old := json.get(o, "x");
+    json.set(*o, "x", json.from_f64(1.0 / 0.0));
+    json.free_value(*old);
+    w := json.write(o);
+    defer free(w.data);
+    w2 := json.write(o, 2);
+    defer free(w2.data);
+    assert(str.equal(w, "{\"x\":null,\"y\":0.1,\"list\":[\"q\\\"\\\\\\u0001\",false,{}]}"), "compact");
+    assert(str.equal(w2, "{\n  \"x\": null,\n  \"y\": 0.1,\n  \"list\": [\n    \"q\\\"\\\\\\u0001\",\n    false,\n    {}\n  ]\n}"), "indent 2");
+}
+
+// A random string: up to 7 characters of ASCII, control characters,
+// quotes and backslashes, and characters of 2, 3 and 4 bytes in UTF-8.
+random_string :: () -> string {
+    b: str.Builder;
+    n := rand_below(8);
+    for i in 0..<n {
+        k := rand_below(5);
+        r: u32 = 0;
+        if k == 0 { r = cast(u32) (0x20 + rand_below(95)); }
+        if k == 1 { r = cast(u32) rand_below(0x20); }
+        if k == 2 { if rand_below(2) == 0 { r = #char "\""; } else { r = #char "\\"; } }
+        if k == 3 { r = cast(u32) (0x80 + rand_below(0xD000)); }
+        if k == 4 { r = cast(u32) (0x10000 + rand_below(0x10000)); }
+        str.append_rune(*b, r);
+    }
+    return str.to_string(*b);
+}
+
+// A random tree, depth levels deep in its arrays and objects.
+random_value :: (depth: s64) -> json.Value {
+    k := rand_below(8);
+    if depth >= 3 { k = rand_below(6); }
+    if k == 0 { v: json.Value; return v; }
+    if k == 1 { return json.from_bool(rand_below(2) == 1); }
+    if k == 2 { return json.from_int(cast(s64) rand_next()); }
+    if k == 3 {
+        u := rand_next();
+        if ((u >> 52) & 0x7FF) == 0x7FF { u = u ^ 0x4000000000000000; }
+        return json.from_f64(math.from_bits(u));
+    }
+    if k == 4 { return json.from_f64(cast(f64) (rand_below(4001) - 2000) / 8.0); }
+    if k == 5 {
+        s := random_string();
+        v := json.from_string(s);
+        free(s.data);
+        return v;
+    }
+    n := rand_below(5);
+    if k == 6 {
+        a := json.new_array();
+        for i in 0..<n { json.add(*a, random_value(depth + 1)); }
+        return a;
+    }
+    o := json.new_object();
+    for i in 0..<n {
+        s := random_string();
+        key := fmt.sprint("%#%", s, i);
+        json.set(*o, key, random_value(depth + 1));
+        free(s.data);
+        free(key.data);
+    }
+    return o;
+}
+
+fmt :: #import "std/fmt";
+
+main :: () -> s64 {
+    test_parse();
+    test_not_json();
+    test_build();
+    rand_seed(6);
+    for t in 0..<40 {
+        v := random_value(0);
+        text := json.write(v);
+        back, ok := json.parse(text);
+        indented := json.write(v, 2);
+        again := json.write(back);
+        print("%\n%\n%\n", text, indented, bit(ok && str.equal(again, text)));
+        free(text.data);
+        free(indented.data);
+        free(again.data);
+        json.free_value(*v);
+        json.free_value(*back);
+    }
+    data, ok := os.read_file("data.json");
+    v, ok2 := json.parse(data);
+    all := json.write(v);
+    print("% %\n", bit(ok && ok2), all);
+    free(all.data);
+    json.free_value(*v);
+    free(data.data);
+    for t in 0..<400 {
+        s := rand_text("[]{}\",:01.-eEtrufalsn \\u", 10);
+        w, ok3 := json.parse(s);
+        if ok3 {
+            text := json.write(w);
+            print("[%] 1 %\n", s, text);
+            free(text.data);
+            json.free_value(*w);
+        } else {
+            print("[%] 0\n", s);
+        }
+        free(s.data);
+    }
+    return 0;
+}
+
+bit :: (x: bool) -> s64 {
+    if x { return 1; }
+    return 0;
+}

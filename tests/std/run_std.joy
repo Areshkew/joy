@@ -1,0 +1,327 @@
+// Tests of the std library (docs/plan/joyc-std.md, steps 2.6.3 and 2.6.4).
+//
+// For each tests/std/<name>_test.joy: "joyc test" must pass all its @test
+// procedures, and both "joyc run" and the .exe of "joyc build" must write
+// what tests/std/model.py gives (the same work done by Python). model.py
+// also says what each program gets (arguments, environment variables,
+// standard input, input files) and what else it must do (exit code,
+// standard error).
+//
+// With --target linux-x64 or macos-arm64 on Windows it only builds each
+// program for that system and runs it in WSL (kit.joy).
+//
+// Usage: joy run tests/std/run_std.joy [--joyc build/joyc/joyc.exe] [--target <name>] [name ...]
+// Work files go to tests/work/run_std/, run_std-linux/ or run_std-macos/.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+json :: #import "std/json";
+time :: #import "std/time";
+
+kernel32 :: #library "kernel32";
+SetEnvironmentVariableW :: (name: *u16, value: *u16) -> s32 #foreign kernel32;
+
+// What model.py's setup says of a program.
+#load "../kit/std_model/setup.joy";
+
+SavedVar :: struct {
+    name: string;
+    had: bool;
+    value: string;
+}
+
+concat :: (a: string, b: string) -> string {
+    sb: str.Builder;
+    str.append(*sb, a);
+    str.append(*sb, b);
+    return str.to_string(*sb);
+}
+
+utf8_replace :: (s: string) -> string {
+    if str.valid(s) { return s; }
+    b: str.Builder;
+    i := 0;
+    while i < s.count {
+        r, n := str.decode(s, i);
+        str.append_rune(*b, r);
+        i += n;
+    }
+    return str.to_string(*b);
+}
+
+bytes_head :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[0..<n];
+}
+
+bytes_tail :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[s.count - n..<s.count];
+}
+
+chars_head :: (s: string, n: s64) -> string {
+    decoded := utf8_replace(s);
+    count := 0;
+    i := 0;
+    while i < decoded.count && count < n {
+        r, size := str.decode(decoded, i);
+        i += size;
+        count += 1;
+    }
+    return decoded[0..<i];
+}
+
+chars_tail :: (s: string, n: s64) -> string {
+    decoded := utf8_replace(s);
+    total := str.rune_count(decoded);
+    if total <= n { return decoded; }
+    skip := total - n;
+    i := 0;
+    k := 0;
+    while k < skip {
+        r, size := str.decode(decoded, i);
+        i += size;
+        k += 1;
+    }
+    return decoded[i..<decoded.count];
+}
+
+py_repr_bytes :: (s: string) -> string {
+    quote: u8 = #char "'";
+    has_single := false;
+    has_double := false;
+    for c in s {
+        if c == #char "'" { has_single = true; }
+        if c == #char "\"" { has_double = true; }
+    }
+    if has_single && !has_double { quote = #char "\""; }
+    b: str.Builder;
+    str.append(*b, "b");
+    str.append_byte(*b, quote);
+    digits := "0123456789abcdef";
+    for c in s {
+        if c == quote || c == #char "\\" {
+            str.append_byte(*b, #char "\\");
+            str.append_byte(*b, c);
+        } else if c == #char "\n" {
+            str.append(*b, "\\n");
+        } else if c == #char "\r" {
+            str.append(*b, "\\r");
+        } else if c == #char "\t" {
+            str.append(*b, "\\t");
+        } else if c < 0x20 || c >= 0x7F {
+            str.append(*b, "\\x");
+            str.append_byte(*b, digits[c >> 4]);
+            str.append_byte(*b, digits[c & 15]);
+        } else {
+            str.append_byte(*b, c);
+        }
+    }
+    str.append_byte(*b, quote);
+    return str.to_string(*b);
+}
+
+unset_env :: (name: string) {
+    w := os.to_wide(name);
+    SetEnvironmentVariableW(w, null);
+    free(cast(*u8) w);
+}
+
+load_setup :: (name: string, mode: string) -> ModelSetup {
+    out := run_py(kit.words(kit.python(), model_script(), "setup", name, mode));
+    return parse_setup(out);
+}
+
+model_script :: () -> string {
+    return kit.path(kit.root(), "tests", "std", "model.py");
+}
+
+run_py :: (w: []string) -> string {
+    r := kit.run(w);
+    if r.exit_code != 0 {
+        fmt.eprint("run_std: model.py failed: %\n", utf8_replace(r.errors));
+        os.exit(1);
+    }
+    return r.output;
+}
+
+model_expected :: (name: string, mode: string) -> string {
+    script := model_script();
+    return run_py(kit.words(kit.python(), script, name, mode));
+}
+
+env_apply :: (name: string, val: string, have_val: bool, saved: *[..]SavedVar) {
+    found := false;
+    for item in saved.* {
+        if str.equal(item.name, name) { found = true; break; }
+    }
+    if !found {
+        orig, had := os.get_env(name);
+        sv: SavedVar;
+        sv.name = name;
+        sv.had = had;
+        sv.value = orig;
+        array_add(saved, sv);
+    }
+    if have_val { os.set_env(name, val); } else { unset_env(name); }
+}
+
+env_restore :: (saved: *[..]SavedVar) {
+    for item in saved.* {
+        if item.had { os.set_env(item.name, item.value); } else { unset_env(item.name); }
+    }
+}
+
+run_program :: (words: []string, cwd: string, input: string) -> s64, string, string {
+    p := kit.run(words, cwd, input, 600000);
+    return p.exit_code, p.output, p.errors;
+}
+
+run_mode :: (joyc: string, test_path: string, exe_path: string, name: string, mode: string, work: string, system: kit.System) -> string {
+    model_mode := mode;
+    if system != .WINDOWS { model_mode = "linux"; }
+    s := load_setup(name, model_mode);
+    want := model_expected(name, model_mode);
+    folder := os.join(work, fmt.sprint("%-%", name, mode));
+    kit.make_dirs(folder);
+    for i in 0..<s.file_names.count {
+        dest := os.join(folder, s.file_names[i]);
+        os.write_file(dest, s.file_data[i]);
+    }
+    cmd: [..]string;
+    if str.equal(model_mode, "linux") {
+        // WSL does not pass on the environment: env(1) sets it.
+        array_add(*cmd, "env");
+        for i in 0..<s.env_names.count {
+            if s.env_have[i] { array_add(*cmd, fmt.sprint("%=%", s.env_names[i], s.env_values[i])); }
+        }
+        if s.has_now {
+            now := str.from_int(time.now_ns());
+            // By the clock of WSL: that of Windows may be ahead of it.
+            if kit.on_windows() { now = str.trim(kit.run(kit.wsl(kit.words("date", "+%s%N"))).output); }
+            array_add(*cmd, fmt.sprint("JOY_TEST_NOW=%", now));
+        }
+    }
+    if str.equal(mode, "run") {
+        array_add(*cmd, joyc);
+        array_add(*cmd, "run");
+        array_add(*cmd, test_path);
+        array_add(*cmd, "--");
+    } else if str.equal(mode, "linux") {
+        for w in kit.loader(system) { array_add(*cmd, w); }
+        array_add(*cmd, kit.linux_path(exe_path));
+    } else {
+        array_add(*cmd, exe_path);
+    }
+    for a in s.words { array_add(*cmd, a); }
+    if str.equal(model_mode, "linux") { cmd = kit.wsl(cmd); }
+    saved: [..]SavedVar;
+    for i in 0..<s.env_names.count {
+        if !kit.on_windows() { break; }
+        env_apply(s.env_names[i], s.env_values[i], s.env_have[i], *saved);
+    }
+    if s.has_now && kit.on_windows() {
+        env_apply("JOY_TEST_NOW", str.from_int(time.now_ns()), true, *saved);
+    }
+    code, out, err := run_program(cmd, folder, s.stdin_data);
+    env_restore(*saved);
+    if code != s.want_exit {
+        return fmt.sprint("joyc %: exit %, want %: %", mode, code, s.want_exit, chars_head(err, 300));
+    }
+    if !str.equal(out, want) {
+        return fmt.sprint("joyc %: the output differs from model.py's", mode);
+    }
+    leak := kit.leak_report(err);
+    if leak.count > 0 {
+        return fmt.sprint("joyc %: the program leaks: %", mode, chars_head(leak, 300));
+    }
+    if s.has_stderr && !str.equal(err, s.want_stderr) {
+        return fmt.sprint("joyc %: standard error %, want %", mode, py_repr_bytes(bytes_head(err, 200)), py_repr_bytes(bytes_head(s.want_stderr, 200)));
+    }
+    return "";
+}
+
+crlf_text :: (s: string) -> string {
+    return kit.replace(s, "\n", "\r\n");
+}
+
+strip_test_suffix :: (file_name: string) -> string {
+    suffix := "_test.joy";
+    return file_name[0..<file_name.count - suffix.count];
+}
+
+run_unix :: (joyc: string, test_file: string, test_path: string, work: string, system: kit.System) -> string {
+    name := strip_test_suffix(test_file);
+    exe := os.join(work, name);
+    code, out, err := run_program(kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe, test_path), work, "");
+    if code != 0 {
+        return fmt.sprint("joyc build exit %: %", code, chars_head(err, 300));
+    }
+    if system == kit.host() {
+        problem := run_mode(joyc, test_path, exe, name, "run", work, system);
+        if problem.count > 0 { return problem; }
+    }
+    return run_mode(joyc, test_path, exe, name, "linux", work, system);
+}
+
+run_case :: (joyc: string, test_file: string, test_path: string, work: string, system: kit.System) -> string {
+    name := strip_test_suffix(test_file);
+    code, out, err := run_program(kit.words(joyc, "test", test_path), work, "");
+    if code != 0 {
+        return fmt.sprint("joyc test exit %: %", code, chars_tail(concat(out, err), 300));
+    }
+    if system != .WINDOWS { return run_unix(joyc, test_file, test_path, work, system); }
+    exe := os.join(work, concat(name, ".exe"));
+    code, out, err = run_program(kit.words(joyc, "build", "-o", exe, test_path), work, "");
+    if code != 0 {
+        return fmt.sprint("joyc build exit %: %", code, chars_head(err, 300));
+    }
+    problem := run_mode(joyc, test_path, exe, name, "run", work, system);
+    if problem.count > 0 { return problem; }
+    problem = run_mode(joyc, test_path, exe, name, "exe", work, system);
+    return problem;
+}
+
+name_in :: (name: string, names: []string) -> bool {
+    for x in names {
+        if str.equal(x, name) { return true; }
+    }
+    return false;
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    def_joyc := kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"));
+    joyc_arg := kit.option(*o, "--joyc", def_joyc);
+    system := kit.target_option(*o);
+    selected := kit.rest(*o);
+    joyc := kit.absolute(joyc_arg);
+    tests_dir := kit.path(kit.root(), "tests", "std");
+    work := kit.path(kit.root(), "tests", "work", "run_std");
+    work = concat(work, kit.target_suffix(system));
+    kit.remove_tree(work);
+    kit.make_dirs(work);
+    all_tests := kit.names(tests_dir, "_test.joy");
+    failed := 0;
+    ran := 0;
+    for test_file in all_tests {
+        name := strip_test_suffix(test_file);
+        if selected.count == 0 || name_in(name, selected) {
+            ran += 1;
+            test_path := os.join(tests_dir, test_file);
+            problem := "";
+            if system != kit.host() { problem = run_unix(joyc, test_file, test_path, work, system); } else { problem = run_case(joyc, test_file, test_path, work, system); }
+            if problem.count > 0 {
+                print("FAIL %: %\n", test_file, crlf_text(problem));
+                failed += 1;
+            } else {
+                print("PASS %\n", test_file);
+            }
+        }
+    }
+    print("% tests, % passed, % failed\n", ran, ran - failed, failed);
+    if failed > 0 { return 1; }
+    return 0;
+}

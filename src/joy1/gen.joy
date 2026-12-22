@@ -1,0 +1,327 @@
+// gen.joy: fasm text output: the program, procedures, data and imports.
+//
+// Every value is computed into rax:
+// - integers, bool, enums, pointers and procedure values in normal form:
+//   signed types sign-extended to 64 bits, the others zero-extended;
+// - f32 and f64 as their bits (f32 in the low 32 bits);
+// - structs, arrays, slices and tuples as the address of their bytes.
+// A value waiting while another one is computed goes to a frame slot,
+// so rsp never moves inside a procedure. Frame, from rbp down:
+//     locals                      [rbp-1] .. [rbp-L]
+//     value slots, 8 bytes each   [rbp-L-8] ...
+//     memory for struct values    [rbp-.A-X], .A = L + 8 * slots
+//     arguments of calls          [rsp] ...
+// The size of the last two parts is known only at the end of the
+// procedure, so the prologue is written after the body, and .A is a fasm
+// constant defined there.
+//
+// All procedures follow the Windows x64 convention
+// (docs/specs/windows-x64-abi.md): arguments 1 to 4 in rcx, rdx, r8, r9
+// or xmm0 to xmm3, the rest on the stack; results in rax or xmm0; a
+// struct that is not 1, 2, 4 or 8 bytes goes by a pointer to a copy, and
+// is returned through a hidden first argument. rbx, rsi, rdi, rbp and
+// r12 to r15 keep their values, so foreign code may call Joy procedures.
+
+out_buf: Buf;
+label_count: s64;
+
+// Strings for the data section.
+StrData :: struct {
+    label: s64;
+    bytes: *u8;
+    len: s64;
+    slice: bool;        // also a {data, count} slice SL<label>
+}
+str_list: List;         // *StrData
+
+// --- Writing text ---
+
+emit :: (s: *u8) { buf_cstr(*out_buf, s); }
+emit_byte :: (c: u8) { buf_byte(*out_buf, c); }
+emit_dec :: (v: s64) { buf_dec(*out_buf, v); }
+emit_nl :: () { buf_byte(*out_buf, 10); }
+
+// A whole instruction: tab, text, line end.
+emit_line :: (s: *u8) {
+    buf_byte(*out_buf, 9);
+    buf_cstr(*out_buf, s);
+    buf_byte(*out_buf, 10);
+}
+
+// The start of an instruction: tab and text.
+emit_ins :: (s: *u8) {
+    buf_byte(*out_buf, 9);
+    buf_cstr(*out_buf, s);
+}
+
+new_label :: () -> s64 {
+    label_count = label_count + 1;
+    return label_count;
+}
+
+emit_label_ref :: (n: s64) {
+    emit(".L");
+    emit_dec(n);
+}
+
+emit_label :: (n: s64) {
+    emit_label_ref(n);
+    emit(":\n");
+}
+
+// "\t<ins> .L<n>\n", for jumps.
+emit_jump :: (ins: *u8, n: s64) {
+    emit_ins(ins);
+    emit(" ");
+    emit_label_ref(n);
+    emit_nl();
+}
+
+// [rbp-off] for off > 0, [rbp+x] for off <= 0.
+emit_rbp :: (off: s64) {
+    if off > 0 {
+        emit("[rbp-");
+        emit_dec(off);
+    } else {
+        emit("[rbp+");
+        emit_dec(0 - off);
+    }
+    emit("]");
+}
+
+// The label of a top-level declaration: P, G, F, L or H, the module
+// number (none for the program's own module), '_' and the name.
+emit_sym :: (prefix: *u8, d: *Decl) {
+    emit(prefix);
+    if d.module.id != 0 { emit_dec(d.module.id); }
+    emit("_");
+    buf_bytes(*out_buf, d.name.text, d.name.len);
+}
+
+// Bytes as "db 104, 105, 0".
+emit_db :: (p: *u8, n: s64, zero: bool) {
+    emit("db ");
+    i: s64 = 0;
+    while i < n {
+        if i > 0 { emit(", "); }
+        emit_dec(cast(s64) p[i]);
+        i = i + 1;
+    }
+    if zero {
+        if n > 0 { emit(", "); }
+        emit("0");
+    }
+    emit_nl();
+}
+
+// Adds bytes to the data section. Returns their label number.
+add_str :: (p: *u8, n: s64, slice: bool) -> s64 {
+    s := cast(*StrData) mem_alloc(size_of(StrData));
+    s.label = new_label();
+    s.bytes = p;
+    s.len = n;
+    s.slice = slice;
+    list_push(*str_list, cast(s64) s);
+    return s.label;
+}
+
+// --- The program ---
+
+gen_program :: (path: *u8) {
+    file := file_create(path);
+    if file == null {
+        err_buf.file = null;
+        buf_init(*err_buf, 256, GetStdHandle(STD_ERROR));
+        buf_cstr(*err_buf, path);
+        buf_cstr(*err_buf, ": error: cannot write file\n");
+        buf_flush(*err_buf);
+        sys_exit(EXIT_FILE_ERROR);
+    }
+    buf_init(*out_buf, 1 << 20, file);
+    emit("format PE64 console\nentry __start\nsection '.text' code readable executable\n");
+    emit("__start:\n\tsub rsp, 40\n\tcall P_main\n\tmov ecx, eax\n\tcall [__ExitProcess]\n\n");
+    // __bounds_fail: rcx = message, rdx = its length. Writes it to
+    // standard error and exits with code 124 (joy1.md section 5).
+    emit("__bounds_fail:\n\tpush rbp\n\tmov rbp, rsp\n\tsub rsp, 64\n");
+    emit("\tmov [rbp-8], rcx\n\tmov [rbp-16], rdx\n\tmov ecx, -12\n\tcall [__GetStdHandle]\n");
+    emit("\tmov rcx, rax\n\tmov rdx, [rbp-8]\n\tmov r8, [rbp-16]\n\tlea r9, [rbp-24]\n");
+    emit("\tmov qword [rsp+32], 0\n\tcall [__WriteFile]\n\tmov ecx, 124\n\tcall [__ExitProcess]\n\n");
+    i: s64 = 0;
+    while i < modules.count {
+        m := cast(*Module) modules.items[i];
+        j: s64 = 0;
+        while j < m.decls.count {
+            d := cast(*Decl) m.decls.items[j];
+            if d.kind == DK_PROC { gen_proc(d); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    gen_data();
+    gen_imports();
+    if !buf_flush(*out_buf) {
+        sys_write_error("joy1: error: cannot write the output file\n");
+        sys_exit(EXIT_FILE_ERROR);
+    }
+    CloseHandle(file);
+}
+
+// Globals and strings.
+gen_data :: () {
+    emit("\nsection '.data' data readable writeable\n\tdq 0\n");
+    i: s64 = 0;
+    while i < modules.count {
+        m := cast(*Module) modules.items[i];
+        j: s64 = 0;
+        while j < m.decls.count {
+            d := cast(*Decl) m.decls.items[j];
+            if d.kind == DK_GLOBAL { gen_global(d); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < str_list.count {
+        s := cast(*StrData) str_list.items[i];
+        emit("S");
+        emit_dec(s.label);
+        emit(" ");
+        emit_db(s.bytes, s.len, true);
+        if s.slice {
+            emit("align 8\nSL");
+            emit_dec(s.label);
+            emit(" dq S");
+            emit_dec(s.label);
+            emit(", ");
+            emit_dec(s.len);
+            emit_nl();
+        }
+        i = i + 1;
+    }
+}
+
+gen_global :: (d: *Decl) {
+    t := d.ty;
+    init := d.node.a;
+    emit("align ");
+    emit_dec(t.align);
+    emit_nl();
+    emit_sym("G", d);
+    if init == null {
+        emit(" rb ");
+        emit_dec(t.size);
+        emit_nl();
+        return;
+    }
+    if init.kind == N_STRING {
+        label := add_str(init.str, init.str_len, false);
+        emit(" dq S");
+        emit_dec(label);
+        if t == ty_string {
+            emit(", ");
+            emit_dec(init.str_len);
+        }
+        emit_nl();
+        return;
+    }
+    v: s64 = 0;
+    if init.kind == N_CONST {
+        v = init.ival;
+        if !is_float(t) { v = const_bits(init.neg, init.ival); }
+    } else if init.kind == N_BOOL {
+        v = init.ival;
+    }
+    s := t.size;
+    if s == 1 { emit(" db "); }
+    else if s == 2 { emit(" dw "); }
+    else if s == 4 { emit(" dd "); }
+    else { emit(" dq "); }
+    if s < 8 { v = v & ((1 << (s * 8)) - 1); }
+    emit_dec(v);
+    emit_nl();
+}
+
+// The import table: every library that has a foreign procedure, and
+// KERNEL32.DLL for the start code and the bounds check.
+gen_imports :: () {
+    emit("\nsection '.idata' import data readable writeable\n");
+    i: s64 = 0;
+    while i < modules.count {
+        m := cast(*Module) modules.items[i];
+        j: s64 = 0;
+        while j < m.decls.count {
+            d := cast(*Decl) m.decls.items[j];
+            if d.kind == DK_LIBRARY && library_used(d) {
+                emit("\tdd 0, 0, 0, rva ");
+                emit_sym("L", d);
+                emit("_name, rva ");
+                emit_sym("L", d);
+                emit("_table\n");
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    emit("\tdd 0, 0, 0, rva __k32_name, rva __k32_table\n\tdd 0, 0, 0, 0, 0\n");
+    emit("__k32_table:\n__ExitProcess dq rva __exit_hint\n__GetStdHandle dq rva __std_hint\n");
+    emit("__WriteFile dq rva __write_hint\n\tdq 0\n__k32_name db 'KERNEL32.DLL', 0\n");
+    emit("align 2\n__exit_hint dw 0\n\tdb 'ExitProcess', 0\n");
+    emit("align 2\n__std_hint dw 0\n\tdb 'GetStdHandle', 0\n");
+    emit("align 2\n__write_hint dw 0\n\tdb 'WriteFile', 0\n");
+    i = 0;
+    while i < modules.count {
+        m := cast(*Module) modules.items[i];
+        j: s64 = 0;
+        while j < m.decls.count {
+            d := cast(*Decl) m.decls.items[j];
+            if d.kind == DK_LIBRARY && library_used(d) { gen_library(d); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+// Does some foreign procedure of d's module use library d?
+library_used :: (d: *Decl) -> bool {
+    m := d.module;
+    j: s64 = 0;
+    while j < m.decls.count {
+        f := cast(*Decl) m.decls.items[j];
+        if f.kind == DK_FOREIGN && f.node.b.decl == d { return true; }
+        j = j + 1;
+    }
+    return false;
+}
+
+// The address table of one library, its name and the procedure names.
+gen_library :: (d: *Decl) {
+    m := d.module;
+    emit_sym("L", d);
+    emit("_table:\n");
+    j: s64 = 0;
+    while j < m.decls.count {
+        f := cast(*Decl) m.decls.items[j];
+        if f.kind == DK_FOREIGN && f.node.b.decl == d {
+            emit_sym("F", f);
+            emit(" dq rva ");
+            emit_sym("H", f);
+            emit_nl();
+        }
+        j = j + 1;
+    }
+    emit("\tdq 0\n");
+    emit_sym("L", d);
+    emit("_name ");
+    emit_db(d.node.str, d.node.str_len, true);
+    j = 0;
+    while j < m.decls.count {
+        f := cast(*Decl) m.decls.items[j];
+        if f.kind == DK_FOREIGN && f.node.b.decl == d {
+            emit("align 2\n");
+            emit_sym("H", f);
+            emit(" dw 0\n\t");
+            emit_db(f.node.str, f.node.str_len, true);
+        }
+        j = j + 1;
+    }
+}

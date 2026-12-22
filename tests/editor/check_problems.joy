@@ -1,0 +1,208 @@
+// check_problems: checks the problem matcher of the VS Code extension
+// (editors/vscode/package.json, "$joy"), which turns joy check's error
+// lines into entries of the Problems panel.
+//
+// For every .joy file of tests/joy0, tests/joy1, tests/joy2 and
+// tests/editor that joy check rejects, it runs joy check and
+// joy check --json. Each line of the text form must match the matcher's
+// regular expression, and give the same file, line, column, code and
+// message as the JSON object of the same error; the severity must be
+// "error". A JSON error with line 0 (a file that cannot be read) has no
+// place, so the matcher may leave its line out. Exits with 1 when an error
+// would be lost or shown at another place.
+//
+// The expression is used with the regular expressions of tests/kit (Python's re meaning);
+// for this expression JavaScript's meaning is the same.
+//
+// Usage: joy run tests/editor/check_problems.joy [-- --joyc build/joyc/joyc.exe] [--show 20]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+json :: #import "std/json";
+
+ROOT: string;
+
+// The matcher's expression and the group of each field.
+Matcher :: struct {
+    pattern: kit.Regex;
+    file: s64;
+    line: s64;
+    column: s64;
+    severity: s64;
+    code: s64;
+    message: s64;
+}
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    o := kit.options();
+    joyc := kit.option(*o, "--joyc", kit.path(ROOT, "build", "joyc", kit.exe_name("joyc")));
+    show := kit.int_option(*o, "--show", 20);
+    kit.rest(*o);
+
+    m := read_matcher("joy");
+    files := test_files();
+    commands: [..]os.Command;
+    for f in files {
+        a: os.Command;
+        a.words = kit.words(joyc, "check", f);
+        a.directory = ROOT;
+        a.timeout_ms = 60000;
+        array_add(*commands, a);
+        b: os.Command;
+        b.words = kit.words(joyc, "check", "--json", f);
+        b.directory = ROOT;
+        b.timeout_ms = 60000;
+        array_add(*commands, b);
+    }
+    results := os.run_processes(commands, kit.cpu_count());
+
+    rejected := 0;
+    errors := 0;
+    no_place := 0;
+    run_output := 0;
+    problems: [..]string;
+    for f, i in files {
+        text := results[2 * i];
+        js := results[2 * i + 1];
+        if text.exit_code == 0 { continue; }
+        rejected += 1;
+        text_lines := output_lines(text);
+        json_lines := output_lines(js);
+        if text_lines.count != json_lines.count {
+            array_add(*problems, fmt.sprint("%: % text lines, % JSON lines", f, text_lines.count, json_lines.count));
+            continue;
+        }
+        for t, k in text_lines {
+            // A line that is the same in both forms and not JSON is what a
+            // #run program wrote (a failed assert); it is no error entry.
+            if !str.starts_with(json_lines[k], "{") && str.equal(t, json_lines[k]) {
+                run_output += 1;
+                if kit.search(m.pattern, t).ok { array_add(*problems, fmt.sprint("%: the matcher reads #run output as an error: %", f, t)); }
+                continue;
+            }
+            v, ok := json.parse(json_lines[k]);
+            if !ok {
+                array_add(*problems, fmt.sprint("%: not JSON: %", f, json_lines[k]));
+                continue;
+            }
+            errors += 1;
+            line, line_ok := json.as_int(json.get(v, "line"));
+            match := kit.search(m.pattern, t);
+            if !match.ok {
+                if line == 0 { no_place += 1; continue; }
+                array_add(*problems, fmt.sprint("%: the matcher does not read: %", f, t));
+                continue;
+            }
+            why := compare(m, match, t, v);
+            if why.count > 0 { array_add(*problems, fmt.sprint("%: %\n  text: %\n  json: %", f, why, t, json_lines[k])); }
+        }
+    }
+    run_read := run_checks(joyc, *problems);
+    for p, i in problems {
+        if i >= show { break; }
+        print("%\n", p);
+    }
+    print("check_problems: % files checked, % rejected, % errors read by the matcher (% with no place), % lines of #run output left out; $joy-run reads % of 4 run-time check failures; % problems\n",
+        files.count, rejected, errors - no_place, no_place, run_output, run_read, problems.count);
+    if problems.count > 0 || errors == 0 || run_read != 4 { return 1; }
+    return 0;
+}
+
+// The matcher "joy-run" on the first line that joy run writes to standard
+// error for the programs whose bounds or cast check fails (spec 13.7,
+// 30.8): it must read the file as given, a line of the file, and the
+// message. Gives how many it read.
+run_checks :: (joyc: string, problems: *[..]string) -> s64 {
+    m := read_matcher("joy-run");
+    read := 0;
+    for f in kit.words("tests/joy2/lang/020_no_bounds_lexical.joy", "tests/joy2/lang/026_cast_check_fail.joy", "tests/joy2/trace/002_bounds.joy", "tests/joy2/trace/003_cast_checked.joy") {
+        r := kit.run(kit.words(joyc, "run", f), ROOT);
+        first := "";
+        ls := kit.lines(r.errors);
+        if ls.count > 0 { first = ls[0]; }
+        match := kit.search(m.pattern, first);
+        if !match.ok {
+            array_add(problems, fmt.sprint("%: $joy-run does not read: %", f, first));
+            continue;
+        }
+        line, ok := str.to_int(kit.group(match, first, m.line));
+        source_lines := kit.lines(kit.read(kit.path(ROOT, f)));
+        if !str.equal(kit.group(match, first, m.file), f) || !ok || line < 1 || line > source_lines.count || !str.ends_with(kit.group(match, first, m.message), "check failed") {
+            array_add(problems, fmt.sprint("%: $joy-run reads a wrong place: %", f, first));
+            continue;
+        }
+        read += 1;
+    }
+    return read;
+}
+
+// What differs between the fields the matcher reads from text and the
+// JSON object v, or "".
+compare :: (m: Matcher, match: kit.Match, text: string, v: json.Value) -> string {
+    out: [..]string;
+    if !str.equal(kit.group(match, text, m.file), json.get(v, "file").text) { array_add(*out, "file"); }
+    if !str.equal(kit.group(match, text, m.line), fmt.sprint("%", int_of(v, "line"))) { array_add(*out, "line"); }
+    if !str.equal(kit.group(match, text, m.column), fmt.sprint("%", int_of(v, "column"))) { array_add(*out, "column"); }
+    if !str.equal(kit.group(match, text, m.code), json.get(v, "code").text) { array_add(*out, "code"); }
+    if !str.equal(kit.group(match, text, m.message), json.get(v, "message").text) { array_add(*out, "message"); }
+    if !str.equal(kit.group(match, text, m.severity), "error") { array_add(*out, "severity"); }
+    if out.count == 0 { return ""; }
+    return fmt.sprint("% differ", kit.join(out, ", "));
+}
+
+int_of :: (v: json.Value, key: string) -> s64 {
+    n, ok := json.as_int(json.get(v, key));
+    return n;
+}
+
+// The non-empty lines a process wrote, standard output then standard error.
+output_lines :: (r: os.ProcessResult) -> [..]string {
+    out: [..]string;
+    for l in kit.lines(r.output) { if l.count > 0 { array_add(*out, l); } }
+    for l in kit.lines(r.errors) { if l.count > 0 { array_add(*out, l); } }
+    return out;
+}
+
+// The problem matcher name of the extension's package.json.
+read_matcher :: (name: string) -> Matcher {
+    pkg, ok := json.parse(kit.read(kit.path(ROOT, "editors", "vscode", "package.json")));
+    if !ok { fail("editors/vscode/package.json is not JSON"); }
+    matchers := json.get(json.get(pkg, "contributes"), "problemMatchers");
+    for x in matchers.items {
+        if !str.equal(json.get(x, "name").text, name) { continue; }
+        p := json.get(x, "pattern");
+        m: Matcher;
+        m.pattern = kit.regex(json.get(p, "regexp").text);
+        m.file = int_of(p, "file");
+        m.line = int_of(p, "line");
+        m.column = int_of(p, "column");
+        m.severity = int_of(p, "severity");
+        m.code = int_of(p, "code");
+        m.message = int_of(p, "message");
+        return m;
+    }
+    fail(fmt.sprint("no problem matcher named % in editors/vscode/package.json", name));
+    m: Matcher;
+    return m;
+}
+
+fail :: (why: string) {
+    print("check_problems: %\n", why);
+    os.exit(1);
+}
+
+// The .joy files of tests/joy0, tests/joy1, tests/joy2 and tests/editor,
+// relative to the project folder as a user names them, except those of
+// tests/joy0, which are absolute (F:\...) as a VS Code task names them.
+test_files :: () -> [..]string {
+    out: [..]string;
+    for top in kit.words("joy0", "joy1", "joy2", "editor") {
+        for f in kit.files_under(kit.path(ROOT, "tests", top), ".joy") {
+            if str.equal(top, "joy0") { array_add(*out, f); } else { array_add(*out, f[ROOT.count + 1..<f.count]); }
+        }
+    }
+    return out;
+}

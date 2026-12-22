@@ -1,0 +1,1055 @@
+// runtime.joy: the runtime module of every program that joyc builds
+// (docs/plan/joyc-language.md, "The implicit context"; spec.md, section
+// 20). joyc finds this folder from the folder of joyc.exe up and adds it
+// to the program as a module; every other module sees its names after
+// its own, so a program may declare the same names for itself.
+//
+// The start code calls runtime_init, then main with a pointer to
+// runtime_context, the default context, and then ends the program with
+// main's result. Every Joy procedure takes the context as a hidden first
+// argument and passes it on; "context" names it, with_context changes it
+// for a block.
+//
+// runtime_windows.joy, runtime_linux.joy, runtime_macos.joy and
+// runtime_wasi.joy have what depends on the system: memory, output, the end
+// of the program, the walk of the stack and crashes. joyc takes the one of
+// the build's target. Each declares:
+//   rt_exit(code)                    ends the program
+//   runtime_write(p, n)              n bytes on standard error
+//   rt_out(p, n)                     n bytes on standard output
+//   runtime_heap_proc                the heap as an allocator (but for
+//                                    Windows in runtime_heap.joy)
+//   RT_PAGE                          the size of a page
+//   rt_pages_get(size) -> p          zeroed pages of their own, or null
+//   rt_pages_free(p, size)           gives them back
+//   rt_page_guard(p)                 a use of the page at p stops the program
+//   rt_pages_drop(p, size)           the same for pages, for good
+//   rt_lock(lock), rt_unlock(lock)
+//   rt_track_stack(frames)           the return addresses of an allocation
+//   runtime_trace_print()            the stack trace
+//   runtime_crash_setup              the message and trace of a crash
+//
+// This file is Joy-1 plus the Joy-2 features it needs (#c_abi, Any,
+// varargs, default values). It indexes no array or slice, so it has
+// no bounds checks, and its own path never ends up in a program.
+
+// The target's facts, for #if (spec.md, 23.7). joyc gives them the values
+// of the build's target; the values here are the default.
+TargetOS :: enum u8 { WINDOWS; LINUX; MACOS; WASI; }
+TargetArch :: enum u8 { X64; ARM64; WASM32; }
+TARGET_OS :: TargetOS.WINDOWS;
+TARGET_ARCH :: TargetArch.X64;
+POINTER_SIZE :: 8;
+
+Context :: struct {
+    allocator: Allocator;
+    temp_allocator: Allocator;
+    logger: Logger;
+    assert_handler: (string, string, s64);    // message, file, line
+    thread_index: s64;                        // 0 in phase 2 (THREAD-1)
+    user_data: *u8;
+}
+
+// An allocator procedure gets (mode, size, old_size, old_memory, data).
+// ALLOCATE and RESIZE give zeroed memory, or null when there is none;
+// RESIZE may move the block. FREE frees old_memory. FREE_ALL frees all
+// that the allocator gave, if it can.
+Allocator :: struct {
+    proc: (AllocatorMode, s64, s64, *u8, *u8) -> *u8;
+    data: *u8;
+}
+
+AllocatorMode :: enum u8 { ALLOCATE; RESIZE; FREE; FREE_ALL; }
+
+Logger :: struct {
+    proc: (string, *u8);                      // message, data
+    data: *u8;
+}
+
+// --- Type info (docs/plan/joyc-language.md, "Type info and Any"; spec.md,
+// section 26) ---
+//
+// joyc fills a table of TypeInfo and sets runtime_type_infos to it. At
+// compile time, in memory the #run may read, it has one entry for every
+// type, indexed by the type's number. In the program's read-only data it
+// has an entry only for the types the program can hold as a value and the
+// types their entries name, and runtime_type_index gives a type's entry
+// from its number. A program never sees the numbers: only type_info does.
+
+TypeKind :: enum u8 { INT; FLOAT; BOOL; POINTER; SLICE; ARRAY; RESIZABLE; STRUCT; UNION; ENUM; PROCEDURE; TYPE; ANY; }
+
+TypeInfo :: struct {
+    kind: TypeKind;
+    signed: bool;               // INT, and ENUM with a signed base
+    size: s64;
+    align: s64;
+    name: string;               // as Joy writes it: "s64", "*Node", "Buffer(16, u8)", "string"
+    elem: Type;                 // POINTER, SLICE, ARRAY, RESIZABLE: the element; ENUM: the base type
+    count: s64;                 // ARRAY: the length
+    fields: []TypeField;        // STRUCT, UNION: the members; PROCEDURE: the parameters
+    values: []EnumValueInfo;    // ENUM
+    returns: []Type;            // PROCEDURE
+    notes: []string;            // STRUCT: its notes (none yet)
+}
+
+TypeField :: struct {
+    name: string;               // "" for a parameter of a procedure type
+    type: Type;
+    offset: s64;
+    notes: []string;            // "@name" after a member's type, without the '@'
+}
+
+EnumValueInfo :: struct {
+    name: string;
+    value: s64;
+}
+
+// A value of any type: its type and its address. A value passed where an
+// Any is expected becomes one: the address of a variable, or of a copy of
+// any other value.
+Any :: struct {
+    type: Type;
+    value: *u8;
+}
+
+runtime_type_infos: *TypeInfo;
+runtime_type_index: *u32;       // null: the table is indexed by the type's number
+
+// The type info of t. Equal types give the same pointer.
+type_info :: (t: Type) -> *TypeInfo {
+    i := cast(u32) t;
+    if runtime_type_index != null { i = runtime_type_index[i]; }
+    return *runtime_type_infos[i];
+}
+
+// --- What programs call ---
+
+// size bytes of zeroed memory from the context's allocator. A failed
+// allocation goes to the assert handler (decision D26).
+alloc :: (size: s64) -> *u8 {
+    a := context.allocator;
+    p := a.proc(.ALLOCATE, size, 0, null, a.data);
+    if p == null { context.assert_handler("out of memory", "", 0); }
+    return p;
+}
+
+// One T from the context's allocator (docs/plan/joyc-language.md,
+// "Polymorphic procedures"): zero, with the default values of its
+// members (spec.md, 29.2).
+new :: ($T: Type) -> *T {
+    p := cast(*T) alloc(size_of(T));
+    runtime_fill_default(p);
+    return p;
+}
+
+// joyc writes the starting bytes of T (the default values of its
+// members, else zero) at p in place of a call of this; the body is never
+// run.
+runtime_fill_default :: (p: *$T) { }
+
+// A value of type T that may be missing (D38): ok tells whether value is
+// there. A zero Maybe is missing, and some(x) has x. Until Joy has tagged
+// unions (phase 3).
+Maybe :: struct (T: Type) {
+    value: T;
+    ok: bool;
+}
+
+// A Maybe that has the value x.
+some :: (x: $T) -> Maybe(T) {
+    m: Maybe(T);
+    m.value = x;
+    m.ok = true;
+    return m;
+}
+
+// The block p of old_size bytes made new_size bytes long; it may move.
+// Bytes past old_size are zero.
+resize :: (p: *u8, old_size: s64, new_size: s64) -> *u8 {
+    a := context.allocator;
+    q := a.proc(.RESIZE, new_size, old_size, p, a.data);
+    if q == null { context.assert_handler("out of memory", "", 0); }
+    return q;
+}
+
+free :: (p: *u8) {
+    a := context.allocator;
+    a.proc(.FREE, 0, 0, p, a.data);
+}
+
+// --- Resizable arrays (spec.md, section 29) ---
+
+// The layout of every [..]T: joyc makes [..]T with these members
+// (ck_resizable_of in src/joyc/check.joy).
+RuntimeArray :: struct {
+    data: *u8;
+    count: s64;
+    allocated: s64;
+    allocator: Allocator;   // what gave data; the context's allocator at the first growth
+}
+
+// Makes room for want items of size bytes in a: at least twice as many
+// as before, and at least 8. The memory comes from the array's
+// allocator, with RESIZE.
+rt_array_grow :: (a: *RuntimeArray, want: s64, size: s64) {
+    if want <= a.allocated { return; }
+    n := a.allocated * 2;
+    if n < 8 { n = 8; }
+    if n < want { n = want; }
+    if a.allocator.proc == null { a.allocator = context.allocator; }
+    p := a.allocator.proc(.RESIZE, n * size, a.allocated * size, a.data, a.allocator.data);
+    if p == null { context.assert_handler("out of memory", "", 0); }
+    a.data = p;
+    a.allocated = n;
+}
+
+// Adds item at the end of a.
+array_add :: (a: *[..]$T, item: T) {
+    rt_array_grow(cast(*RuntimeArray) a, a.count + 1, size_of(T));
+    a.data[a.count] = item;
+    a.count += 1;
+}
+
+// Makes room for n items, so that adding up to n does not allocate.
+array_reserve :: (a: *[..]$T, n: s64) {
+    rt_array_grow(cast(*RuntimeArray) a, n, size_of(T));
+}
+
+// Gives the memory of a back to its allocator; a is empty again.
+array_free :: (a: *[..]$T) {
+    if a.data != null { a.allocator.proc(.FREE, 0, 0, cast(*u8) a.data, a.allocator.data); }
+    a.data = null;
+    a.count = 0;
+    a.allocated = 0;
+}
+
+// Makes a empty; it keeps its memory.
+array_reset :: (a: *[..]$T) {
+    a.count = 0;
+}
+
+// size bytes of zeroed memory from the temporary allocator, valid until
+// the next reset_temp.
+temp_alloc :: (size: s64) -> *u8 {
+    a := context.temp_allocator;
+    p := a.proc(.ALLOCATE, size, 0, null, a.data);
+    if p == null { context.assert_handler("out of memory", "", 0); }
+    return p;
+}
+
+reset_temp :: () {
+    a := context.temp_allocator;
+    a.proc(.FREE_ALL, 0, 0, null, a.data);
+}
+
+// Writes message through the context's logger.
+log :: (message: string) {
+    l := context.logger;
+    l.proc(message, l.data);
+}
+
+// The place of a call: the value of "#caller_location" as the default
+// value of a parameter (spec.md, section 28).
+SourceLocation :: struct {
+    file: string;
+    line: s64;
+    column: s64;
+}
+
+// assert(ok, message): loc is the place of the call.
+assert :: (ok: bool, message: string, loc: SourceLocation = #caller_location) {
+    if !ok { context.assert_handler(message, loc.file, loc.line); }
+}
+
+// print(format, args): format on standard output, with each '%' replaced
+// by the next argument, written as its type says (rt_print_any); "%%"
+// writes one '%'. A '%' with no argument left is written as it is, and
+// arguments with no '%' are not written.
+print :: (format: string, args: ..Any) {
+    next := 0;
+    start := 0;
+    i := 0;
+    while i < format.count {
+        if format.data[i] == 37 {
+            rt_out(*format.data[start], i - start);
+            if i + 1 < format.count && format.data[i + 1] == 37 {
+                rt_out(*format.data[i], 1);
+                i += 1;
+            } else if next < args.count {
+                rt_print_any(args.data[next]);
+                next += 1;
+            } else {
+                rt_out(*format.data[i], 1);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    rt_out(*format.data[start], format.count - start);
+}
+
+// --- The default context ---
+
+runtime_context: Context;
+runtime_temp: RuntimeTemp;
+
+runtime_init :: () #c_abi {
+    runtime_context.allocator = Allocator{runtime_heap_proc, null};
+    runtime_context.temp_allocator = Allocator{runtime_temp_proc, cast(*u8) *runtime_temp};
+    runtime_context.logger = Logger{runtime_log_proc, null};
+    runtime_context.assert_handler = runtime_assert_proc;
+}
+
+RT_TEMP_CHUNK :: 0x100000;      // 1 MB: the smallest chunk of the temporary allocator
+
+// The temporary allocator: a bump allocator over chunks from
+// rt_pages_get. FREE does nothing; FREE_ALL keeps the first chunk and
+// gives the others back.
+RuntimeChunk :: struct {
+    next: *RuntimeChunk;    // the chunk made before this one
+    size: s64;              // bytes, with this header
+}
+
+RuntimeTemp :: struct {
+    first: *RuntimeChunk;
+    chunk: *RuntimeChunk;   // the chunk in use, the newest
+    used: s64;              // bytes of it in use, with the header
+}
+
+runtime_temp_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_memory: *u8, data: *u8) -> *u8 {
+    t := cast(*RuntimeTemp) data;
+    if mode == .FREE_ALL {
+        c := t.chunk;
+        while c != null && c != t.first {
+            next := c.next;
+            rt_pages_free(cast(*u8) c, c.size);
+            c = next;
+        }
+        t.chunk = t.first;
+        t.used = 16;
+        return null;
+    }
+    if mode == .FREE || size < 0 { return null; }
+    n := (size + 15) / 16 * 16;
+    if t.chunk == null || t.used + n > t.chunk.size {
+        bytes := n + 16;
+        if bytes < RT_TEMP_CHUNK { bytes = RT_TEMP_CHUNK; }
+        c := cast(*RuntimeChunk) rt_pages_get(bytes);
+        if c == null { return null; }
+        c.next = t.chunk;
+        c.size = bytes;
+        if t.first == null { t.first = c; }
+        t.chunk = c;
+        t.used = 16;
+    }
+    p := *(cast(*u8) t.chunk)[t.used];
+    t.used += n;
+    for i in 0..<n { p[i] = 0; }
+    if mode == .RESIZE && old_memory != null {
+        keep := old_size;
+        if size < keep { keep = size; }
+        for i in 0..<keep { p[i] = old_memory[i]; }
+    }
+    return p;
+}
+
+// The temporary allocator of a debug build (runtime_track_setup): that
+// of runtime_temp_proc, but FREE_ALL first fills the used part of the
+// chunk it keeps with 0xDD. With --guard each block is a chunk of its own
+// on pages of its own (rt_track_get), and FREE_ALL decommits them all
+// (rt_track_put), so a use after it stops the program.
+runtime_temp_check_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_memory: *u8, data: *u8) -> *u8 {
+    t := cast(*RuntimeTemp) data;
+    c := t.chunk;
+    if rt_track_guard {
+        if mode == .FREE_ALL {
+            while c != null {
+                next := c.next;
+                rt_track_put(cast(*u8) c, c.size);
+                c = next;
+            }
+            t.chunk = null;
+            return null;
+        }
+        if mode == .FREE || size < 0 { return null; }
+        n := (size + 15) / 16 * 16;
+        c = cast(*RuntimeChunk) rt_track_get(n + 16);
+        if c == null { return null; }
+        c.next = t.chunk;
+        c.size = n + 16;
+        t.chunk = c;
+        p := *(cast(*u8) c)[16];
+        if mode == .RESIZE && old_memory != null {
+            keep := old_size;
+            if size < keep { keep = size; }
+            for i in 0..<keep { p[i] = old_memory[i]; }
+        }
+        return p;
+    }
+    if mode == .FREE_ALL && t.first != null {
+        end := t.first.size;
+        if c == t.first { end = t.used; }
+        for i in 16..<end { (cast(*u8) t.first)[i] = 0xDD; }
+    }
+    return runtime_temp_proc(mode, size, old_size, old_memory, data);
+}
+
+// --- The tracking allocator (docs/plan/memory-checks.md) ---
+//
+// The start code of a debug .exe calls runtime_track_setup after
+// runtime_init (runtime_guard_setup with --guard), so the default
+// context's allocator is runtime_track_proc, and runtime_track_report
+// when main returns. It passes each request to runtime_heap_proc (with
+// --guard, to pages of the block's own) and keeps a table of the blocks
+// it gave and did not take back, with the return addresses of the
+// allocation. A free or resize of a block not in the table stops the
+// program; a freed block is filled with 0xDD first, and RESIZE always
+// moves the block. A freed block stays in a quarantine for a while
+// before it goes back to the heap (milestone 2.10): a second free of it
+// there stops the program with the stacks of both frees, and a write to
+// it there is found from its fill when it leaves or at exit. Each block
+// has 16 bytes of 0xFD before it and after it (only before it with
+// --guard), checked at its free or resize and at exit.
+
+RT_TRACK_FRAMES :: 8;
+RT_TRACK_SHOWN :: 10;           // blocks the leak report shows
+
+RtTrackBlock :: struct {
+    p: *u8;                     // null: empty; 1: dropped
+    size: s64;
+    order: s64;                 // the allocation's number, from 1; negative: in quarantine
+    frames: [8]u64;             // return addresses of the allocation, from the caller of the allocator
+    free_frames: [8]u64;        // of the free, in quarantine
+}
+
+rt_track_table: *RtTrackBlock;
+rt_track_cap: s64;              // a power of two, or 0
+rt_track_used: s64;             // entries that are not empty
+rt_track_live: s64;
+rt_track_bytes: s64;
+rt_track_count: s64;            // allocations so far
+rt_track_guard: bool;           // --guard: each block on pages of its own (rt_track_get)
+
+// The quarantine: the freed blocks, oldest first from rt_track_ring[rt_track_head].
+RT_TRACK_HELD :: 4096;          // fewer blocks than this
+RT_TRACK_HELD_BYTES :: 0x100000; // and at most this many bytes
+rt_track_ring: [4096]*u8;
+rt_track_head: s64;
+rt_track_held: s64;
+rt_track_held_bytes: s64;
+
+// Set by the runner of joy test: a leak at exit turns exit code 0 into 1.
+runtime_leak_fails: bool;
+
+// Zero is unlocked: one thread at a time uses the table (rt_lock).
+rt_track_lock: *u8;
+
+// The default context's allocator becomes the tracking allocator, and its
+// temporary allocator runtime_temp_check_proc.
+runtime_track_setup :: () #c_abi {
+    runtime_context.allocator = Allocator{runtime_track_proc, null};
+    runtime_context.temp_allocator.proc = runtime_temp_check_proc;
+}
+
+// runtime_track_setup, with each block on pages of its own (--guard).
+runtime_guard_setup :: () #c_abi {
+    rt_track_guard = true;
+    runtime_context.allocator = Allocator{runtime_track_proc, null};
+    runtime_context.temp_allocator.proc = runtime_temp_check_proc;
+}
+
+// The tracking allocator: the heap allocator, with the table, which one
+// thread at a time uses.
+runtime_track_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_memory: *u8, data: *u8) -> *u8 {
+    rt_lock(*rt_track_lock);
+    p := rt_track_do(mode, size, old_memory);
+    rt_unlock(*rt_track_lock);
+    return p;
+}
+
+// The work of runtime_track_proc, with the lock held. A bad free ends the
+// process without giving the lock back.
+rt_track_do :: (mode: AllocatorMode, size: s64, old_memory: *u8) -> *u8 {
+    if mode == .FREE_ALL || old_memory == null && mode == .FREE { return null; }
+    b: *RtTrackBlock = null;
+    if old_memory != null {
+        b = rt_track_find(old_memory);
+        if b == null {
+            runtime_write_text("free of memory that is not allocated (not from this allocator)\n");
+            runtime_trace_print();
+            rt_exit(125);
+        }
+        if b.order < 0 {
+            runtime_write_text("double free\n");
+            runtime_trace_print();
+            runtime_write_text("freed before at\n");
+            rt_track_frames(cast(*u64) *b.free_frames);
+            rt_exit(125);
+        }
+        rt_track_fences(b);
+    }
+    p: *u8 = null;
+    if mode != .FREE {
+        p = rt_track_get(size);
+        if p == null { return null; }
+    }
+    if b != null {
+        n := b.size;
+        if p != null {
+            keep := n;
+            if size < keep { keep = size; }
+            for i in 0..<keep { p[i] = old_memory[i]; }
+        }
+        for i in 0..<n { old_memory[i] = 0xDD; }
+        rt_track_stack(cast(*u64) *b.free_frames);
+        b.order = -b.order;
+        rt_track_live -= 1;
+        rt_track_bytes -= n;
+        if rt_track_guard { rt_track_put(old_memory, n); }
+        rt_track_ring[(rt_track_head + rt_track_held) & (RT_TRACK_HELD - 1)] = old_memory;
+        rt_track_held += 1;
+        rt_track_held_bytes += n;
+        // The oldest blocks leave the quarantine: each is checked, given
+        // back to the heap (with --guard, its pages were at its free), and
+        // its entry is dropped. A block over the bytes limit leaves at once.
+        while rt_track_held == RT_TRACK_HELD || rt_track_held_bytes > RT_TRACK_HELD_BYTES {
+            q := rt_track_ring[rt_track_head];
+            e := rt_track_find(q);
+            rt_track_check(e);
+            if !rt_track_guard { rt_track_put(q, e.size); }
+            e.p = cast(*u8) 1;
+            rt_track_head = (rt_track_head + 1) & (RT_TRACK_HELD - 1);
+            rt_track_held -= 1;
+            rt_track_held_bytes -= e.size;
+        }
+    }
+    if p != null { rt_track_add(p, size); }
+    return p;
+}
+
+// size bytes of zeroed memory, 16-byte aligned, after 16 bytes of 0xFD.
+// From the heap, with 16 bytes of 0xFD after them; with --guard at the
+// end of pages of their own, before a page that cannot be used, so a
+// write past the end stops the program.
+rt_track_get :: (size: s64) -> *u8 {
+    if size < 0 { return null; }
+    p: *u8 = null;
+    if rt_track_guard {
+        n := (size + 15) / 16 * 16;
+        room := (n + 16 + RT_PAGE - 1) / RT_PAGE * RT_PAGE;
+        base := rt_pages_get(room + RT_PAGE);
+        if base == null { return null; }
+        rt_page_guard(*base[room]);
+        p = *base[room - n];
+    } else {
+        p = runtime_heap_proc(.ALLOCATE, size + 32, 0, null, null);
+        if p == null { return null; }
+        p = *p[16];
+    }
+    for i in 0..<16 {
+        p[i - 16] = 0xFD;
+        if !rt_track_guard { p[size + i] = 0xFD; }
+    }
+    return p;
+}
+
+// Gives block p of size bytes back to the heap; with --guard its pages
+// and the page after them are decommitted but stay reserved, so they can
+// no longer be used and are never given again.
+rt_track_put :: (p: *u8, size: s64) {
+    if !rt_track_guard {
+        runtime_heap_proc(.FREE, 0, 0, *p[-16], null);
+        return;
+    }
+    n := (size + 15) / 16 * 16;
+    room := (n + 16 + RT_PAGE - 1) / RT_PAGE * RT_PAGE;
+    rt_pages_drop(cast(*u8) (cast(s64) p + n - room), room + RT_PAGE);
+}
+
+// The table entry of p, from a hash of its address, or null.
+rt_track_find :: (p: *u8) -> *RtTrackBlock {
+    if rt_track_cap == 0 { return null; }
+    i := rt_track_slot(p);
+    while rt_track_table[i].p != null {
+        if rt_track_table[i].p == p { return *rt_track_table[i]; }
+        i = (i + 1) & (rt_track_cap - 1);
+    }
+    return null;
+}
+
+// The first table entry to look at for p.
+rt_track_slot :: (p: *u8) -> s64 {
+    return cast(s64) ((cast(u64) cast(s64) p >> 4) * 0x9E3779B97F4A7C15 >> 32) & (rt_track_cap - 1);
+}
+
+// Puts block p of size bytes in the table, with the stack of the
+// allocation: the frames above runtime_track_proc.
+rt_track_add :: (p: *u8, size: s64) {
+    if (rt_track_used + 1) * 2 > rt_track_cap { rt_track_grow(); }
+    i := rt_track_slot(p);
+    while cast(s64) rt_track_table[i].p > 1 { i = (i + 1) & (rt_track_cap - 1); }
+    b := *rt_track_table[i];
+    if b.p == null { rt_track_used += 1; }
+    b.p = p;
+    b.size = size;
+    rt_track_count += 1;
+    b.order = rt_track_count;
+    rt_track_stack(cast(*u64) *b.frames);
+    rt_track_live += 1;
+    rt_track_bytes += size;
+}
+
+// Writes a line for each return address in frames that is in the program.
+rt_track_frames :: (frames: *u64) {
+    for f in 0..<RT_TRACK_FRAMES {
+        if frames[f] != 0 { rt_trace_frame(frames[f] - 1, true); }
+    }
+}
+
+// Stops the program if block b in quarantine is no longer all 0xDD: a
+// write after its free, with the stacks of its allocation and its free.
+rt_track_check :: (b: *RtTrackBlock) {
+    if rt_track_guard { return; }
+    for i in 0..<b.size {
+        if b.p[i] != 0xDD {
+            rt_track_bad("write after free at byte ", i, b);
+            runtime_write_text("freed at\n");
+            rt_track_frames(cast(*u64) *b.free_frames);
+            rt_exit(125);
+        }
+    }
+}
+
+// Stops the program if a byte of 0xFD before or after live block b
+// changed, nearest the block first: a write before or after it, with the
+// stack of its allocation.
+rt_track_fences :: (b: *RtTrackBlock) {
+    for i in 0..<16 {
+        if b.p[-1 - i] != 0xFD {
+            rt_track_bad("write before block at byte -", i + 1, b);
+            rt_exit(125);
+        }
+        if !rt_track_guard && b.p[b.size + i] != 0xFD {
+            rt_track_bad("write after block at byte ", b.size + i, b);
+            rt_exit(125);
+        }
+    }
+}
+
+// Writes "<what><at> of <size> bytes, allocated at" and the stack of the
+// allocation of block b.
+rt_track_bad :: (what: string, at: s64, b: *RtTrackBlock) {
+    runtime_write_text(what);
+    runtime_write_number(cast(u64) at, 10);
+    runtime_write_text(" of ");
+    runtime_write_number(cast(u64) b.size, 10);
+    runtime_write_text(" bytes, allocated at\n");
+    rt_track_frames(cast(*u64) *b.frames);
+}
+
+// A new table, at least four times as large as the blocks in it, with
+// the blocks of the old one (in quarantine too) and no dropped entries.
+rt_track_grow :: () {
+    old := rt_track_table;
+    old_cap := rt_track_cap;
+    cap := 256;
+    while cap < (rt_track_live + rt_track_held + 1) * 4 { cap *= 2; }
+    rt_track_table = cast(*RtTrackBlock) runtime_heap_proc(.ALLOCATE, cap * size_of(RtTrackBlock), 0, null, null);
+    if rt_track_table == null {
+        runtime_write_text("out of memory for the table of the tracking allocator\n");
+        rt_exit(125);
+    }
+    rt_track_cap = cap;
+    rt_track_used = 0;
+    for k in 0..<old_cap {
+        if cast(s64) old[k].p > 1 {
+            i := rt_track_slot(old[k].p);
+            while rt_track_table[i].p != null { i = (i + 1) & (cap - 1); }
+            rt_track_table[i] = old[k];
+            rt_track_used += 1;
+        }
+    }
+    if old != null { runtime_heap_proc(.FREE, 0, 0, cast(*u8) old, null); }
+}
+
+// First checks the blocks in quarantine (rt_track_check) and the bytes
+// around the live ones (rt_track_fences). Then the leak report on
+// standard error, when blocks are left: their number
+// and bytes, then the first RT_TRACK_SHOWN of them in the order they were
+// allocated, each with its size and the stack of the allocation. Gives
+// the exit code: code, or 1 for a leak with runtime_leak_fails and code 0.
+runtime_track_report :: (code: s64) -> s64 #c_abi {
+    rt_lock(*rt_track_lock);     // kept: the process ends after this
+    for k in 0..<rt_track_held {
+        rt_track_check(rt_track_find(rt_track_ring[(rt_track_head + k) & (RT_TRACK_HELD - 1)]));
+    }
+    for k in 0..<rt_track_cap {
+        e := *rt_track_table[k];
+        if cast(s64) e.p > 1 && e.order > 0 { rt_track_fences(e); }
+    }
+    if rt_track_live == 0 { return code; }
+    runtime_write_text("leak: ");
+    runtime_write_number(cast(u64) rt_track_live, 10);
+    runtime_write_text(" blocks, ");
+    runtime_write_number(cast(u64) rt_track_bytes, 10);
+    runtime_write_text(" bytes not freed\n");
+    after := 0;
+    for shown in 0..<RT_TRACK_SHOWN {
+        b: *RtTrackBlock = null;
+        for k in 0..<rt_track_cap {
+            e := *rt_track_table[k];
+            if cast(s64) e.p > 1 && e.order > after && (b == null || e.order < b.order) { b = e; }
+        }
+        if b == null { break; }
+        after = b.order;
+        runtime_write_number(cast(u64) b.size, 10);
+        runtime_write_text(" bytes, allocated at\n");
+        rt_track_frames(cast(*u64) *b.frames);
+    }
+    if runtime_leak_fails && code == 0 { return 1; }
+    return code;
+}
+
+// The default logger: the message and a line end on standard error.
+runtime_log_proc :: (message: string, data: *u8) {
+    runtime_write(message.data, message.count);
+    line_end: *u8 = "\n";
+    runtime_write(line_end, 1);
+}
+
+// The default assert handler: "<file>:<line>: assertion failed: <message>"
+// on standard error, and exit code 125.
+runtime_assert_proc :: (message: string, file: string, line: s64) {
+    if file.count > 0 {
+        runtime_write(file.data, file.count);
+        colon: *u8 = ":";
+        runtime_write(colon, 1);
+        runtime_write_number(cast(u64) line, 10);
+        runtime_write(colon, 1);
+        space: *u8 = " ";
+        runtime_write(space, 1);
+    }
+    failed: *u8 = "assertion failed: ";
+    runtime_write(failed, 18);
+    runtime_write(message.data, message.count);
+    line_end: *u8 = "\n";
+    runtime_write(line_end, 1);
+    runtime_trace_print();
+    rt_exit(125);
+}
+
+// The procedures of the library "joyc" (the build and notes modules) are
+// host calls that work only in compile-time code. The program calls this
+// instead (and "joy run" too): it stops with exit code 125.
+runtime_host_only :: () #c_abi {
+    message := "a procedure of the library \"joyc\" works only at compile time\n";
+    runtime_write(message.data, message.count);
+    rt_exit(125);
+}
+
+runtime_write_text :: (s: string) {
+    runtime_write(s.data, s.count);
+}
+
+// v in base 10 or 16 on standard error.
+runtime_write_number :: (v: u64, base: u64) {
+    digits: [24]u8;
+    d := cast(*u8) *digits;
+    n := 0;
+    x := v;
+    while true {
+        k := x % base;
+        if k < 10 { d[23 - n] = cast(u8) (k + 48); } else { d[23 - n] = cast(u8) (k + 55); }
+        n += 1;
+        x = x / base;
+        if x == 0 { break; }
+    }
+    runtime_write(*d[24 - n], n);
+}
+
+// --- Stack traces (docs/plan/joyc-abi-debug.md) ---
+
+// The trace table of a debug build (joyc's dbg.joy), or null: then no
+// stack traces.
+runtime_trace: *u8;
+
+RtTraceProc :: struct {
+    begin: u32;         // code offsets
+    end: u32;
+    name: u32;          // offsets in the table
+    file: u32;
+    line: u32;
+    flags: u32;         // 1: left out of traces
+    lines: u32;
+    pad: u32;
+}
+
+RT_TRACE_MAX :: 64;
+
+// Is code address pc in a procedure of the program that traces show?
+// Then, if show, writes its line.
+rt_trace_frame :: (pc: u64, show: bool) -> bool {
+    t := runtime_trace;
+    code := (cast(*u64) *t[16]).*;
+    if pc < code { return false; }
+    off := pc - code;
+    n := cast(s64) (cast(*u32) t).*;
+    procs := cast(*RtTraceProc) *t[cast(s64) (cast(*u32) *t[8]).*];
+    files := cast(*u32) *t[cast(s64) (cast(*u32) *t[12]).*];
+    // The last procedure that starts at or before off.
+    lo := 0;
+    hi := n;
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        if cast(u64) procs[mid].begin <= off { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo == 0 { return false; }
+    p := *procs[lo - 1];
+    if off >= cast(u64) p.end || (p.flags & 1) != 0 { return false; }
+    if !show { return true; }
+    q := cast(s64) p.lines;
+    count := rt_trace_leb(t, *q);
+    at := cast(u64) p.begin;
+    file := cast(s64) p.file;
+    line := cast(s64) p.line;
+    for k in 0..<cast(s64) count {
+        d := rt_trace_leb(t, *q);
+        if at + d > off { break; }
+        at += d;
+        v := rt_trace_leb(t, *q);
+        if (v & 1) != 0 {
+            file = cast(s64) (v >> 1);
+            line = cast(s64) rt_trace_leb(t, *q);
+        } else {
+            z := cast(s64) (v >> 1);
+            if (z & 1) != 0 { line -= (z + 1) / 2; } else { line += z / 2; }
+        }
+    }
+    runtime_write_text("  ");
+    path := *t[cast(s64) files[file]];
+    runtime_write(path, rt_cstr_len(path));
+    runtime_write_text(":");
+    runtime_write_number(cast(u64) line, 10);
+    runtime_write_text(": ");
+    name := *t[cast(s64) p.name];
+    runtime_write(name, rt_cstr_len(name));
+    runtime_write_text("\n");
+    return true;
+}
+
+// An unsigned LEB128 number at t[q.*]; q moves past it.
+rt_trace_leb :: (t: *u8, q: *s64) -> u64 {
+    v: u64 = 0;
+    shift: u64 = 0;
+    while true {
+        b := t[q.*];
+        q.* += 1;
+        v = v | (cast(u64) (b & 127) << shift);
+        shift += 7;
+        if b < 128 { break; }
+    }
+    return v;
+}
+
+rt_cstr_len :: (p: *u8) -> s64 {
+    n := 0;
+    while p[n] != 0 { n += 1; }
+    return n;
+}
+
+// What a failed bounds check or cast_checked calls: the message
+// ("<file>:<line>:<column>: bounds check failed"), the stack trace, and
+// exit code 124.
+runtime_fail :: (message: *u8, n: s64) #c_abi {
+    runtime_write(message, n);
+    runtime_trace_print();
+    rt_exit(124);
+}
+
+// --- print ---
+
+rt_out_text :: (s: string) {
+    rt_out(s.data, s.count);
+}
+
+rt_out_u64 :: (v: u64) {
+    digits: [24]u8;
+    d := cast(*u8) *digits;
+    n := 0;
+    x := v;
+    while true {
+        d[23 - n] = cast(u8) (x % 10 + 48);
+        n += 1;
+        x = x / 10;
+        if x == 0 { break; }
+    }
+    rt_out(*d[24 - n], n);
+}
+
+rt_out_s64 :: (v: s64) {
+    if v < 0 {
+        rt_out_text("-");
+        rt_out_u64(cast(u64) 0 - cast(u64) v);
+        return;
+    }
+    rt_out_u64(cast(u64) v);
+}
+
+rt_out_hex :: (v: u64) {
+    digits: [16]u8;
+    d := cast(*u8) *digits;
+    n := 0;
+    x := v;
+    while true {
+        h := cast(u8) (x & 15);
+        if h < 10 { d[15 - n] = h + 48; } else { d[15 - n] = h + 87; }
+        n += 1;
+        x = x >> 4;
+        if x == 0 { break; }
+    }
+    rt_out_text("0x");
+    rt_out(*d[16 - n], n);
+}
+
+// x with up to 6 digits after the point, at least one: 1.5, 2.0, -0.25.
+// From 1e15 up: a digit, the point, the digits and "e" with the power of
+// 10. Smaller than 0.0000005: 0.0.
+rt_out_f64 :: (v: f64) {
+    x := v;
+    if x != x {
+        rt_out_text("nan");
+        return;
+    }
+    if x < 0.0 {
+        rt_out_text("-");
+        x = -x;
+    }
+    if x > 1.7976931348623157e308 {
+        rt_out_text("inf");
+        return;
+    }
+    power := 0;
+    while x >= 1000000000000000.0 {
+        x = x / 10.0;
+        power += 1;
+    }
+    if power > 0 {
+        while x >= 10.0 {
+            x = x / 10.0;
+            power += 1;
+        }
+    }
+    whole := cast(s64) x;
+    part := cast(s64) ((x - cast(f64) whole) * 1000000.0 + 0.5);
+    if part >= 1000000 {
+        whole += 1;
+        part -= 1000000;
+    }
+    rt_out_s64(whole);
+    rt_out_text(".");
+    digits: [6]u8;
+    d := cast(*u8) *digits;
+    for k in 0..<6 {
+        d[5 - k] = cast(u8) (part % 10 + 48);
+        part = part / 10;
+    }
+    n := 6;
+    while n > 1 && d[n - 1] == 48 { n -= 1; }
+    rt_out(d, n);
+    if power > 0 {
+        rt_out_text("e");
+        rt_out_s64(power);
+    }
+}
+
+// An integer of size bytes at p, signed or not, as an s64 (u64 bits).
+rt_load_int :: (p: *u8, size: s64, signed: bool) -> s64 {
+    if size == 1 {
+        if signed { return cast(s64) (cast(*s8) p).*; }
+        return cast(s64) p.*;
+    }
+    if size == 2 {
+        if signed { return cast(s64) (cast(*s16) p).*; }
+        return cast(s64) (cast(*u16) p).*;
+    }
+    if size == 4 {
+        if signed { return cast(s64) (cast(*s32) p).*; }
+        return cast(s64) (cast(*u32) p).*;
+    }
+    return (cast(*s64) p).*;
+}
+
+// One value as its type says: integers in decimal, floats as
+// rt_out_f64, true and false, pointers and procedures as 0x and hex (or
+// null), strings as their bytes, slices, arrays and [..] arrays as
+// [1, 2, 3], structs as {x = 1, y = 2}, enums by the name of the value,
+// Type values by the name of the type, an Any as the value in it.
+rt_print_any :: (a: Any) {
+    info := type_info(a.type);
+    k := info.kind;
+    p := a.value;
+    if k == .INT {
+        v := rt_load_int(p, info.size, info.signed);
+        if info.signed { rt_out_s64(v); } else { rt_out_u64(cast(u64) v); }
+    } else if k == .FLOAT {
+        if info.size == 4 {
+            rt_out_f64(cast(f64) (cast(*f32) p).*);
+        } else {
+            rt_out_f64((cast(*f64) p).*);
+        }
+    } else if k == .BOOL {
+        if p.* != 0 { rt_out_text("true"); } else { rt_out_text("false"); }
+    } else if k == .POINTER || k == .PROCEDURE {
+        v := cast(u64) rt_load_int(p, info.size, false);
+        if v == 0 { rt_out_text("null"); } else { rt_out_hex(v); }
+    } else if k == .SLICE {
+        s := (cast(*string) p).*;
+        if a.type == string {
+            rt_out_text(s);
+        } else {
+            rt_print_list(info.elem, s.data, s.count);
+        }
+    } else if k == .RESIZABLE {
+        r := cast(*RuntimeArray) p;
+        rt_print_list(info.elem, r.data, r.count);
+    } else if k == .ARRAY {
+        rt_print_list(info.elem, p, info.count);
+    } else if k == .STRUCT && a.type == Any {
+        rt_print_any((cast(*Any) p).*);
+    } else if k == .STRUCT {
+        rt_out_text("{");
+        for i in 0..<info.fields.count {
+            f := *info.fields.data[i];
+            if i > 0 { rt_out_text(", "); }
+            rt_out_text(f.name);
+            rt_out_text(" = ");
+            rt_print_any(Any{f.type, *p[f.offset]});
+        }
+        rt_out_text("}");
+    } else if k == .ENUM {
+        base := type_info(info.elem);
+        v := rt_load_int(p, base.size, base.signed);
+        for i in 0..<info.values.count {
+            e := *info.values.data[i];
+            if e.value == v {
+                rt_out_text(e.name);
+                return;
+            }
+        }
+        if base.signed { rt_out_s64(v); } else { rt_out_u64(cast(u64) v); }
+    } else if k == .TYPE {
+        rt_out_text(type_info((cast(*Type) p).*).name);
+    } else {
+        rt_out_text(info.name);
+    }
+}
+
+rt_print_list :: (elem: Type, data: *u8, count: s64) {
+    size := type_info(elem).size;
+    rt_out_text("[");
+    for i in 0..<count {
+        if i > 0 { rt_out_text(", "); }
+        rt_print_any(Any{elem, *data[i * size]});
+    }
+    rt_out_text("]");
+}

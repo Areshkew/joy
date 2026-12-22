@@ -1,0 +1,334 @@
+// Tests joyc check's errors: recovery, front-end errors and the joy1 tests.
+//
+// 1. Recovery: every tests/joyc/recovery/NN_name.joy has several errors. It
+//    is checked with "joyc check NN_name.joy" run in that folder; the exit
+//    code and standard error must equal NN_name.err, whose first line is
+//    "exit <code>" and whose other lines are the expected standard error.
+//    Nothing may go to standard output. --update writes the .err files from
+//    the current output instead.
+// 2. --json: for every recovery file, "joyc check --json" must give the same
+//    exit code, and one line per text line: a JSON object with exactly the
+//    keys code, file, line, column and message, in this order, that says the
+//    same as the text line. A command-line file that cannot be read gives
+//    exit 2 and one line, in text form and in JSON form (code E0301, line 0,
+//    column 0).
+// 3. Every program tests/joy1/0*.joy must pass joyc check (exit 0, no output).
+// 4. Every error test tests/joy1/1*_err_*.joy states its line in its first
+//    line, "// error: <line>". joyc must either pass it (an error that the
+//    checker finds) or exit 1 with its first error on that line, in any file.
+//    The lexer, parser and file errors in FRONT_END must give the error.
+//
+// Usage: joy run tests/joyc/run_recovery.joy [--joyc EXE] [--update]
+// Without --joyc it builds src/joyc/*.joy into build/joyc/joyc_front.exe.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+json :: #import "std/json";
+fmt :: #import "std/fmt";
+
+rr_is_front_end :: (stem: string) -> bool {
+    return str.equal(stem, "110_err_unclosed_comment") ||
+           str.equal(stem, "116_err_exponent_no_dot") ||
+           str.equal(stem, "118_err_missing_load") ||
+           str.equal(stem, "121_err_import_cycle");
+}
+
+// Two or three strings joined.
+rr_cat :: (a: string, b: string) -> string {
+    out: str.Builder;
+    str.append(*out, a);
+    str.append(*out, b);
+    return str.to_string(*out);
+}
+
+rr_cat3 :: (a: string, b: string, c: string) -> string {
+    out: str.Builder;
+    str.append(*out, a);
+    str.append(*out, b);
+    str.append(*out, c);
+    return str.to_string(*out);
+}
+
+// Replace each invalid UTF-8 part with U+FFFD, as Python's decode("utf-8", "replace").
+rr_decode_utf8 :: (s: string) -> string {
+    out: str.Builder;
+    at := 0;
+    while at < s.count {
+        r, n, good := str.decode_checked(s, at);
+        if good {
+            str.append(*out, s[at..<at + n]);
+        } else {
+            str.append_byte(*out, 0xEF);
+            str.append_byte(*out, 0xBF);
+            str.append_byte(*out, 0xBD);
+        }
+        at += n;
+    }
+    return str.to_string(*out);
+}
+
+// Python's repr of a str, for the messages that print one.
+rr_repr_str :: (s: string) -> string {
+    has_single := false;
+    has_double := false;
+    for c in s {
+        if c == #char "'" { has_single = true; }
+        if c == #char "\"" { has_double = true; }
+    }
+    quote: u8 = #char "'";
+    if has_single && !has_double { quote = #char "\""; }
+    out: str.Builder;
+    str.append_byte(*out, quote);
+    hexdigits := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" {
+            str.append(*out, "\\\\");
+        } else if c == 9 {
+            str.append(*out, "\\t");
+        } else if c == 10 {
+            str.append(*out, "\\n");
+        } else if c == 13 {
+            str.append(*out, "\\r");
+        } else if c == quote {
+            str.append_byte(*out, #char "\\");
+            str.append_byte(*out, c);
+        } else if c < 0x20 || c == 0x7F {
+            str.append(*out, "\\x");
+            str.append_byte(*out, hexdigits[c >> 4]);
+            str.append_byte(*out, hexdigits[c & 15]);
+        } else {
+            str.append_byte(*out, c);
+        }
+    }
+    str.append_byte(*out, quote);
+    return str.to_string(*out);
+}
+
+// Path with a new extension, as pathlib.Path.with_suffix.
+rr_with_suffix :: (p: string, ext: string) -> string {
+    start := os.name_start(p);
+    dot := p.count - 1;
+    while dot >= start && p[dot] != #char "." { dot -= 1; }
+    if dot < start || dot == start { return rr_cat(p, ext); }
+    return rr_cat(p[0..<dot], ext);
+}
+
+rr_recovery :: () -> string { return kit.path(kit.root(), "tests", "joyc", "recovery"); }
+rr_joy1_tests :: () -> string { return kit.path(kit.root(), "tests", "joy1"); }
+rr_build_dir :: () -> string { return kit.path(kit.root(), "build", "joyc"); }
+
+// Builds out from files with joy1 and fasm, as Python's build().
+rr_build :: (out: string, files: []string) {
+    asm := rr_with_suffix(out, ".asm");
+    joy1 := kit.path(kit.root(), "build", "joy1.exe");
+    fasm := kit.path(os.dir_name(kit.root()), "joy-tools", "fasm", "FASM.EXE");
+    w1: [..]string;
+    array_add(*w1, joy1);
+    array_add(*w1, asm);
+    for f in files { array_add(*w1, f); }
+    r1 := kit.run(w1);
+    if r1.exit_code != 0 {
+        fmt.eprint("joy1 failed: %\n", rr_decode_utf8(r1.errors));
+        os.exit(1);
+    }
+    w2: [..]string;
+    array_add(*w2, fasm);
+    array_add(*w2, asm);
+    array_add(*w2, out);
+    r2 := kit.run(w2);
+    if r2.exit_code != 0 {
+        fmt.eprint("fasm failed: %\n", rr_decode_utf8(r2.errors));
+        os.exit(1);
+    }
+}
+
+// check(joyc, name, cwd, json_form): exit code, standard output, standard error.
+rr_check :: (jc: string, name: string, cwd: string, want_json: bool) -> s64, string, string {
+    args: [..]string;
+    array_add(*args, jc);
+    array_add(*args, "check");
+    if want_json { array_add(*args, "--json"); }
+    array_add(*args, name);
+    r := kit.run(args, cwd);
+    out := rr_decode_utf8(r.output);
+    err := kit.unix_lines(rr_decode_utf8(r.errors));
+    return r.exit_code, out, err;
+}
+
+// None (empty problem) if "joyc check --json name" says the same as the text form.
+rr_check_json :: (jc: string, name: string, text_code: s64, text_err: string) -> string {
+    jc_code, jc_out, jc_err := rr_check(jc, name, rr_recovery(), true);
+    if jc_code != text_code || jc_out.count > 0 {
+        return fmt.sprint("exit % (text form: %), standard output %", jc_code, text_code, rr_repr_str(jc_out));
+    }
+    got_lines := kit.lines(jc_err);
+    text_lines := kit.lines(text_err);
+    if got_lines.count != text_lines.count {
+        return fmt.sprint("% lines, the text form has %", got_lines.count, text_lines.count);
+    }
+    text_re := kit.regex("^(.*?):(\\d+):(\\d+): error (E\\d{4}): (.*)$");
+    for k in 0..<got_lines.count {
+        j := got_lines[k];
+        t := text_lines[k];
+        val, parsed := json.parse(j);
+        if !parsed {
+            return rr_cat("not JSON: ", j);
+        }
+        keys_ok := val.kind == .OBJECT && val.keys.count == 5 &&
+                   str.equal(val.keys[0], "code") && str.equal(val.keys[1], "file") &&
+                   str.equal(val.keys[2], "line") && str.equal(val.keys[3], "column") &&
+                   str.equal(val.keys[4], "message");
+        if !keys_ok {
+            return rr_cat("wrong keys: ", j);
+        }
+        tv := json.get(val, "file");
+        lv := json.get(val, "line");
+        cv := json.get(val, "column");
+        ev := json.get(val, "code");
+        mv := json.get(val, "message");
+        lnum, lok := json.as_int(lv);
+        cnum, cok := json.as_int(cv);
+        m := kit.match(text_re, t);
+        differs := !m.ok || tv.kind != .STRING || ev.kind != .STRING || mv.kind != .STRING || !lok || !cok;
+        if !differs {
+            tlnum, tlok := str.to_int(kit.group(m, t, 2));
+            tcnum, tcok := str.to_int(kit.group(m, t, 3));
+            if !tlok || !tcok || lnum != tlnum || cnum != tcnum ||
+               !str.equal(tv.text, kit.group(m, t, 1)) ||
+               !str.equal(ev.text, kit.group(m, t, 4)) ||
+               !str.equal(mv.text, kit.group(m, t, 5)) {
+                differs = true;
+            }
+        }
+        if differs {
+            return fmt.sprint("differs from the text line:\n%\n%", j, t);
+        }
+    }
+    return "";
+}
+
+// Read text as Python's read_text does: UTF-8 and universal newlines.
+rr_read_text :: (p: string) -> string {
+    s := kit.read(p);
+    return kit.replace(kit.unix_lines(s), "\r", "\n");
+}
+
+// The line number from the first line "// error: N" of a joy1 test.
+rr_error_line_of :: (text: string) -> s64 {
+    ls := kit.lines(text);
+    first := ls[0];
+    c := str.find(first, ":");
+    rest := first[c + 1..<first.count];
+    c2 := str.find(rest, ":");
+    piece := rest;
+    if c2 >= 0 { piece = rest[0..<c2]; }
+    piece = str.trim(piece);
+    num, ok := str.to_int(piece);
+    return num;
+}
+
+main :: () -> s64 {
+    opts := kit.options();
+    jc_opt := kit.option(*opts, "--joyc", "");
+    do_update := kit.flag(*opts, "--update");
+    kit.rest(*opts);
+
+    jc := "";
+    if jc_opt.count > 0 {
+        jc = jc_opt;
+        if !kit.is_absolute(jc) { jc = os.join(os.current_directory(), jc); }
+    } else {
+        bd := rr_build_dir();
+        kit.make_dirs(bd);
+        jc = os.join(bd, "joyc_front.exe");
+        files: [..]string;
+        for fn in kit.joyc_files(kit.path(kit.root(), "src", "joyc")) {
+            array_add(*files, kit.path(kit.root(), "src", "joyc", fn));
+        }
+        rr_build(jc, files);
+    }
+
+    failed: [..]string;
+    count := 0;
+    rec := rr_recovery();
+
+    for rn in kit.names(rec, ".joy") {
+        count += 1;
+        c1, o1, e1 := rr_check(jc, rn, rec, false);
+        got := fmt.sprint("exit %\n%", c1, e1);
+        exp_file := rr_with_suffix(os.join(rec, rn), ".err");
+        if do_update {
+            kit.write(exp_file, got);
+            continue;
+        }
+        expected := "(no .err file)\n";
+        if os.exists(exp_file) { expected = rr_read_text(exp_file); }
+        if o1.count > 0 {
+            array_add(*failed, fmt.sprint("%: wrote to standard output:\n%", rn, o1));
+        } else if !str.equal(got, expected) {
+            array_add(*failed, fmt.sprint("%:\n--- expected\n%--- got\n%", rn, expected, got));
+        }
+        problem := rr_check_json(jc, rn, c1, e1);
+        if problem.count > 0 {
+            array_add(*failed, fmt.sprint("% --json: %", rn, problem));
+        }
+    }
+
+    count += 2;
+    c2, o2, e2 := rr_check(jc, "no_such_file.joy", rec, false);
+    want := "no_such_file.joy: error: cannot read file\n";
+    if c2 != 2 || o2.count > 0 || !str.equal(e2, want) {
+        array_add(*failed, fmt.sprint("no_such_file.joy: expected exit 2 and\n%got exit %\n%", want, c2, rr_cat(o2, e2)));
+    }
+    c3, o3, e3 := rr_check(jc, "no_such_file.joy", rec, true);
+    want = "{\"code\":\"E0301\",\"file\":\"no_such_file.joy\",\"line\":0,\"column\":0,\"message\":\"cannot read file\"}\n";
+    if c3 != 2 || o3.count > 0 || !str.equal(e3, want) {
+        array_add(*failed, fmt.sprint("no_such_file.joy --json: expected exit 2 and\n%got exit %\n%", want, c3, rr_cat(o3, e3)));
+    }
+
+    j1dir := rr_joy1_tests();
+    for pn in kit.names(j1dir, ".joy") {
+        if !str.starts_with(pn, "0") { continue; }
+        count += 1;
+        c4, o4, e4 := rr_check(jc, pn, j1dir, false);
+        if c4 != 0 || o4.count > 0 || e4.count > 0 {
+            array_add(*failed, fmt.sprint("%: exit %\n%", pn, c4, rr_cat(o4, e4)));
+        }
+    }
+
+    err_re := kit.regex("^.*?:(\\d+):(\\d+): error E\\d{4}: ");
+    for en in kit.names(j1dir, ".joy") {
+        if !str.starts_with(en, "1") || !str.ends_with(en, ".joy") || str.find(en, "_err_") < 0 { continue; }
+        count += 1;
+        line := rr_error_line_of(rr_read_text(os.join(j1dir, en)));
+        c5, o5, e5 := rr_check(jc, en, j1dir, false);
+        got_lines := kit.lines(e5);
+        mm: kit.Match;
+        if got_lines.count > 0 {
+            mm = kit.match(err_re, got_lines[0]);
+        }
+        stem := os.base_name(en);
+        stem = stem[0..<stem.count - 4];
+        if c5 == 0 && o5.count == 0 && e5.count == 0 && !rr_is_front_end(stem) {
+            continue;
+        }
+        bad := c5 != 1 || o5.count > 0 || !mm.ok;
+        if !bad {
+            got_line, lok := str.to_int(kit.group(mm, got_lines[0], 1));
+            if !lok || got_line != line { bad = true; }
+        }
+        if bad {
+            array_add(*failed, fmt.sprint("%: expected an error on line %, got exit %\n%", en, line, c5, rr_cat(o5, e5)));
+        }
+    }
+
+    if do_update {
+        print("wrote the .err files in %\n", rec);
+        return 0;
+    }
+    for x in failed { print("%\n", x); }
+    print("% passed, % failed\n", count - failed.count, failed.count);
+    if failed.count > 0 { return 1; }
+    return 0;
+}

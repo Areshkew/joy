@@ -1,0 +1,268 @@
+// sys_windows.joy: what joyc needs of Windows, and sys_linux.joy the same
+// for Linux: the build of joyc takes the file of its target (load.joy,
+// for_target). First the kernel32.dll procedures that joyc calls. On Linux
+// sys_linux.joy has procedures of the same names, which do what joyc uses
+// of them. joyc has all text as UTF-8, and names of files go to Windows as
+// UTF-16 ("Names" below).
+
+HOST_OS :: 0;                   // where joyc runs: TARGET_WINDOWS (main.joy)
+HOST_ARCH :: 0;                 // TARGET_X64
+PATH_SEPARATOR: *u8 = "\\";     // what joyc puts between folders of the host
+
+kernel32 :: #library "kernel32.dll";
+
+GetStdHandle :: (which: s32) -> *u8 #foreign kernel32;
+WriteFile :: (h: *u8, bytes: *u8, n: u32, done: *u32, ov: *u8) -> s32 #foreign kernel32;
+ReadFile :: (h: *u8, bytes: *u8, n: u32, done: *u32, ov: *u8) -> s32 #foreign kernel32;
+CloseHandle :: (h: *u8) -> s32 #foreign kernel32;
+GetFileSizeEx :: (h: *u8, size: *s64) -> s32 #foreign kernel32;
+VirtualAlloc :: (addr: *u8, size: s64, kind: u32, protect: u32) -> *u8 #foreign kernel32;
+VirtualFree :: (addr: *u8, size: s64, kind: u32) -> s32 #foreign kernel32;
+GetProcessHeap :: () -> *u8 #foreign kernel32;
+HeapAlloc :: (heap: *u8, flags: u32, size: u64) -> *u8 #foreign kernel32;
+HeapReAlloc :: (heap: *u8, flags: u32, p: *u8, size: u64) -> *u8 #foreign kernel32;
+HeapFree :: (heap: *u8, flags: u32, p: *u8) -> s32 #foreign kernel32;
+ExitProcess :: (code: u32) #foreign kernel32;
+QueryPerformanceCounter :: (count: *s64) -> s32 #foreign kernel32;
+QueryPerformanceFrequency :: (freq: *s64) -> s32 #foreign kernel32;
+RtlZeroMemory :: (dst: *u8, size: s64) #foreign kernel32;
+RtlMoveMemory :: (dst: *u8, src: *u8, size: s64) #foreign kernel32;
+
+// Those that only this file calls.
+GetCommandLineW :: () -> *u16 #foreign kernel32;
+CreateFileW :: (path: *u16, access: u32, share: u32, sec: *u8, disposition: u32, flags: u32, template: *u8) -> *u8 #foreign kernel32;
+GetFinalPathNameByHandleW :: (h: *u8, path: *u16, size: u32, flags: u32) -> u32 #foreign kernel32;
+CreateThread :: (sec: *u8, stack: s64, start: (*u8) -> u32, param: *u8, flags: u32, id: *u32) -> *u8 #foreign kernel32;
+WaitForSingleObject :: (h: *u8, ms: u32) -> u32 #foreign kernel32;
+CreateProcessW :: (app: *u16, line: *u16, psec: *u8, tsec: *u8, inherit: s32, flags: u32, env: *u8, dir: *u16, start: *u8, info: *u8) -> s32 #foreign kernel32;
+GetExitCodeProcess :: (h: *u8, code: *u32) -> s32 #foreign kernel32;
+FindFirstFileW :: (pattern: *u16, found: *u8) -> *u8 #foreign kernel32;
+FindNextFileW :: (h: *u8, found: *u8) -> s32 #foreign kernel32;
+FindClose :: (h: *u8) -> s32 #foreign kernel32;
+GetFullPathNameW :: (path: *u16, size: u32, full: *u16, part: *u8) -> u32 #foreign kernel32;
+GetModuleFileNameW :: (module: *u8, name: *u16, size: u32) -> u32 #foreign kernel32;
+GetEnvironmentVariableW :: (name: *u16, value: *u16, size: u32) -> u32 #foreign kernel32;
+WideCharToMultiByte :: (page: u32, flags: u32, wide: *u16, n: s32, text: *u8, room: s32, other: *u8, used: *s32) -> s32 #foreign kernel32;
+
+// Reserves size bytes of address space at addr, or gives null.
+memory_reserve_at :: (addr: *u8, size: s64) -> *u8 { return VirtualAlloc(addr, size, MEM_RESERVE, PAGE_READWRITE); }
+
+// Gives the whole reservation of size bytes at addr back.
+memory_release :: (addr: *u8, size: s64) -> s32 { return VirtualFree(addr, 0, 0x8000); }      // MEM_RELEASE
+
+// --- Names ---
+
+CP_UTF8 :: 65001;
+WIDE_MAX :: 32768;              // the longest name that Windows gives, with its zero
+LONG_PATH :: 240;               // longer paths need "\\?\"; folders have less room than files
+wide_name: [WIDE_MAX]u16;       // where Windows puts a name
+
+// wide as UTF-8, in new memory (to_wide, sys.joy, is the other way).
+from_wide :: (wide: *u16) -> *u8 {
+    n := WideCharToMultiByte(CP_UTF8, 0, wide, -1, null, 0, null, null);
+    text := arena_alloc(*misc, cast(s64) n);
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, text, n, null, null);
+    return text;
+}
+
+// path as the procedures for files take it. Windows takes a path of more
+// than 260 characters only when it is a full one with "\\?\" in front,
+// "\\?\UNC\" for one on another machine.
+wide_path :: (path: *u8) -> *u16 {
+    wide := to_wide(path);
+    n := cast(s64) GetFullPathNameW(wide, 0, null, null);
+    if n < LONG_PATH { return wide; }
+    long := cast(*u16) arena_alloc(*misc, (n + 8) * 2);
+    GetFullPathNameW(wide, cast(u32) n, *long[8], null);
+    start := 4;
+    prefix: *u8 = "\\\\?\\";
+    if long[8] == #char "\\" {
+        if long[10] == #char "?" || long[10] == #char "." { return *long[8]; }
+        start = 2;
+        prefix = "\\\\?\\UNC";
+    }
+    for i in 0..<cstr_len(prefix) { long[start + i] = cast(u16) prefix[i]; }
+    return *long[start];
+}
+
+// As CreateFileW of kernel32, for a path in UTF-8.
+CreateFileA :: (path: *u8, access: u32, share: u32, sec: *u8, disposition: u32, flags: u32, template: *u8) -> *u8 {
+    return CreateFileW(wide_path(path), access, share, sec, disposition, flags, template);
+}
+
+// The path of the file or folder open as h, with links followed, or null.
+file_final_path :: (h: *u8) -> *u8 {
+    n := GetFinalPathNameByHandleW(h, *wide_name[0], WIDE_MAX, 0);
+    if n == 0 || n >= WIDE_MAX { return null; }
+    return from_wide(*wide_name[0]);
+}
+
+// The value of variable name of the environment, or null.
+environment_value :: (name: *u8) -> *u8 {
+    n := GetEnvironmentVariableW(to_wide(name), *wide_name[0], WIDE_MAX);
+    if n == 0 || n >= WIDE_MAX { return null; }
+    return from_wide(*wide_name[0]);
+}
+
+// --- Start ---
+
+STACK_SIZE_PARAM_IS_A_RESERVATION :: 0x10000;
+stack_start: () -> s64;
+stack_result: s64;
+
+// The start of the thread of run_on_stack.
+stack_thread :: (param: *u8) -> u32 {
+    stack_result = stack_start();
+    return 0;
+}
+
+// Runs start on a stack of size bytes, that of a new thread, and gives its
+// result: the main thread has 1 MB, which joy1's output cannot change.
+run_on_stack :: (size: s64, start: () -> s64) -> s64 {
+    stack_start = start;
+    h := CreateThread(null, size, stack_thread, null, STACK_SIZE_PARAM_IS_A_RESERVATION, null);
+    if h == null {
+        write_error("joy: error: cannot start a thread\n");
+        return EXIT_FILE_ERROR;
+    }
+    WaitForSingleObject(h, 0xFFFFFFFF);
+    return stack_result;
+}
+
+// Splits the command line into words (arg_words, arg_count), by the rules
+// of joy0 (joy0.md, section 8). Words are separated by spaces or tabs;
+// quotes group and are removed.
+args_split :: () {
+    line := from_wide(GetCommandLineW());
+    n := 0;
+    while line[n] != 0 { n += 1; }
+    out := arena_alloc(*misc, n + 2);
+    arg_words = cast(**u8) arena_alloc(*misc, n * 8 + 8);
+    arg_count = 0;
+    i := 0;
+    o := 0;
+    while line[i] != 0 {
+        if line[i] == #char " " || line[i] == #char "\t" {
+            i += 1;
+        } else {
+            arg_words[arg_count] = *out[o];
+            arg_count += 1;
+            quoted := false;
+            while line[i] != 0 && (quoted || (line[i] != #char " " && line[i] != #char "\t")) {
+                if line[i] == #char "\"" {
+                    quoted = !quoted;
+                } else {
+                    out[o] = line[i];
+                    o += 1;
+                }
+                i += 1;
+            }
+            out[o] = 0;
+            o += 1;
+        }
+    }
+}
+
+// The bytes that an arena with committed bytes commits at a time: 256 KB.
+arena_step :: (committed: s64) -> s64 { return 0x40000; }
+
+// --- Paths and folders ---
+
+// The full path of path, as Windows gives it, or null.
+path_full :: (path: *u8) -> *u8 {
+    wide := to_wide(path);
+    n := GetFullPathNameW(wide, 0, null, null);
+    if n == 0 { return null; }
+    full := cast(*u16) arena_alloc(*misc, cast(s64) n * 2);
+    GetFullPathNameW(wide, n, full, null);
+    return from_wide(full);
+}
+
+// The path of the running joyc, in new memory, or null. A long one has the
+// "\\?\" of wide_path when joyc started it.
+exe_path :: () -> *u8 {
+    n := GetModuleFileNameW(null, *wide_name[0], WIDE_MAX);
+    if n == 0 || n >= WIDE_MAX { return null; }
+    path := from_wide(*wide_name[0]);
+    if path[0] == #char "\\" && path[2] == #char "?" && path[5] == #char ":" { return *path[4]; }
+    return path;
+}
+
+FIND_DATA_SIZE :: 592;          // WIN32_FIND_DATAW
+FIND_DATA_NAME :: 44;           // the offset of cFileName in it
+FILE_ATTRIBUTE_DIRECTORY :: 0x10;
+
+// The names of the files of folder dir that may end in ".joy", in any
+// order, and their count; the count is -1 if the folder cannot be read.
+folder_files :: (dir: *u8) -> **u8, s64 {
+    found := arena_alloc(*misc, FIND_DATA_SIZE);
+    h := FindFirstFileW(wide_path(pkg_cat(dir, "/*.joy")), found);
+    if cast(s64) h == -1 { return null, -1; }
+    files := cast(**u8) arena_alloc(*misc, MAX_FOLDER_FILES * 8);
+    count := 0;
+    while true {
+        if ((cast(*u32) found).* & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            if count == MAX_FOLDER_FILES { too_many_files(); }
+            files[count] = from_wide(cast(*u16) *found[FIND_DATA_NAME]);
+            count += 1;
+        }
+        if FindNextFileW(h, found) == 0 { break; }
+    }
+    FindClose(h);
+    return files, count;
+}
+
+// The folder of the package store: JOY_STORE, or %LOCALAPPDATA%\joy\store.
+// Stops when neither is set.
+pkg_store :: () -> *u8 {
+    value := environment_value("JOY_STORE");
+    if value != null { return value; }
+    value = environment_value("LOCALAPPDATA");
+    if value != null { return pkg_cat(value, "\\joy\\store"); }
+    write_error("joy: error: the package store needs JOY_STORE or LOCALAPPDATA\n");
+    exit(EXIT_FILE_ERROR);
+    return null;
+}
+
+// --- Processes ---
+
+COMMAND_LINE_MAX :: 32000;
+
+// Runs program exe with the count words (the first is its name), waits for
+// it, and returns its exit code (0 to 0xFFFFFFFF), or -1 if it cannot be
+// started. Every word is quoted.
+process_run :: (exe: *u8, words: **u8, count: s64) -> s64 {
+    line := arena_alloc(*misc, COMMAND_LINE_MAX + 1);
+    len := 0;
+    for k in 0..<count {
+        n := cstr_len(words[k]);
+        if len + n + 3 >= COMMAND_LINE_MAX {
+            write_error("joy build: error: the command line is too long: build.joy adds too many files\n");
+            exit(EXIT_FILE_ERROR);
+        }
+        if len > 0 {
+            line[len] = #char " ";
+            len += 1;
+        }
+        line[len] = #char "\"";
+        for i in 0..<n { line[len + 1 + i] = words[k][i]; }
+        line[len + 1 + n] = #char "\"";
+        len += n + 2;
+    }
+    line[len] = 0;
+    start := arena_alloc(*misc, 104);    // STARTUPINFOW, zeroed
+    (cast(*u32) start).* = 104;
+    info := arena_alloc(*misc, 24);      // PROCESS_INFORMATION
+    if CreateProcessW(wide_path(exe), to_wide(line), null, null, 1, 0, null, null, start, info) == 0 { return -1; }
+    handles := cast(**u8) info;
+    WaitForSingleObject(handles[0], 0xFFFFFFFF);
+    code: u32 = 0;
+    GetExitCodeProcess(handles[0], *code);
+    CloseHandle(handles[0]);
+    CloseHandle(handles[1]);
+    return cast(s64) code;
+}
+
+// Makes the program at path, just written, one that can run: nothing to do
+// on Windows.
+file_set_program :: (path: *u8) {}

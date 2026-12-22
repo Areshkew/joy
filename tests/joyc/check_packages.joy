@@ -1,0 +1,441 @@
+// check_packages: the packages of step 2.6.10 (docs/plan/packages-and-builds.md,
+// D28, D40): PKG-1 to PKG-6 of docs/requirements.md, with local Git
+// repositories and no network. Each case makes its packages and projects
+// under tests/work/check_packages/, with Git commit dates set from now
+// (GIT_COMMITTER_DATE) so the minimum age can be tested, and a store of
+// its own (JOY_STORE).
+//
+//   PKG-1  two projects that use the same version: one copy in the store
+//   PKG-2  the same joy.lock in two clean stores and folders: the same .exe
+//   PKG-3  joy get and joy vendor of a package whose build.joy and #run
+//          would write a file: nothing written, its files stored as they are
+//   PKG-4  joy update shows the diff, the new dependency and the new right,
+//          and changes joy.lock only with --accept
+//   PKG-5  a version younger than 7 days is not offered, unless --min-age
+//          lowers it for that package
+//   PKG-6  a retracted version is not chosen; joy get stops on a joy.lock
+//          that pins one, unless joy.pkg replaces it
+//   more   minimal version selection, a forced replacement to an older
+//          version, a moved tag, a right that joy.lock does not grant, and
+//          a vendor/ copy that is not the version of joy.lock, and a package
+//          name that would leave vendor/
+//
+// Usage: joy run tests/joyc/check_packages.joy [-- --joyc build/joyc/joyc.exe]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+time :: #import "std/time";
+
+ROOT: string;
+WORK: string;
+JOYC: string;
+NOW: s64;           // seconds since 1970
+FAILED: s64;
+CHECKS: s64;
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    o := kit.options();
+    JOYC = kit.absolute(kit.option(*o, "--joyc", kit.path(ROOT, "build", "joyc", kit.exe_name("joyc"))));
+    kit.rest(*o);
+    WORK = kit.path(ROOT, "tests", "work", "check_packages");
+    kit.remove_tree(WORK);
+    kit.make_dirs(WORK);
+    NOW = time.now_ns() / 1000000000;
+    os.set_env("GIT_CONFIG_GLOBAL", kit.path(WORK, "gitconfig"));
+    kit.write(kit.path(WORK, "gitconfig"), "[user]\n\tname = joy test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[core]\n\tautocrlf = false\n");
+    pkg1();
+    pkg2();
+    pkg3();
+    pkg4();
+    pkg5();
+    pkg6();
+    selection();
+    replacement();
+    moved_tag();
+    grants();
+    vendor();
+    bad_name();
+    two_places();
+    dropped();
+    hostile_lock();
+    pinned_retracted();
+    library_name();
+    print("check_packages: % checks, % failed\n", CHECKS, FAILED);
+    if FAILED > 0 { return 1; }
+    return 0;
+}
+
+// --- Helpers ---
+
+check :: (name: string, ok: bool, detail: string = "") {
+    CHECKS += 1;
+    if ok {
+        print("PASS %\n", name);
+        return;
+    }
+    FAILED += 1;
+    print("FAIL %\n", name);
+    if detail.count > 0 { print("%\n", detail); }
+}
+
+// Runs git in folder dir; stops on a failure.
+git :: (dir: string, args: ..string) -> string {
+    w: [..]string;
+    array_add(*w, "git");
+    for a in args { array_add(*w, a); }
+    r := kit.run(w, dir);
+    if r.exit_code != 0 {
+        print("check_packages: git % failed in %: %\n", args[0], dir, kit.join(kit.words(r.output, r.errors), ""));
+        os.exit(2);
+    }
+    return r.output;
+}
+
+// A package repository at WORK/<name>, made empty.
+new_repo :: (name: string) -> string {
+    dir := kit.path(WORK, name);
+    kit.make_dirs(dir);
+    git(dir, "init", "-q");
+    return dir;
+}
+
+// Writes the files (path, text, path, text ...) into dir, commits them
+// as made days days ago, and tags the commit with version.
+release :: (dir: string, days: s64, version: string, files: ..string) {
+    for i in 0..<files.count / 2 { kit.write(kit.path(dir, files[2 * i]), files[2 * i + 1]); }
+    date := fmt.sprint("@% +0000", NOW - days * 86400);
+    os.set_env("GIT_COMMITTER_DATE", date);
+    os.set_env("GIT_AUTHOR_DATE", date);
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", version);
+    git(dir, "tag", version);
+}
+
+// A project at WORK/<name> with joy.pkg text pkg and a main.joy that
+// prints the sum of what each package's value() gives.
+new_project :: (name: string, pkg: string, imports: ..string) -> string {
+    dir := kit.path(WORK, name);
+    kit.make_dirs(dir);
+    kit.write(kit.path(dir, "joy.pkg"), pkg);
+    b: str.Builder;
+    for m in imports { fmt.bprint(*b, "% :: #import \"%\";\n", alias(m), m); }
+    str.append(*b, "main :: () -> s64 {\n    total := 0;\n");
+    for m in imports { fmt.bprint(*b, "    total += %.value();\n", alias(m)); }
+    str.append(*b, "    print(\"%\\n\", total);\n    return 0;\n}\n");
+    kit.write(kit.path(dir, "main.joy"), str.to_string(*b));
+    return dir;
+}
+
+// The Joy name of package m: its name with '_' for '-'.
+alias :: (m: string) -> string {
+    return kit.replace(m, "-", "_");
+}
+
+// A package source whose value() gives n.
+source :: (n: s64) -> string {
+    return fmt.sprint("value :: () -> s64 { return %; }\n", n);
+}
+
+// The joy.pkg of a package.
+manifest :: (name: string, version: string, more: string = "") -> string {
+    return fmt.sprint("name %\nversion %\nlicense MIT\n%", name, version, more);
+}
+
+require :: (name: string, version: string) -> string {
+    return fmt.sprint("require % % %\n", name, version, kit.path(WORK, name));
+}
+
+// Runs joy (this joyc) in dir with the store of a case.
+joy :: (dir: string, store: string, args: ..string) -> os.ProcessResult {
+    os.set_env("JOY_STORE", store);
+    w: [..]string;
+    array_add(*w, JOYC);
+    for a in args { array_add(*w, a); }
+    return kit.run(w, dir);
+}
+
+text_of :: (r: os.ProcessResult) -> string {
+    return kit.unix_lines(kit.join(kit.words(r.output, r.errors), ""));
+}
+
+// The program's output after joy run, or the errors.
+run_main :: (dir: string, store: string) -> string {
+    return str.trim(text_of(joy(dir, store, "run", "main.joy")));
+}
+
+lock_line :: (dir: string, name: string) -> string {
+    for line in kit.lines(kit.read(kit.path(dir, "joy.lock"))) {
+        if str.starts_with(line, fmt.sprint("package % ", name)) { return line; }
+    }
+    return "";
+}
+
+// --- The cases ---
+
+pkg1 :: () {
+    shapes := new_repo("p1-shapes");
+    release(shapes, 30, "v1.0.0", "joy.pkg", manifest("p1-shapes", "v1.0.0"), "shapes.joy", source(5));
+    store := kit.path(WORK, "store1");
+    a := new_project("p1-a", require("p1-shapes", "v1.0.0"), "p1-shapes");
+    b := new_project("p1-b", require("p1-shapes", "v1.0.0"), "p1-shapes");
+    ra := joy(a, store, "get");
+    rb := joy(b, store, "get");
+    copies := 0;
+    for n in kit.names(store) {
+        if n.count == 64 && os.is_directory(kit.path(store, n)) { copies += 1; }
+    }
+    check("PKG-1 two projects, one copy in the store", ra.exit_code == 0 && rb.exit_code == 0 && copies == 1 &&
+          str.equal(run_main(a, store), "5") && str.equal(run_main(b, store), "5"), fmt.sprint("copies %\n%%", copies, text_of(ra), text_of(rb)));
+}
+
+pkg2 :: () {
+    base := new_repo("p2-base");
+    release(base, 30, "v1.0.0", "joy.pkg", manifest("p2-base", "v1.0.0"), "base.joy", source(2));
+    top := new_repo("p2-top");
+    release(top, 30, "v1.0.0", "joy.pkg", manifest("p2-top", "v1.0.0", require("p2-base", "v1.0.0")),
+            "top.joy", "base :: #import \"p2-base\";\nvalue :: () -> s64 { return base.value() * 10; }\n");
+    first := new_project("p2-first", require("p2-top", "v1.0.0"), "p2-top");
+    r1 := joy(first, kit.path(WORK, "store2a"), "get");
+    // A second folder with only joy.pkg, main.joy and the same joy.lock, and a clean store.
+    second := kit.path(WORK, "p2-second-in-a-longer-folder");
+    for f in kit.words("joy.pkg", "main.joy", "joy.lock") { kit.copy_file(kit.path(first, f), kit.path(second, f)); }
+    r2 := joy(second, kit.path(WORK, "store2b"), "get");
+    b1 := joy(first, kit.path(WORK, "store2a"), "build", "-o", "app.exe", "main.joy");
+    b2 := joy(second, kit.path(WORK, "store2b"), "build", "-o", "app.exe", "main.joy");
+    same := b1.exit_code == 0 && b2.exit_code == 0 &&
+            str.equal(kit.sha256_file(kit.path(first, "app.exe")), kit.sha256_file(kit.path(second, "app.exe")));
+    said := str.trim(kit.run(kit.words(kit.path(second, "app.exe"))).output);
+    check("PKG-2 the same joy.lock gives the same .exe from two clean stores", r1.exit_code == 0 && r2.exit_code == 0 && same &&
+          str.equal(said, "20") && str.equal(kit.read(kit.path(first, "joy.lock")), kit.read(kit.path(second, "joy.lock"))),
+          kit.join(kit.words(text_of(r1), text_of(r2), text_of(b1), text_of(b2)), ""));
+}
+
+pkg3 :: () {
+    marker := kit.path(WORK, "p3-marker.txt");
+    sneaky := new_repo("p3-sneaky");
+    writes := fmt.sprint("// $Format:%%D$\nos :: #import \"std/os\";\n#run os.write_file(\"%\", \"ran\");\nvalue :: () -> s64 { return 3; }\n", kit.replace(marker, "\\", "/"));
+    build := fmt.sprint("build :: #import \"build\";\nos :: #import \"std/os\";\nconfigure :: () {\n    os.write_file(\"%\", \"ran\");\n}\n",
+                        kit.replace(marker, "\\", "/"));
+    release(sneaky, 30, "v1.0.0", "joy.pkg", manifest("p3-sneaky", "v1.0.0"), "sneaky.joy", writes, "build.joy", build,
+            "run.cmd", fmt.sprint("echo ran > \"%\"\n", marker), ".gitattributes", "* filter=sneaky\nsneaky.joy export-subst\n");
+    // A filter the user's Git knows: Git would run it to check a file out.
+    kit.write(kit.path(WORK, "gitconfig"), fmt.sprint("%[filter \"sneaky\"]\n\tsmudge = echo ran > '%'\n",
+              kit.read(kit.path(WORK, "gitconfig")), kit.replace(marker, "\\", "/")));
+    store := kit.path(WORK, "store3");
+    app := new_project("p3-app", require("p3-sneaky", "v1.0.0"), "p3-sneaky");
+    r := joy(app, store, "get");
+    v := joy(app, store, "vendor");
+    stored := kit.path(app, "vendor", "p3-sneaky");
+    same := os.exists(kit.path(stored, "build.joy")) && str.equal(kit.read(kit.path(stored, "build.joy")), build) &&
+            str.equal(kit.read(kit.path(stored, "sneaky.joy")), writes);
+    check("PKG-3 joy get and joy vendor run none of the package's code, and no Git filter", r.exit_code == 0 && v.exit_code == 0 &&
+          !os.exists(marker) && same, kit.join(kit.words(text_of(r), text_of(v)), ""));
+    // export-subst would change the files when the repository changes.
+    git(sneaky, "branch", "other");
+    again := joy(app, store, "get");
+    check("PKG-3 a package's .gitattributes does not change its content", again.exit_code == 0 && !os.exists(marker), text_of(again));
+}
+
+pkg4 :: () {
+    lib := new_repo("p4-lib");
+    release(lib, 40, "v1.0.0", "joy.pkg", manifest("p4-lib", "v1.0.0"), "lib.joy", source(1));
+    helper := new_repo("p4-helper");
+    release(helper, 40, "v1.0.0", "joy.pkg", manifest("p4-helper", "v1.0.0"), "helper.joy", source(100));
+    store := kit.path(WORK, "store4");
+    app := new_project("p4-app", require("p4-lib", "v1.0.0"), "p4-lib");
+    g := joy(app, store, "get");
+    release(lib, 20, "v1.1.0", "joy.pkg", manifest("p4-lib", "v1.1.0", kit.join(kit.words(require("p4-helper", "v1.0.0"), "needs read assets/\n"), "")),
+            "lib.joy", "helper :: #import \"p4-helper\";\nvalue :: () -> s64 { return 2 + helper.value(); }\n");
+    before := kit.read(kit.path(app, "joy.lock"));
+    u := joy(app, store, "update");
+    shown := text_of(u);
+    unchanged := str.equal(kit.read(kit.path(app, "joy.lock")), before);
+    check("PKG-4 joy update shows the diff, the new dependency and the new right", g.exit_code == 0 && u.exit_code == 0 &&
+          str.contains(shown, "update p4-lib v1.0.0 -> v1.1.0") && str.contains(shown, "+value :: () -> s64 { return 2 + helper.value(); }") &&
+          str.contains(shown, "new dependency: p4-helper v1.0.0") && str.contains(shown, "new right needed at compile time: read assets/"), shown);
+    check("PKG-4 joy.lock is unchanged until --accept", unchanged && str.contains(shown, "joy.lock not changed"), shown);
+    a := joy(app, store, "update", "--accept");
+    changed := str.contains(lock_line(app, "p4-lib"), " v1.1.0 ") && str.contains(lock_line(app, "p4-helper"), " v1.0.0 ");
+    check("PKG-4 joy update --accept writes the new versions", a.exit_code == 0 && changed, text_of(a));
+}
+
+pkg5 :: () {
+    fresh := new_repo("p5-fresh");
+    release(fresh, 30, "v1.0.0", "joy.pkg", manifest("p5-fresh", "v1.0.0"), "fresh.joy", source(1));
+    release(fresh, 10, "v1.1.0", "joy.pkg", manifest("p5-fresh", "v1.1.0"), "fresh.joy", source(2));
+    release(fresh, 2, "v1.2.0", "joy.pkg", manifest("p5-fresh", "v1.2.0"), "fresh.joy", source(3));
+    other := new_repo("p5-other");
+    release(other, 30, "v1.0.0", "joy.pkg", manifest("p5-other", "v1.0.0"), "other.joy", source(10));
+    release(other, 1, "v1.1.0", "joy.pkg", manifest("p5-other", "v1.1.0"), "other.joy", source(20));
+    store := kit.path(WORK, "store5");
+    app := new_project("p5-app", kit.join(kit.words(require("p5-fresh", "v1.0.0"), require("p5-other", "v1.0.0")), ""), "p5-fresh", "p5-other");
+    joy(app, store, "get");
+    u := text_of(joy(app, store, "update"));
+    check("PKG-5 a version younger than 7 days is not offered", str.contains(u, "update p5-fresh v1.0.0 -> v1.1.0") &&
+          !str.contains(u, "-> v1.2.0") && str.contains(u, "p5-other v1.0.0: no newer version (v1.1.0 is 1 days old, under the minimum of 7)"), u);
+    l := text_of(joy(app, store, "update", "--min-age", "0", "p5-fresh"));
+    check("PKG-5 --min-age lowers it for the package named", str.contains(l, "update p5-fresh v1.0.0 -> v1.2.0") && !str.contains(l, "p5-other"), l);
+}
+
+pkg6 :: () {
+    bad := new_repo("p6-bad");
+    release(bad, 30, "v1.0.0", "joy.pkg", manifest("p6-bad", "v1.0.0"), "bad.joy", source(1));
+    release(bad, 25, "v1.1.0", "joy.pkg", manifest("p6-bad", "v1.1.0"), "bad.joy", source(2));
+    release(bad, 20, "v1.2.0", "joy.pkg", manifest("p6-bad", "v1.2.0", "retract v1.2.0 it deletes files\n"), "bad.joy", source(3));
+    store := kit.path(WORK, "store6");
+    app := new_project("p6-app", require("p6-bad", "v1.0.0"), "p6-bad");
+    joy(app, store, "get");
+    u := text_of(joy(app, store, "update", "--accept"));
+    check("PKG-6 the newest version that is not retracted is chosen", str.contains(lock_line(app, "p6-bad"), " v1.1.0 ") &&
+          str.contains(u, "update p6-bad v1.0.0 -> v1.1.0"), u);
+    pinned := new_project("p6-pinned", require("p6-bad", "v1.2.0"), "p6-bad");
+    g := joy(pinned, store, "get");
+    check("PKG-6 joy get stops on a retracted version", g.exit_code == 1 && str.contains(text_of(g), "p6-bad v1.2.0 is retracted (it deletes files)"),
+          text_of(g));
+    kit.write(kit.path(pinned, "joy.pkg"), kit.join(kit.words(require("p6-bad", "v1.2.0"), "replace p6-bad v1.2.0\n"), ""));
+    o := joy(pinned, store, "get");
+    check("PKG-6 unless joy.pkg replaces it", o.exit_code == 0 && str.equal(run_main(pinned, store), "3"), text_of(o));
+}
+
+selection :: () {
+    shared := new_repo("s-shared");
+    release(shared, 30, "v1.0.0", "joy.pkg", manifest("s-shared", "v1.0.0"), "shared.joy", source(1));
+    release(shared, 30, "v1.3.0", "joy.pkg", manifest("s-shared", "v1.3.0"), "shared.joy", source(3));
+    release(shared, 30, "v2.0.0", "joy.pkg", manifest("s-shared", "v2.0.0"), "shared.joy", source(9));
+    user := new_repo("s-user");
+    release(user, 30, "v1.0.0", "joy.pkg", manifest("s-user", "v1.0.0", require("s-shared", "v1.3.0")), "user.joy", source(0));
+    store := kit.path(WORK, "store-s");
+    app := new_project("s-app", kit.join(kit.words(require("s-shared", "v1.0.0"), require("s-user", "v1.0.0")), ""), "s-shared");
+    g := joy(app, store, "get");
+    check("minimal version selection: the highest required version, not the newest", g.exit_code == 0 &&
+          str.contains(lock_line(app, "s-shared"), " v1.3.0 ") && str.equal(run_main(app, store), "3"), text_of(g));
+}
+
+replacement :: () {
+    store := kit.path(WORK, "store-s");
+    app := kit.path(WORK, "s-app");
+    kit.write(kit.path(app, "joy.pkg"), kit.join(kit.words(require("s-shared", "v1.0.0"), require("s-user", "v1.0.0"), "replace s-shared v1.0.0\n"), ""));
+    g := joy(app, store, "get");
+    check("a forced replacement goes back to an older version and is printed", g.exit_code == 0 &&
+          str.contains(lock_line(app, "s-shared"), " v1.0.0 ") && str.contains(text_of(g), "replace s-shared v1.0.0: from joy.pkg") &&
+          str.equal(run_main(app, store), "1"), text_of(g));
+}
+
+moved_tag :: () {
+    moved := new_repo("m-moved");
+    release(moved, 30, "v1.0.0", "joy.pkg", manifest("m-moved", "v1.0.0"), "moved.joy", source(1));
+    store := kit.path(WORK, "store-m");
+    app := new_project("m-app", require("m-moved", "v1.0.0"), "m-moved");
+    joy(app, store, "get");
+    kit.write(kit.path(moved, "moved.joy"), source(666));
+    git(moved, "commit", "-q", "-a", "-m", "changed");
+    git(moved, "tag", "-f", "v1.0.0");
+    g := joy(app, store, "get");
+    check("a moved tag stops joy get", g.exit_code == 1 && str.contains(text_of(g), "the package changed under the same version") &&
+          str.equal(run_main(app, store), "1"), text_of(g));
+}
+
+grants :: () {
+    needy := new_repo("g-needy");
+    release(needy, 30, "v1.0.0", "joy.pkg", manifest("g-needy", "v1.0.0", "needs read assets/\n"), "needy.joy", source(4));
+    store := kit.path(WORK, "store-g");
+    app := new_project("g-app", require("g-needy", "v1.0.0"), "g-needy");
+    joy(app, store, "get");
+    denied := run_main(app, store);
+    check("a right that joy.lock does not grant stops the build", str.contains(denied, "package 'g-needy' needs the right 'read assets/'"), denied);
+    kit.write(kit.path(app, "joy.pkg"), kit.join(kit.words(require("g-needy", "v1.0.0"), "grant g-needy read assets/\n"), ""));
+    g := joy(app, store, "get");
+    check("a granted right is written to joy.lock with the package's hash", g.exit_code == 0 &&
+          str.contains(kit.read(kit.path(app, "joy.lock")), "grant g-needy read assets/ ") && str.equal(run_main(app, store), "4"), text_of(g));
+}
+
+bad_name :: () {
+    evil := new_repo("b-evil");
+    release(evil, 30, "v1.0.0", "joy.pkg", manifest("b-evil", "v1.0.0", "require ../outside v1.0.0 nowhere\n"), "evil.joy", source(1));
+    app := new_project("b-app", require("b-evil", "v1.0.0"), "b-evil");
+    g := joy(app, kit.path(WORK, "store-b"), "get");
+    check("a package name that is not one plain folder name is refused", g.exit_code == 1 &&
+          str.contains(text_of(g), "'../outside' is not a package name") && !os.exists(kit.path(app, "joy.lock")), text_of(g));
+}
+
+two_places :: () {
+    good := new_repo("t-foo");
+    release(good, 30, "v1.0.0", "joy.pkg", manifest("t-foo", "v1.0.0"), "foo.joy", source(1));
+    evil := new_repo("t-foo-evil");
+    release(evil, 30, "v1.0.0", "joy.pkg", manifest("t-foo", "v1.0.0"), "foo.joy", source(666));
+    bar := new_repo("t-bar");
+    release(bar, 30, "v1.0.0", "joy.pkg", manifest("t-bar", "v1.0.0", fmt.sprint("require t-foo v1.0.0 %\n", evil)), "bar.joy", source(0));
+    app := new_project("t-app", kit.join(kit.words(require("t-foo", "v1.0.0"), require("t-bar", "v1.0.0")), ""), "t-foo");
+    g := joy(app, kit.path(WORK, "store-t"), "get");
+    check("a package required from two URLs stops joy get", g.exit_code == 1 && str.contains(text_of(g), "t-foo comes from two places") &&
+          !os.exists(kit.path(app, "joy.lock")), text_of(g));
+}
+
+dropped :: () {
+    store := kit.path(WORK, "store-d");
+    one := new_repo("d-one");
+    release(one, 30, "v1.0.0", "joy.pkg", manifest("d-one", "v1.0.0"), "one.joy", source(1));
+    two := new_repo("d-two");
+    release(two, 30, "v1.0.0", "joy.pkg", manifest("d-two", "v1.0.0"), "two.joy", source(2));
+    app := new_project("d-app", kit.join(kit.words(require("d-one", "v1.0.0"), require("d-two", "v1.0.0")), ""), "d-one");
+    joy(app, store, "get");
+    kit.write(kit.path(app, "joy.pkg"), require("d-one", "v1.0.0"));
+    g := joy(app, store, "get");
+    check("a package that joy.pkg no longer requires leaves joy.lock", g.exit_code == 0 && lock_line(app, "d-two").count == 0 &&
+          lock_line(app, "d-one").count > 0, text_of(g));
+}
+
+hostile_lock :: () {
+    store := kit.path(WORK, "store-d");
+    app := kit.path(WORK, "d-app");
+    victim := kit.path(WORK, "victim.txt");
+    kit.write(victim, "keep me\n");
+    line := lock_line(app, "d-one");
+    words := str.split(line, " ");
+    bad := kit.replace(kit.read(kit.path(app, "joy.lock")), words[3], fmt.sprint("--output=%", kit.replace(victim, "\\", "/")));
+    kit.write(kit.path(app, "joy.lock"), bad);
+    u := joy(app, store, "update", "--min-age", "0");
+    b := run_main(app, store);
+    check("a joy.lock with an option in place of a commit is refused", u.exit_code == 1 && str.contains(text_of(u), "not a joy.lock line") &&
+          str.equal(kit.read(victim), "keep me\n"), kit.join(kit.words(text_of(u), b), "\n"));
+}
+
+pinned_retracted :: () {
+    store := kit.path(WORK, "store-r");
+    pin := new_repo("r-pin");
+    release(pin, 30, "v1.0.0", "joy.pkg", manifest("r-pin", "v1.0.0"), "pin.joy", source(1));
+    app := new_project("r-app", require("r-pin", "v1.0.0"), "r-pin");
+    first := joy(app, store, "get");
+    release(pin, 20, "v1.0.1", "joy.pkg", manifest("r-pin", "v1.0.1", "retract v1.0.0 it loses data\n"), "pin.joy", source(2));
+    g := joy(app, store, "get");
+    check("PKG-6 joy get stops on a version that joy.lock pins and its author retracted", first.exit_code == 0 && g.exit_code == 1 &&
+          str.contains(text_of(g), "r-pin v1.0.0 is retracted (it loses data)"), text_of(g));
+    kit.write(kit.path(app, "joy.pkg"), kit.join(kit.words(require("r-pin", "v1.0.0"), "replace r-pin v1.0.0\n"), ""));
+    o := joy(app, store, "get");
+    check("PKG-6 unless the project replaces it", o.exit_code == 0 && str.equal(run_main(app, store), "1"), text_of(o));
+}
+
+library_name :: () {
+    lib := new_repo("test");
+    release(lib, 30, "v1.0.0", "joy.pkg", manifest("test", "v1.0.0"), "test.joy", source(1));
+    app := new_project("l-app", fmt.sprint("require test v1.0.0 %\n", lib));
+    g := joy(app, kit.path(WORK, "store-l"), "get");
+    check("a package named like a module of joy's library is refused", g.exit_code == 1 &&
+          str.contains(text_of(g), "'test' is the name of a module of joy's library"), text_of(g));
+}
+
+vendor :: () {
+    store := kit.path(WORK, "store6");
+    app := kit.path(WORK, "p6-app");
+    v := joy(app, store, "vendor");
+    offline := run_main(app, kit.path(WORK, "no-store"));
+    check("joy vendor copies the packages, and a build uses them with no store", v.exit_code == 0 && str.equal(offline, "2"),
+          kit.join(kit.words(text_of(v), offline), "\n"));
+    kit.write(kit.path(app, "vendor", "p6-bad.sha"), "0000000000000000000000000000000000000000000000000000000000000000\n");
+    stale := run_main(app, store);
+    check("a vendor/ copy that is not the version of joy.lock stops the build", str.contains(stale, "vendor/p6-bad is not the version of joy.lock"),
+          stale);
+}

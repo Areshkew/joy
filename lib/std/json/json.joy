@@ -1,0 +1,479 @@
+// json: JSON text (RFC 8259) read into a tree of values, and a tree
+// written as text (D38). Python's json module is the model: parse takes
+// what json.loads takes, except NaN and Infinity, a "\u" escape of half a
+// UTF-16 surrogate pair without the other half, and arrays and objects
+// nested more than 256 deep; write writes what json.dumps writes with
+// ensure_ascii=False, and separators "," and ":" or indent=N.
+//
+//     v, ok := json.parse(text);
+//     name := json.get(v, "name").text;
+//     for item in json.get(v, "items").items { ... }
+
+str :: #import "std/str";
+
+Kind :: enum u8 { NULL; BOOL; NUMBER; STRING; ARRAY; OBJECT; }
+
+// A JSON value. A Value with no member set is null. A tree owns the
+// memory of its strings, keys and arrays, which free_value gives back, so
+// a value goes into one tree only.
+Value :: struct {
+    kind: Kind;
+    b: bool;            // BOOL
+    number: f64;        // NUMBER: the nearest f64
+    text: string;       // STRING: its text, UTF-8; NUMBER: its digits as read, or of from_int
+    items: [..]Value;   // ARRAY: the items; OBJECT: the values
+    keys: [..]string;   // OBJECT: the keys, one per value, in order
+}
+
+MAX_DEPTH :: 256;     // arrays and objects inside each other; more could overflow the stack
+
+// The value that text holds, with space around it or not, and true; or
+// null and false when text is not JSON. A key that is in an object twice
+// is kept twice; get gives the last. The strings and arrays of the tree
+// take memory from the context's allocator; free_value gives it back.
+parse :: (text: string) -> Value, bool {
+    nothing: Value;
+    if !str.valid(text) { return nothing, false; }
+    p: Parser;
+    p.text = text;
+    v := parse_value(*p, 0);
+    skip_space(*p);
+    if p.failed || p.i != text.count {
+        free_value(*v);
+        return nothing, false;
+    }
+    return v, true;
+}
+
+// Gives back the memory of the tree v: its strings, keys and arrays, and
+// those of the values in it. v is null again.
+free_value :: (v: *Value) {
+    for i in 0..<v.items.count { free_value(*v.items[i]); }
+    for key in v.keys { free(key.data); }
+    free(v.text.data);
+    array_free(*v.items);
+    array_free(*v.keys);
+    nothing: Value;
+    v.* = nothing;
+}
+
+// v as JSON text, in new memory from allocator. With indent 0 it is one
+// line with no spaces; with indent > 0 each item and member is on a line
+// of its own, indent spaces deeper than its array or object, with ": "
+// after each key. A number with only digits, as read or from from_int,
+// is written with them ("-0" as "0"); any other as str.from_f64 writes
+// its f64, and an infinity or NaN as null. Strings are written as they
+// are, with '"', '\' and the bytes below 0x20 escaped.
+write :: (v: Value, indent: s64 = 0, allocator: Allocator = context.allocator) -> string {
+    b: str.Builder;
+    b.bytes.allocator = allocator;
+    write_value(*b, v, indent, 0);
+    return str.to_string(*b);
+}
+
+// The value of the last member key of object v; null when v is not an
+// object or has no such member. It is not a copy: its strings and arrays
+// are those in v.
+get :: (v: Value, key: string) -> Value {
+    i := v.keys.count - 1;
+    while i >= 0 {
+        if str.equal(v.keys[i], key) { return v.items[i]; }
+        i -= 1;
+    }
+    nothing: Value;
+    return nothing;
+}
+
+// Has object v a member key?
+has :: (v: Value, key: string) -> bool {
+    for k in v.keys {
+        if str.equal(k, key) { return true; }
+    }
+    return false;
+}
+
+// The number v as an s64, and true; false when v is not a number with
+// a whole value in s64.
+as_int :: (v: Value) -> s64, bool {
+    if v.kind != .NUMBER { return 0, false; }
+    n, ok := str.to_int(v.text);
+    if ok { return n, true; }
+    x := v.number;
+    if x >= -9223372036854775808.0 && x < 9223372036854775808.0 && cast(f64) cast(s64) x == x {
+        return cast(s64) x, true;
+    }
+    return 0, false;
+}
+
+// A value true or false.
+from_bool :: (b: bool) -> Value {
+    v: Value;
+    v.kind = .BOOL;
+    v.b = b;
+    return v;
+}
+
+// A number, written with the digits of n.
+from_int :: (n: s64) -> Value {
+    v: Value;
+    v.kind = .NUMBER;
+    v.number = cast(f64) n;
+    v.text = str.from_int(n);
+    return v;
+}
+
+// A number, written as str.from_f64 writes x.
+from_f64 :: (x: f64) -> Value {
+    v: Value;
+    v.kind = .NUMBER;
+    v.number = x;
+    return v;
+}
+
+// A string, with a copy of the bytes of s.
+from_string :: (s: string) -> Value {
+    v: Value;
+    v.kind = .STRING;
+    v.text = str.copy(s);
+    return v;
+}
+
+// An empty array.
+new_array :: () -> Value {
+    v: Value;
+    v.kind = .ARRAY;
+    return v;
+}
+
+// An empty object.
+new_object :: () -> Value {
+    v: Value;
+    v.kind = .OBJECT;
+    return v;
+}
+
+// Adds item at the end of array a.
+add :: (a: *Value, item: Value) {
+    assert(a.kind == .ARRAY, "json.add: not an array");
+    array_add(*a.items, item);
+}
+
+// Sets member key of object o to item: the last member key when there
+// is one, else a new member at the end, with a copy of key. The old value
+// is not freed, as it may be item or part of it (a value from get, changed
+// and set back); to free it, get it before and free_value it after.
+set :: (o: *Value, key: string, item: Value) {
+    assert(o.kind == .OBJECT, "json.set: not an object");
+    i := o.keys.count - 1;
+    while i >= 0 {
+        if str.equal(o.keys[i], key) {
+            o.items[i] = item;
+            return;
+        }
+        i -= 1;
+    }
+    array_add(*o.keys, str.copy(key));
+    array_add(*o.items, item);
+}
+
+#private
+
+Parser :: struct {
+    text: string;
+    i: s64;             // the next byte
+    failed: bool;
+}
+
+// Skips the space between tokens: ' ', tab, LF and CR.
+skip_space :: (p: *Parser) {
+    while p.i < p.text.count {
+        c := p.text[p.i];
+        if c != #char " " && c != 9 && c != 10 && c != 13 { return; }
+        p.i += 1;
+    }
+}
+
+// Is the next byte c?
+at :: (p: *Parser, c: u8) -> bool {
+    return p.i < p.text.count && p.text[p.i] == c;
+}
+
+// Is the next byte a digit?
+at_digit :: (p: *Parser) -> bool {
+    return p.i < p.text.count && p.text[p.i] >= #char "0" && p.text[p.i] <= #char "9";
+}
+
+// The value at p, inside depth arrays and objects. Sets p.failed when it
+// is not JSON.
+parse_value :: (p: *Parser, depth: s64) -> Value {
+    v: Value;
+    skip_space(p);
+    if p.i >= p.text.count {
+        p.failed = true;
+        return v;
+    }
+    c := p.text[p.i];
+    if c == #char "[" || c == #char "{" {
+        if depth == MAX_DEPTH {
+            p.failed = true;
+            return v;
+        }
+        parse_list(p, *v, depth);
+    } else if c == #char "\"" {
+        v.kind = .STRING;
+        v.text = parse_string(p);
+    } else if c == #char "-" || (c >= #char "0" && c <= #char "9") {
+        parse_number(p, *v);
+    } else if word(p, "true") {
+        v = from_bool(true);
+    } else if word(p, "false") {
+        v = from_bool(false);
+    } else if !word(p, "null") {
+        p.failed = true;
+    }
+    return v;
+}
+
+// Skips w when the text at p is w.
+word :: (p: *Parser, w: string) -> bool {
+    if p.i + w.count > p.text.count || !str.equal(p.text[p.i..<p.i + w.count], w) { return false; }
+    p.i += w.count;
+    return true;
+}
+
+// The array or object at p, at its '[' or '{', into v.
+parse_list :: (p: *Parser, v: *Value, depth: s64) {
+    object := p.text[p.i] == #char "{";
+    close: u8 = #char "]";
+    v.kind = .ARRAY;
+    if object {
+        close = #char "}";
+        v.kind = .OBJECT;
+    }
+    p.i += 1;
+    skip_space(p);
+    if at(p, close) {
+        p.i += 1;
+        return;
+    }
+    while true {
+        if object {
+            skip_space(p);
+            if !at(p, #char "\"") {
+                p.failed = true;
+                return;
+            }
+            key := parse_string(p);
+            if p.failed { return; }
+            array_add(*v.keys, key);
+            skip_space(p);
+            if !at(p, #char ":") {
+                p.failed = true;
+                return;
+            }
+            p.i += 1;
+        }
+        item := parse_value(p, depth + 1);
+        array_add(*v.items, item);
+        if p.failed { return; }
+        skip_space(p);
+        if at(p, close) {
+            p.i += 1;
+            return;
+        }
+        if !at(p, #char ",") {
+            p.failed = true;
+            return;
+        }
+        p.i += 1;
+    }
+}
+
+// The number at p, into v: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?
+parse_number :: (p: *Parser, v: *Value) {
+    start := p.i;
+    if at(p, #char "-") { p.i += 1; }
+    if at(p, #char "0") {
+        p.i += 1;
+    } else if at_digit(p) {
+        while at_digit(p) { p.i += 1; }
+    } else {
+        p.failed = true;
+        return;
+    }
+    if at(p, #char ".") {
+        p.i += 1;
+        if !at_digit(p) {
+            p.failed = true;
+            return;
+        }
+        while at_digit(p) { p.i += 1; }
+    }
+    if at(p, #char "e") || at(p, #char "E") {
+        p.i += 1;
+        if at(p, #char "+") || at(p, #char "-") { p.i += 1; }
+        if !at_digit(p) {
+            p.failed = true;
+            return;
+        }
+        while at_digit(p) { p.i += 1; }
+    }
+    v.kind = .NUMBER;
+    v.text = str.copy(p.text[start..<p.i]);
+    x, ok := str.to_f64(v.text);
+    v.number = x;
+}
+
+// The string at p, at its '"', without its escapes, in new memory.
+parse_string :: (p: *Parser) -> string {
+    b: str.Builder;
+    read_string(p, *b);
+    if p.failed {
+        str.free_builder(*b);
+        empty: string;          // no memory, unlike the literal ""
+        return empty;
+    }
+    return str.to_string(*b);
+}
+
+// The string at p, at its '"', without its escapes, added to b.
+read_string :: (p: *Parser, b: *str.Builder) {
+    p.i += 1;
+    while true {
+        if p.i >= p.text.count {
+            p.failed = true;
+            return;
+        }
+        c := p.text[p.i];
+        p.i += 1;
+        if c == #char "\"" { break; }
+        if c < 0x20 {
+            p.failed = true;
+            return;
+        }
+        if c != #char "\\" {
+            str.append_byte(b, c);
+            continue;
+        }
+        if p.i >= p.text.count {
+            p.failed = true;
+            return;
+        }
+        e := p.text[p.i];
+        p.i += 1;
+        if e == #char "\"" || e == #char "\\" || e == #char "/" { str.append_byte(b, e); }
+        else if e == #char "b" { str.append_byte(b, 8); }
+        else if e == #char "f" { str.append_byte(b, 12); }
+        else if e == #char "n" { str.append_byte(b, 10); }
+        else if e == #char "r" { str.append_byte(b, 13); }
+        else if e == #char "t" { str.append_byte(b, 9); }
+        else if e == #char "u" {
+            r := hex4(p);
+            if r >= 0xD800 && r < 0xDC00 && word(p, "\\u") {
+                low := hex4(p);
+                if low < 0xDC00 || low > 0xDFFF { p.failed = true; }
+                r = 0x10000 + ((r - 0xD800) << 10) + (low - 0xDC00);
+            } else if r >= 0xD800 && r <= 0xDFFF {
+                p.failed = true;
+            }
+            if p.failed { return; }
+            str.append_rune(b, cast(u32) r);
+        } else {
+            p.failed = true;
+            return;
+        }
+    }
+}
+
+// The four hex digits at p.
+hex4 :: (p: *Parser) -> s64 {
+    if p.i + 4 > p.text.count {
+        p.failed = true;
+        return 0;
+    }
+    r := 0;
+    for k in 0..<4 {
+        d := str.digit_value(p.text[p.i + k]);
+        if d > 15 {
+            p.failed = true;
+            return 0;
+        }
+        r = r * 16 + d;
+    }
+    p.i += 4;
+    return r;
+}
+
+// Adds v at the given level of nesting.
+write_value :: (b: *str.Builder, v: Value, indent: s64, level: s64) {
+    if v.kind == .NULL {
+        str.append(b, "null");
+    } else if v.kind == .BOOL {
+        if v.b { str.append(b, "true"); } else { str.append(b, "false"); }
+    } else if v.kind == .NUMBER {
+        if is_int_text(v.text) {
+            if str.equal(v.text, "-0") { str.append(b, "0"); } else { str.append(b, v.text); }
+        } else if v.number - v.number == 0.0 {
+            str.append_f64(b, v.number);
+        } else {
+            str.append(b, "null");
+        }
+    } else if v.kind == .STRING {
+        write_string(b, v.text);
+    } else {
+        object := v.kind == .OBJECT;
+        if object { str.append_byte(b, #char "{"); } else { str.append_byte(b, #char "["); }
+        for item, i in v.items {
+            if i > 0 { str.append_byte(b, #char ","); }
+            new_line(b, indent, level + 1);
+            if object {
+                write_string(b, v.keys[i]);
+                str.append_byte(b, #char ":");
+                if indent > 0 { str.append_byte(b, #char " "); }
+            }
+            write_value(b, item, indent, level + 1);
+        }
+        if v.items.count > 0 { new_line(b, indent, level); }
+        if object { str.append_byte(b, #char "}"); } else { str.append_byte(b, #char "]"); }
+    }
+}
+
+// A line break and the indent of level, when indent > 0.
+new_line :: (b: *str.Builder, indent: s64, level: s64) {
+    if indent == 0 { return; }
+    str.append_byte(b, 10);
+    for k in 0..<indent * level { str.append_byte(b, #char " "); }
+}
+
+// Is s an integer: an optional '-' and one or more digits?
+is_int_text :: (s: string) -> bool {
+    i := 0;
+    if s.count > 0 && s[0] == #char "-" { i = 1; }
+    if i == s.count { return false; }
+    for k in i..<s.count {
+        if s[k] < #char "0" || s[k] > #char "9" { return false; }
+    }
+    return true;
+}
+
+// Adds s in quotes, with '"', '\' and the bytes below 0x20 escaped.
+write_string :: (b: *str.Builder, s: string) {
+    str.append_byte(b, #char "\"");
+    for c in s {
+        if c == #char "\"" { str.append(b, "\\\""); }
+        else if c == #char "\\" { str.append(b, "\\\\"); }
+        else if c == 10 { str.append(b, "\\n"); }
+        else if c == 13 { str.append(b, "\\r"); }
+        else if c == 9 { str.append(b, "\\t"); }
+        else if c == 8 { str.append(b, "\\b"); }
+        else if c == 12 { str.append(b, "\\f"); }
+        else if c < 0x20 {
+            str.append(b, "\\u00");
+            str.append_byte(b, str.digit_char(cast(s64) (c >> 4)));
+            str.append_byte(b, str.digit_char(cast(s64) (c & 15)));
+        } else {
+            str.append_byte(b, c);
+        }
+    }
+    str.append_byte(b, #char "\"");
+}

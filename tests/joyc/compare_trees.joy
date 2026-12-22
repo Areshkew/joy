@@ -1,0 +1,564 @@
+// Compares joyc's front end with joy1's lexer and parser (the oracle).
+//
+// Usage: joy run tests/joyc/compare_trees.joy [--cuts 20] [--changes 20]
+//        [--no-build] [--joyc EXE]
+//
+// Both print syntax trees in the same canonical text form (src/joyc/tree.joy,
+// tests/joyc/joy1_tree.joy). For every file, both must give the same exit
+// code and the same first stderr line, and on success the same tree.
+// Files: every .joy file under tests/joy0, tests/joy1, src/boot0, src/joy1,
+// src/joyc and src/proto, the benchmark
+// programs big10k and big100k, and cut copies: each file of tests/joy1 and
+// src/joyc cut at --cuts byte positions, and --changes copies with one
+// byte replaced by a random byte (positions and bytes from a fixed seed).
+// Work files: build/joyc/ and tests/work/joyc/.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+random :: #import "std/random";
+fmt :: #import "std/fmt";
+sort :: #import "std/sort";
+
+JOY_PATH: string;
+BUILD_DIR: string;
+WORK_DIR: string;
+JOY1_PATH: string;
+BENCH_DIR: string;
+ORACLE_PATH: string;
+JOYC_PATH: string;
+CUTS_COUNT: s64;
+CHANGES_COUNT: s64;
+NO_BUILD: bool;
+RNG: random.Random;
+CODE_RE: kit.Regex;
+BAD_BYTE_RE: kit.Regex;
+JOY2_TOKENS_RE: kit.Regex;
+JOY2_ASSIGN_RE: kit.Regex;
+PLACE_RE: kit.Regex;
+PROC_LITERAL_RE: kit.Regex;
+
+CHARS :: "\"\\#/*.:;{}()[]<>=-+0x9e_ \n";
+
+Counts :: struct {
+    same: s64;
+    errors: s64;
+    joy2: s64;
+    differ: s64;
+}
+
+STATS: Counts;
+
+ascii_lower :: (c: u8) -> u8 {
+    if c >= #char "A" && c <= #char "Z" { return c + 32; }
+    return c;
+}
+
+path_less :: (a: string, b: string) -> bool {
+    ia := 0;
+    ib := 0;
+    while true {
+        while ia < a.count && os.is_separator(a[ia]) { ia += 1; }
+        while ib < b.count && os.is_separator(b[ib]) { ib += 1; }
+        if ia >= a.count || ib >= b.count {
+            if ia >= a.count && ib >= b.count { return false; }
+            return ia >= a.count;
+        }
+        sa := ia;
+        while ia < a.count && !os.is_separator(a[ia]) { ia += 1; }
+        sb := ib;
+        while ib < b.count && !os.is_separator(b[ib]) { ib += 1; }
+        la := ia - sa;
+        lb := ib - sb;
+        k := 0;
+        while k < la && k < lb {
+            ca := ascii_lower(a[sa + k]);
+            cb := ascii_lower(b[sb + k]);
+            if ca != cb { return ca < cb; }
+            k += 1;
+        }
+        if la != lb { return la < lb; }
+    }
+    return false;
+}
+
+path_stem :: (p: string) -> string {
+    base := os.base_name(p);
+    dot := str.find_last(base, ".");
+    if dot > 0 { return base[0..<dot]; }
+    return base;
+}
+
+with_suffix_name :: (p: string, suffix: string) -> string {
+    b: str.Builder;
+    str.append(*b, path_stem(p));
+    str.append(*b, suffix);
+    return os.join(os.dir_name(p), str.to_string(*b));
+}
+
+resolve_path :: (p: string) -> string {
+    r := p;
+    if !kit.is_absolute(r) { r = os.join(os.current_directory(), r); }
+    if kit.on_windows() { r = kit.replace(r, "/", "\\"); }
+    while r.count > 3 && os.is_separator(r[r.count - 1]) { r = r[0..<r.count - 1]; }
+    return r;
+}
+
+relative_to_parent :: (p: string, base: string) -> string {
+    if p.count > base.count && base.count > 0 {
+        // case-insensitive prefix, then a separator
+        same := true;
+        for i in 0..<base.count {
+            if ascii_lower(p[i]) != ascii_lower(base[i]) { same = false; break; }
+        }
+        if same && os.is_separator(p[base.count]) {
+            return p[base.count + 1..<p.count];
+        }
+    }
+    return p;
+}
+
+bytes_split_newline :: (text: string) -> [..]string {
+    out: [..]string;
+    start := 0;
+    for i in 0..<text.count {
+        if text[i] == 10 {
+            array_add(*out, text[start..<i]);
+            start = i + 1;
+        }
+    }
+    array_add(*out, text[start..<text.count]);
+    return out;
+}
+
+// Python bytes.splitlines(): only CR, LF and CRLF.
+bytes_splitlines :: (text: string) -> [..]string {
+    out: [..]string;
+    start := 0;
+    i := 0;
+    while i < text.count {
+        c := text[i];
+        if c == 13 {
+            array_add(*out, text[start..<i]);
+            i += 1;
+            if i < text.count && text[i] == 10 { i += 1; }
+            start = i;
+        } else if c == 10 {
+            array_add(*out, text[start..<i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < text.count { array_add(*out, text[start..<text.count]); }
+    return out;
+}
+
+// Python UTF-8 decode with "replace", re-encoded.
+utf8_replace :: (s: string) -> string {
+    out: str.Builder;
+    i := 0;
+    while i < s.count {
+        b := s[i];
+        if b < 0x80 {
+            str.append_byte(*out, b);
+            i += 1;
+            continue;
+        }
+        need := 0;
+        lo: u8 = 0x80;
+        hi: u8 = 0xBF;
+        if b >= 0xC2 && b <= 0xDF { need = 1; }
+        else if b == 0xE0 { need = 2; lo = 0xA0; }
+        else if (b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF) { need = 2; }
+        else if b == 0xED { need = 2; hi = 0x9F; }
+        else if b == 0xF0 { need = 3; lo = 0x90; }
+        else if b >= 0xF1 && b <= 0xF3 { need = 3; }
+        else if b == 0xF4 { need = 3; hi = 0x8F; }
+        else {
+            str.append(*out, "\xEF\xBF\xBD");
+            i += 1;
+            continue;
+        }
+        j := i + 1;
+        if j >= s.count {
+            str.append(*out, "\xEF\xBF\xBD");
+            i += 1;
+            continue;
+        }
+        c := s[j];
+        if c < lo || c > hi {
+            str.append(*out, "\xEF\xBF\xBD");
+            i += 1;
+            continue;
+        }
+        got := 2;
+        while got <= need {
+            j += 1;
+            if j >= s.count { break; }
+            c = s[j];
+            if c < 0x80 || c > 0xBF { break; }
+            got += 1;
+        }
+        if got == need + 1 {
+            for q in i..<i + got { str.append_byte(*out, s[q]); }
+            i += got;
+        } else {
+            str.append(*out, "\xEF\xBF\xBD");
+            i += got;
+        }
+    }
+    return str.to_string(*out);
+}
+
+// The first line of text as Python str.splitlines gives it (at the first
+// Unicode line boundary).
+first_line :: (s: string) -> string {
+    i := 0;
+    while i < s.count {
+        c := s[i];
+        if c == 10 || c == 13 || c == 11 || c == 12 || c == 0x1c || c == 0x1d || c == 0x1e {
+            return s[0..<i];
+        }
+        if c == 0xC2 && i + 1 < s.count && s[i + 1] == 0x85 {
+            return s[0..<i];
+        }
+        if c == 0xE2 && i + 2 < s.count && s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9) {
+            return s[0..<i];
+        }
+        i += 1;
+    }
+    return s;
+}
+
+replace_first :: (re: kit.Regex, text: string, repl: string) -> string {
+    m := kit.search(re, text);
+    if !m.ok { return text; }
+    b: str.Builder;
+    str.append(*b, text[0..<m.start[0]]);
+    str.append(*b, repl);
+    str.append(*b, text[m.end[0]..<text.count]);
+    return str.to_string(*b);
+}
+
+first_error_line :: (errors: string) -> string {
+    decoded := utf8_replace(errors);
+    line := first_line(decoded);
+    x := replace_first(CODE_RE, line, ": error: ");
+    return kit.replace_all(BAD_BYTE_RE, x, "\\1 is not allowed in Joy-1 source");
+}
+
+rstrip_bytes :: (s: string, chars: string) -> string {
+    n := s.count;
+    while n > 0 {
+        c := s[n - 1];
+        found := false;
+        for ch in chars {
+            if ch == c { found = true; break; }
+        }
+        if !found { break; }
+        n -= 1;
+    }
+    return s[0..<n];
+}
+
+prefix_before :: (text: string, end: s64) -> string {
+    e := end;
+    if e < 0 { e = text.count + e; }
+    if e < 0 { e = 0; }
+    if e > text.count { e = text.count; }
+    return text[0..<e];
+}
+
+slice_col :: (text: string, col: s64) -> string {
+    if col <= 0 { return ""; }
+    if col - 1 >= text.count { return ""; }
+    return text[col - 1..<col];
+}
+
+is_name_char :: (c: u8) -> bool {
+    return (c >= #char "A" && c <= #char "Z") || (c >= #char "a" && c <= #char "z") ||
+           (c >= #char "0" && c <= #char "9") || c == #char "_";
+}
+
+join_before_all :: (lines: []string, upto: s64, prefix: string) -> string {
+    cnt := upto;
+    if cnt < 0 { cnt = 0; }
+    if cnt > lines.count { cnt = lines.count; }
+    b: str.Builder;
+    for i in 0..<cnt {
+        if i > 0 { str.append_byte(*b, 10); }
+        str.append(*b, lines[i]);
+    }
+    if cnt > 0 { str.append_byte(*b, 10); }
+    str.append(*b, prefix);
+    joined := str.to_string(*b);
+    return rstrip_bytes(joined, " \t\n\r\x0b\x0c");
+}
+
+same_place :: (a: string, b: string) -> bool {
+    ma := kit.match(PLACE_RE, a);
+    if !ma.ok { return false; }
+    mb := kit.match(PLACE_RE, b);
+    if !mb.ok { return false; }
+    return str.equal(kit.group(ma, a, 1), kit.group(mb, b, 1)) &&
+           str.equal(kit.group(ma, a, 2), kit.group(mb, b, 2)) &&
+           str.equal(kit.group(ma, a, 3), kit.group(mb, b, 3));
+}
+
+contains_joy2_msg :: (line: string) -> bool {
+    if str.contains(line, "expected '{' after the slice type") { return true; }
+    if str.contains(line, "expected a loop variable name, found '*'") { return true; }
+    if str.contains(line, "expected a loop variable name, found '<'") { return true; }
+    if str.contains(line, "expected a type, found 'for'") { return true; }
+    if str.contains(line, "expected a type, found 'while'") { return true; }
+    return false;
+}
+
+at_joy2_token :: (f: string, line: string) -> bool {
+    m := kit.match(PLACE_RE, line);
+    if !m.ok { return false; }
+    n, n_ok := str.to_int(kit.group(m, line, 2));
+    col, col_ok := str.to_int(kit.group(m, line, 3));
+    if !n_ok || !col_ok { return false; }
+    text_lines := bytes_split_newline(kit.read(f));
+    if n < 1 || n > text_lines.count { return false; }
+    text := text_lines[n - 1];
+    pos := col - 1;
+    if pos < 0 { pos = 0; }
+    tok := kit.match(JOY2_TOKENS_RE, text, pos);
+    if tok.ok { return true; }
+    raw_before := prefix_before(text, col - 1);
+    before := rstrip_bytes(raw_before, " \t");
+    before_all := join_before_all(text_lines, n - 1, raw_before);
+    if (str.contains(line, "found '='") && str.equal(slice_col(text, col), "=") &&
+        kit.search(JOY2_ASSIGN_RE, before_all).ok) {
+        return true;
+    }
+    if ((str.contains(line, "found ':'") || str.contains(line, "found ')'")) &&
+        kit.search(PROC_LITERAL_RE, before).ok) {
+        return true;
+    }
+    return str.contains(line, "found '('") && col <= text.count &&
+           str.equal(slice_col(text, col), "(") &&
+           before.count > 0 && is_name_char(before[before.count - 1]);
+}
+
+make_cuts :: (files: *[..]string) {
+    cut_dir := os.join(WORK_DIR, "cuts");
+    kit.make_dirs(cut_dir);
+    src_files: [..]string;
+    for n in kit.names(kit.path(JOY_PATH, "tests", "joy1"), ".joy") {
+        q := kit.path(JOY_PATH, "tests", "joy1", n);
+        if !os.is_directory(q) { array_add(*src_files, q); }
+    }
+    sort.sort(src_files, path_less);
+    tmp: [..]string;
+    for n in kit.joyc_files(kit.path(JOY_PATH, "src", "joyc")) {
+        q := kit.path(JOY_PATH, "src", "joyc", n);
+        if !os.is_directory(q) { array_add(*tmp, q); }
+    }
+    sort.sort(tmp, path_less);
+    for x in tmp { array_add(*src_files, x); }
+    rp := *RNG;
+    for f in src_files {
+        data := kit.read(f);
+        st := path_stem(f);
+        for k in 0..<CUTS_COUNT {
+            n := random.range(rp, 1, data.count);
+            cpath := os.join(cut_dir, fmt.sprint("%_%.joy", st, k));
+            kit.write(cpath, data[0..<n]);
+            array_add(files, cpath);
+        }
+        for k in 0..<CHANGES_COUNT {
+            n := random.range(rp, 0, data.count);
+            rv := random.below(rp, 256);
+            ci := random.below(rp, CHARS.count);
+            which := random.below(rp, 2);
+            bval: u8 = cast(u8) rv;
+            if which != 0 { bval = CHARS[cast(s64) ci]; }
+            cpath := os.join(cut_dir, fmt.sprint("%_c%.joy", st, k));
+            sb: str.Builder;
+            str.append(*sb, data[0..<n]);
+            str.append_byte(*sb, bval);
+            if n + 1 < data.count { str.append(*sb, data[n + 1..<data.count]); }
+            kit.write(cpath, str.to_string(*sb));
+            array_add(files, cpath);
+        }
+    }
+}
+
+build_tool :: (out_path: string, files: []string) {
+    asm := with_suffix_name(out_path, ".asm");
+    w1: [..]string;
+    array_add(*w1, JOY1_PATH);
+    array_add(*w1, asm);
+    for f in files { array_add(*w1, f); }
+    r1 := kit.run(w1, JOY_PATH);
+    if r1.output.count > 0 { print("%", r1.output); }
+    if r1.errors.count > 0 { fmt.eprint("%", r1.errors); }
+    if r1.exit_code != 0 { os.exit(1); }
+    r2 := kit.run(kit.fasm_command(asm, out_path), JOY_PATH);
+    if r2.errors.count > 0 { fmt.eprint("%", r2.errors); }
+    if r2.exit_code != 0 { os.exit(1); }
+}
+
+diff_trees :: (out1: string, out2: string) {
+    kit.write(os.join(WORK_DIR, "joy1.txt"), out1);
+    kit.write(os.join(WORK_DIR, "joyc.txt"), out2);
+    l1 := bytes_splitlines(out1);
+    l2 := bytes_splitlines(out2);
+    lim := l1.count;
+    if l2.count < lim { lim = l2.count; }
+    shown := false;
+    for i in 0..<lim {
+        if !str.equal(l1[i], l2[i]) {
+            print("  line %:\n    joy1 %\n    joyc %\n", i + 1, l1[i], l2[i]);
+            shown = true;
+            break;
+        }
+    }
+    if !shown {
+        print("  lengths % and %\n", l1.count, l2.count);
+    }
+}
+
+process_pair :: (f: string, r1: os.ProcessResult, r2: os.ProcessResult) {
+    c1 := r1.exit_code;
+    c2 := r2.exit_code;
+    out1 := r1.output;
+    out2 := r2.output;
+    first1 := first_error_line(r1.errors);
+    first2 := first_error_line(r2.errors);
+    ok := c1 == c2 && str.equal(first1, first2) && (c1 != 0 || str.equal(out1, out2));
+    if ok {
+        STATS.same += 1;
+        if c1 != 0 { STATS.errors += 1; }
+    } else if c1 != 0 && contains_joy2_msg(first1) && (c2 == 0 || same_place(first1, first2)) {
+        STATS.joy2 += 1;
+    } else if c1 != 0 && at_joy2_token(f, first1) {
+        STATS.joy2 += 1;
+    } else {
+        STATS.differ += 1;
+        rel := relative_to_parent(f, os.dir_name(JOY_PATH));
+        print("DIFFER %\n", rel);
+        print("  joy1: exit % %\n", c1, first1);
+        print("  joyc: exit % %\n", c2, first2);
+        if c1 == 0 && c2 == 0 {
+            diff_trees(out1, out2);
+        }
+    }
+}
+
+main :: () -> s64 {
+    JOY_PATH = kit.root();
+    BUILD_DIR = kit.path(JOY_PATH, "build", "joyc");
+    WORK_DIR = kit.path(JOY_PATH, "tests", "work", "joyc");
+    JOY1_PATH = kit.path(JOY_PATH, "build", kit.exe_name("joy1"));
+    BENCH_DIR = kit.path(os.dir_name(JOY_PATH), "joy-tools", "bench-src");
+    ORACLE_PATH = os.join(BUILD_DIR, kit.exe_name("joy1_tree"));
+    CODE_RE = kit.regex(": error E\\d{4}: ");
+    BAD_BYTE_RE = kit.regex("(byte \\d+) (does not start a valid UTF-8 character|is not allowed outside strings and comments)$");
+    JOY2_TOKENS_RE = kit.regex("\\$|@|\\.\\.(?!<)|#(c_abi|run|is_compile_time|if|insert|must_use|caller_location|string|private|no_bounds_check)(?![A-Za-z0-9_])");
+    JOY2_ASSIGN_RE = kit.regex("[(,]\\s*[A-Za-z_][A-Za-z0-9_]*\\s*(:[^,()=;{}]+)?$");
+    PLACE_RE = kit.regex("^(.*):(\\d+):(\\d+): error");
+    PROC_LITERAL_RE = kit.regex("(^|[^A-Za-z0-9_)\\]\\s])\\s*\\(\\s*(\\$?[A-Za-z_][A-Za-z0-9_]*)?$");
+    o := kit.options();
+    CUTS_COUNT = kit.int_option(*o, "--cuts", 20);
+    CHANGES_COUNT = kit.int_option(*o, "--changes", 20);
+    NO_BUILD = kit.flag(*o, "--no-build");
+    joyc_opt := kit.option(*o, "--joyc", "");
+    kit.rest(*o);
+    kit.make_dirs(BUILD_DIR);
+    kit.make_dirs(WORK_DIR);
+    if joyc_opt.count > 0 {
+        JOYC_PATH = resolve_path(joyc_opt);
+    } else {
+        JOYC_PATH = os.join(BUILD_DIR, "joyc_front.exe");
+    }
+    if !NO_BUILD {
+        boot_files: [..]string;
+        for n in kit.names(kit.path(JOY_PATH, "src", "boot0"), ".joy") {
+            q := kit.path(JOY_PATH, "src", "boot0", n);
+            if !os.is_directory(q) { array_add(*boot_files, q); }
+        }
+        sort.sort(boot_files, path_less);
+        j1_files: [..]string;
+        for n in kit.names(kit.path(JOY_PATH, "src", "joy1"), ".joy") {
+            if str.equal(n, "main.joy") { continue; }
+            q := kit.path(JOY_PATH, "src", "joy1", n);
+            if !os.is_directory(q) { array_add(*j1_files, q); }
+        }
+        sort.sort(j1_files, path_less);
+        oracle_files: [..]string;
+        for x in boot_files { array_add(*oracle_files, x); }
+        for x in j1_files { array_add(*oracle_files, x); }
+        array_add(*oracle_files, kit.path(JOY_PATH, "tests", "joyc", "joy1_tree.joy"));
+        build_tool(ORACLE_PATH, oracle_files);
+        if joyc_opt.count == 0 {
+            front_files: [..]string;
+            for n in kit.joyc_files(kit.path(JOY_PATH, "src", "joyc")) {
+                q := kit.path(JOY_PATH, "src", "joyc", n);
+                if !os.is_directory(q) { array_add(*front_files, q); }
+            }
+            sort.sort(front_files, path_less);
+            build_tool(os.join(BUILD_DIR, "joyc_front.exe"), front_files);
+        }
+    }
+    files: [..]string;
+    dirs: [6]string;
+    dirs[0] = "tests/joy0"; dirs[1] = "tests/joy1"; dirs[2] = "src/boot0";
+    dirs[3] = "src/joy1"; dirs[4] = "src/joyc"; dirs[5] = "src/proto";
+    for d in dirs {
+        fs := kit.files_under(resolve_path(os.join(JOY_PATH, d)), ".joy");
+        sort.sort(fs, path_less);
+        for x in fs { array_add(*files, x); }
+    }
+    array_add(*files, kit.path(BENCH_DIR, "big10k", "big10k.joy"));
+    array_add(*files, kit.path(BENCH_DIR, "big100k", "big100k.joy"));
+    RNG = random.make(1234);
+    make_cuts(*files);
+    STATS.same = 0;
+    STATS.errors = 0;
+    STATS.joy2 = 0;
+    STATS.differ = 0;
+    bi := 0;
+    while bi < files.count {
+        cnt := files.count - bi;
+        if cnt > 64 { cnt = 64; }
+        cmds: [..]os.Command;
+        for j in 0..<cnt {
+            f := files[bi + j];
+            c1: os.Command;
+            cw1: [..]string;
+            array_add(*cw1, ORACLE_PATH);
+            array_add(*cw1, f);
+            c1.words = cw1;
+            c1.directory = JOY_PATH;
+            c1.timeout_ms = 0;
+            c1.input = "";
+            array_add(*cmds, c1);
+            c2: os.Command;
+            cw2: [..]string;
+            array_add(*cw2, JOYC_PATH);
+            array_add(*cw2, "tree");
+            array_add(*cw2, f);
+            c2.words = cw2;
+            c2.directory = JOY_PATH;
+            c2.timeout_ms = 0;
+            c2.input = "";
+            array_add(*cmds, c2);
+        }
+        res := os.run_processes(cmds, kit.cpu_count());
+        for j in 0..<cnt {
+            f := files[bi + j];
+            process_pair(f, res[2 * j], res[2 * j + 1]);
+        }
+        bi += cnt;
+    }
+    print("% same (% of them errors), % Joy-2 syntax joy1 rejects, % differ, % files\n",
+          STATS.same, STATS.errors, STATS.joy2, STATS.differ, files.count);
+    if STATS.differ > 0 { return 1; }
+    return 0;
+}

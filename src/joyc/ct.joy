@@ -1,0 +1,1117 @@
+// ct.joy: compile-time execution, #run (docs/plan/joyc-language.md,
+// "Compile-time execution: #run"; spec.md, section 22).
+//
+// "#run expr" is checked like any expression, with no locals visible.
+// Then its IR is built as a small procedure of its own (a declaration of
+// kind RUN, ir_build_run) that stores the value at a result pointer, and
+// the IR interpreter (ir_run.joy) runs it. The value becomes a constant:
+//   - an integer, float, bool, enum, Type or null pointer: the node is
+//     marked F_CK_CONST with its bits;
+//   - a string, slice, array or struct of plain data: its bytes are
+//     copied into a new string of the string table (read-only data in the
+//     program) and the node is marked F_CK_BLOB.
+// "NAME :: #run expr;" keeps the value in the constant's declaration: an
+// integer as an untyped integer constant, a Type as a type constant, any
+// other value with its type (CkDecl, mag).
+//
+// Procedures are checked and their IR is built the first time the
+// interpreter calls them (ir_ct_prepare), so a #run costs only what it
+// uses. Every #run starts with all globals at their first values and
+// with the default context made again by runtime_init. Foreign calls go
+// through the host-call table (ir_ct_foreign): what compile-time code may
+// do, and what it may not (SEC-1). Limits (SEC-2): IR_CT_STEPS steps,
+// IR_CT_MEMORY bytes taken from the heap or VirtualAlloc, IR_MAX_DEPTH
+// nested calls. An error while running stops joyc with one error at the
+// #run (codes E0801 to E0806, check.joy).
+
+IR_CT_STEPS :: 100000000;
+IR_CT_MEMORY :: 0x10000000;     // 256 MB
+
+// The limits of this build: IR_CT_STEPS and IR_CT_MEMORY, or what
+// --run-steps and --run-memory give (build.set_run_limits, bld.joy).
+ir_ct_step_limit: s64 = IR_CT_STEPS;
+ir_ct_mem_limit: s64 = IR_CT_MEMORY;
+
+// Host-call kinds (ir_ckind, per foreign declaration).
+CT_GET_STD :: 1;        // GetStdHandle
+CT_WRITE :: 2;          // WriteFile, WriteConsoleA: standard output or error only
+CT_HEAP_ALLOC :: 3;
+CT_HEAP_REALLOC :: 4;
+CT_HEAP_FREE :: 5;
+CT_VIRTUAL_ALLOC :: 6;
+CT_CREATE_FILE :: 7;    // for reading, inside the folder of the #run's file
+CT_READ_FILE :: 8;      // standard input gives end of file at once
+CT_COMMAND_LINE :: 9;   // the program name only
+CT_EXIT :: 10;          // ExitProcess: an error
+CT_GET_HEAP :: 11;      // GetProcessHeap
+CT_CLOSE :: 12;         // CloseHandle: a file the #run opened
+CT_FILE_SIZE :: 13;     // GetFileSizeEx: a file the #run opened
+CT_VIRTUAL_FREE :: 14;  // memory the #run took
+// 15 to 18, 32 and 33: the build module (bld.joy); 19: the notes module (ct_notes.joy).
+CT_COMMAND_LINE_W :: 38;    // GetCommandLineW: the same in UTF-16
+CT_DENY_WRITE :: 20;
+CT_DENY_PROCESS :: 21;
+CT_DENY_CLOCK :: 22;
+CT_DENY_ENVIRONMENT :: 23;
+CT_DENY_RANDOM :: 24;
+CT_DENY_THREAD :: 25;
+CT_DENY_NETWORK :: 26;
+CT_DENY_OTHER :: 27;
+CT_DENY_DLL :: 28;      // an allowed name, but not from kernel32.dll
+CT_DENY_PARAMS :: 29;   // an allowed name, declared with other parameters
+
+CT_GENERIC_READ :: 0x80000000;
+CT_OPEN_EXISTING :: 3;
+CT_BACKUP_SEMANTICS :: 0x02000000;
+CT_READ_FLAGS :: 0x18000081;    // read-only, normal, random access, sequential scan
+CT_MEM_COMMIT :: 0x1000;
+CT_MEM_RESERVE :: 0x2000;
+CT_MEM_DECOMMIT :: 0x4000;
+CT_MEM_RELEASE :: 0x8000;
+CT_PAGE_READWRITE :: 4;
+
+
+ir_ct_mode: bool;       // the interpreter runs compile-time code now
+ir_ct_ready: bool;
+ir_ct_tok: s64;         // the #run being run
+ir_ct_mem: s64;         // bytes taken by the #run being run
+ir_ct_folder: *u8;      // the folder of its file, with the last '\'
+ir_ct_folder_len: s64;
+ir_ct_cmdline_wide: *u8;    // the command line in UTF-16
+ir_ct_stdin: *u8;
+ir_ct_stdout: *u8;
+ir_ct_stderr: *u8;
+ir_ct_gl_arena: Arena;  // the globals of compile-time code
+ir_ct_gl_list: Arena;   // the declarations of those globals, as u32
+ir_ct_ngl: s64;
+
+// --- The checker's side ---
+
+// Makes global d ready to use: checked, with its type. False if it failed.
+ck_global_ready :: (d: u32) -> bool {
+    dd := *ck_decls[d];
+    if dd.state == 0 {
+        saved := ck_enter(d);
+        dd.state = 1;
+        ck_check_global(d);
+        return ck_leave(saved);
+    }
+    return dd.state != 3;
+}
+
+// Plain data: numbers, bool, enums, Type, and arrays and structs of them.
+ck_run_plain :: (ty: u32) -> bool {
+    k := ty_table[ty].kind;
+    if k == .INT || k == .FLOAT || k == .BOOL || k == .ENUM || k == .TYPE { return true; }
+    if k == .ARRAY { return ck_run_plain(ty_table[ty].elem); }
+    if k == .STRUCT {
+        f := ty_table[ty].fields;
+        while f != 0 {
+            if !ck_run_plain(ty_fields[f].ty) { return false; }
+            f = ty_fields[f].next;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Can a value of type ty be the result of a #run (a constant)?
+ck_run_type_ok :: (ty: u32, t: s64) -> bool {
+    k := ty_table[ty].kind;
+    if k == .POINTER { return true; }   // if it is null: ck_run_result
+    if k == .SLICE && ck_run_plain(ty_table[ty].elem) { return true; }
+    if ck_run_plain(ty) { return true; }
+    ck_fail_type(t, 806, "the result of a #run cannot be of type ", ty, ": only numbers, bool, enums, Type, arrays and structs of those, strings and slices of those, and null pointers can become constants");
+    return false;
+}
+
+// A new string of the string table with the n bytes at p, and a zero
+// after them. Returns its index.
+ck_run_blob :: (p: *u8, n: s64) -> u32 {
+    bytes := arena_alloc(*str_bytes, n + 1);
+    for i in 0..<n { bytes[i] = p[i]; }
+    if str_count * size_of(Str) >= str_arena.committed { arena_commit(*str_arena, (str_count + 1) * size_of(Str)); }
+    strings[str_count] = Str{bytes, n};
+    str_count += 1;
+    return cast(u32) (str_count - 1);
+}
+
+// "#run expr" as an expression: runs it once and marks node e with the
+// value. Returns its type.
+ck_run_expr :: (e: u32, expected: u32) -> u32 {
+    if ck_flag(e, F_CK_CONST) || ck_flag(e, F_CK_BLOB) { return node_type[e]; }
+    t := ck_tok(e);
+    base := ck_local_base;
+    ck_local_base = ck_local_count;     // no locals at compile time
+    ty := ck_value(nodes[e].a, expected);
+    ck_local_base = base;
+    if ty == ty_err || !ck_run_type_ok(ty, t) { return ty_err; }
+    rd := ck_new_decl(.RUN, 0, e, ck_module);
+    ck_decls[rd].ty = ty;
+    buf := ir_ct_run(rd, t);
+    if is_aggregate(ty) {
+        b := buf;
+        n := ty_table[ty].size;
+        if ty_table[ty].kind == .SLICE {
+            b = ir_peek(buf, ir_mem_ty(.PTR));
+            count := cast(s64) ir_peek(buf + 8, .I64);
+            n = 0;
+            if count > 0 && count <= IR_CT_MEMORY { n = count * ty_table[ty_table[ty].elem].size; }
+            if count != 0 && (n == 0 || !ir_ct_mem_ok(b, cast(u64) n, false)) {
+                ck_fail(t, 806, "the result of this #run is a string or slice whose bytes are not memory of the #run");
+                return ty_err;
+            }
+        }
+        ck_set_flag(e, F_CK_BLOB);
+        node_ref[e] = ck_run_blob(cast(*u8) cast(s64) b, n);
+    } else {
+        bits := ir_peek(buf, ir_mem_ty(ir_ty_of(ty)));
+        if ty_table[ty].kind == .POINTER && bits != 0 {
+            ck_fail(t, 806, "the result of this #run is a pointer that is not null; a pointer cannot become a constant");
+            return ty_err;
+        }
+        ck_mark_const(e, false, bits);
+    }
+    node_type[e] = ty;
+    return ty;
+}
+
+// The value of an integer #run node e into cv_neg and cv_mag.
+ck_run_int :: (e: u32, ty: u32) {
+    bits := ck_consts[node_ref[e]].bits;
+    v := ir_sx(bits, ir_ty_of(ty));
+    if ty_table[ty].signed && v < 0 {
+        cv_set(true, 0 - cast(u64) v);
+    } else {
+        cv_set(false, bits);
+    }
+}
+
+// "#run expr" where an integer constant is needed (an array size).
+ck_run_fold :: (e: u32) -> bool {
+    ty := ck_run_expr(e, 0);
+    if ty == ty_err { return false; }
+    if !is_int(ty) {
+        ck_fail_type(ck_tok(e), 705, "the result of this #run is of type ", ty, ", not an integer");
+        return false;
+    }
+    ck_run_int(e, ty);
+    return true;
+}
+
+// "NAME :: #run expr;": constant declaration d gets the value of RUN
+// node a.
+ck_run_const :: (d: u32, a: u32) {
+    ty := ck_run_expr(a, 0);
+    if ty == ty_err {
+        ck_failed();
+        return;
+    }
+    dd := *ck_decls[d];
+    if is_int(ty) {
+        ck_run_int(a, ty);
+        dd.neg = cv_neg;
+        dd.mag = cv_mag;
+        return;
+    }
+    dd.ty = ty;
+    dd.neg = false;
+    if is_aggregate(ty) {
+        dd.mag = cast(u64) node_ref[a];
+    } else {
+        dd.mag = ck_consts[node_ref[a]].bits;
+    }
+}
+
+// A top-level "#run expr;": runs for its effects, after every declaration
+// and body is checked, in source order.
+ck_run_top :: (n: u32) {
+    if nodes[n].kind != .D_RUN { return; }
+    ck_module = src_files[token_file(ck_tok(n))].module;
+    ck_inst_cur = 0;
+    ck_cur = 0;
+    ck_proc = 0;
+    ck_silent = false;
+    ck_local_count = 0;
+    ck_local_base = 0;
+    if ck_expr(nodes[n].a, 0) == ty_err { return; }
+    rd := ck_new_decl(.RUN, 0, n, ck_module);
+    ir_ct_run(rd, ck_tok(n));
+}
+
+// --- The IR of a #run ---
+
+// The procedure of #run declaration rd: parameter 0 is the context,
+// parameter 1 the address for the result.
+ir_build_run :: (rd: u32) {
+    n := ck_decls[rd].node;
+    e := nodes[n].a;
+    ty := ck_decls[rd].ty;
+    ir_init_proc();
+    ir_proc = rd;
+    ir_ndefers = 0;
+    ir_fail_blk = 0;
+    ir_loop_top = 0;
+    ir_no_bounds = 0;
+    ir_hidden = 0;
+    ir_ctx = ir_emit_in(1, .PARAM, .PTR, 0, 0, 0);
+    res := ir_emit_in(1, .PARAM, .PTR, 1, 0, 0);
+    et := node_type[e];
+    if ty != 0 {
+        ir_store_expr(res, e, ty);
+    } else if nodes[e].kind == .CALL {
+        ir_call(e);
+    } else if et != 0 && is_aggregate(et) {
+        ir_agg(e);
+    } else {
+        ir_expr(e);
+    }
+    if ir_cur != 0 { ir_return(0); }
+    ir_end_fail_block();
+    ir_finish();
+}
+
+// --- Running ---
+
+// Sets up the state of compile-time code: the interpreter, the arenas
+// of globals, heap, pages, reserved ranges and files, the process heap,
+// the command line (the program name only) and the standard handles.
+ir_ct_init :: () {
+    ir_ct_ready = true;
+    if arena_low_none { ir_ct_fail(801, "a #run cannot run in a build for wasm32-wasi on this system: joyc has no memory whose addresses fit pointers of 4 bytes", "", ""); }
+    ir_interp_init();
+    arena_init_low(*ir_ct_gl_arena, 0x10000000);
+    arena_init(*ir_ct_gl_list);
+    ir_ct_ngl = 0;
+    arena_init(*ir_ct_heap.a);
+    arena_init(*ir_ct_pages.a);
+    arena_init(*ir_ct_resv.a);
+    arena_init(*ir_ct_files);
+    ir_ct_proc_heap = GetProcessHeap();
+    if target_ptr == 4 { ir_ct_proc_heap = cast(*u8) 1; }   // ct_heap_new does not use it
+    // The command line: the program name only, as joyc run gives it when
+    // there are no arguments. With the strings, so compile-time code may
+    // read it.
+    ir_cmdline = arena_alloc(*str_bytes, cstr_len(src_files[0].path) + 3);
+    ir_cmdline[ir_cmd_word(0, src_files[0].path)] = 0;
+    wide := to_wide(ir_cmdline);
+    n := 0;
+    while wide[n] != 0 { n += 1; }
+    str_bytes.used = round_up(str_bytes.used, 8);
+    ir_ct_cmdline_wide = arena_alloc(*str_bytes, n * 2 + 2);
+    ir_copy_bytes(cast(u64) cast(s64) ir_ct_cmdline_wide, cast(u64) cast(s64) wide, n * 2 + 2);
+    ir_ct_stdin = GetStdHandle(-10);
+    ir_ct_stdout = GetStdHandle(STD_OUTPUT);
+    ir_ct_stderr = GetStdHandle(STD_ERROR);
+}
+
+// Runs #run declaration rd, whose #run is at token t. Returns the address
+// of its result.
+ir_ct_run :: (rd: u32, t: s64) -> u64 {
+    if !ir_ct_ready { ir_ct_init(); }
+    if !ck_global_ready(ck_rt_default) { ir_ct_abort(); }
+    // A #run may start while another runs (a body checked on demand): keep
+    // the other's state and globals.
+    was_ct := ir_ct_mode;
+    saved_tok := ir_ct_tok;
+    saved_steps := ir_steps_left;
+    saved_folder := ir_ct_folder;
+    saved_folder_len := ir_ct_folder_len;
+    saved_ngl := ir_ct_ngl;
+    saved_used := ir_ct_gl_arena.used;
+    copy: *u8 = null;
+    if was_ct {
+        copy = arena_alloc(*misc, saved_used);
+        for i in 0..<saved_used { copy[i] = ir_ct_gl_arena.base[i]; }
+    }
+    ir_ct_mode = true;
+    ir_ct_tok = t;
+    ir_steps_left = ir_ct_step_limit;
+    // A #run started by another shares its memory limit.
+    if !was_ct { ir_ct_mem = 0; }
+    ir_ct_set_folder(t);
+    ir_run_room();
+    ir_decl_room();
+    ir_build_run(rd);
+    ir_lower_proc();
+    ir_ct_reset_globals(0);
+    size := 16;
+    ty := ck_decls[rd].ty;
+    if ty != 0 && ty_table[ty].size > size { size = ty_table[ty].size; }
+    // The result goes where compile-time code may write.
+    buf := cast(u64) cast(s64) arena_alloc(*ir_ct_gl_arena, size);
+    no_args: u64 = 0;
+    ir_exec(ck_rt_init, *no_args);
+    args: [2]u64;
+    args[0] = ir_global_addr(ck_rt_default);
+    args[1] = buf;
+    ir_exec(rd, *args[0]);
+    if was_ct {
+        for i in 0..<saved_used { ir_ct_gl_arena.base[i] = copy[i]; }
+        ir_ct_reset_globals(saved_ngl);
+    }
+    ir_ct_mode = was_ct;
+    ir_ct_tok = saved_tok;
+    ir_steps_left = saved_steps;
+    ir_ct_folder = saved_folder;
+    ir_ct_folder_len = saved_folder_len;
+    return buf;
+}
+
+// The folder of the file of token t, which compile-time code may read.
+ir_ct_set_folder :: (t: s64) {
+    full := src_files[token_file(t)].full;
+    n := cstr_len(full);
+    while n > 0 && full[n - 1] != #char "\\" && full[n - 1] != #char "/" { n -= 1; }
+    ir_ct_folder = full;
+    ir_ct_folder_len = n;
+}
+
+// Builds and lowers procedure d the first time compile-time code calls it.
+ir_ct_prepare :: (d: u32) {
+    if !ir_ct_mode { ir_rt_error("a procedure has no code"); }
+    ir_run_room();
+    ir_decl_room();
+    if ck_is_entry(d) {
+        ir_build_entry(d);
+        ir_lower_proc();
+        return;
+    }
+    n := ck_decls[d].node;
+    if !ck_signature(d) { ir_ct_abort(); }
+    ck_check_body(n);
+    if ck_decls[d].body != 1 { ir_ct_abort(); }
+    ir_run_room();
+    ir_decl_room();
+    ir_build_proc(n);
+    ir_lower_proc();
+    // Checking the body may have made types: they get entries.
+    if ti_ct_started { ti_ct_sync(); }
+}
+
+// The address of global d. Compile-time code gets it on first use, with
+// its first value.
+ir_global_addr :: (d: u32) -> u64 {
+    if ir_ct_mode && ir_gaddr[d] == 0 {
+        if ck_decls[d].state != 2 { ir_internal(ck_decls[d].node, "a global used at compile time is not checked"); }
+        ty := ck_decls[d].ty;
+        p := arena_alloc(*ir_ct_gl_arena, round_up(ty_table[ty].size, 8));
+        ir_gaddr[d] = cast(u64) cast(s64) p;
+        ir_global_set(d, ir_gaddr[d]);
+        ir_ct_global_extra(d);
+        ir_room(*ir_ct_gl_list, ir_ct_ngl, 4);
+        (cast(*u32) ir_ct_gl_list.base)[ir_ct_ngl] = d;
+        ir_ct_ngl += 1;
+    }
+    return ir_gaddr[d];
+}
+
+// Gives the compile-time globals from number first on their first values.
+ir_ct_reset_globals :: (first: s64) {
+    list := cast(*u32) ir_ct_gl_list.base;
+    for i in first..<ir_ct_ngl {
+        d := list[i];
+        ir_zero_bytes(ir_gaddr[d], ty_table[ck_decls[d].ty].size);
+        ir_global_set(d, ir_gaddr[d]);
+        ir_ct_global_extra(d);
+    }
+}
+
+// The runtime's runtime_type_infos points at the compile-time type info
+// table (ir_typeinfo.joy), which every #run may read.
+ir_ct_global_extra :: (d: u32) {
+    if d == ck_rt_type_infos { (cast(*u64) cast(s64) ir_gaddr[d]).* = ti_ct_table(); }
+}
+
+// The #run cannot go on: the errors were reported.
+ir_ct_abort :: () {
+    if error_count == 0 { ir_ct_fail(805, "this #run cannot run: a procedure it calls has an error", "", ""); }
+    exit(EXIT_COMPILE_ERROR);
+}
+
+// One error at the #run being run, then joyc stops.
+ir_ct_fail :: (code: s64, before: *u8, name: *u8, after: *u8) {
+    err_quiet = false;
+    err_begin(ir_ct_tok, code);
+    err_text(before);
+    err_text(name);
+    err_text(after);
+    err_finish();
+    exit(EXIT_COMPILE_ERROR);
+}
+
+// --- Memory that compile-time code owns ---
+//
+// Compile-time code runs on real memory (D31), so every load, store, copy
+// and zero it does, and every pointer it gives a host call, is checked
+// (ir_ct_access): it may use the interpreter's stack, the compile-time
+// globals (and the result of the #run), the blocks it took from the heap
+// and the pages it committed with VirtualAlloc; it may read the bytes of
+// the program's strings. Anything else stops the #run with E0805, so it
+// can neither crash joyc nor change joyc's own data.
+
+IR_CT_ADDRESS :: 0x400000000;   // 16 GB of reserved address space
+IR_PAGE :: 4096;
+
+// Ranges [start, end) as pairs of u64 in an arena, sorted by start, not
+// overlapping.
+CtRanges :: struct {
+    a: Arena;
+    n: s64;
+}
+
+ir_ct_heap: CtRanges;       // blocks from HeapAlloc and HeapReAlloc
+ir_ct_pages: CtRanges;      // pages committed by VirtualAlloc
+ir_ct_resv: CtRanges;       // address space reserved by VirtualAlloc
+ir_ct_resv_bytes: s64;
+ir_ct_hit_lo: u64;          // the range the last check found
+ir_ct_hit_hi: u64;
+ir_ct_files: Arena;         // handles of the files compile-time code opened
+ir_ct_nfiles: s64;
+ir_ct_proc_heap: *u8;
+ir_ct_ffolder: *u8;         // the final path of the folder ir_ct_ffolder_for names
+ir_ct_ffolder_len: s64;
+ir_ct_ffolder_for: *u8;
+ir_ct_ffolder_for_len: s64;
+
+// The pairs [start, end) of the ranges of r, as an array of u64.
+ir_ct_pairs :: (r: *CtRanges) -> *u64 { return cast(*u64) r.a.base; }
+
+// The index of the last range of r that starts at or below x, or -1.
+ir_ct_find :: (r: *CtRanges, x: u64) -> s64 {
+    q := ir_ct_pairs(r);
+    lo := 0;
+    hi := r.n;
+    while lo < hi {
+        m := (lo + hi) / 2;
+        if q[m * 2] <= x { lo = m + 1; } else { hi = m; }
+    }
+    return lo - 1;
+}
+
+// Inserts the range [s, e) at index i of r, and moves the later ranges
+// up by one.
+ir_ct_insert :: (r: *CtRanges, i: s64, s: u64, e: u64) {
+    ir_room(*r.a, r.n * 2 + 2, 8);
+    q := ir_ct_pairs(r);
+    j := r.n;
+    while j > i {
+        q[j * 2] = q[j * 2 - 2];
+        q[j * 2 + 1] = q[j * 2 - 1];
+        j -= 1;
+    }
+    q[i * 2] = s;
+    q[i * 2 + 1] = e;
+    r.n += 1;
+}
+
+// Removes the range at index i of r, and moves the later ranges down by
+// one. It clears the cached range (ir_ct_hit_lo, ir_ct_hit_hi).
+ir_ct_delete :: (r: *CtRanges, i: s64) {
+    q := ir_ct_pairs(r);
+    for j in i..<r.n - 1 {
+        q[j * 2] = q[j * 2 + 2];
+        q[j * 2 + 1] = q[j * 2 + 3];
+    }
+    r.n -= 1;
+    ir_ct_hit_lo = 0;
+    ir_ct_hit_hi = 0;
+}
+
+// Is [x, x + n) inside one range of r?
+ir_ct_inside :: (r: *CtRanges, x: u64, n: u64) -> bool {
+    i := ir_ct_find(r, x);
+    if i < 0 { return false; }
+    q := ir_ct_pairs(r);
+    if x + n > q[i * 2 + 1] { return false; }
+    ir_ct_hit_lo = q[i * 2];
+    ir_ct_hit_hi = q[i * 2 + 1];
+    return true;
+}
+
+// The index of the range of r that starts at x, or -1.
+ir_ct_starting :: (r: *CtRanges, x: u64) -> s64 {
+    i := ir_ct_find(r, x);
+    if i >= 0 && ir_ct_pairs(r)[i * 2] == x { return i; }
+    return -1;
+}
+
+// The smaller of a and b.
+ir_ct_min :: (a: u64, b: u64) -> u64 { if a < b { return a; } return b; }
+// The larger of a and b.
+ir_ct_max :: (a: u64, b: u64) -> u64 { if a > b { return a; } return b; }
+
+// Adds [s, e) to r, joined with the ranges it overlaps or touches.
+// Returns the number of bytes that were not in r before.
+ir_ct_add :: (r: *CtRanges, s: u64, e: u64) -> u64 {
+    i := ir_ct_find(r, s);
+    if i < 0 {
+        i = 0;
+    } else if ir_ct_pairs(r)[i * 2 + 1] < s {
+        i += 1;
+    }
+    ns := s;
+    ne := e;
+    had: u64 = 0;
+    while i < r.n && ir_ct_pairs(r)[i * 2] <= e {
+        q := ir_ct_pairs(r);
+        a0 := q[i * 2];
+        a1 := q[i * 2 + 1];
+        lo := ir_ct_max(a0, s);
+        hi := ir_ct_min(a1, e);
+        if hi > lo { had += hi - lo; }
+        ns = ir_ct_min(ns, a0);
+        ne = ir_ct_max(ne, a1);
+        ir_ct_delete(r, i);
+    }
+    ir_ct_insert(r, i, ns, ne);
+    return (e - s) - had;
+}
+
+// Takes [s, e) out of r. Returns the number of bytes taken out.
+ir_ct_cut :: (r: *CtRanges, s: u64, e: u64) -> u64 {
+    i := ir_ct_find(r, s);
+    if i < 0 {
+        i = 0;
+    } else if ir_ct_pairs(r)[i * 2 + 1] <= s {
+        i += 1;
+    }
+    gone: u64 = 0;
+    while i < r.n && ir_ct_pairs(r)[i * 2] < e {
+        q := ir_ct_pairs(r);
+        a0 := q[i * 2];
+        a1 := q[i * 2 + 1];
+        gone += ir_ct_min(a1, e) - ir_ct_max(a0, s);
+        ir_ct_hit_lo = 0;
+        ir_ct_hit_hi = 0;
+        if a0 < s && a1 > e {
+            q[i * 2 + 1] = s;
+            ir_ct_insert(r, i + 1, e, a1);
+            return gone;
+        }
+        if a0 < s {
+            q[i * 2 + 1] = s;
+            i += 1;
+        } else if a1 > e {
+            q[i * 2] = e;
+            i += 1;
+        } else {
+            ir_ct_delete(r, i);
+        }
+    }
+    return gone;
+}
+
+// Is [x, e) inside the first size bytes of arena a?
+ir_ct_in_arena :: (a: *Arena, x: u64, e: u64, size: s64) -> bool {
+    b := cast(u64) cast(s64) a.base;
+    return a.base != null && x >= b && e <= b + cast(u64) size;
+}
+
+// May compile-time code read (or, if write, write) the n bytes at x?
+ir_ct_mem_ok :: (x: u64, n: u64, write: bool) -> bool {
+    e := x + n;
+    if e < x || x == 0 { return false; }
+    if x >= ir_ct_hit_lo && e <= ir_ct_hit_hi { return true; }
+    if ir_ct_in_arena(*ir_istack, x, e, ir_istack.committed) { return true; }
+    if ir_ct_in_arena(*ir_ct_gl_arena, x, e, ir_ct_gl_arena.used) { return true; }
+    if !write && ir_ct_in_arena(*str_bytes, x, e, str_bytes.used) { return true; }
+    if !write && ir_ct_in_arena(*ir_ct_ti, x, e, ir_ct_ti.used) { return true; }
+    if !write && ir_ct_in_arena(*ir_ct_ti_data, x, e, ir_ct_ti_data.used) { return true; }
+    return ir_ct_inside(*ir_ct_heap, x, n) || ir_ct_inside(*ir_ct_pages, x, n);
+}
+
+// Stops the #run unless it owns the n bytes at x.
+ir_ct_access :: (x: u64, n: s64, write: bool) {
+    if n <= 0 || ir_ct_mem_ok(x, cast(u64) n, write) { return; }
+    if write { ir_ct_fail(805, "this #run stopped: it writes memory that is not its own (a bad pointer?)", "", ""); }
+    ir_ct_fail(805, "this #run stopped: it reads memory that is not its own (a bad pointer?)", "", "");
+}
+
+// The same for a pointer that host call d gets.
+ir_ct_host_access :: (d: u32, x: u64, n: s64, write: bool) {
+    if n <= 0 || ir_ct_mem_ok(x, cast(u64) n, write) { return; }
+    dll, fname := ir_foreign_names(d);
+    ir_ct_fail(805, "this #run stopped: it gives '", fname, "' memory that is not its own (a bad pointer?)");
+}
+
+// A string that host call d reads: it must end inside memory the #run owns.
+ir_ct_host_cstr :: (d: u32, x: u64) {
+    i: u64 = 0;
+    while true {
+        ir_ct_host_access(d, x + i, 1, false);
+        if (cast(*u8) cast(s64) (x + i)).* == 0 { return; }
+        i += 1;
+    }
+}
+
+// Counts n more bytes of memory used by the #run. Over the limit it
+// reports E0803 and stops the compiler.
+ir_ct_take :: (n: u64) {
+    if n > cast(u64) ir_ct_mem_limit || ir_ct_mem + cast(s64) n > ir_ct_mem_limit {
+        err_quiet = false;
+        err_begin(ir_ct_tok, 803);
+        err_text("this #run takes more than ");
+        if ir_ct_mem_limit % 0x100000 == 0 {
+            err_dec(ir_ct_mem_limit / 0x100000);
+            err_text(" MB");
+        } else {
+            err_dec(ir_ct_mem_limit);
+            err_text(" bytes");
+        }
+        err_text(" of memory (the limit of a #run)");
+        err_finish();
+        exit(EXIT_COMPILE_ERROR);
+    }
+    ir_ct_mem += cast(s64) n;
+}
+
+// Gives back n bytes of the memory used by the #run (see ir_ct_take).
+ir_ct_give :: (n: u64) { ir_ct_mem -= cast(s64) n; }
+
+// The step limit is used up: E0802.
+ir_ct_steps_fail :: () {
+    err_quiet = false;
+    err_begin(ir_ct_tok, 802);
+    err_text("this #run runs more than ");
+    err_dec(ir_ct_step_limit);
+    err_text(" steps (the limit of a #run); does it loop for ever?");
+    err_finish();
+    exit(EXIT_COMPILE_ERROR);
+}
+
+// What a heap block of n bytes costs: the heap rounds to 16 and adds a header.
+ir_ct_heap_cost :: (n: u64) -> u64 { return (n + 31) & ~cast(u64) 15; }
+
+// x rounded down to a multiple of IR_PAGE.
+ir_ct_page_down :: (x: u64) -> u64 { return x & ~cast(u64) (IR_PAGE - 1); }
+// x rounded up to a multiple of IR_PAGE.
+ir_ct_page_up :: (x: u64) -> u64 { return (x + cast(u64) (IR_PAGE - 1)) & ~cast(u64) (IR_PAGE - 1); }
+
+// Handles of files that compile-time code opened.
+ir_ct_file_index :: (h: u64) -> s64 {
+    f := cast(*u64) ir_ct_files.base;
+    for i in 0..<ir_ct_nfiles {
+        if f[i] == h { return i; }
+    }
+    return -1;
+}
+
+// Does nothing if handle h is a file that compile-time code opened.
+// Otherwise stops with E0801 for the foreign procedure d.
+ir_ct_own_file :: (d: u32, h: u64) {
+    if ir_ct_file_index(h) >= 0 { return; }
+    dll, fname := ir_foreign_names(d);
+    ir_ct_deny(dll, fname, ": compile-time code may use only the files it opened");
+}
+
+// The final path of the folder of the #run's file (links followed), for
+// the check of files it opens.
+ir_ct_final_folder :: () -> bool {
+    if ir_ct_ffolder_for == ir_ct_folder && ir_ct_ffolder_for_len == ir_ct_folder_len { return ir_ct_ffolder_len > 0; }
+    ir_ct_ffolder_for = ir_ct_folder;
+    ir_ct_ffolder_for_len = ir_ct_folder_len;
+    ir_ct_ffolder_len = 0;
+    dir := arena_alloc(*misc, ir_ct_folder_len + 1);
+    for i in 0..<ir_ct_folder_len { dir[i] = ir_ct_folder[i]; }
+    h := CreateFileA(dir, 0, 7, null, CT_OPEN_EXISTING, CT_BACKUP_SEMANTICS, null);
+    if cast(s64) h == -1 { return false; }
+    ir_ct_ffolder = file_final_path(h);
+    CloseHandle(h);
+    if ir_ct_ffolder == null { return false; }
+    n := cstr_len(ir_ct_ffolder);
+    while n > 0 && dbg_fold(ir_ct_ffolder[n - 1]) == 92 { n -= 1; }
+    ir_ct_ffolder_len = n;
+    return true;
+}
+
+// Is the file open as h inside the folder, after links are followed?
+ir_ct_final_inside :: (h: *u8) -> bool {
+    if !ir_ct_final_folder() { return false; }
+    path := file_final_path(h);
+    if path == null || cstr_len(path) <= ir_ct_ffolder_len { return false; }
+    for i in 0..<ir_ct_ffolder_len {
+        if dbg_fold(path[i]) != dbg_fold(ir_ct_ffolder[i]) { return false; }
+    }
+    return dbg_fold(path[ir_ct_ffolder_len]) == 92;
+}
+
+// --- The host-call table ---
+
+// The byte c, with a capital letter changed to a small letter.
+ir_lower_byte :: (c: u8) -> u8 {
+    if c >= #char "A" && c <= #char "Z" { return c + 32; }
+    return c;
+}
+
+// Does DLL name dll start with lib, case ignored?
+ir_dll_is :: (dll: *u8, lib: *u8) -> bool {
+    i := 0;
+    while lib[i] != 0 {
+        if ir_lower_byte(dll[i]) != lib[i] { return false; }
+        i += 1;
+    }
+    return dll[i] == 0 || dll[i] == #char ".";
+}
+
+// Is DLL name dll exactly lib or lib.dll, case ignored?
+ir_dll_exact :: (dll: *u8, lib: *u8) -> bool {
+    i := 0;
+    while lib[i] != 0 {
+        if ir_lower_byte(dll[i]) != lib[i] { return false; }
+        i += 1;
+    }
+    if dll[i] == 0 { return true; }
+    return dll[i] == #char "." && ir_lower_byte(dll[i + 1]) == #char "d" && ir_lower_byte(dll[i + 2]) == #char "l"
+        && ir_lower_byte(dll[i + 3]) == #char "l" && dll[i + 4] == 0;
+}
+
+// The host-call kind of the Windows procedure named fname: one that
+// compile-time code may call (CT_...) or the reason it may not
+// (CT_DENY_...).
+ir_ct_kind_of :: (fname: *u8) -> s64 {
+    if same_cstr(fname, "GetStdHandle") { return CT_GET_STD; }
+    if same_cstr(fname, "GetProcessHeap") { return CT_GET_HEAP; }
+    if same_cstr(fname, "CloseHandle") { return CT_CLOSE; }
+    if same_cstr(fname, "GetFileSizeEx") { return CT_FILE_SIZE; }
+    if same_cstr(fname, "VirtualFree") { return CT_VIRTUAL_FREE; }
+    if same_cstr(fname, "WriteFile") || same_cstr(fname, "WriteConsoleA") { return CT_WRITE; }
+    if same_cstr(fname, "HeapAlloc") { return CT_HEAP_ALLOC; }
+    if same_cstr(fname, "HeapReAlloc") { return CT_HEAP_REALLOC; }
+    if same_cstr(fname, "HeapFree") { return CT_HEAP_FREE; }
+    if same_cstr(fname, "VirtualAlloc") { return CT_VIRTUAL_ALLOC; }
+    if same_cstr(fname, "CreateFileA") { return CT_CREATE_FILE; }
+    if same_cstr(fname, "ReadFile") { return CT_READ_FILE; }
+    if same_cstr(fname, "GetCommandLineA") { return CT_COMMAND_LINE; }
+    if same_cstr(fname, "GetCommandLineW") { return CT_COMMAND_LINE_W; }
+    if same_cstr(fname, "ExitProcess") { return CT_EXIT; }
+    if same_cstr(fname, "DeleteFileA") || same_cstr(fname, "CreateDirectoryA") || same_cstr(fname, "MoveFileA") { return CT_DENY_WRITE; }
+    if same_cstr(fname, "CreateProcessA") || same_cstr(fname, "WinExec") || same_cstr(fname, "ShellExecuteA") { return CT_DENY_PROCESS; }
+    if same_cstr(fname, "GetTickCount") || same_cstr(fname, "GetTickCount64") || same_cstr(fname, "QueryPerformanceCounter")
+        || same_cstr(fname, "GetSystemTime") || same_cstr(fname, "GetSystemTimeAsFileTime") || same_cstr(fname, "GetLocalTime") {
+        return CT_DENY_CLOCK;
+    }
+    if same_cstr(fname, "GetEnvironmentVariableA") || same_cstr(fname, "GetEnvironmentStringsA") { return CT_DENY_ENVIRONMENT; }
+    if same_cstr(fname, "BCryptGenRandom") || same_cstr(fname, "SystemFunction036") { return CT_DENY_RANDOM; }
+    if same_cstr(fname, "CreateThread") { return CT_DENY_THREAD; }
+    return CT_DENY_OTHER;
+}
+
+// The number of parameters Windows gives an allowed procedure of kind k.
+ir_ct_arity :: (k: s64) -> s64 {
+    if k == CT_COMMAND_LINE || k == CT_COMMAND_LINE_W || k == CT_GET_HEAP { return 0; }
+    if k == CT_EXIT || k == CT_GET_STD || k == CT_CLOSE { return 1; }
+    if k == CT_FILE_SIZE { return 2; }
+    if k == CT_HEAP_ALLOC || k == CT_HEAP_FREE || k == CT_VIRTUAL_FREE { return 3; }
+    if k == CT_HEAP_REALLOC || k == CT_VIRTUAL_ALLOC { return 4; }
+    if k == CT_CREATE_FILE { return 7; }
+    return 5;   // CT_WRITE, CT_READ_FILE
+}
+
+// The host-call kind of foreign procedure d. Procedures of the joyc
+// library are the notes and build calls. Other allowed ones must come
+// from kernel32 and have the right number of parameters; network
+// libraries are denied.
+ir_ct_classify :: (d: u32) -> u8 {
+    dll, fname := ir_foreign_names(d);
+    // The build module's procedures (lib/build, bld.joy).
+    // The notes module's (lib/notes, ct_notes.joy).
+    if ir_dll_exact(dll, "joyc") {
+        nk := nt_kind(fname, cast(s64) ty_table[ck_decls[d].ty].count);
+        if nk != CT_DENY_OTHER { return cast(u8) nk; }
+        return cast(u8) bld_kind(fname, cast(s64) ty_table[ck_decls[d].ty].count);
+    }
+    if ir_dll_exact(dll, "wasi_snapshot_preview1") || ir_dll_exact(dll, "wasm") { return CT_WASI; }
+    if tg_is_syscall(cast(s64) d) { return CT_LINUX; }
+    if target_os == TARGET_MACOS && (ir_dll_exact(dll, "system") || ir_dll_exact(dll, "c")) { return CT_LINUX; }
+    if ir_dll_is(dll, "ws2_32") || ir_dll_is(dll, "wininet") || ir_dll_is(dll, "winhttp") { return CT_DENY_NETWORK; }
+    k := ir_ct_kind_of(fname);
+    if k < CT_DENY_WRITE {
+        // An allowed procedure is kernel32's, declared with its real
+        // parameters.
+        if !ir_dll_exact(dll, "kernel32") { return CT_DENY_DLL; }
+        if cast(s64) ty_table[ck_decls[d].ty].count != ir_ct_arity(k) { return CT_DENY_PARAMS; }
+    }
+    return cast(u8) k;
+}
+
+// "this #run calls 'name': compile-time code may not <what>".
+// Stops with E0801: "this #run calls 'f' (dll): <what>".
+ir_ct_deny :: (dll: *u8, fname: *u8, what: *u8) {
+    err_quiet = false;
+    err_begin(ir_ct_tok, 801);
+    err_text("this #run calls '");
+    err_text(fname);
+    err_text("' (");
+    err_text(dll);
+    err_text(")");
+    err_text(what);
+    err_finish();
+    exit(EXIT_COMPILE_ERROR);
+}
+
+// Stops with E0801 for the foreign procedure d, with the reason what.
+ir_ct_deny_here :: (d: u32, what: *u8) {
+    dll, fname := ir_foreign_names(d);
+    ir_ct_deny(dll, fname, what);
+}
+
+// The heap a heap call names must be the process heap.
+ir_ct_heap_args :: (d: u32, v: *u64, flags: u64) {
+    if v[0] != cast(u64) cast(s64) ir_ct_proc_heap { ir_ct_deny_here(d, ": compile-time code may use only the process heap"); }
+    if (v[1] & ~flags) != 0 { ir_ct_deny_here(d, ": compile-time code may not use these heap flags"); }
+}
+
+// The heap block of compile-time code that starts at p.
+ir_ct_heap_block :: (d: u32, p: u64) -> s64 {
+    i := ir_ct_starting(*ir_ct_heap, p);
+    if i < 0 { ir_ct_host_access(d, 0, 1, false); }
+    return i;
+}
+
+// A foreign call of compile-time code: through the host-call table.
+ir_ct_foreign :: (d: u32, v: *u64, n: s64) -> u64 {
+    if ir_ckind[d] == 0 { ir_ckind[d] = ir_ct_classify(d); }
+    k := cast(s64) ir_ckind[d];
+    if k >= CT_DENY_WRITE && k <= BLD_DENY { ir_ct_deny_kind(d, k); }
+    if k == CT_LINUX { return lx_call(d, v, n); }
+    if k == CT_WASI { return ws_call(d, v, n); }
+    if k == CT_EXIT { ir_ct_exited(d, v[0]); }
+    if k == CT_COMMAND_LINE { return cast(u64) cast(s64) ir_cmdline; }
+    if k == CT_COMMAND_LINE_W { return cast(u64) cast(s64) ir_ct_cmdline_wide; }
+    if k == CT_GET_HEAP { return cast(u64) cast(s64) ir_ct_proc_heap; }
+    if k == CT_GET_STD { return cast(u64) cast(s64) GetStdHandle(cast(s32) v[0]); }
+    if (k >= BLD_ADD_FILE && k <= BLD_SET_LIMITS) || k == BLD_SET_KIND || k == BLD_SET_DEBUG || k == BLD_SET_CHECK || k == BLD_SET_TARGET || k == BLD_HOST_OS { return bld_call(d, k, v); }
+    if k == CT_NOTES { return nt_call(d, v, n); }
+    if k == CT_WRITE || k == CT_READ_FILE || k == CT_FILE_SIZE || k == CT_CLOSE { return ir_ct_file_call(d, v, k); }
+    if k == CT_CREATE_FILE { return ir_ct_create_file(d, v); }
+    if k == CT_HEAP_ALLOC || k == CT_HEAP_REALLOC || k == CT_HEAP_FREE { return ir_ct_heap_call(d, v, k); }
+    if k == CT_VIRTUAL_ALLOC { return ir_ct_virtual_alloc(d, v); }
+    return ir_ct_virtual_free(d, v);
+}
+
+// The #run called d, which ends the program, with exit code code: E0805.
+ir_ct_exited :: (d: u32, code: u64) {
+    dll, fname := ir_foreign_names(d);
+    err_quiet = false;
+    err_begin(ir_ct_tok, 805);
+    err_text("this #run stopped: it called ");
+    err_text(fname);
+    err_text("(");
+    err_dec(cast(s64) cast(u32) code);
+    err_text(")");
+    err_finish();
+    exit(EXIT_COMPILE_ERROR);
+}
+
+// Stops the #run that calls foreign procedure d, which host-call kind k
+// denies, with the reason.
+ir_ct_deny_kind :: (d: u32, k: s64) {
+    if k == CT_DENY_WRITE { ir_ct_deny_here(d, ": compile-time code may not write files"); }
+    if k == CT_DENY_PROCESS { ir_ct_deny_here(d, ": compile-time code may not start processes"); }
+    if k == CT_DENY_CLOCK { ir_ct_deny_here(d, ": compile-time code may not read the clock"); }
+    if k == CT_DENY_ENVIRONMENT { ir_ct_deny_here(d, ": compile-time code may not read the environment"); }
+    if k == CT_DENY_RANDOM { ir_ct_deny_here(d, ": compile-time code may not get random numbers"); }
+    if k == CT_DENY_THREAD { ir_ct_deny_here(d, ": compile-time code may not start threads"); }
+    if k == CT_DENY_NETWORK { ir_ct_deny_here(d, ": compile-time code may not use the network"); }
+    if k == CT_DENY_DLL { ir_ct_deny_here(d, ": compile-time code may call it only from kernel32.dll"); }
+    if k == CT_DENY_PARAMS { ir_ct_deny_here(d, ": it is not declared with the parameters Windows gives it, so compile-time code may not call it"); }
+    if k == BLD_DENY { ir_ct_deny_here(d, ": the build module works only in the configure of build.joy, with \"joy build\" and no input files"); }
+    ir_ct_deny_here(d, ": compile-time code may not call this foreign procedure");
+}
+
+// WriteFile, ReadFile, GetFileSizeEx and CloseHandle (kind k) of
+// compile-time code: checked, then called.
+ir_ct_file_call :: (d: u32, v: *u64, k: s64) -> u64 {
+    file := cast(*u8) cast(s64) v[0];
+    data := cast(*u8) cast(s64) v[1];
+    done := cast(*u32) cast(s64) v[3];
+    if k == CT_WRITE {
+        if file != ir_ct_stdout && file != ir_ct_stderr {
+            ir_ct_deny_here(d, ": compile-time code may write only to standard output and standard error, not to files");
+        }
+        ir_ct_host_access(d, v[1], cast(s64) (v[2] & 0xFFFFFFFF), false);
+        if v[3] != 0 { ir_ct_host_access(d, v[3], 4, true); }
+        if v[4] != 0 { ir_ct_deny_here(d, ": its last argument must be null at compile time"); }
+        // Both go to the compile log: standard output of joyc.
+        wrote: u32;
+        ok := WriteFile(ir_ct_stdout, data, cast(u32) v[2], *wrote, null);
+        if v[3] != 0 { done.* = wrote; }
+        return cast(u64) ok;
+    }
+    if k == CT_READ_FILE {
+        if v[4] != 0 { ir_ct_deny_here(d, ": its last argument must be null at compile time"); }
+        ir_ct_host_access(d, v[3], 4, true);
+        if file == ir_ct_stdin {
+            // No standard input at compile time: end of file at once.
+            done.* = 0;
+            return 1;
+        }
+        ir_ct_own_file(d, v[0]);
+        ir_ct_host_access(d, v[1], cast(s64) (v[2] & 0xFFFFFFFF), true);
+        return cast(u64) ReadFile(file, data, cast(u32) v[2], done, null);
+    }
+    if k == CT_FILE_SIZE {
+        ir_ct_own_file(d, v[0]);
+        ir_ct_host_access(d, v[1], 8, true);
+        return cast(u64) GetFileSizeEx(file, cast(*s64) data);
+    }
+    ir_ct_drop_file(d, v[0]);
+    return cast(u64) CloseHandle(file);
+}
+
+// Takes file h, which call d closes, out of the files the #run opened.
+ir_ct_drop_file :: (d: u32, h: u64) {
+    i := ir_ct_file_index(h);
+    if i < 0 { ir_ct_deny_here(d, ": compile-time code may close only the files it opened"); }
+    f := cast(*u64) ir_ct_files.base;
+    ir_ct_nfiles -= 1;
+    f[i] = f[ir_ct_nfiles];
+}
+
+// CreateFileA of compile-time code: only to read a file inside the folder
+// of its module. The handle is kept among the files it may use.
+ir_ct_create_file :: (d: u32, v: *u64) -> u64 {
+    if v[1] != CT_GENERIC_READ || v[4] != CT_OPEN_EXISTING || (v[5] & ~cast(u64) CT_READ_FLAGS) != 0 {
+        ir_ct_deny_here(d, ": compile-time code may not write files");
+    }
+    if v[3] != 0 || v[6] != 0 { ir_ct_deny_here(d, ": its security attributes and template file must be null at compile time"); }
+    ir_ct_host_cstr(d, v[0]);
+    path := cast(*u8) cast(s64) v[0];
+    ir_ct_check_path(path);
+    h := cast(u64) cast(s64) CreateFileA(path, cast(u32) v[1], cast(u32) v[2], null, cast(u32) v[4], cast(u32) v[5], null);
+    if h == ~cast(u64) 0 { return h; }
+    if !ir_ct_final_inside(cast(*u8) cast(s64) h) {
+        CloseHandle(cast(*u8) cast(s64) h);
+        ir_ct_fail(801, "this #run reads '", path, "': compile-time code may read files only inside the folder of its module (links are followed)");
+    }
+    ir_room(*ir_ct_files, ir_ct_nfiles, 8);
+    (cast(*u64) ir_ct_files.base)[ir_ct_nfiles] = h;
+    ir_ct_nfiles += 1;
+    return h;
+}
+
+// HeapAlloc, HeapReAlloc and HeapFree (kind k) of compile-time code: the
+// blocks are kept in ir_ct_heap and count against the memory limit.
+ir_ct_heap_call :: (d: u32, v: *u64, k: s64) -> u64 {
+    if k == CT_HEAP_ALLOC {
+        ir_ct_heap_args(d, v, 9);
+        if v[2] > cast(u64) ir_ct_mem_limit { ir_ct_take(v[2]); }
+        cost := ir_ct_heap_cost(v[2]);
+        ir_ct_take(cost);
+        p := cast(u64) cast(s64) ct_heap_new(cast(u32) v[1], v[2]);
+        if p == 0 {
+            ir_ct_give(cost);
+            return 0;
+        }
+        ir_ct_insert(*ir_ct_heap, ir_ct_find(*ir_ct_heap, p) + 1, p, p + v[2]);
+        return p;
+    } else if k == CT_HEAP_REALLOC {
+        ir_ct_heap_args(d, v, 0x19);
+        i := ir_ct_heap_block(d, v[2]);
+        if v[3] > cast(u64) ir_ct_mem_limit { ir_ct_take(v[3]); }
+        old_cost := ir_ct_heap_cost(ir_ct_pairs(*ir_ct_heap)[i * 2 + 1] - v[2]);
+        rcost := ir_ct_heap_cost(v[3]);
+        ir_ct_take(rcost);
+        rp := cast(u64) cast(s64) ct_heap_resize(cast(u32) v[1], cast(*u8) cast(s64) v[2], ir_ct_pairs(*ir_ct_heap)[i * 2 + 1] - v[2], v[3]);
+        if rp == 0 {
+            ir_ct_give(rcost);
+            return 0;
+        }
+        ir_ct_delete(*ir_ct_heap, ir_ct_starting(*ir_ct_heap, v[2]));
+        ir_ct_give(old_cost);
+        ir_ct_insert(*ir_ct_heap, ir_ct_find(*ir_ct_heap, rp) + 1, rp, rp + v[3]);
+        return rp;
+    }
+    ir_ct_heap_args(d, v, 1);
+    fi: s64 = -1;
+    if v[2] != 0 { fi = ir_ct_heap_block(d, v[2]); }
+    r := cast(u64) ct_heap_free(cast(u32) v[1], cast(*u8) cast(s64) v[2]);
+    if fi >= 0 && r != 0 {
+        ir_ct_give(ir_ct_heap_cost(ir_ct_pairs(*ir_ct_heap)[fi * 2 + 1] - v[2]));
+        ir_ct_delete(*ir_ct_heap, fi);
+    }
+    return r;
+}
+
+// VirtualAlloc(address, size, kind, protect) of compile-time code. The
+// limit counts committed pages; reservations count against 16 GB of
+// address space.
+ir_ct_virtual_alloc :: (d: u32, v: *u64) -> u64 {
+    if target_ptr == 4 { ir_ct_deny_here(d, ": its addresses do not fit the 4-byte pointers of the target"); }
+    if v[3] != CT_PAGE_READWRITE { ir_ct_deny_here(d, ": compile-time code may ask only for read-write memory (PAGE_READWRITE)"); }
+    kind := v[2];
+    if kind != CT_MEM_COMMIT && kind != CT_MEM_RESERVE && kind != CT_MEM_COMMIT + CT_MEM_RESERVE {
+        ir_ct_deny_here(d, ": compile-time code may only reserve and commit memory");
+    }
+    size := v[1];
+    if size == 0 { return 0; }
+    if size > IR_CT_ADDRESS { ir_ct_take(size); }
+    if v[0] == 0 {
+        span := ir_ct_page_up(size);
+        if (kind & CT_MEM_COMMIT) != 0 && ir_ct_mem + cast(s64) span > ir_ct_mem_limit { ir_ct_take(span); }
+        room := (span + 0xFFFF) & ~cast(u64) 0xFFFF;
+        if ir_ct_resv_bytes + cast(s64) room > IR_CT_ADDRESS {
+            ir_ct_fail(803, "this #run reserves more than 16 GB of address space (the limit of a #run)", "", "");
+        }
+        p := cast(u64) cast(s64) VirtualAlloc(null, cast(s64) size, cast(u32) kind, CT_PAGE_READWRITE);
+        if p == 0 { return 0; }
+        ir_ct_insert(*ir_ct_resv, ir_ct_find(*ir_ct_resv, p) + 1, p, p + span);
+        ir_ct_resv_bytes += cast(s64) room;
+        if (kind & CT_MEM_COMMIT) != 0 { ir_ct_take(ir_ct_add(*ir_ct_pages, p, p + span)); }
+        return p;
+    }
+    // Pages of a reservation of the #run.
+    if (kind & CT_MEM_COMMIT) == 0 { ir_ct_deny_here(d, ": compile-time code may reserve memory only where Windows chooses"); }
+    s := ir_ct_page_down(v[0]);
+    e := ir_ct_page_up(v[0] + size);
+    if !ir_ct_inside(*ir_ct_resv, s, e - s) { ir_ct_host_access(d, 0, 1, true); }
+    ir_ct_take(ir_ct_add(*ir_ct_pages, s, e));
+    p := cast(u64) cast(s64) VirtualAlloc(cast(*u8) cast(s64) v[0], cast(s64) size, cast(u32) kind, CT_PAGE_READWRITE);
+    if p == 0 { ir_ct_fail(803, "this #run stopped: Windows could not commit the memory it asked for", "", ""); }
+    return p;
+}
+
+// VirtualFree(address, size, kind) of compile-time code: only its own
+// reservations and pages.
+ir_ct_virtual_free :: (d: u32, v: *u64) -> u64 {
+    if v[2] == CT_MEM_RELEASE {
+        i := ir_ct_starting(*ir_ct_resv, v[0]);
+        if i < 0 || v[1] != 0 { ir_ct_host_access(d, 0, 1, true); }
+        s := ir_ct_pairs(*ir_ct_resv)[i * 2];
+        e := ir_ct_pairs(*ir_ct_resv)[i * 2 + 1];
+        r := cast(u64) memory_release(cast(*u8) cast(s64) v[0], cast(s64) (e - s));
+        if r != 0 {
+            ir_ct_give(ir_ct_cut(*ir_ct_pages, s, e));
+            ir_ct_delete(*ir_ct_resv, i);
+            ir_ct_resv_bytes -= cast(s64) ((e - s + 0xFFFF) & ~cast(u64) 0xFFFF);
+        }
+        return r;
+    }
+    if v[2] == CT_MEM_DECOMMIT {
+        if v[1] == 0 || v[1] > IR_CT_ADDRESS { ir_ct_host_access(d, 0, 1, true); }
+        s := ir_ct_page_down(v[0]);
+        e := ir_ct_page_up(v[0] + v[1]);
+        if !ir_ct_inside(*ir_ct_resv, s, e - s) { ir_ct_host_access(d, 0, 1, true); }
+        r := cast(u64) VirtualFree(cast(*u8) cast(s64) v[0], cast(s64) v[1], CT_MEM_DECOMMIT);
+        if r != 0 { ir_ct_give(ir_ct_cut(*ir_ct_pages, s, e)); }
+        return r;
+    }
+    ir_ct_deny_here(d, ": compile-time code may only decommit or release its memory");
+    return 0;
+}
+
+// A file that compile-time code opens must be inside the folder of the
+// file of its #run.
+ir_ct_check_path :: (path: *u8) {
+    full := path_full(path);
+    ok := full != null;
+    i := 0;
+    while ok && i < ir_ct_folder_len {
+        if dbg_fold(full[i]) != dbg_fold(ir_ct_folder[i]) { ok = false; }
+        i += 1;
+    }
+    if !ok {
+        ir_ct_fail(801, "this #run reads '", path, "': compile-time code may read files only inside the folder of its module");
+    }
+}

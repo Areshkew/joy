@@ -1,0 +1,389 @@
+// dbg.joy: line tables and the trace table (docs/plan/joyc-abi-debug.md,
+// "Line table and stack traces").
+//
+// The IR has a LINE instruction where the code of each statement starts.
+// The code generator calls dbg_proc_start before a procedure, dbg_line at
+// each LINE and each bounds-failure stub, and dbg_proc_done after it, so
+// joyc knows every procedure's code range and where the code of each line
+// starts. In a debug build the trace table in .rdata lets the runtime
+// print stack traces; the PDB is made from the same records.
+
+DbgLine :: struct {
+    offset: u32;        // code offset, from the start of .text
+    tok: u32;           // the statement's token
+}
+
+DbgProc :: struct {
+    decl: u32;
+    begin: u32;         // code offsets of its first byte and of the byte after it
+    end: u32;
+    first: u32;         // its records: first ..< first + count
+    count: u32;
+    routine: u32;       // 0; in dbg_list 1 for the start code, 2 for
+                        // the stack probe (24 bytes: arena_alloc rounds
+                        // sizes up to 8)
+}
+
+dbg_on: bool;           // a debug build: the trace table and the PDB
+dbg_lines: Arena;       // DbgLine array
+dbg_nlines: s64;
+dbg_procs: Arena;       // DbgProc array
+dbg_nprocs: s64;
+dbg_list: *DbgProc;     // the start code, the stack probe, then dbg_procs (dbg_list_procs)
+dbg_nlist: s64;
+dbg_first: s64;         // the first record of the procedure being made
+
+dbg_line_starts: **s64;     // per file, made when first asked: where each line starts
+dbg_line_nstarts: *s64;
+dbg_last_file: s64;         // the last answer of dbg_line_of: file and line index
+dbg_last_line: s64;
+dbg_paths: **u8;            // per file, made when first asked: dbg_path
+
+// Empties the line and procedure records and sets their counters to
+// zero.
+dbg_init :: () {
+    arena_init(*dbg_lines);
+    arena_init(*dbg_procs);
+    dbg_nlines = 0;
+    dbg_nprocs = 0;
+    dbg_first = 0;
+}
+
+// Marks the first line record of the procedure being made.
+dbg_proc_start :: () {
+    dbg_first = dbg_nlines;
+}
+
+// The code of the statement at token tok starts at code offset offset. A
+// record at the offset of the one before replaces it: no code is between.
+dbg_line :: (offset: s64, tok: s64) {
+    recs := cast(*DbgLine) dbg_lines.base;
+    if dbg_nlines > dbg_first && cast(s64) recs[dbg_nlines - 1].offset == offset {
+        recs[dbg_nlines - 1].tok = cast(u32) tok;
+        return;
+    }
+    r := cast(*DbgLine) arena_alloc(*dbg_lines, size_of(DbgLine));
+    r.offset = cast(u32) offset;
+    r.tok = cast(u32) tok;
+    dbg_nlines += 1;
+}
+
+// Procedure decl takes the code from begin to end.
+dbg_proc_done :: (decl: u32, begin: s64, end: s64) {
+    p := cast(*DbgProc) arena_alloc(*dbg_procs, size_of(DbgProc));
+    p.decl = decl;
+    p.begin = cast(u32) begin;
+    p.end = cast(u32) end;
+    p.first = cast(u32) dbg_first;
+    p.count = cast(u32) (dbg_nlines - dbg_first);
+    p.routine = 0;
+    dbg_nprocs += 1;
+}
+
+// The procedures for a debugger: the start code and the stack probe (arm64
+// has none), which come first in .text, then those of dbg_procs.
+dbg_list_procs :: () {
+    procs := cast(*DbgProc) dbg_procs.base;
+    first := 2;
+    if target_arch == TARGET_ARM64 { first = 1; }
+    dbg_nlist = dbg_nprocs + first;
+    dbg_list = cast(*DbgProc) arena_alloc(*misc, dbg_nlist * size_of(DbgProc));
+    sl := *obj_labels()[cg_start_label];
+    pl := *obj_labels()[cg_probe_label];
+    text_end := obj_code.used;
+    if dbg_nprocs > 0 { text_end = cast(s64) procs[0].begin; }
+    for k in 0..<first {
+        q := *dbg_list[k];
+        q.decl = 0;
+        q.first = 0;
+        q.count = 0;
+        q.routine = cast(u32) (k + 1);
+        q.begin = cast(u32) sl.pos;
+        if k == 1 { q.begin = cast(u32) pl.pos; }
+        if k == first - 1 { q.end = cast(u32) text_end; } else { q.end = cast(u32) pl.pos; }
+    }
+    for i in 0..<dbg_nprocs {
+        from := *procs[i];
+        to := *dbg_list[i + first];
+        to.decl = from.decl;
+        to.begin = from.begin;
+        to.end = from.end;
+        to.first = from.first;
+        to.count = from.count;
+        to.routine = 0;
+    }
+}
+
+// The name of procedure record p.
+dbg_proc_name :: (p: *DbgProc) -> *u8, s64 {
+    if p.routine == 1 { return "joy_start", 9; }
+    if p.routine == 2 { return "joy_probe", 9; }
+    dd := *ck_decls[p.decl];
+    return names[dd.name].text, cast(s64) names[dd.name].len;
+}
+
+// The file and the line (from 1) of token t.
+dbg_line_of :: (t: s64) -> s64, s64 {
+    file := token_file(t);
+    if dbg_line_starts == null {
+        dbg_line_starts = cast(**s64) arena_alloc(*misc, MAX_FILES * 8);
+        dbg_line_nstarts = cast(*s64) arena_alloc(*misc, MAX_FILES * 8);
+        for i in 0..<MAX_FILES { dbg_line_starts[i] = null; }
+    }
+    if dbg_line_starts[file] == null { dbg_make_starts(file); }
+    starts := dbg_line_starts[file];
+    off := cast(s64) tokens[t].start;
+    n := dbg_line_nstarts[file];
+    // The callers walk the code in order: try the last line and the 8
+    // after it.
+    k := dbg_last_line;
+    if file == dbg_last_file && starts[k] <= off {
+        stop := k + 9;
+        if stop > n { stop = n; }
+        while k + 1 < stop && starts[k + 1] <= off { k += 1; }
+        if k + 1 == n || off < starts[k + 1] {
+            dbg_last_line = k;
+            return file, k + 1;
+        }
+    }
+    lo := 0;
+    hi := n;
+    while hi - lo > 1 {
+        mid := (lo + hi) / 2;
+        if starts[mid] <= off { lo = mid; } else { hi = mid; }
+    }
+    dbg_last_file = file;
+    dbg_last_line = lo;
+    return file, lo + 1;
+}
+
+// Makes the table of line start offsets of source file file, and the
+// number of lines, in one pass: the table grows at the end of misc, where
+// nothing else is allocated meanwhile.
+dbg_make_starts :: (file: s64) {
+    f := src_files[file];
+    text := f.text;
+    len := f.len;
+    starts := cast(*s64) arena_alloc(*misc, 8);
+    starts[0] = 0;
+    n := 1;
+    i := -1;
+    while i + 1 < len {
+        i += 1;
+        // 8 bytes at a time while none is 10: x is then 0 in no byte.
+        while i + 8 <= len {
+            x := (cast(*u64) *text[i]).* ^ 0x0A0A0A0A0A0A0A0A;
+            if ((x - 0x0101010101010101) & ~x & 0x8080808080808080) != 0 { break; }
+            i += 8;
+        }
+        if i < len && text[i] == 10 {
+            arena_alloc(*misc, 8);
+            starts[n] = i + 1;
+            n += 1;
+        }
+    }
+    dbg_line_starts[file] = starts;
+    dbg_line_nstarts[file] = n;
+}
+
+// --- Paths in the output ---
+
+// The path of source file f as the program and the PDB give it (stack
+// traces, failure messages, #caller_location): relative to the current
+// folder, which for a build from build.joy is its folder, so the output
+// does not depend on where the project is (BOOT-5). A relative path is
+// kept as given; an absolute one is made relative with '\' between
+// folders, or kept when it is on another drive. A file of joyc's library
+// is "lib\<path>" and a package's file "packages\<name>\<path>"
+// (load.joy, pkg_display), so they do not depend on where joyc, the store
+// or the project is. In a program for Linux or wasm every '\' is a '/'.
+dbg_path :: (f: s64) -> *u8 {
+    if dbg_paths == null {
+        dbg_paths = cast(**u8) arena_alloc(*misc, MAX_FILES * 8);
+        for i in 0..<MAX_FILES { dbg_paths[i] = null; }
+    }
+    if dbg_paths[f] == null {
+        dbg_paths[f] = dbg_make_path(src_files[f].path);
+        if target_os != TARGET_WINDOWS { dbg_paths[f] = dbg_slashes(dbg_paths[f], #char "\\", #char "/"); }
+    }
+    return dbg_paths[f];
+}
+
+// A copy of path with the byte to for each byte from.
+dbg_slashes :: (path: *u8, from: u8, to: u8) -> *u8 {
+    n := cstr_len(path);
+    out := arena_alloc(*misc, n + 1);
+    for k in 0..<n {
+        out[k] = path[k];
+        if path[k] == from { out[k] = to; }
+    }
+    return out;
+}
+
+// c with '/' as '\', and on Windows without case: for comparing paths of
+// the host.
+dbg_fold :: (c: u8) -> s64 {
+    x := cast(s64) c;
+    if HOST_OS == TARGET_WINDOWS && x >= 65 && x <= 90 { x += 32; }
+    if x == 47 { x = 92; }
+    return x;
+}
+
+// The path as relative to the current folder when they share a start,
+// using .. for each level up. A path that is already relative stays; the
+// others have '\' between folders, whatever the host has.
+dbg_make_path :: (path: *u8) -> *u8 {
+    package := pkg_display(path);
+    if package != null { return dbg_slashes(package, #char "/", #char "\\"); }
+    library := dbg_lib_path(path);
+    if library != null { return dbg_slashes(library, #char "/", #char "\\"); }
+    if dbg_fold(path[0]) != 92 && (path[0] == 0 || path[1] != #char ":") { return path; }
+    full := path_full(path);
+    root := path_full("x");             // the current folder and "\x"
+    if full == null || root == null { return path; }
+    rn := cstr_len(root) - 1;
+    cut := 0;
+    j := 0;
+    while j < rn && dbg_fold(full[j]) == dbg_fold(root[j]) {
+        if dbg_fold(root[j]) == 92 { cut = j + 1; }
+        j += 1;
+    }
+    if cut == 0 { return full; }
+    ups := 0;
+    for u in cut..<rn {
+        if dbg_fold(root[u]) == 92 { ups += 1; }
+    }
+    n := cstr_len(full) - cut;
+    out := arena_alloc(*misc, ups * 3 + n + 1);
+    for k in 0..<ups {
+        out[3 * k] = #char ".";
+        out[3 * k + 1] = #char ".";
+        out[3 * k + 2] = #char "\\";
+    }
+    for k in 0..<n { out[ups * 3 + k] = full[cut + k]; }
+    out[ups * 3 + n] = 0;
+    return dbg_slashes(out, #char "/", #char "\\");
+}
+
+// "lib\<path>" for a file of joyc's library (the folder of lib/runtime's
+// parent, load.joy, lib_find), or null.
+dbg_lib_path :: (path: *u8) -> *u8 {
+    if dbg_lib_root == null {
+        runtime := lib_find("runtime");
+        if runtime == null { return null; }
+        dbg_lib_root = path_full(path_join(runtime, ""));
+        if dbg_lib_root == null { return null; }
+        // dbg_lib_root is now "<...>\lib\"; drop that last separator.
+        dbg_lib_root[cstr_len(dbg_lib_root) - 1] = 0;
+    }
+    full := path_full(path);
+    if full == null { return null; }
+    n := cstr_len(dbg_lib_root);
+    if cstr_len(full) <= n + 1 || dbg_fold(full[n]) != 92 { return null; }
+    for k in 0..<n {
+        if dbg_fold(full[k]) != dbg_fold(dbg_lib_root[k]) { return null; }
+    }
+    return pkg_cat("lib\\", *full[n + 1]);
+}
+
+dbg_lib_root: *u8;          // the full path of joyc's lib folder, once found
+
+// --- The trace table ---
+
+// Writes the trace table at the end of .rdata and gives its label.
+// Offsets are from the table's start, numbers little endian:
+//   0  u32  procedures          4  u32  files
+//   8  u32  offset of the procedure entries
+//   12 u32  offset of the file entries
+//   16 u64  the address of the code's first byte (relocated)
+// A procedure entry, 32 bytes: its begin and end (code offsets), the
+// offset of its name, its file and its declaration's line, flags (1: left
+// out of traces; joyc writes no such entry), the offset of its lines, and
+// 4 zero bytes. The entries are in code order. The runtime's procedures
+// and C entries have none, as traces leave them out: the runtime skips a
+// frame whose code is in no entry. A file
+// entry, 4 bytes: the offset of its path. Names and paths end with a zero
+// byte. Lines: the number of records, then for each the code distance
+// from the one before (the first from the procedure's start, which is at
+// its declaration's line) and either 2 * the line distance (zigzag) or
+// 2 * file + 1 and then the line; all unsigned LEB128.
+//
+// A Linux program walks its own stack, so its table also has the frame
+// table (elf.joy), and the procedure entries start at 32:
+//   24 u32  frames              28 u32  offset of the frame entries
+dbg_trace_table :: () -> s64 {
+    obj_align(SECT_RDATA, 8);
+    label := obj_data_label(SECT_RDATA);
+    start := obj_rdata.used;
+    procs := cast(*DbgProc) dbg_procs.base;
+    shown := cast(*s64) arena_alloc(*misc, (dbg_nprocs + 1) * 8);
+    nshown := 0;
+    for j in 0..<dbg_nprocs {
+        pd := procs[j].decl;
+        if cast(s64) ck_decls[pd].module != rt_module && !ck_is_entry(pd) {
+            shown[nshown] = j;
+            nshown += 1;
+        }
+    }
+    entries := 24;
+    if target_os == TARGET_LINUX { entries = 32; }
+    files := entries + nshown * 32;
+    obj_int(SECT_RDATA, nshown, 4);
+    obj_int(SECT_RDATA, src_count, 4);
+    obj_int(SECT_RDATA, entries, 4);
+    obj_int(SECT_RDATA, files, 4);
+    obj_addr(SECT_RDATA, obj_label_at(SECT_TEXT, 0));
+    obj_int(SECT_RDATA, 0, files + src_count * 4 - 24);
+    for i in 0..<src_count {
+        obj_set(obj_rdata.base, start + files + i * 4, obj_rdata.used - start, 4);
+        path := dbg_path(i);
+        obj_bytes(SECT_RDATA, []u8{path, cstr_len(path)});
+        obj_int(SECT_RDATA, 0, 1);
+    }
+    for i in 0..<nshown {
+        p := *procs[shown[i]];
+        e := start + entries + i * 32;
+        dd := *ck_decls[p.decl];
+        file, line := dbg_line_of(cast(s64) ck_tok(dd.node));
+        flags := 0;
+        obj_set(obj_rdata.base, e, cast(s64) p.begin, 4);
+        obj_set(obj_rdata.base, e + 4, cast(s64) p.end, 4);
+        obj_set(obj_rdata.base, e + 8, obj_rdata.used - start, 4);
+        obj_bytes(SECT_RDATA, []u8{names[dd.name].text, cast(s64) names[dd.name].len});
+        obj_int(SECT_RDATA, 0, 1);
+        obj_set(obj_rdata.base, e + 12, file, 4);
+        obj_set(obj_rdata.base, e + 16, line, 4);
+        obj_set(obj_rdata.base, e + 20, flags, 4);
+        obj_set(obj_rdata.base, e + 24, obj_rdata.used - start, 4);
+        dbg_trace_lines(p, file, line);
+    }
+    if target_os == TARGET_LINUX { elf_frame_table(start); }
+    return label;
+}
+
+// The line records of procedure p in the trace table, as
+// dbg_trace_table says, from its start at line line_in of file file_in.
+dbg_trace_lines :: (p: *DbgProc, file_in: s64, line_in: s64) {
+    recs := cast(*DbgLine) dbg_lines.base;
+    file := file_in;
+    line := line_in;
+    obj_leb(*obj_rdata, cast(u64) p.count);
+    off := cast(s64) p.begin;
+    for k in 0..<cast(s64) p.count {
+        r := *recs[cast(s64) p.first + k];
+        f, l := dbg_line_of(cast(s64) r.tok);
+        obj_leb(*obj_rdata, cast(u64) (cast(s64) r.offset - off));
+        if f == file {
+            d := l - line;
+            z := d * 2;
+            if d < 0 { z = (0 - d) * 2 - 1; }
+            obj_leb(*obj_rdata, cast(u64) z * 2);
+        } else {
+            obj_leb(*obj_rdata, cast(u64) f * 2 + 1);
+            obj_leb(*obj_rdata, cast(u64) l);
+            file = f;
+        }
+        line = l;
+        off = cast(s64) r.offset;
+    }
+}

@@ -1,0 +1,291 @@
+// check_spec: checks docs/language/spec.md against the test suites
+// (docs/plan/joyc-language.md, "Tests").
+//
+// Usage: joy run tests/check_spec.joy [-- [--list-unnamed]]
+//
+// A clause is a paragraph that starts with its number in bold, such as
+// "**4.2.1** A local ...". It ends at the next blank line. Rules:
+//
+// - clause numbers are unique and in increasing order;
+// - every clause ends with "Tests:" and one or more test paths in backticks;
+// - every path exists and is a test: a .joy file whose first line is
+//   "// exit: N" or "// error: L", or a check script;
+// - every test under tests/joy2/ has a second line "// spec: 4.2.1, 4.2.3"
+//   that names at least one clause, and every clause it names exists.
+//
+// The suites run the tests themselves; this script only checks the links.
+// --list-unnamed lists the tests of tests/joy0, tests/joy1 and tests/joy2
+// that no clause names (for information; they do not fail the check).
+// Exit code 0 when every rule holds, 1 otherwise.
+
+kit :: #import "kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+
+ROOT: string;
+SPEC: string;
+CLAUSE_RE: kit.Regex;
+HEADER_RE: kit.Regex;
+SPEC_LINE_RE: kit.Regex;
+TICK_RE: kit.Regex;
+
+Clause :: struct {
+    num: string;
+    line: s64;
+    para: string;
+}
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    SPEC = kit.path(ROOT, "docs", "language", "spec.md");
+    CLAUSE_RE = kit.regex("^\\*\\*(\\d+(?:\\.\\d+)+)\\*\\* ");
+    HEADER_RE = kit.regex("// (exit|error): \\d+");
+    SPEC_LINE_RE = kit.regex("// spec: (.+)$");
+    TICK_RE = kit.regex("`([^`]+)`");
+    o := kit.options();
+    show_list := kit.flag(*o, "--list-unnamed");
+    kit.rest(*o);
+    problems: [..]string;
+    text := kit.unix_lines(kit.read(SPEC));
+    cs := clauses(text);
+    seen_nums: [..]string;
+    seen_lines: [..]s64;
+    named: [..]string;
+    last: [..]s64;
+    for c in cs {
+        idx := seen_index(seen_nums, c.num);
+        if idx >= 0 {
+            array_add(*problems, fmt.sprint("spec.md:%: clause % also on line %", c.line, c.num, seen_lines[idx]));
+            seen_lines[idx] = c.line;
+        } else {
+            array_add(*seen_nums, c.num);
+            array_add(*seen_lines, c.line);
+        }
+        k := key_of(c.num);
+        if key_le(k, last) {
+            array_add(*problems, fmt.sprint("spec.md:%: clause % is not after %", c.line, c.num, key_text(last)));
+        }
+        last = k;
+        pos := str.find_last(c.para, "Tests:");
+        paths: [..]string;
+        if pos >= 0 {
+            tail := c.para[pos..<c.para.count];
+            for m in kit.find_all(TICK_RE, tail) {
+                array_add(*paths, kit.group(m, tail, 1));
+            }
+        }
+        if paths.count == 0 {
+            array_add(*problems, fmt.sprint("spec.md:%: clause % names no test (no 'Tests:' with paths)", c.line, c.num));
+        }
+        for p in paths {
+            f := os.join(ROOT, p);
+            if !is_test(f) {
+                array_add(*problems, fmt.sprint("spec.md:%: clause %: % is not a test file", c.line, c.num, p));
+            } else {
+                add_named(*named, resolve_key(f));
+            }
+        }
+    }
+    joy2 := kit.path(ROOT, "tests", "joy2");
+    if os.exists(joy2) {
+        for f in kit.files_under(joy2, ".joy") {
+            if !is_test(f) { continue; }
+            rel := relative_posix(f);
+            flines := str.split(kit.unix_lines(kit.read(f)), "\n");
+            line2 := "";
+            m: kit.Match;
+            if flines.count > 1 {
+                line2 = trim_cr(flines[1]);
+                m = kit.match(SPEC_LINE_RE, line2);
+            }
+            if !m.ok {
+                array_add(*problems, fmt.sprint("%: second line is not '// spec: <clause>, ...'", rel));
+                continue;
+            }
+            tail := kit.group(m, line2, 1);
+            for x in str.split(tail, ",") {
+                num := str.trim(x);
+                if num.count > 0 && seen_index(seen_nums, num) < 0 {
+                    array_add(*problems, fmt.sprint("%: names clause %, which spec.md does not have", rel, num));
+                }
+            }
+        }
+    }
+    suites: [3]string;
+    suites[0] = kit.path(ROOT, "tests", "joy0");
+    suites[1] = kit.path(ROOT, "tests", "joy1");
+    suites[2] = kit.path(ROOT, "tests", "joy2");
+    test_keys: [..]string;
+    test_paths: [..]string;
+    for suite in suites {
+        if !os.exists(suite) { continue; }
+        for f in kit.files_under(suite, ".joy") {
+            if !is_test(f) { continue; }
+            array_add(*test_keys, resolve_key(f));
+            array_add(*test_paths, f);
+        }
+    }
+    unnamed: [..]string;
+    for key, i in test_keys {
+        if !has_named(named, key) { array_add(*unnamed, test_paths[i]); }
+    }
+    if show_list {
+        for f in unnamed {
+            print("not named by a clause: %\n", relative_posix(f));
+        }
+    }
+    for p in problems {
+        print("%\n", p);
+    }
+    print("check_spec: % clauses, % tests named, % of % suite tests not named, % problems\n",
+          cs.count, named.count, unnamed.count, test_keys.count, problems.count);
+    if problems.count > 0 || cs.count == 0 { return 1; }
+    return 0;
+}
+
+clauses :: (text: string) -> [..]Clause {
+    out: [..]Clause;
+    lines := str.split(text, "\n");
+    in_code := false;
+    i := 0;
+    while i < lines.count {
+        line := lines[i];
+        if str.starts_with(line, "```") {
+            in_code = !in_code;
+        }
+        if !in_code {
+            m := kit.match(CLAUSE_RE, line);
+            if m.ok {
+                start := i;
+                para: [..]string;
+                array_add(*para, line);
+                while i + 1 < lines.count && str.trim(lines[i + 1]).count > 0 {
+                    i += 1;
+                    array_add(*para, lines[i]);
+                }
+                c: Clause;
+                c.num = kit.group(m, line, 1);
+                c.line = start + 1;
+                c.para = kit.join(para, " ");
+                array_add(*out, c);
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+key_of :: (num: string) -> [..]s64 {
+    out: [..]s64;
+    for p in str.split(num, ".") {
+        v, ok := str.to_int(p);
+        if ok { array_add(*out, v); }
+    }
+    return out;
+}
+
+key_le :: (a: []s64, b: []s64) -> bool {
+    n := a.count;
+    if b.count < n { n = b.count; }
+    for i in 0..<n {
+        if a[i] < b[i] { return true; }
+        if a[i] > b[i] { return false; }
+    }
+    return a.count <= b.count;
+}
+
+key_text :: (a: []s64) -> string {
+    b: str.Builder;
+    for v, i in a {
+        if i > 0 { str.append_byte(*b, #char "."); }
+        str.append_int(*b, v);
+    }
+    return str.to_string(*b);
+}
+
+seen_index :: (nums: []string, x: string) -> s64 {
+    for n, i in nums {
+        if str.equal(n, x) { return i; }
+    }
+    return -1;
+}
+
+has_named :: (keys: []string, key: string) -> bool {
+    for k in keys {
+        if str.equal(k, key) { return true; }
+    }
+    return false;
+}
+
+add_named :: (keys: *[..]string, key: string) {
+    if !has_named(keys.*, key) { array_add(keys, key); }
+}
+
+is_test :: (path: string) -> bool {
+    ext := os.extension(path);
+    if !str.equal(ext, ".joy") { return false; }
+    if !os.exists(path) || os.is_directory(path) { return false; }
+    // A test runner: tests/dbg/run_dbg.joy, tests/mem/run_mem.joy, tests/abi/run_abi.joy, or a check_ runner of joyc, abi or cli.
+    parent := os.base_name(os.dir_name(path));
+    name := os.base_name(path);
+    if str.equal(parent, "dbg") && str.equal(name, "run_dbg.joy") { return true; }
+    if str.equal(parent, "mem") && str.equal(name, "run_mem.joy") { return true; }
+    if str.equal(parent, "abi") && str.equal(name, "run_abi.joy") { return true; }
+    if str.equal(parent, "std") && str.equal(name, "run_std.joy") { return true; }
+    if str.equal(parent, "wasm") && str.equal(name, "run_wasm.joy") { return true; }
+    if (str.equal(parent, "joyc") || str.equal(parent, "abi") || str.equal(parent, "cli")) && str.starts_with(name, "check_") { return true; }
+    data := kit.read(path);
+    if data.count >= 3 && cast(s64) data[0] == 0xEF && cast(s64) data[1] == 0xBB && cast(s64) data[2] == 0xBF {
+        data = data[3..<data.count];
+    }
+    m := kit.match(HEADER_RE, data);
+    return m.ok;
+}
+
+resolve_key :: (p: string) -> string {
+    full := p;
+    if !kit.is_absolute(full) {
+        full = os.join(os.current_directory(), full);
+    }
+    return normalize_key(full);
+}
+
+normalize_key :: (p: string) -> string {
+    parts: [..]string;
+    start := 0;
+    for i in 0..<p.count {
+        if p[i] == #char "/" || p[i] == #char "\\" {
+            array_add(*parts, p[start..<i]);
+            start = i + 1;
+        }
+    }
+    array_add(*parts, p[start..<p.count]);
+    stack: [..]string;
+    for part in parts {
+        if part.count == 0 || str.equal(part, ".") { continue; }
+        if str.equal(part, "..") {
+            if stack.count > 0 { stack.count -= 1; }
+            continue;
+        }
+        array_add(*stack, part);
+    }
+    return kit.lower(kit.join(stack, "\\"));
+}
+
+relative_posix :: (p: string) -> string {
+    rel := p;
+    if p.count >= ROOT.count && str.equal(kit.lower(p[0..<ROOT.count]), kit.lower(ROOT)) {
+        rel = p[ROOT.count..<p.count];
+        while rel.count > 0 && (rel[0] == #char "\\" || rel[0] == #char "/") {
+            rel = rel[1..<rel.count];
+        }
+    }
+    return kit.replace(rel, "\\", "/");
+}
+
+trim_cr :: (s: string) -> string {
+    n := s.count;
+    while n > 0 && s[n - 1] == #char "\r" { n -= 1; }
+    return s[0..<n];
+}

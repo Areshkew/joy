@@ -1,0 +1,164 @@
+// ir_host_linux.joy: how joyc run (ir_run.joy) calls foreign procedures on
+// Linux, in place of ir_host_windows.joy: a system call is made for the
+// program, and a C procedure is found with dlopen and dlsym. Those two are
+// all that joyc uses of libc (docs/plan/phase3.md, choice 1).
+
+libc :: #library "libc.so.6";
+ir_dlopen :: (name: *u8, flags: s32) -> *u8 #foreign libc "dlopen";
+ir_dlsym :: (library: *u8, name: *u8) -> *u8 #foreign libc "dlsym";
+ir_sigaction :: (signal: s64, action: *RtSigaction, old: *u8, mask_size: s64) -> s64 #foreign linux "rt_sigaction";
+ir_sigreturn :: () #foreign linux "rt_sigreturn";
+ir_kill :: (pid: s64, signal: s64) -> s64 #foreign linux "kill";
+ir_getpid :: () -> s64 #foreign linux "getpid";
+
+// joyc's own (sysv64.joy, sysv64_syscall): the system call number block[0] with
+// the arguments block[1] to block[6], and the C procedure at address with
+// the arguments of block. The results are rax and rdx in ints[0] and ints[1],
+// and xmm0 and xmm1 in floats[0] and floats[1].
+ir_joy_syscall :: (block: *u64) -> s64 #foreign linux "joy_syscall";
+ir_joy_call :: (address: u64, block: *IrCallBlock) #foreign linux "joy_call";
+
+IrCallBlock :: struct {
+    ints: [6]u64;               // for the integer argument registers
+    floats: [8]u64;             // for xmm0 to xmm7
+    stack: *u8;                 // the stack arguments
+    size: s64;                  // their size: an odd number of 8 bytes, which keeps rsp a multiple of 16
+}
+
+IR_CRASH_ACCESS :: 11;          // the signals of faults (ir_crash)
+IR_CRASH_DIVIDE :: 8;
+IR_HOST_SYSCALL :: 2;           // the kinds of ir_host_kind
+IR_HOST_SWAP :: 3;
+IR_HOST_JOY_SYSCALL :: 4;      // these two are for a joyc in the interpreter
+IR_HOST_JOY_CALL :: 5;
+
+// The kind of foreign procedure d, fname of dll: 1 for one to find and
+// call, or one that ir_host_call does. For a system call ir_gaddr[d]
+// becomes its number.
+ir_host_kind :: (d: u32, dll: *u8, fname: *u8) -> u8 {
+    if !tg_is_syscall(cast(s64) d) { return 1; }
+    if same_cstr(fname, "joy_swap") { return IR_HOST_SWAP; }
+    if same_cstr(fname, "joy_syscall") { return IR_HOST_JOY_SYSCALL; }
+    if same_cstr(fname, "joy_call") { return IR_HOST_JOY_CALL; }
+    ir_gaddr[d] = cast(u64) sysv64_number(fname);
+    return IR_HOST_SYSCALL;
+}
+
+// Does the call of foreign procedure d, whose kind is not 1.
+ir_host_call :: (d: u32, v: *u64) -> u64 {
+    if ir_fkind[d] == IR_HOST_SWAP {
+        // The program has one thread.
+        old := ir_peek(v[0], .I64);
+        ir_poke(v[0], v[1], .I64);
+        return old;
+    }
+    if ir_fkind[d] == IR_HOST_JOY_SYSCALL { return cast(u64) ir_joy_syscall(cast(*u64) cast(s64) v[0]); }
+    if ir_fkind[d] == IR_HOST_JOY_CALL {
+        ir_joy_call(v[0], cast(*IrCallBlock) cast(s64) v[1]);
+        return 0;
+    }
+    block: [7]u64;
+    block[0] = ir_gaddr[d];
+    // A parameter of less than 64 bits is widened by its type: the kernel
+    // reads whole registers for some.
+    f := ty_table[ck_decls[d].ty].fields;
+    for i in 0..<cast(s64) ty_table[ck_decls[d].ty].count {
+        t := ty_fields[f].ty;
+        block[i + 1] = v[i];
+        if ty_table[t].signed { block[i + 1] = cast(u64) ir_sx(v[i], ir_ty_of(t)); }
+        f = ty_fields[f].next;
+    }
+    return ir_trunc_bits(cast(u64) ir_joy_syscall(*block[0]), ir_ret_ty(ck_decls[d].ty));
+}
+
+// The address of procedure fname of library name, or null.
+ir_host_symbol :: (name: *u8, fname: *u8) -> *u8 {
+    h := ir_dlopen(sysv64_library(name), 0x102);        // RTLD_NOW and RTLD_GLOBAL
+    if h == null { return null; }
+    return ir_dlsym(h, fname);
+}
+
+// Gets ready to run the program: what the kernel would put on its stack
+// (runtime_start), with its first file and the words of joyc's after number
+// stop as arguments, and its faults.
+ir_host_start :: (stop: s64) {
+    count := 1;
+    if stop < arg_count { count += arg_count - stop - 1; }
+    list := environment();
+    variables := 0;
+    while list[variables] != null { variables += 1; }
+    block := cast(*u64) arena_alloc(*misc, (count + variables + 3) * 8);
+    words := cast(**u8) *block[1];
+    block[0] = cast(u64) count;
+    words[0] = arg_words[2];
+    for i in 1..<count { words[i] = arg_words[stop + i]; }
+    for i in 0..<variables { words[count + 1 + i] = list[i]; }
+    ir_poke(ir_gaddr[ck_rt_decl("runtime_start_stack", .GLOBAL)], cast(u64) cast(s64) block, .PTR);
+    a: RtSigaction;
+    a.handler = ir_crash_signal;
+    a.flags = RT_SA_FLAGS;
+    a.restorer = ir_sigreturn;
+    ir_sigaction(IR_CRASH_ACCESS, *a, null, 8);
+    ir_sigaction(7, *a, null, 8);                       // SIGBUS
+}
+
+// A fault of the program. When it returns, the instruction runs again and
+// the signal, which has its default action again, ends joyc.
+ir_crash_signal :: (signal: s32, info: *u8, registers: *u8) #c_abi {
+    ir_crash_print("access violation", "signal", cast(u32) signal);
+}
+
+// Ends the program as signal does: its name and the stack trace, then the
+// signal with its default action.
+ir_crash :: (signal: u32) {
+    what: *u8 = "access violation";
+    if signal == IR_CRASH_DIVIDE { what = "integer division by zero"; }
+    ir_crash_print(what, "signal", signal);
+    a: RtSigaction;
+    ir_sigaction(cast(s64) signal, *a, null, 8);
+    ir_kill(ir_getpid(), cast(s64) signal);
+}
+
+// Does call c of the machine procedure at addr with the arguments v, by the
+// System V rules. The stack arguments are made above ir_top. A pair goes to
+// its place, which is the last argument and the result.
+ir_ffi :: (addr: u64, v: *u64, c: *IrCode) -> u64 {
+    n := cast(s64) (c.aux & IR_CALL_COUNT);
+    how := *ir_rargs[cast(s64) c.b + n];
+    pair := cast(s64) c.aux >> IR_CALL_PAIR;
+    if pair != 0 { n -= 1; }
+    b: IrCallBlock;
+    b.stack = *ir_istack.base[ir_top];
+    ints := 0;
+    floats := 0;
+    for k in 0..<n {
+        size := cast(s64) how[k];
+        if size == 1 && floats < SYSV64_FLOATS {
+            b.floats[floats] = v[k];
+            floats += 1;
+        } else if size == 0 && ints < SYSV64_INTS {
+            b.ints[ints] = v[k];
+            ints += 1;
+        } else {
+            from := cast(*u8) *v[k];
+            if size > 1 { from = cast(*u8) cast(s64) v[k]; } else { size = 8; }
+            end := ir_top + b.size + size + 8;
+            if end > ir_istack.committed { arena_commit(*ir_istack, end); }
+            RtlMoveMemory(*b.stack[b.size], from, size);
+            b.size += size;
+        }
+    }
+    b.size = b.size | 8;
+    ir_joy_call(addr, *b);
+    if pair == 0 {
+        if c.ty == .F32 || c.ty == .F64 { return b.floats[0]; }
+        return b.ints[0];
+    }
+    place := cast(*u64) cast(s64) v[n];
+    place[0] = b.ints[0];
+    place[1] = b.ints[1];
+    if (pair & IR_PAIR_FLOAT0) != 0 { place[0] = b.floats[0]; place[1] = b.ints[0]; }
+    if (pair & IR_PAIR_FLOAT1) != 0 { place[1] = b.floats[0]; }
+    if (pair & IR_PAIR_FLOAT0) != 0 && (pair & IR_PAIR_FLOAT1) != 0 { place[1] = b.floats[1]; }
+    return v[n];
+}

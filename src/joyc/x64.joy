@@ -1,0 +1,709 @@
+// x64.joy: the x64 encoder of joyc (docs/plan/joyc-backend.md, "x64
+// encoder"). One procedure per instruction form; each writes the bytes of
+// one instruction at the end of the code buffer obj_code (obj.joy).
+//
+// Registers are numbers 0 to 15 (X64_RAX to X64_R15, and xmm0 to xmm15 for
+// the float forms). A size is in bytes: 1, 2, 4 or 8 for integers, 4 (ss)
+// or 8 (sd) for floats. Byte forms use al, cl, dl, bl, spl, bpl, sil, dil
+// and r8b to r15b: spl to dil get a REX prefix; ah to bh are never used.
+//
+// A memory operand is an X64_Mem: [base + index*scale + disp], or
+// [rip + disp32] to a label (base X64_RIP). Labels are numbers. A code
+// label is placed in the code with obj_place; a jump to a label that is not
+// placed yet gets a rel32 field that obj_place fills in. A rip-relative
+// field is a relocation (obj.joy), filled in by the file writer (pe.joy,
+// coff.joy), which knows where every section is.
+//
+// The encodings are those fasm chooses for the same instruction text
+// (tests/joyc/check_encoder.joy): disp8 when it fits, the short forms for
+// al/ax/eax with an immediate, imm8 when it fits, shift by 1 with D0/D1.
+
+X64_RAX :: 0;
+X64_RCX :: 1;
+X64_RDX :: 2;
+X64_RBX :: 3;
+X64_RSP :: 4;
+X64_RBP :: 5;
+X64_RSI :: 6;
+X64_RDI :: 7;
+X64_R8 :: 8;
+X64_R9 :: 9;
+X64_R10 :: 10;
+X64_R11 :: 11;
+X64_R12 :: 12;
+X64_R13 :: 13;
+X64_R14 :: 14;
+X64_R15 :: 15;
+X64_RIP :: 16;      // as a base: [rip + disp32] to a label
+X64_NONE :: -1;     // as an index: no index register
+
+// The integer ALU operations (the /digit of opcodes 80, 81, 83).
+X64_ADD :: 0;
+X64_OR :: 1;
+X64_ADC :: 2;
+X64_SBB :: 3;
+X64_AND :: 4;
+X64_SUB :: 5;
+X64_XOR :: 6;
+X64_CMP :: 7;
+
+// One-operand operations (F6/F7 /digit).
+X64_NOT :: 2;
+X64_NEG :: 3;
+X64_MUL :: 4;
+X64_DIV :: 6;
+X64_IDIV :: 7;
+
+// Shifts and rotates (C0/C1/D0-D3 /digit).
+X64_ROL :: 0;
+X64_ROR :: 1;
+X64_SHL :: 4;
+X64_SHR :: 5;
+X64_SAR :: 7;
+
+// Condition codes for jcc and setcc.
+X64_CC_O :: 0;
+X64_CC_NO :: 1;
+X64_CC_B :: 2;      // unsigned <
+X64_CC_AE :: 3;     // unsigned >=
+X64_CC_E :: 4;
+X64_CC_NE :: 5;
+X64_CC_BE :: 6;     // unsigned <=
+X64_CC_A :: 7;      // unsigned >
+X64_CC_S :: 8;
+X64_CC_NS :: 9;
+X64_CC_P :: 10;     // parity: unordered after ucomiss/ucomisd
+X64_CC_NP :: 11;
+X64_CC_L :: 12;     // signed <
+X64_CC_GE :: 13;
+X64_CC_LE :: 14;
+X64_CC_G :: 15;
+
+// SSE2 scalar operations (F3/F2 0F op): with size 4 the ss form, with 8
+// the sd form. X64_FCVT with size 4 is cvtss2sd, with size 8 cvtsd2ss
+// (the size is the source's).
+X64_FSQRT :: 0x51;
+X64_FADD :: 0x58;
+X64_FMUL :: 0x59;
+X64_FCVT :: 0x5A;
+X64_FSUB :: 0x5C;
+X64_FDIV :: 0x5E;
+
+X64_Mem :: struct {
+    base: s64;          // a register, or X64_RIP
+    index: s64;         // a register other than rsp, or X64_NONE
+    scale: s64;         // 1, 2, 4 or 8
+    disp: s64;          // a signed 32-bit displacement; with X64_RIP, added to the label
+    label: s64;         // with X64_RIP
+}
+
+x64_all_rel32: bool;            // jmp and jcc always rel32: cg_close_gap makes them short
+
+// Reports an encoder error with message and exits with
+// EXIT_COMPILE_ERROR.
+x64_bad :: (message: *u8) {
+    write_error("joy: x64 encoder: ");
+    write_error(message);
+    write_error("\n");
+    exit(EXIT_COMPILE_ERROR);
+}
+
+// Does v fit in a signed 8-bit value?
+x64_fits8 :: (v: s64) -> bool {
+    return v >= -128 && v <= 127;
+}
+
+// Does v fit in a signed 32-bit value?
+x64_fits32 :: (v: s64) -> bool {
+    return v >= -2147483648 && v <= 2147483647;
+}
+
+// v as a signed value of size bytes: 0xFF with size 1 is -1.
+x64_signed :: (size: s64, v: s64) -> s64 {
+    if size == 1 { return (v << 56) >> 56; }
+    if size == 2 { return (v << 48) >> 48; }
+    if size == 4 { return (v << 32) >> 32; }
+    return v;
+}
+
+// The rel32 field of a jump or call to code label label.
+x64_rel32 :: (label: s64) {
+    if obj_ref(label) {
+        obj_imm(4, obj_labels()[label].pos - (obj_code.used + 4));
+    } else {
+        obj_imm(4, 0);
+    }
+}
+
+// The jump field at code offset field, for a jump to code offset pos: a
+// rel32 from the end of the field (obj.joy).
+x64_patch_rel :: (field: s64, pos: s64) {
+    obj_put32(field, pos - (field + 4));
+}
+
+// A rip-relative field to label + addend; after is the number of
+// instruction bytes that follow the field (an immediate).
+// rip is the address of the end of the instruction: 4 + after bytes after
+// the field.
+x64_rip_field :: (label: s64, addend: s64, after: s64) {
+    obj_reloc(SECT_TEXT, obj_code.used, RELOC_PC32, label, addend - 4 - after);
+    obj_imm(4, 0);
+}
+
+// --- Memory operands ---
+
+// [base + disp]
+x64_mem :: (base: s64, disp: s64) -> X64_Mem {
+    return X64_Mem{base, X64_NONE, 1, disp, -1};
+}
+
+// [base + index*scale + disp]
+x64_mem_index :: (base: s64, index: s64, scale: s64, disp: s64) -> X64_Mem {
+    return X64_Mem{base, index, scale, disp, -1};
+}
+
+// [rip + label + disp]
+x64_mem_rip :: (label: s64, disp: s64) -> X64_Mem {
+    return X64_Mem{X64_RIP, X64_NONE, 1, disp, label};
+}
+
+// --- The common encodings ---
+
+// Registers 4 to 7 as byte registers (spl, bpl, sil, dil) need a REX prefix.
+x64_low8 :: (r: s64) -> bool {
+    return r >= 4 && r <= 7;
+}
+
+// The REX prefix for the reg field, the SIB index and the rm or base
+// register, or 0 if none is needed.
+x64_rex :: (w: bool, reg: s64, index: s64, base: s64, force: bool) -> s64 {
+    v := ((reg & 8) >> 1) | ((index & 8) >> 2) | ((base & 8) >> 3);
+    if w { v = v | 8; }
+    if v != 0 || force { return 0x40 | v; }
+    return 0;
+}
+
+// The prefix byte (0 for none), the REX byte (0 for none) and the opcode of
+// 1, 2 or 3 bytes (0x0FAF is 0F AF).
+x64_head :: (prefix: s64, rex: s64, op: s64) {
+    // At most 5 bytes: one room check, then the bytes.
+    if obj_code.used + 5 > obj_code.committed { arena_commit(*obj_code, obj_code.used + 5); }
+    p := obj_code.base;
+    n := obj_code.used;
+    if prefix != 0 {
+        p[n] = cast(u8) prefix;
+        n += 1;
+    }
+    if rex != 0 {
+        p[n] = cast(u8) rex;
+        n += 1;
+    }
+    if op > 0xFFFF {
+        p[n] = cast(u8) (op >> 16);
+        n += 1;
+    }
+    if op > 0xFF {
+        p[n] = cast(u8) (op >> 8);
+        n += 1;
+    }
+    p[n] = cast(u8) op;
+    obj_code.used = n + 1;
+}
+
+// An instruction with a register operand in ModRM.rm. reg is a register or
+// an opcode extension. byte_reg and byte_rm say which of them is a byte
+// register.
+x64_rr :: (prefix: s64, w: bool, op: s64, reg: s64, rm: s64, byte_reg: bool, byte_rm: bool) {
+    force := (byte_reg && x64_low8(reg)) || (byte_rm && x64_low8(rm));
+    x64_head(prefix, x64_rex(w, reg, 0, rm, force), op);
+    obj_byte(0xC0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+// An instruction with a memory operand. after is the number of immediate
+// bytes the caller writes after it.
+x64_rm :: (prefix: s64, w: bool, op: s64, reg: s64, m: X64_Mem, byte_reg: bool, after: s64) {
+    force := byte_reg && x64_low8(reg);
+    r3 := (reg & 7) << 3;
+    if m.base == X64_RIP {
+        x64_head(prefix, x64_rex(w, reg, 0, 0, force), op);
+        obj_byte(r3 | 5);
+        x64_rip_field(m.label, m.disp, after);
+        return;
+    }
+    base := m.base;
+    index := m.index;
+    if base < 0 || base > 15 { x64_bad("bad base register"); }
+    if !x64_fits32(m.disp) { x64_bad("displacement out of range"); }
+    if index != X64_NONE && (index == X64_RSP || index < 0 || index > 15) { x64_bad("bad index register"); }
+    // [rbp + r*1] is written as [r + rbp*1], as fasm does: no displacement
+    // byte is needed when disp is 0.
+    if base == X64_RBP && index != X64_NONE && m.scale == 1 {
+        base = index;
+        index = X64_RBP;
+    }
+    rex_index := 0;
+    if index != X64_NONE { rex_index = index; }
+    x64_head(prefix, x64_rex(w, reg, rex_index, base, force), op);
+    mode := 2;
+    if m.disp == 0 && (base & 7) != 5 {
+        mode = 0;
+    } else if x64_fits8(m.disp) {
+        mode = 1;
+    }
+    if index == X64_NONE && (base & 7) != 4 {
+        obj_byte((mode << 6) | r3 | (base & 7));
+    } else {
+        obj_byte((mode << 6) | r3 | 4);
+        sib_index := 4;
+        if index != X64_NONE { sib_index = index & 7; }
+        scale_bits := 0;
+        if m.scale == 2 {
+            scale_bits = 1;
+        } else if m.scale == 4 {
+            scale_bits = 2;
+        } else if m.scale == 8 {
+            scale_bits = 3;
+        } else if m.scale != 1 {
+            x64_bad("bad scale");
+        }
+        obj_byte((scale_bits << 6) | (sib_index << 3) | (base & 7));
+    }
+    if mode == 1 {
+        obj_byte(m.disp);
+    } else if mode == 2 {
+        obj_imm(4, m.disp);
+    }
+}
+
+// 0x66 for 16-bit operands.
+x64_osize :: (size: s64) -> s64 {
+    if size == 2 { return 0x66; }
+    return 0;
+}
+
+// The size of the immediate of an instruction of operand size size.
+x64_imm_size :: (size: s64) -> s64 {
+    if size == 8 { return 4; }
+    return size;
+}
+
+// The opcode for size 1 is op8, for the other sizes op8 + 1.
+x64_op_size :: (op8: s64, size: s64) -> s64 {
+    if size == 1 { return op8; }
+    return op8 + 1;
+}
+
+// --- Moves ---
+
+// mov dst, src
+x64_mov_rr :: (size: s64, dst: s64, src: s64) {
+    x64_rr(x64_osize(size), size == 8, x64_op_size(0x88, size), src, dst, size == 1, size == 1);
+}
+
+// mov dst, [m]
+x64_mov_rm :: (size: s64, dst: s64, m: X64_Mem) {
+    x64_rm(x64_osize(size), size == 8, x64_op_size(0x8A, size), dst, m, size == 1, 0);
+}
+
+// mov [m], src
+x64_mov_mr :: (size: s64, m: X64_Mem, src: s64) {
+    x64_rm(x64_osize(size), size == 8, x64_op_size(0x88, size), src, m, size == 1, 0);
+}
+
+// mov dst, imm. With size 8, imm is sign-extended from 32 bits if it fits,
+// else it is a full 64-bit immediate.
+x64_mov_ri :: (size: s64, dst: s64, imm: s64) {
+    if size == 8 && x64_fits32(imm) {
+        x64_rr(0, true, 0xC7, 0, dst, false, false);
+        obj_imm(4, imm);
+        return;
+    }
+    op := 0xB8;
+    if size == 1 { op = 0xB0; }
+    x64_head(x64_osize(size), x64_rex(size == 8, 0, 0, dst, size == 1 && x64_low8(dst)), op + (dst & 7));
+    obj_imm(size, imm);
+}
+
+// mov [m], imm (with size 8, imm is sign-extended from 32 bits)
+x64_mov_mi :: (size: s64, m: X64_Mem, imm: s64) {
+    n := x64_imm_size(size);
+    x64_rm(x64_osize(size), size == 8, x64_op_size(0xC6, size), 0, m, false, n);
+    obj_imm(n, imm);
+}
+
+// movzx dst, src: src of ssize 1 or 2, dst of dsize 2, 4 or 8.
+x64_movzx_rr :: (dsize: s64, ssize: s64, dst: s64, src: s64) {
+    x64_rr(x64_osize(dsize), dsize == 8, 0x0FB6 + ssize - 1, dst, src, false, ssize == 1);
+}
+
+// movzx dst, [m]: loads ssize bytes (1 or 2) from m, zero-extended to
+// dsize bytes.
+x64_movzx_rm :: (dsize: s64, ssize: s64, dst: s64, m: X64_Mem) {
+    x64_rm(x64_osize(dsize), dsize == 8, 0x0FB6 + ssize - 1, dst, m, false, 0);
+}
+
+// movsx dst, src: as movzx, sign-extending.
+x64_movsx_rr :: (dsize: s64, ssize: s64, dst: s64, src: s64) {
+    x64_rr(x64_osize(dsize), dsize == 8, 0x0FBE + ssize - 1, dst, src, false, ssize == 1);
+}
+
+// movsx dst, [m]: loads ssize bytes (1 or 2) from m, sign-extended to
+// dsize bytes.
+x64_movsx_rm :: (dsize: s64, ssize: s64, dst: s64, m: X64_Mem) {
+    x64_rm(x64_osize(dsize), dsize == 8, 0x0FBE + ssize - 1, dst, m, false, 0);
+}
+
+// movsxd dst64, src32
+x64_movsxd_rr :: (dst: s64, src: s64) {
+    x64_rr(0, true, 0x63, dst, src, false, false);
+}
+
+// movsxd dst64, [m]: loads 4 bytes from m, sign-extended to 64 bits.
+x64_movsxd_rm :: (dst: s64, m: X64_Mem) {
+    x64_rm(0, true, 0x63, dst, m, false, 0);
+}
+
+// lea dst, [m] (size 4 or 8)
+x64_lea :: (size: s64, dst: s64, m: X64_Mem) {
+    x64_rm(x64_osize(size), size == 8, 0x8D, dst, m, false, 0);
+}
+
+// push r (64-bit register).
+x64_push :: (r: s64) {
+    x64_head(0, x64_rex(false, 0, 0, r, false), 0x50 + (r & 7));
+}
+
+// pop r (64-bit register).
+x64_pop :: (r: s64) {
+    x64_head(0, x64_rex(false, 0, 0, r, false), 0x58 + (r & 7));
+}
+
+// --- Integer arithmetic ---
+
+// op dst, src (op is X64_ADD to X64_CMP)
+x64_alu_rr :: (op: s64, size: s64, dst: s64, src: s64) {
+    x64_rr(x64_osize(size), size == 8, x64_op_size(op * 8, size), src, dst, size == 1, size == 1);
+}
+
+// op dst, [m]
+x64_alu_rm :: (op: s64, size: s64, dst: s64, m: X64_Mem) {
+    x64_rm(x64_osize(size), size == 8, x64_op_size(op * 8 + 2, size), dst, m, size == 1, 0);
+}
+
+// op [m], src
+x64_alu_mr :: (op: s64, size: s64, m: X64_Mem, src: s64) {
+    x64_rm(x64_osize(size), size == 8, x64_op_size(op * 8, size), src, m, size == 1, 0);
+}
+
+// op dst, imm. imm is taken as a signed value of the operand size; with
+// size 8 it must fit in 32 bits.
+x64_alu_ri :: (op: s64, size: s64, dst: s64, imm: s64) {
+    v := x64_signed(size, imm);
+    if !x64_fits32(v) { x64_bad("immediate out of range"); }
+    if size == 1 {
+        if dst == X64_RAX {
+            x64_head(0, 0, op * 8 + 4);
+        } else {
+            x64_rr(0, false, 0x80, op, dst, false, true);
+        }
+        obj_byte(v);
+    } else if x64_fits8(v) {
+        x64_rr(x64_osize(size), size == 8, 0x83, op, dst, false, false);
+        obj_byte(v);
+    } else {
+        if dst == X64_RAX {
+            x64_head(x64_osize(size), x64_rex(size == 8, 0, 0, 0, false), op * 8 + 5);
+        } else {
+            x64_rr(x64_osize(size), size == 8, 0x81, op, dst, false, false);
+        }
+        obj_imm(x64_imm_size(size), v);
+    }
+}
+
+// op [m], imm
+x64_alu_mi :: (op: s64, size: s64, m: X64_Mem, imm: s64) {
+    v := x64_signed(size, imm);
+    if !x64_fits32(v) { x64_bad("immediate out of range"); }
+    if size == 1 {
+        x64_rm(0, false, 0x80, op, m, false, 1);
+        obj_byte(v);
+    } else if x64_fits8(v) {
+        x64_rm(x64_osize(size), size == 8, 0x83, op, m, false, 1);
+        obj_byte(v);
+    } else {
+        n := x64_imm_size(size);
+        x64_rm(x64_osize(size), size == 8, 0x81, op, m, false, n);
+        obj_imm(n, v);
+    }
+}
+
+// test a, b
+x64_test_rr :: (size: s64, a: s64, b: s64) {
+    x64_rr(x64_osize(size), size == 8, x64_op_size(0x84, size), b, a, size == 1, size == 1);
+}
+
+// test [m], r
+x64_test_mr :: (size: s64, m: X64_Mem, r: s64) {
+    x64_rm(x64_osize(size), size == 8, x64_op_size(0x84, size), r, m, size == 1, 0);
+}
+
+// test r, imm
+x64_test_ri :: (size: s64, r: s64, imm: s64) {
+    v := x64_signed(size, imm);
+    if r == X64_RAX {
+        x64_head(x64_osize(size), x64_rex(size == 8, 0, 0, 0, false), x64_op_size(0xA8, size));
+    } else {
+        x64_rr(x64_osize(size), size == 8, x64_op_size(0xF6, size), 0, r, false, size == 1);
+    }
+    obj_imm(x64_imm_size(size), v);
+}
+
+// test [m], imm
+x64_test_mi :: (size: s64, m: X64_Mem, imm: s64) {
+    n := x64_imm_size(size);
+    x64_rm(x64_osize(size), size == 8, x64_op_size(0xF6, size), 0, m, false, n);
+    obj_imm(n, x64_signed(size, imm));
+}
+
+// imul dst, src (size 2, 4 or 8)
+x64_imul_rr :: (size: s64, dst: s64, src: s64) {
+    x64_rr(x64_osize(size), size == 8, 0x0FAF, dst, src, false, false);
+}
+
+// imul dst, [m] of size bytes.
+x64_imul_rm :: (size: s64, dst: s64, m: X64_Mem) {
+    x64_rm(x64_osize(size), size == 8, 0x0FAF, dst, m, false, 0);
+}
+
+// imul dst, src, imm
+x64_imul_rri :: (size: s64, dst: s64, src: s64, imm: s64) {
+    v := x64_signed(size, imm);
+    if x64_fits8(v) {
+        x64_rr(x64_osize(size), size == 8, 0x6B, dst, src, false, false);
+        obj_byte(v);
+    } else {
+        x64_rr(x64_osize(size), size == 8, 0x69, dst, src, false, false);
+        obj_imm(x64_imm_size(size), v);
+    }
+}
+
+// op r (op is X64_NOT, X64_NEG, X64_MUL, X64_DIV or X64_IDIV)
+x64_unary_r :: (op: s64, size: s64, r: s64) {
+    x64_rr(x64_osize(size), size == 8, x64_op_size(0xF6, size), op, r, false, size == 1);
+}
+
+// op [m]
+x64_unary_m :: (op: s64, size: s64, m: X64_Mem) {
+    x64_rm(x64_osize(size), size == 8, x64_op_size(0xF6, size), op, m, false, 0);
+}
+
+// cqo: rdx = sign of rax
+x64_cqo :: () {
+    obj_byte(0x48);
+    obj_byte(0x99);
+}
+
+// cdq: edx = sign of eax
+x64_cdq :: () {
+    obj_byte(0x99);
+}
+
+// op r, cl (op is X64_ROL to X64_SAR)
+x64_shift_cl :: (op: s64, size: s64, r: s64) {
+    x64_rr(x64_osize(size), size == 8, x64_op_size(0xD2, size), op, r, false, size == 1);
+}
+
+// op r, imm
+x64_shift_ri :: (op: s64, size: s64, r: s64, imm: s64) {
+    if imm == 1 {
+        x64_rr(x64_osize(size), size == 8, x64_op_size(0xD0, size), op, r, false, size == 1);
+        return;
+    }
+    x64_rr(x64_osize(size), size == 8, x64_op_size(0xC0, size), op, r, false, size == 1);
+    obj_byte(imm);
+}
+
+// op [m], cl
+x64_shift_m_cl :: (op: s64, size: s64, m: X64_Mem) {
+    x64_rm(x64_osize(size), size == 8, x64_op_size(0xD2, size), op, m, false, 0);
+}
+
+// op [m], imm
+x64_shift_mi :: (op: s64, size: s64, m: X64_Mem, imm: s64) {
+    if imm == 1 {
+        x64_rm(x64_osize(size), size == 8, x64_op_size(0xD0, size), op, m, false, 0);
+        return;
+    }
+    x64_rm(x64_osize(size), size == 8, x64_op_size(0xC0, size), op, m, false, 1);
+    obj_byte(imm);
+}
+
+// setcc r8
+x64_setcc_r :: (cc: s64, r: s64) {
+    x64_rr(0, false, 0x0F90 + cc, 0, r, false, true);
+}
+
+// setcc byte [m]
+x64_setcc_m :: (cc: s64, m: X64_Mem) {
+    x64_rm(0, false, 0x0F90 + cc, 0, m, false, 0);
+}
+
+// --- Control flow ---
+
+// jmp label: the short form if the label is placed and near, but with
+// x64_all_rel32.
+x64_jmp :: (label: s64) {
+    l := *obj_labels()[label];
+    if !x64_all_rel32 && l.sect == SECT_TEXT && x64_fits8(l.pos - (obj_code.used + 2)) {
+        obj_byte(0xEB);
+        obj_byte(l.pos - (obj_code.used + 1));
+        return;
+    }
+    obj_byte(0xE9);
+    x64_rel32(label);
+    (cast(*ObjRel) obj_rel_arena.base)[obj_rel_count - 1].op = 1;
+}
+
+// jcc label: as x64_jmp.
+x64_jcc :: (cc: s64, label: s64) {
+    l := *obj_labels()[label];
+    if !x64_all_rel32 && l.sect == SECT_TEXT && x64_fits8(l.pos - (obj_code.used + 2)) {
+        obj_byte(0x70 + cc);
+        obj_byte(l.pos - (obj_code.used + 1));
+        return;
+    }
+    obj_byte(0x0F);
+    obj_byte(0x80 + cc);
+    x64_rel32(label);
+    (cast(*ObjRel) obj_rel_arena.base)[obj_rel_count - 1].op = 2;
+}
+
+// call label (always rel32)
+x64_call :: (label: s64) {
+    obj_byte(0xE8);
+    x64_rel32(label);
+}
+
+// call qword [m]: an import is x64_call_m(x64_mem_rip(import_label, 0)).
+x64_call_m :: (m: X64_Mem) {
+    x64_rm(0, false, 0xFF, 2, m, false, 0);
+}
+
+// jmp qword [m]
+x64_jmp_m :: (m: X64_Mem) {
+    x64_rm(0, false, 0xFF, 4, m, false, 0);
+}
+
+// call r
+x64_call_r :: (r: s64) {
+    x64_rr(0, false, 0xFF, 2, r, false, false);
+}
+
+// ret (the byte 0xC3).
+x64_ret :: () {
+    obj_byte(0xC3);
+}
+
+// rep movsb: copy rcx bytes from [rsi] to [rdi]
+x64_rep_movsb :: () {
+    obj_byte(0xF3);
+    obj_byte(0xA4);
+}
+
+// rep stosb: store al in rcx bytes at [rdi]
+x64_rep_stosb :: () {
+    obj_byte(0xF3);
+    obj_byte(0xAA);
+}
+
+// --- SSE2 scalar floats ---
+
+// F3 for ss (size 4), F2 for sd (size 8).
+x64_fprefix :: (fsize: s64) -> s64 {
+    if fsize == 4 { return 0xF3; }
+    return 0xF2;
+}
+
+// No prefix for the ps form (size 4), 66 for the pd form (size 8).
+x64_pprefix :: (fsize: s64) -> s64 {
+    if fsize == 8 { return 0x66; }
+    return 0;
+}
+
+// movss/movsd xdst, xsrc
+x64_movs_rr :: (fsize: s64, dst: s64, src: s64) {
+    x64_rr(x64_fprefix(fsize), false, 0x0F10, dst, src, false, false);
+}
+
+// movss/movsd xdst, [m]
+x64_movs_rm :: (fsize: s64, dst: s64, m: X64_Mem) {
+    x64_rm(x64_fprefix(fsize), false, 0x0F10, dst, m, false, 0);
+}
+
+// movss/movsd [m], xsrc
+x64_movs_mr :: (fsize: s64, m: X64_Mem, src: s64) {
+    x64_rm(x64_fprefix(fsize), false, 0x0F11, src, m, false, 0);
+}
+
+// movd/movq xdst, src (size 4 or 8)
+x64_movq_xr :: (size: s64, dst: s64, src: s64) {
+    x64_rr(0x66, size == 8, 0x0F6E, dst, src, false, false);
+}
+
+// movd/movq dst, xsrc
+x64_movq_rx :: (size: s64, dst: s64, src: s64) {
+    x64_rr(0x66, size == 8, 0x0F7E, src, dst, false, false);
+}
+
+// op xdst, xsrc (op is X64_FSQRT to X64_FDIV)
+x64_fop_rr :: (op: s64, fsize: s64, dst: s64, src: s64) {
+    x64_rr(x64_fprefix(fsize), false, 0x0F00 + op, dst, src, false, false);
+}
+
+// op xdst, [m]
+x64_fop_rm :: (op: s64, fsize: s64, dst: s64, m: X64_Mem) {
+    x64_rm(x64_fprefix(fsize), false, 0x0F00 + op, dst, m, false, 0);
+}
+
+// ucomiss/ucomisd a, b
+x64_ucomi_rr :: (fsize: s64, a: s64, b: s64) {
+    x64_rr(x64_pprefix(fsize), false, 0x0F2E, a, b, false, false);
+}
+
+// ucomiss or ucomisd a, [m]: compares float a with memory; fsize is
+// 4 or 8.
+x64_ucomi_rm :: (fsize: s64, a: s64, m: X64_Mem) {
+    x64_rm(x64_pprefix(fsize), false, 0x0F2E, a, m, false, 0);
+}
+
+// cvtsi2ss/cvtsi2sd xdst, src: src an integer of isize 4 or 8.
+x64_cvtsi2s_rr :: (fsize: s64, isize: s64, dst: s64, src: s64) {
+    x64_rr(x64_fprefix(fsize), isize == 8, 0x0F2A, dst, src, false, false);
+}
+
+// cvtsi2ss or cvtsi2sd dst, [m]: converts the integer of isize bytes at
+// m to a float of fsize bytes.
+x64_cvtsi2s_rm :: (fsize: s64, isize: s64, dst: s64, m: X64_Mem) {
+    x64_rm(x64_fprefix(fsize), isize == 8, 0x0F2A, dst, m, false, 0);
+}
+
+// cvttss2si/cvttsd2si dst, xsrc: dst an integer of isize 4 or 8.
+x64_cvtts2si_rr :: (isize: s64, fsize: s64, dst: s64, src: s64) {
+    x64_rr(x64_fprefix(fsize), isize == 8, 0x0F2C, dst, src, false, false);
+}
+
+// cvttss2si or cvttsd2si dst, [m]: converts the float of fsize bytes
+// at m to an integer of isize bytes, truncating.
+x64_cvtts2si_rm :: (isize: s64, fsize: s64, dst: s64, m: X64_Mem) {
+    x64_rm(x64_fprefix(fsize), isize == 8, 0x0F2C, dst, m, false, 0);
+}
+
+// xorps/xorpd xdst, xsrc
+x64_xorp_rr :: (fsize: s64, dst: s64, src: s64) {
+    x64_rr(x64_pprefix(fsize), false, 0x0F57, dst, src, false, false);
+}
+
+// xorps/xorpd xdst, [m] (m 16-byte aligned)
+x64_xorp_rm :: (fsize: s64, dst: s64, m: X64_Mem) {
+    x64_rm(x64_pprefix(fsize), false, 0x0F57, dst, m, false, 0);
+}

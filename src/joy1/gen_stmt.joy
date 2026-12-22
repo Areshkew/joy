@@ -1,0 +1,406 @@
+// gen_stmt.joy: code for procedures and statements.
+//
+// defer (joy1.md section 9): the deferred statements of the open blocks
+// are kept in g_defers. Code for them is written at every exit of their
+// block: its end, and each return, break or continue that leaves it,
+// innermost first.
+
+g_defers: List;         // *Node, deferred statements of the open blocks
+g_loops: List;          // *LoopLabels of the open loops
+g_ret_label: s64;
+
+LoopLabels :: struct {
+    exit: s64;          // break
+    next: s64;          // continue
+    defers: s64;        // g_defers.count when the loop started
+}
+
+gen_proc :: (d: *Decl) {
+    g_proc = d;
+    g_locals = round_up(d.frame, 8);
+    g_depth = 0;
+    g_max_depth = 0;
+    g_agg = 0;
+    g_max_agg = 0;
+    g_max_args = 0;
+    g_fails.count = 0;
+    g_defers.count = 0;
+    g_loops.count = 0;
+    g_ret_label = new_label();
+    frame := new_label();
+    body := new_label();
+    emit_nl();
+    emit_sym("P", d);
+    emit(":\n\tpush rbp\n\tmov rbp, rsp\n");
+    emit_jump("jmp", frame);
+    emit_label(body);
+    gen_block(d.node.a);
+    emit_label(g_ret_label);
+    ret := d.ty.ret;
+    if ret != null && is_float(ret) {
+        if ret.size == 4 { emit_line("movd xmm0, eax"); } else { emit_line("movq xmm0, rax"); }
+    }
+    emit_line("leave");
+    emit_line("ret");
+    i: s64 = 0;
+    while i < g_fails.count {
+        f := cast(*FailStub) g_fails.items[i];
+        emit_label(f.label);
+        emit_ins("lea rcx, [S");
+        emit_dec(f.str);
+        emit("]\n");
+        emit_ins_dec("mov edx, ", f.len);
+        emit_line("call __bounds_fail");
+        i = i + 1;
+    }
+    // The prologue: the frame, then the register arguments to their
+    // home slots [rbp+16], [rbp+24], ...
+    emit_label(frame);
+    args := g_max_args;
+    if args < 4 { args = 4; }
+    size := round_up(g_locals + 8 * g_max_depth + g_max_agg + 8 * args, 16);
+    while size > 4096 {
+        // Touch each page, so the guard page grows the stack in order.
+        emit_line("sub rsp, 4096");
+        emit_line("or byte [rsp], 0");
+        size = size - 4096;
+    }
+    emit_ins_dec("sub rsp, ", size);
+    if hidden_return(d.ty) { emit_line("mov [rbp+16], rcx"); }
+    p := d.node.list;
+    while p != null {
+        pd := p.decl;
+        if pd.offset < 4 {
+            float := is_float(pd.ty);
+            if float { emit_ins("movq "); } else { emit_ins("mov "); }
+            emit_rbp(0 - 16 - 8 * pd.offset);
+            emit(", ");
+            emit(arg_reg(pd.offset, float));
+            emit_nl();
+        }
+        p = p.next;
+    }
+    emit_jump("jmp", body);
+    emit(".A = ");
+    emit_dec(g_locals + 8 * g_max_depth);
+    emit_nl();
+}
+
+gen_block :: (b: *Node) {
+    mark := g_defers.count;
+    s := b.list;
+    while s != null {
+        gen_stmt(s);
+        s = s.next;
+    }
+    gen_defers(mark);
+    g_defers.count = mark;
+}
+
+// Writes the deferred statements above mark, last first.
+gen_defers :: (mark: s64) {
+    i := g_defers.count - 1;
+    while i >= mark {
+        gen_stmt(cast(*Node) g_defers.items[i]);
+        i = i - 1;
+    }
+}
+
+gen_stmt :: (s: *Node) {
+    g_agg = 0;
+    k := s.kind;
+    if k == S_VAR {
+        d := s.decl;
+        if s.a == null {
+            emit_var_addr("rcx", d);
+            e_zero(d.ty.size);
+        } else {
+            gen_expr(s.a);
+            emit_var_addr("rcx", d);
+            e_store(d.ty);
+        }
+    } else if k == S_ASSIGN {
+        gen_assign(s);
+    } else if k == S_MULTI {
+        gen_multi(s);
+    } else if k == S_EXPR {
+        gen_expr(s.a);
+    } else if k == S_IF {
+        other := new_label();
+        gen_branch(s.a, other, false);
+        gen_block(s.b);
+        if s.c == null {
+            emit_label(other);
+        } else {
+            done := new_label();
+            emit_jump("jmp", done);
+            emit_label(other);
+            if s.c.kind == S_BLOCK { gen_block(s.c); } else { gen_stmt(s.c); }
+            emit_label(done);
+        }
+    } else if k == S_WHILE {
+        top := new_label();
+        exit := new_label();
+        emit_label(top);
+        gen_branch(s.a, exit, false);
+        gen_loop_body(s.b, exit, top);
+        emit_jump("jmp", top);
+        emit_label(exit);
+    } else if k == S_FOR {
+        if s.op != 0 { gen_for_range(s); } else { gen_for_each(s); }
+    } else if k == S_BREAK || k == S_CONTINUE {
+        loop := cast(*LoopLabels) g_loops.items[g_loops.count - 1];
+        gen_defers(loop.defers);
+        if k == S_BREAK { emit_jump("jmp", loop.exit); } else { emit_jump("jmp", loop.next); }
+    } else if k == S_RETURN {
+        gen_return(s);
+    } else if k == S_BLOCK {
+        gen_block(s);
+    } else if k == S_DEFER {
+        list_push(*g_defers, cast(s64) s.a);
+    } else if k == S_SWITCH {
+        gen_switch(s);
+    }
+}
+
+gen_loop_body :: (body: *Node, exit: s64, next: s64) {
+    loop := cast(*LoopLabels) mem_alloc(size_of(LoopLabels));
+    loop.exit = exit;
+    loop.next = next;
+    loop.defers = g_defers.count;
+    list_push(*g_loops, cast(s64) loop);
+    gen_block(body);
+    g_loops.count = g_loops.count - 1;
+}
+
+// Is e a variable whose address needs no code that could change
+// anything?
+is_simple_var :: (e: *Node) -> bool {
+    if e.kind != N_NAME { return false; }
+    k := e.decl.kind;
+    return k == DK_LOCAL || k == DK_PARAM || k == DK_GLOBAL;
+}
+
+// a = b: the address of a first, then b (joy0.md section 5). a op= b
+// computes the address of a once.
+gen_assign :: (s: *Node) {
+    target := s.a;
+    t := target.ty;
+    if s.op == 0 && is_simple_var(target) {
+        gen_expr(s.b);
+        emit_var_addr("rcx", target.decl);
+        e_store(t);
+        return;
+    }
+    gen_addr(target);
+    k := temp_push();
+    gen_expr(s.b);
+    if s.op != 0 {
+        op := s.op;
+        emit_line("mov rcx, rax");
+        emit_from_slot("mov rax", k);
+        e_load(t);
+        if is_float(t) {
+            e_to_xmm(t.size);
+            emit_ins("");
+            if op == #char "+" { emit("add"); }
+            else if op == #char "-" { emit("sub"); }
+            else if op == #char "*" { emit("mul"); }
+            else { emit("div"); }
+            if t.size == 4 { emit("ss xmm0, xmm1\n"); } else { emit("sd xmm0, xmm1\n"); }
+            e_from_xmm0(t.size);
+        } else {
+            if op == #char "+" { emit_line("add rax, rcx"); }
+            else if op == #char "-" { emit_line("sub rax, rcx"); }
+            else if op == #char "*" { emit_line("imul rax, rcx"); }
+            else { gen_divide(false, t); }
+            e_normalize(t);
+        }
+    }
+    emit_from_slot("mov rcx", k);
+    g_depth = g_depth - 1;
+    e_store(t);
+}
+
+// a, b := f(); or a, b = f(); the values are read from the tuple.
+gen_multi :: (s: *Node) {
+    gen_expr(s.a);
+    k := temp_push();
+    f := s.a.ty.fields;
+    v := s.list;
+    while v != null {
+        if s.op == P_DEFINE {
+            emit_var_addr("rcx", v.decl);
+        } else {
+            gen_addr(v);
+            emit_line("mov rcx, rax");
+        }
+        emit_from_slot("mov rax", k);
+        if f.offset != 0 { emit_ins_dec("add rax, ", f.offset); }
+        e_load(f.ty);
+        e_store(f.ty);
+        f = f.next;
+        v = v.next;
+    }
+    g_depth = g_depth - 1;
+}
+
+// return: the value is computed before the deferred statements run.
+gen_return :: (s: *Node) {
+    pt := g_proc.ty;
+    ret := pt.ret;
+    if s.list != null {
+        if hidden_return(pt) {
+            if ret.kind == TY_TUPLE {
+                f := ret.fields;
+                v := s.list;
+                while v != null {
+                    gen_expr(v);
+                    emit_line("mov rcx, [rbp+16]");
+                    if f.offset != 0 { emit_ins_dec("add rcx, ", f.offset); }
+                    e_store(f.ty);
+                    f = f.next;
+                    v = v.next;
+                }
+            } else {
+                gen_expr(s.list);
+                emit_line("mov rcx, [rbp+16]");
+                e_store(ret);
+            }
+            gen_defers(0);
+            emit_line("mov rax, [rbp+16]");
+        } else {
+            gen_expr(s.list);
+            if is_aggregate(ret) { e_load_bytes(ret.size); }
+            if g_defers.count > 0 {
+                k := temp_push();
+                gen_defers(0);
+                emit_from_slot("mov rax", k);
+                g_depth = g_depth - 1;
+            }
+        }
+    } else {
+        gen_defers(0);
+    }
+    emit_jump("jmp", g_ret_label);
+}
+
+// for i in a..<b and for i in a..b. Both ends are computed once. A hidden
+// counter runs the loop; i gets a copy of it on each pass. The inclusive
+// form stops after b, so b may be the largest value of the type.
+gen_for_range :: (s: *Node) {
+    t := s.decl.ty;
+    gen_expr(s.a);
+    counter := temp_push();
+    gen_expr(s.b);
+    end := temp_push();
+    top := new_label();
+    next := new_label();
+    exit := new_label();
+    signed := type_signed(t);
+    emit_label(top);
+    emit_from_slot("mov rax", counter);
+    emit_from_slot("cmp rax", end);
+    if s.op == P_RANGE_EX {
+        if signed { emit_jump("jge", exit); } else { emit_jump("jae", exit); }
+    } else {
+        if signed { emit_jump("jg", exit); } else { emit_jump("ja", exit); }
+    }
+    emit_var_addr("rcx", s.decl);
+    e_store(t);
+    gen_loop_body(s.list, exit, next);
+    emit_label(next);
+    emit_from_slot("mov rax", counter);
+    if s.op == P_RANGE {
+        emit_from_slot("cmp rax", end);
+        emit_jump("je", exit);
+    }
+    emit_line("add rax, 1");
+    emit_ins("mov ");
+    emit_slot(counter);
+    emit(", rax\n");
+    emit_jump("jmp", top);
+    emit_label(exit);
+    g_depth = g_depth - 2;
+}
+
+// for x in s and for x, i in s, over a slice or a fixed array. The data
+// address and the count are taken once.
+gen_for_each :: (s: *Node) {
+    bt := s.a.ty;
+    elem := bt.elem;
+    gen_expr(s.a);
+    if bt.kind == TY_SLICE {
+        emit_line("mov rcx, [rax+8]");
+        emit_line("mov rax, [rax]");
+    } else {
+        emit_ins_dec("mov rcx, ", bt.count);
+    }
+    data := temp_push();
+    emit_line("mov rax, rcx");
+    count := temp_push();
+    emit_line("xor eax, eax");
+    index := temp_push();
+    top := new_label();
+    next := new_label();
+    exit := new_label();
+    emit_label(top);
+    emit_from_slot("mov rcx", index);
+    emit_from_slot("cmp rcx", count);
+    emit_jump("jge", exit);
+    emit_from_slot("mov rax", data);
+    e_scale_add(elem.size);
+    e_load(elem);
+    emit_var_addr("rcx", s.decl);
+    e_store(elem);
+    if s.c != null {
+        emit_from_slot("mov rax", index);
+        emit_var_addr("rcx", s.c.decl);
+        emit_line("mov [rcx], rax");
+    }
+    gen_loop_body(s.list, exit, next);
+    emit_label(next);
+    emit_from_slot("mov rax", index);
+    emit_line("add rax, 1");
+    emit_ins("mov ");
+    emit_slot(index);
+    emit(", rax\n");
+    emit_jump("jmp", top);
+    emit_label(exit);
+    g_depth = g_depth - 3;
+}
+
+// switch: compares the value with each case value in order. No case
+// falls through to the next.
+gen_switch :: (s: *Node) {
+    gen_expr(s.a);
+    value := temp_push();
+    exit := new_label();
+    other := exit;
+    c := s.list;
+    while c != null {
+        c.label = new_label();
+        if c.list == null { other = c.label; }
+        v := c.list;
+        while v != null {
+            emit_from_slot("mov rax", value);
+            emit_ins("mov rcx, ");
+            emit_dec(const_value_bits(v));
+            emit_nl();
+            emit_line("cmp rax, rcx");
+            emit_jump("je", c.label);
+            v = v.next;
+        }
+        c = c.next;
+    }
+    emit_jump("jmp", other);
+    c = s.list;
+    while c != null {
+        emit_label(c.label);
+        gen_block(c.b);
+        emit_jump("jmp", exit);
+        c = c.next;
+    }
+    emit_label(exit);
+    g_depth = g_depth - 1;
+}

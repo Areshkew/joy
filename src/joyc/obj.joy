@@ -1,0 +1,451 @@
+// obj.joy: the object model every target writes into (docs/plan/
+// architecture.md, "Keeping the compiler small across targets", rule 4).
+// The code is bytes in obj_code; .rdata and .data are bytes in obj_rdata
+// and obj_data, and the zero tail of .data (bss) is a size. Labels are
+// numbers; a label is a section and an offset in it. A code label is
+// placed with obj_place; a field that jumps to a label not placed yet
+// waits in the label's chain and is filled in when it is placed.
+// A relocation is a field in a section that holds where a label is: a
+// jump or rip-relative operand (RELOC_PC32), or a 64-bit address in data
+// (obj_addr, RELOC_ABS64). obj_import and
+// obj_export record the procedures a program takes from and gives to
+// other files. The writer of the target's file format (pe.joy, coff.joy)
+// lays the sections out and turns all of this into bytes.
+//
+// What depends on the target is in target.joy: tg_patch_rel, which fills in
+// a jump field, and tg_relocate, for the relocations that only arm64 has.
+
+// Where a label is. Set by obj_place (text) or by the file writer.
+SECT_NONE :: 0;     // not placed yet
+SECT_TEXT :: 1;
+SECT_RDATA :: 2;
+SECT_DATA :: 3;
+SECT_BSS :: 4;      // the zero tail of .data
+
+ObjLabel :: struct {
+    sect: s64;          // SECT_*
+    pos: s64;           // offset in its section
+    chain: s64;         // first ObjJump waiting for it, or -1
+}
+
+// A jump field in the code that waits for a code label not placed yet.
+ObjJump :: struct {
+    field: s64;         // offset of the field in the code
+    next: s64;          // next ObjJump for the same label, or -1
+}
+
+// A field at offset pos of section sect that the file writer fills in:
+// with RELOC_PC32 the 4 bytes address(label) + addend - address(field),
+// with RELOC_ABS64 the 8 bytes address(label) + addend. In arm64 code,
+// with RELOC_PAGE21 the adrp there gets the page of address(label) + addend
+// less that of the field, and with RELOC_PAGEOFF12 the add, ldr or str there
+// gets the low 12 bits of address(label) + addend.
+ObjReloc :: struct {
+    sect: s64;
+    pos: s64;
+    kind: s64;
+    label: s64;
+    addend: s64;
+}
+
+RELOC_PC32 :: 1;
+RELOC_ABS64 :: 2;
+RELOC_PAGE21 :: 3;
+RELOC_PAGEOFF12 :: 4;
+
+// A jump field, for code that moves (cg_close_gap): the jump waiting
+// for label, or -1 if the label was placed; op is the length of the
+// opcode before the field of a jump that may become short, else 0.
+ObjRel :: struct {
+    field: s64;
+    label: s64;
+    jump: s64;
+    op: s64;
+}
+
+// A library that procedures are imported from.
+ObjLib :: struct {
+    name: string;
+}
+
+// An imported procedure: its library, its name and the label of the slot
+// that holds its address.
+ObjImport :: struct {
+    lib: s64;
+    name: string;
+    label: s64;
+}
+
+// An exported procedure: its name and its code label.
+ObjExport :: struct {
+    name: string;
+    label: s64;
+}
+
+OUT_EXE :: 0;
+OUT_DLL :: 1;
+OUT_OBJ :: 2;
+out_kind: s64;                  // OUT_EXE, OUT_DLL or OUT_OBJ: what joyc build writes (--dll, --obj)
+
+obj_code: Arena;                // the code: base[0 ..< used]
+obj_label_arena: Arena;         // ObjLabel array
+obj_label_count: s64;
+obj_jump_arena: Arena;          // ObjJump array; free entries are reused
+obj_jump_count: s64;
+obj_jump_free: s64;
+obj_reloc_arena: Arena;         // ObjReloc array
+obj_reloc_count: s64;
+obj_rel_arena: Arena;           // ObjRel array: every jump field since obj_rel_count was 0
+obj_rel_count: s64;
+obj_rdata: Arena;               // .rdata bytes: base[0 ..< used]
+obj_data: Arena;                // .data bytes
+obj_bss_size: s64;              // size of the zero tail
+obj_lib_arena: Arena;           // ObjLib array
+obj_lib_count: s64;
+obj_import_arena: Arena;        // ObjImport array
+obj_import_count: s64;
+obj_export_arena: Arena;        // ObjExport array
+obj_export_count: s64;
+
+// Empties every arena of the model and sets the counters to zero.
+obj_init :: () {
+    arena_init(*obj_code);
+    arena_init(*obj_label_arena);
+    arena_init(*obj_jump_arena);
+    arena_init(*obj_reloc_arena);
+    arena_init(*obj_rel_arena);
+    arena_init(*obj_rdata);
+    arena_init(*obj_data);
+    arena_init(*obj_lib_arena);
+    arena_init(*obj_import_arena);
+    arena_init(*obj_export_arena);
+    obj_rel_count = 0;
+    obj_label_count = 0;
+    obj_jump_count = 0;
+    obj_jump_free = -1;
+    obj_reloc_count = 0;
+    obj_bss_size = 0;
+    obj_lib_count = 0;
+    obj_import_count = 0;
+    obj_export_count = 0;
+}
+
+// Reports an internal error of the object model with message and exits
+// with EXIT_COMPILE_ERROR.
+obj_bad :: (message: *u8) {
+    write_error("joy: object: ");
+    write_error(message);
+    write_error("\n");
+    exit(EXIT_COMPILE_ERROR);
+}
+
+// --- Bytes ---
+
+// The current code offset: the number of code bytes made so far.
+obj_pos :: () -> s64 {
+    return obj_code.used;
+}
+
+// Appends the low byte of v to the code, committing memory if needed.
+obj_byte :: (v: s64) {
+    if obj_code.used == obj_code.committed { arena_commit(*obj_code, obj_code.used + 1); }
+    obj_code.base[obj_code.used] = cast(u8) v;
+    obj_code.used += 1;
+}
+
+// The n low bytes of v, little endian.
+obj_imm :: (n: s64, v: s64) {
+    if obj_code.used + n > obj_code.committed { arena_commit(*obj_code, obj_code.used + n); }
+    p := *obj_code.base[obj_code.used];
+    if n == 4 {
+        (cast(*u32) p).* = cast(u32) v;
+    } else {
+        for i in 0..<n { p[i] = cast(u8) (v >> (8 * i)); }
+    }
+    obj_code.used += n;
+}
+
+// Writes a 32-bit value over the 4 code bytes at offset field.
+obj_put32 :: (field: s64, v: s64) {
+    for i in 0..<4 { obj_code.base[field + i] = cast(u8) (v >> (8 * i)); }
+}
+
+// Stores the n low bytes of v at p[pos].
+obj_set :: (p: *u8, pos: s64, v: s64, n: s64) {
+    for i in 0..<n { p[pos + i] = cast(u8) (v >> (8 * i)); }
+}
+
+// Appends the n low bytes of v, little endian, to arena out.
+obj_append :: (out: *Arena, v: s64, n: s64) {
+    if out.used + n > out.committed { arena_commit(out, out.used + n); }
+    p := *out.base[out.used];
+    if n == 4 {
+        (cast(*u32) p).* = cast(u32) v;
+    } else if n == 1 {
+        p[0] = cast(u8) v;
+    } else {
+        for i in 0..<n { p[i] = cast(u8) (v >> (8 * i)); }
+    }
+    out.used += n;
+}
+
+// Appends v as unsigned LEB128 to arena out.
+obj_leb :: (out: *Arena, v: u64) {
+    x := v;
+    while x >= 128 {
+        obj_append(out, cast(s64) (x & 127) + 128, 1);
+        x = x >> 7;
+    }
+    obj_append(out, cast(s64) x, 1);
+}
+
+// v rounded up to a multiple of a (a power of two).
+obj_align_up :: (v: s64, a: s64) -> s64 {
+    return (v + a - 1) & ~(a - 1);
+}
+
+// --- Labels ---
+
+// The array of all labels, as ObjLabel records.
+obj_labels :: () -> *ObjLabel {
+    return cast(*ObjLabel) obj_label_arena.base;
+}
+
+// A new label, not placed.
+obj_label :: () -> s64 {
+    l := cast(*ObjLabel) arena_alloc(*obj_label_arena, size_of(ObjLabel));
+    l.sect = SECT_NONE;
+    l.chain = -1;
+    obj_label_count += 1;
+    return obj_label_count - 1;
+}
+
+// A new label at offset pos of section sect (used by the file writers).
+obj_label_at :: (sect: s64, pos: s64) -> s64 {
+    id := obj_label();
+    l := *obj_labels()[id];
+    l.sect = sect;
+    l.pos = pos;
+    return id;
+}
+
+// Places label at the current end of the code and fills in the jumps that
+// wait for it.
+obj_place :: (label: s64) {
+    l := *obj_labels()[label];
+    if l.sect != SECT_NONE { obj_bad("label placed twice"); }
+    l.sect = SECT_TEXT;
+    l.pos = obj_code.used;
+    jumps := cast(*ObjJump) obj_jump_arena.base;
+    j := l.chain;
+    while j >= 0 {
+        tg_patch_rel(jumps[j].field, l.pos);
+        following := jumps[j].next;
+        jumps[j].next = obj_jump_free;
+        obj_jump_free = j;
+        j = following;
+    }
+    l.chain = -1;
+}
+
+// Records a jump field to code label label at the current end of the
+// code (an ObjRel). True if the label is placed: the caller writes the
+// field. Else the field waits in the label's chain, and obj_place fills
+// it in.
+obj_ref :: (label: s64) -> bool {
+    l := *obj_labels()[label];
+    rel := cast(*ObjRel) arena_alloc(*obj_rel_arena, size_of(ObjRel));
+    rel.field = obj_code.used;
+    rel.label = label;
+    rel.jump = -1;
+    rel.op = 0;
+    obj_rel_count += 1;
+    if l.sect == SECT_TEXT { return true; }
+    if l.sect != SECT_NONE { obj_bad("jump to a data label"); }
+    j := obj_jump_free;
+    if j >= 0 {
+        obj_jump_free = (cast(*ObjJump) obj_jump_arena.base)[j].next;
+    } else {
+        arena_alloc(*obj_jump_arena, size_of(ObjJump));
+        j = obj_jump_count;
+        obj_jump_count += 1;
+    }
+    rel.jump = j;
+    jump := *(cast(*ObjJump) obj_jump_arena.base)[j];
+    jump.field = obj_code.used;
+    jump.next = l.chain;
+    l.chain = j;
+    return false;
+}
+
+// The array of all relocations, as ObjReloc records.
+obj_relocs :: () -> *ObjReloc {
+    return cast(*ObjReloc) obj_reloc_arena.base;
+}
+
+// A relocation of kind at offset pos of section sect, to label + addend.
+obj_reloc :: (sect: s64, pos: s64, kind: s64, label: s64, addend: s64) {
+    r := cast(*ObjReloc) arena_alloc(*obj_reloc_arena, size_of(ObjReloc));
+    r.sect = sect;
+    r.pos = pos;
+    r.kind = kind;
+    r.label = label;
+    r.addend = addend;
+    obj_reloc_count += 1;
+}
+
+// False, after a message "joy: <who>: ...", if a jump waits for a label
+// that is not placed.
+obj_jumps_placed :: (who: *u8) -> bool {
+    labels := obj_labels();
+    for i in 0..<obj_label_count {
+        if labels[i].sect == SECT_NONE && labels[i].chain >= 0 {
+            write_error("joy: ");
+            write_error(who);
+            write_error(": a jump to a label that is not placed\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+// Fills in the relocations, with the sections (SECT_*) at the addresses
+// addrs from the image base. False, after a message "joy: <who>: ...", if a
+// label they or the jumps need is not placed.
+obj_relocate :: (who: *u8, addrs: *s64, base: s64) -> bool {
+    if !obj_jumps_placed(who) { return false; }
+    labels := obj_labels();
+    relocs := obj_relocs();
+    for i in 0..<obj_reloc_count {
+        r := *relocs[i];
+        rl := *labels[r.label];
+        if rl.sect == SECT_NONE {
+            write_error("joy: ");
+            write_error(who);
+            write_error(": a relocation to a label that is not placed\n");
+            return false;
+        }
+        target := addrs[rl.sect] + rl.pos + r.addend;
+        if r.kind >= RELOC_PAGE21 {
+            tg_relocate(r.kind, r.pos, base + addrs[r.sect] + r.pos, base + target);
+        } else if r.kind == RELOC_PC32 {
+            obj_set(obj_sect_base(r.sect), r.pos, target - (addrs[r.sect] + r.pos), 4);
+        } else {
+            obj_set(obj_sect_base(r.sect), r.pos, base + target, 8);
+        }
+    }
+    return true;
+}
+
+// --- .rdata and .data ---
+
+// The bytes of section sect: the code, .rdata or .data.
+obj_sect_base :: (sect: s64) -> *u8 {
+    if sect == SECT_TEXT { return obj_code.base; }
+    return obj_arena(sect).base;
+}
+
+// The bytes of section sect (SECT_RDATA or SECT_DATA).
+obj_arena :: (sect: s64) -> *Arena {
+    if sect == SECT_RDATA { return *obj_rdata; }
+    if sect != SECT_DATA { obj_bad("not a data section"); }
+    return *obj_data;
+}
+
+// A label at the current end of sect.
+obj_data_label :: (sect: s64) -> s64 {
+    return obj_label_at(sect, obj_arena(sect).used);
+}
+
+// The n low bytes of v, little endian, at the end of sect.
+obj_int :: (sect: s64, v: s64, n: s64) {
+    a := obj_arena(sect);
+    if a.used + n > a.committed { arena_commit(a, a.used + n); }
+    for i in 0..<n { a.base[a.used + i] = cast(u8) (v >> (8 * i)); }
+    a.used += n;
+}
+
+// Appends the bytes of s to section sect.
+obj_bytes :: (sect: s64, s: string) {
+    a := obj_arena(sect);
+    if a.used + s.count > a.committed { arena_commit(a, a.used + s.count); }
+    for c, i in s { a.base[a.used + i] = c; }
+    a.used += s.count;
+}
+
+// Zero bytes up to a multiple of align (a power of two).
+obj_align :: (sect: s64, align: s64) {
+    a := obj_arena(sect);
+    obj_int(sect, 0, obj_align_up(a.used, align) - a.used);
+}
+
+// The 64-bit address of label, at the end of sect.
+obj_addr :: (sect: s64, label: s64) {
+    obj_reloc(sect, obj_arena(sect).used, RELOC_ABS64, label, 0);
+    obj_int(sect, 0, 8);
+}
+
+// A label for size zero bytes in the zero tail of .data, aligned to align
+// (at most 16).
+obj_bss :: (size: s64, align: s64) -> s64 {
+    obj_bss_size = obj_align_up(obj_bss_size, align);
+    label := obj_label_at(SECT_BSS, obj_bss_size);
+    obj_bss_size += size;
+    return label;
+}
+
+// --- Imports and exports ---
+
+// A copy of s in the misc arena.
+obj_copy_string :: (s: string) -> string {
+    p := arena_alloc(*misc, s.count);
+    for c, i in s { p[i] = c; }
+    return []u8{p, s.count};
+}
+
+// Do a and b name the same library or procedure? On Windows case does not
+// matter.
+obj_same_name :: (a: string, b: string) -> bool {
+    if a.count != b.count { return false; }
+    for c, i in a {
+        x := c;
+        y := b[i];
+        if target_os == TARGET_WINDOWS {
+            if x >= #char "A" && x <= #char "Z" { x += 32; }
+            if y >= #char "A" && y <= #char "Z" { y += 32; }
+        }
+        if x != y { return false; }
+    }
+    return true;
+}
+
+// The label of the slot that holds the address of procedure name of
+// library lib. Asking again for the same procedure gives the same label.
+obj_import :: (lib: string, name: string) -> s64 {
+    libs := cast(*ObjLib) obj_lib_arena.base;
+    d := 0;
+    while d < obj_lib_count && !obj_same_name(libs[d].name, lib) { d += 1; }
+    if d == obj_lib_count {
+        new_lib := cast(*ObjLib) arena_alloc(*obj_lib_arena, size_of(ObjLib));
+        new_lib.name = obj_copy_string(lib);
+        obj_lib_count += 1;
+    }
+    imports := cast(*ObjImport) obj_import_arena.base;
+    for i in 0..<obj_import_count {
+        if imports[i].lib == d && obj_same_name(imports[i].name, name) { return imports[i].label; }
+    }
+    p := cast(*ObjImport) arena_alloc(*obj_import_arena, size_of(ObjImport));
+    p.lib = d;
+    p.name = obj_copy_string(name);
+    p.label = obj_label();
+    obj_import_count += 1;
+    return p.label;
+}
+
+// Exports the procedure at code label under name.
+obj_export :: (name: string, label: s64) {
+    p := cast(*ObjExport) arena_alloc(*obj_export_arena, size_of(ObjExport));
+    p.name = name;
+    p.label = label;
+    obj_export_count += 1;
+}

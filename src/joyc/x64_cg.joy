@@ -1,0 +1,1005 @@
+// x64_cg.joy: joyc's code generator for x64: the target procedures of
+// the code pass (cg_pass.joy), the instructions, calls, phi copies and
+// terminators (docs/plan/joyc-backend.md, "Code generator"). cg.joy has
+// the analysis and the registers; x64_abi.joy has the calling rules.
+//
+// Registers are numbered 0 to 15 (rax to r15) and 16 to 23 (xmm0 to
+// xmm7). r10 and r11 are scratch registers for single instructions and
+// are never given to a value. A register holds the low bits of a value of
+// type i8, i16 or i32; the bits above them can be anything.
+
+CG_SIGN :: -0x7FFFFFFFFFFFFFFF - 1;   // the sign bit of 64 bits
+CG_R10 :: 10;
+CG_R11 :: 11;
+CG_X0 :: 16;                // xmm0 as a register number
+CG_PROLOGUE :: 25;          // the most bytes a prologue takes (cg_prologue)
+
+cg_param_fields: *s64;      // code offsets of the displacements of stack parameters
+cg_param_disps: *s64;
+cg_nparam_fields: s64;
+
+// The memory operand of fixed address v (see cg_fixed_addr): the frame
+// slot of the ALLOC or the data label of the GLOBAL or STR, plus the
+// constant offset.
+cg_fixed_mem :: (v: s64) -> X64_Mem {
+    x := *ir_ins[v];
+    base := cast(s64) x.a;
+    m := x64_mem(X64_RSP, cg_slot[base]);
+    if ir_ins[base].op != .ALLOC { m = cg_data_mem(base); }
+    m.disp += cg_const_value(cast(s64) x.b);
+    return m;
+}
+
+// The memory operand [rsp + slot] of the spill slot of v.
+cg_slot_mem :: (v: s64) -> X64_Mem { return x64_mem(X64_RSP, cg_slot_of(v)); }
+
+// mov r, bits as 64 bits: the 32-bit mov, which clears the high half
+// and is 2 bytes shorter, when bits is from 0 to 0xFFFFFFFF.
+cg_mov_const :: (r: s64, bits: s64) {
+    if bits >= 0 && bits <= 0xFFFFFFFF { x64_mov_ri(4, r, bits); } else { x64_mov_ri(8, r, bits); }
+}
+
+// Loads value v into register r (which holds nothing that is needed).
+x64_load :: (v: s64, r: s64) {
+    x := *ir_ins[v];
+    op := x.op;
+    if op == .CONST {
+        bits := cg_const_bits(v);
+        if r >= CG_X0 {
+            if bits == 0 {
+                x64_xorp_rr(4, r - CG_X0, r - CG_X0);
+            } else if x.ty == .F32 {
+                x64_mov_ri(4, CG_R11, bits);
+                x64_movq_xr(4, r - CG_X0, CG_R11);
+            } else {
+                cg_mov_const(CG_R11, bits);
+                x64_movq_xr(8, r - CG_X0, CG_R11);
+            }
+        } else if x.ty == .I64 || x.ty == .PTR {
+            cg_mov_const(r, bits);
+        } else {
+            x64_mov_ri(4, r, bits & 0xFFFFFFFF);
+        }
+    } else if op == .ALLOC {
+        x64_lea(8, r, x64_mem(X64_RSP, cg_slot[v]));
+    } else if cg_fixed_addr(v) {
+        x64_lea(8, r, cg_fixed_mem(v));
+    } else if op == .GLOBAL || op == .STR {
+        x64_lea(8, r, cg_data_mem(v));
+    } else if op == .FUNC {
+        d := cast(s64) x.a;
+        if ck_decls[d].kind == .FOREIGN && !tg_is_syscall(d) {
+            x64_mov_rm(8, r, x64_mem_rip(cg_import_of(d), 0));
+        } else {
+            x64_lea(8, r, x64_mem_rip(cg_proc_label(d), 0));
+        }
+    } else if cg_home[v] != 0 {
+        h := cg_home[v] - 1;
+        if r != h { x64_mov_rr(8, r, h); }
+    } else if r >= CG_X0 {
+        x64_movs_rm(ir_size_of_ty(x.ty), r - CG_X0, x64_mem(X64_RSP, cg_slot[v] - 1));
+    } else {
+        if cg_slot[v] == 0 { cg_internal("a value with no register and no slot"); }
+        x64_mov_rm(8, r, x64_mem(X64_RSP, cg_slot[v] - 1));
+    }
+}
+
+// Stores register r, which holds value v, to v's slot.
+x64_store :: (v: s64, r: s64) {
+    if r >= CG_X0 {
+        x64_movs_mr(ir_size_of_ty(ir_ins[v].ty), cg_slot_mem(v), r - CG_X0);
+    } else {
+        x64_mov_mr(8, cg_slot_mem(v), r);
+    }
+}
+
+// Moves the 8 bytes of register s to register d, integer or xmm registers.
+x64_move :: (d: s64, s: s64) {
+    if d >= CG_X0 && s >= CG_X0 {
+        x64_movs_rr(8, d - CG_X0, s - CG_X0);
+    } else if d >= CG_X0 {
+        x64_movq_xr(8, d - CG_X0, s);
+    } else if s >= CG_X0 {
+        x64_movq_rx(8, d, s - CG_X0);
+    } else {
+        x64_mov_rr(8, d, s);
+    }
+}
+
+// Memory operand m with k added to its displacement.
+cg_mem_add :: (m: X64_Mem, k: s64) -> X64_Mem {
+    return X64_Mem{m.base, m.index, m.scale, m.disp + k, m.label};
+}
+
+// The operand size of integer arithmetic on type t: narrow types are
+// done in 32 bits.
+cg_alu_size :: (t: IrTy) -> s64 {
+    if t == .I64 || t == .PTR { return 8; }
+    return 4;
+}
+
+// v is a constant that fits an immediate of an instruction of size bytes.
+cg_is_imm :: (v: s64, size: s64) -> bool {
+    if ir_ins[v].op != .CONST || cg_is_float(ir_ins[v].ty) { return false; }
+    return size != 8 || x64_fits32(cg_const_value(v));
+}
+
+// A memory operand for the address in value a.
+cg_addr :: (a: s64, p: s64) -> X64_Mem {
+    if cg_fold[a] != 0 {
+        x := *ir_ins[a];
+        return x64_mem(cg_reg(cast(s64) x.a, p), cg_const_value(cast(s64) x.b));
+    }
+    if cg_vreg[a] == 0 {
+        op := ir_ins[a].op;
+        if op == .ALLOC { return x64_mem(X64_RSP, cg_slot[a]); }
+        if cg_fixed_addr(a) { return cg_fixed_mem(a); }
+        if op == .GLOBAL || op == .STR { return cg_data_mem(a); }
+    }
+    return x64_mem(cg_reg(a, p), 0);
+}
+
+// [rip + label] for a GLOBAL or STR value.
+cg_data_mem :: (v: s64) -> X64_Mem {
+    x := *ir_ins[v];
+    if x.op == .STR { return x64_mem_rip(cg_str_label(cast(s64) x.a), 0); }
+    return x64_mem_rip(cg_global_labels[cast(s64) x.a] - 1, 0);
+}
+
+// The stack probe and the f64 and f32 constants 2^63.
+cg_probe :: () {
+    // The stack probe: rax = the bytes the caller takes off rsp. Touches
+    // each page from rsp down, so the guard page moves in order. Changes
+    // r10, r11 and the flags only.
+    cg_probe_label = obj_label();
+    obj_place(cg_probe_label);
+    if x64_unwind_all { x64_unwind_begin(obj_code.used); }
+    again := obj_label();
+    done := obj_label();
+    x64_lea(8, CG_R11, x64_mem(X64_RSP, 8));
+    x64_mov_rr(8, CG_R10, CG_R11);
+    x64_alu_rr(X64_SUB, 8, CG_R10, X64_RAX);
+    obj_place(again);
+    x64_alu_ri(X64_SUB, 8, CG_R11, 4096);
+    x64_alu_rr(X64_CMP, 8, CG_R11, CG_R10);
+    x64_jcc(X64_CC_B, done);
+    x64_test_mr(8, x64_mem(CG_R11, 0), CG_R11);
+    x64_jmp(again);
+    obj_place(done);
+    x64_test_mr(8, x64_mem(CG_R10, 0), CG_R10);
+    x64_ret();
+    if x64_unwind_all { x64_unwind_end(obj_code.used, 0); }
+
+    obj_align(SECT_RDATA, 8);
+    cg_f63_label = obj_data_label(SECT_RDATA);
+    obj_int(SECT_RDATA, 0x43E0000000000000, 8);
+    cg_f63s_label = obj_data_label(SECT_RDATA);
+    obj_int(SECT_RDATA, 0x5F000000, 4);
+}
+
+// --- The procedure ---
+
+// The start of a procedure's code: CG_PROLOGUE bytes for the prologue,
+// whose size is known at the end, and jumps with rel32 fields, which
+// x64_proc_end makes short where they fit.
+x64_proc_begin :: () {
+    x64_all_rel32 = true;
+    for k in 0..<CG_PROLOGUE { obj_byte(0xCC); }
+    cg_epi = obj_label();
+    cg_param_fields = cg_words(ir_nins);
+    cg_param_disps = cg_words(ir_nins);
+    cg_nparam_fields = 0;
+    cg_fused = 0;
+}
+
+// The end of a procedure's code, which starts at start: the epilogue and
+// the failure stubs, then the prologue in the gap left for it, which
+// closes when the prologue is shorter. Gives the offset of the end.
+x64_proc_end :: (start: s64, label_mark: s64, reloc_mark: s64) -> s64 {
+    frame, npush := cg_epilogue();
+    for k in 0..<cg_nstubs {
+        obj_place(cg_stub_labels[k]);
+        dbg_line(obj_pos(), cg_stub_tokens[k] & (IR_FRAME_FAIL - 1));
+        cg_fail_stub(cg_stub_tokens[k]);
+    }
+    for k in 0..<cg_nparam_fields { obj_put32(cg_param_fields[k], cg_param_disps[k] + frame + 8 * npush); }
+    size := cg_prologue_size(frame);
+    cg_close_gap(start + CG_PROLOGUE, CG_PROLOGUE - size, label_mark, reloc_mark);
+    x64_all_rel32 = false;
+    end := obj_pos();
+    cg_prologue(start, size, frame);
+    return end;
+}
+
+// The epilogue at cg_epi: frees the frame, pops the callee-saved
+// registers and returns. Gives the frame size, kept 16-byte aligned at
+// calls, and the number of registers pushed.
+cg_epilogue :: () -> s64, s64 {
+    obj_place(cg_epi);
+    npush := 0;
+    for r in 0..<16 {
+        if (cg_callee_used & cg_bit(r)) != 0 { npush += 1; }
+    }
+    frame := cg_spill_top;
+    if cg_has_call || cg_nstubs > 0 {
+        if (frame + 8 * npush + 8) % 16 != 0 { frame += 8; }
+    }
+    if frame > 0 { x64_alu_ri(X64_ADD, 8, X64_RSP, frame); }
+    r := 15;
+    while r >= 0 {
+        if (cg_callee_used & cg_bit(r)) != 0 { x64_pop(r); }
+        r -= 1;
+    }
+    x64_ret();
+    return frame, npush;
+}
+
+// The bytes of the prologue: the pushes and the frame.
+cg_prologue_size :: (frame: s64) -> s64 {
+    size := 0;
+    for r in 0..<16 {
+        if (cg_callee_used & cg_bit(r)) != 0 {
+            size += 1;
+            if r >= 8 { size += 1; }
+        }
+    }
+    if frame >= 4096 {
+        size += 13;
+    } else if frame > 127 {
+        size += 7;
+    } else if frame > 0 {
+        size += 4;
+    }
+    return size;
+}
+
+// The code from body to the end moves down, to close the part of the
+// CG_PROLOGUE bytes the prologue does not take (the gap bytes before
+// body), and each jmp or jcc with a rel32 field whose target ends up
+// within a signed byte becomes a short jump (2 bytes in place of 5 or
+// 6): first all of them are taken as short, then those that do not fit
+// go back to rel32 until none changes. The labels made since label_mark
+// and placed in the code, the relocations in the code since reloc_mark, the
+// rel32 fields since obj_rel_count was 0, and the line records of the
+// procedure move with it.
+cg_close_gap :: (body: s64, gap: s64, label_mark: s64, reloc_mark: s64) {
+    n := obj_rel_count;
+    rels := cast(*ObjRel) obj_rel_arena.base;
+    labels := obj_labels();
+    short := cg_words(n + 1);
+    for k in 0..<n {
+        if rels[k].op != 0 && labels[rels[k].label].sect == SECT_TEXT { short[k] = 1; }
+    }
+    cut_at := cg_words(n + 1);
+    cut_sum := cg_words(n + 1);
+    ncut := 0;
+    changed := true;
+    while changed {
+        changed = false;
+        ncut = cg_cuts(body, gap, short, cut_at, cut_sum);
+        for k in 0..<n {
+            if short[k] != 0 {
+                first := rels[k].field - rels[k].op;
+                // The cuts only bring the two nearer.
+                if x64_fits8(labels[rels[k].label].pos - (first + 2)) { continue; }
+                d := cg_moved(labels[rels[k].label].pos, cut_at, cut_sum, ncut) - (cg_moved(first, cut_at, cut_sum, ncut) + 2);
+                if !x64_fits8(d) {
+                    short[k] = 0;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if ncut == 0 { return; }
+    code := obj_code.base;
+    for k in 0..<n {
+        if short[k] != 0 {
+            f := rels[k].field;
+            first := f - rels[k].op;
+            d := cg_moved(labels[rels[k].label].pos, cut_at, cut_sum, ncut) - (cg_moved(first, cut_at, cut_sum, ncut) + 2);
+            if rels[k].op == 1 {
+                code[first] = 0xEB;
+            } else {
+                code[first] = cast(u8) (0x70 + cast(s64) code[f - 1] - 0x80);
+            }
+            code[first + 1] = cast(u8) d;
+        }
+    }
+    cg_cut_code(cut_at, cut_sum, ncut);
+    cg_move_refs(label_mark, reloc_mark, short, cut_at, cut_sum, ncut);
+}
+
+// The bytes cg_close_gap takes out, in code order: the gap before body,
+// then the last 3 (jmp) or 4 (jcc) bytes of each jump marked in short.
+// Cut c starts at cut_at[c]; cut_sum[c] is the number of bytes cuts 0
+// to c take out. Gives the number of cuts.
+cg_cuts :: (body: s64, gap: s64, short: *s64, cut_at: *s64, cut_sum: *s64) -> s64 {
+    rels := cast(*ObjRel) obj_rel_arena.base;
+    ncut := 0;
+    sum := 0;
+    if gap > 0 {
+        sum = gap;
+        cut_at[0] = body - gap;
+        cut_sum[0] = sum;
+        ncut = 1;
+    }
+    for k in 0..<obj_rel_count {
+        if short[k] != 0 {
+            sum += rels[k].op + 2;
+            cut_at[ncut] = rels[k].field + 2 - rels[k].op;
+            cut_sum[ncut] = sum;
+            ncut += 1;
+        }
+    }
+    return ncut;
+}
+
+// Writes the prologue, size bytes, at start, and places the procedure's
+// label there.
+cg_prologue :: (start: s64, size: s64, frame: s64) {
+    end := obj_code.used;
+    begin := start;
+    obj_code.used = begin;
+    obj_place(cg_proc_label(cast(s64) ir_proc));
+    // Unwind data for every procedure with a prologue (x64_unwind.joy).
+    unwind := size > 0 || x64_unwind_all;
+    if unwind { x64_unwind_begin(begin); }
+    for r in 0..<16 {
+        if (cg_callee_used & cg_bit(r)) != 0 {
+            x64_push(r);
+            x64_unwind_push(obj_code.used - begin, r);
+        }
+    }
+    if frame >= 4096 {
+        x64_mov_ri(4, X64_RAX, frame);
+        x64_call(cg_probe_label);
+        x64_alu_rr(X64_SUB, 8, X64_RSP, X64_RAX);
+    } else if frame > 0 {
+        x64_alu_ri(X64_SUB, 8, X64_RSP, frame);
+    }
+    if frame > 0 { x64_unwind_alloc(obj_code.used - begin, frame); }
+    if unwind {
+        x64_unwind_epilogue(obj_labels()[cg_epi].pos);
+        x64_unwind_end(end, size);
+    }
+    if obj_code.used != start + size { cg_internal("prologue size"); }
+    obj_code.used = end;
+}
+
+// --- Instructions ---
+
+// The code of instruction i.
+x64_ins :: (i: s64) {
+    x := *ir_ins[i];
+    op := x.op;
+    p := cg_pos[i];
+    a := cast(s64) x.a;
+    b := cast(s64) x.b;
+    if op == .LINE {
+        dbg_line(obj_pos(), a);
+    } else if op == .ADD && (cg_fixed_addr(i) || cg_fold[i] != 0) {
+        // Made where it is used (cg_addr, cg_load).
+    } else if op == .ADD || op == .SUB || op == .AND || op == .OR || op == .XOR {
+        cg_alu(i, op, a, b, p);
+    } else if op == .MUL {
+        cg_mul(i, a, b, p);
+    } else if op >= .DIVS && op <= .REMU {
+        cg_div(i, op, a, b, p);
+    } else if op == .SHL || op == .SHRS || op == .SHRU {
+        cg_shift(i, op, a, b, p);
+    } else if op == .OUT_OF_FRAME {
+        cg_out_of_frame(i, a, p);
+    } else if op == .NEG || op == .NOT {
+        d := cg_def_from(i, a, p);
+        u := X64_NEG;
+        if op == .NOT { u = X64_NOT; }
+        x64_unary_r(u, cg_alu_size(x.ty), d);
+        cg_def(i, d);
+    } else if op >= .FADD && op <= .FDIV {
+        cg_fbin(i, op, a, b, p);
+    } else if op == .FNEG {
+        cg_fneg(i, a, p);
+    } else if op >= .EQ && op <= .GEU {
+        cg_compare(i, op, a, b, p);
+    } else if op >= .FEQ && op <= .FGE {
+        cg_fcompare(i, op, a, b, p);
+    } else if op >= .SEXT && op <= .BITS {
+        cg_convert(i, op, a, p);
+    } else if op == .LOAD {
+        cg_load_ins(i, a, p);
+    } else if op == .STORE {
+        cg_store(a, b, p);
+    } else if op == .COPY {
+        cg_copy(a, b, cast(s64) x.c, p);
+    } else if op == .ZERO {
+        cg_zero(a, cast(s64) x.c, p);
+    } else if op == .CALL || op == .CALLI {
+        cg_call(i, p);
+    }
+    // NOP, CONST, PARAM, ALLOC, GLOBAL, STR, FUNC, PHI and an ADD that
+    // cg_fixed_addr or cg_fold takes make no code here.
+}
+
+// FNEG instruction i of value a at position p: the sign bit flipped in an
+// integer register.
+cg_fneg :: (i: s64, a: s64, p: s64) {
+    fs := ir_size_of_ty(ir_ins[i].ty);
+    d := cg_def_from(i, a, p);
+    x64_movq_rx(fs, CG_R11, d - CG_X0);
+    if fs == 8 {
+        x64_mov_ri(8, CG_R10, CG_SIGN);
+        x64_alu_rr(X64_XOR, 8, CG_R11, CG_R10);
+    } else {
+        x64_alu_ri(X64_XOR, 4, CG_R11, 0x80000000);
+    }
+    x64_movq_xr(fs, d - CG_X0, CG_R11);
+    cg_def(i, d);
+}
+
+// LOAD instruction i from address a at position p.
+cg_load_ins :: (i: s64, a: s64, p: s64) {
+    m := cg_addr(a, p);
+    cg_release(a, p);
+    d := cg_new_reg(i, p);
+    size := ir_size_of_ty(ir_ins[i].ty);
+    if d >= CG_X0 {
+        x64_movs_rm(size, d - CG_X0, m);
+    } else if size < 4 {
+        x64_movzx_rm(4, size, d, m);
+    } else {
+        x64_mov_rm(size, d, m);
+    }
+    cg_def(i, d);
+}
+
+// ADD, SUB, AND, OR or XOR instruction i of a and b at position p. A
+// constant goes second where the operation allows. An ADD whose a stays
+// live is a lea.
+cg_alu :: (i: s64, op: IrOp, a0: s64, b0: s64, p: s64) {
+    a := a0;
+    b := b0;
+    size := cg_alu_size(ir_ins[i].ty);
+    k := X64_ADD;
+    if op == .SUB { k = X64_SUB; }
+    if op == .AND { k = X64_AND; }
+    if op == .OR { k = X64_OR; }
+    if op == .XOR { k = X64_XOR; }
+    if op != .SUB && cg_is_imm(a, size) && !cg_is_imm(b, size) {
+        a = b0;
+        b = a0;
+    }
+    if op == .ADD && !(cg_vreg[a] != 0 && cg_last[a] <= p) {
+        // a stays: lea d, [a + b]
+        ra := cg_reg(a, p);
+        m := x64_mem(ra, 0);
+        if cg_is_imm(b, size) {
+            m.disp = cg_const_value(b);
+        } else {
+            m = x64_mem_index(ra, cg_reg(b, p), 1, 0);
+        }
+        cg_release(a, p);
+        cg_release(b, p);
+        d := cg_new_reg(i, p);
+        x64_lea(size, d, m);
+        cg_def(i, d);
+        return;
+    }
+    if cg_is_imm(b, size) {
+        d := cg_def_from(i, a, p);
+        x64_alu_ri(k, size, d, cg_const_value(b));
+        cg_def(i, d);
+        return;
+    }
+    rb := cg_reg(b, p);
+    d := cg_def_from(i, a, p);
+    x64_alu_rr(k, size, d, rb);
+    cg_def(i, d);
+}
+
+// MUL instruction i of a and b at position p: imul with an immediate
+// into a new register, or imul r, r.
+cg_mul :: (i: s64, a0: s64, b0: s64, p: s64) {
+    a := a0;
+    b := b0;
+    size := cg_alu_size(ir_ins[i].ty);
+    if cg_is_imm(a, size) && !cg_is_imm(b, size) {
+        a = b0;
+        b = a0;
+    }
+    if cg_is_imm(b, size) {
+        ra := cg_reg(a, p);
+        cg_release(a, p);
+        d := cg_new_reg(i, p);
+        x64_imul_rri(size, d, ra, cg_const_value(b));
+        cg_def(i, d);
+        return;
+    }
+    rb := cg_reg(b, p);
+    d := cg_def_from(i, a, p);
+    x64_imul_rr(size, d, rb);
+    cg_def(i, d);
+}
+
+// DIVS, DIVU, REMS or REMU instruction i of a by b at position p: uses
+// rax and rdx, narrow sizes are widened to 4 bytes, and signed division
+// by -1 is guarded against the trap. The result is rax or rdx.
+cg_div :: (i: s64, op: IrOp, a: s64, b: s64, p: s64) {
+    size := ir_size_of_ty(ir_ins[i].ty);
+    signed := op == .DIVS || op == .REMS;
+    cg_take(X64_RAX, p);
+    cg_take(X64_RDX, p);
+    rb := CG_R11;
+    bconst := ir_ins[b].op == .CONST;
+    if !bconst { rb = cg_reg(b, p); }
+    cg_copy_to(a, X64_RAX);
+    if bconst {
+        if size == 8 { cg_mov_const(CG_R11, cg_const_bits(b)); } else { x64_mov_ri(4, CG_R11, cg_const_bits(b) & 0xFFFFFFFF); }
+    }
+    osize := size;
+    if size < 4 {
+        osize = 4;
+        if signed {
+            x64_movsx_rr(4, size, X64_RAX, X64_RAX);
+            x64_movsx_rr(4, size, CG_R11, rb);
+        } else {
+            x64_movzx_rr(4, size, X64_RAX, X64_RAX);
+            x64_movzx_rr(4, size, CG_R11, rb);
+        }
+        rb = CG_R11;
+    }
+    minus_one := bconst && cg_const_value(b) == -1;
+    guard := signed && size >= 4 && (!bconst || minus_one);
+    done := 0;
+    if guard {
+        // The minimum value divided by -1 traps: x / -1 is -x, x % -1 is 0.
+        div := obj_label();
+        done = obj_label();
+        if !bconst {
+            x64_alu_ri(X64_CMP, osize, rb, -1);
+            x64_jcc(X64_CC_NE, div);
+        }
+        if op == .DIVS { x64_unary_r(X64_NEG, osize, X64_RAX); } else { x64_mov_ri(4, X64_RDX, 0); }
+        x64_jmp(done);
+        obj_place(div);
+    }
+    if signed {
+        if osize == 8 { x64_cqo(); } else { x64_cdq(); }
+        x64_unary_r(X64_IDIV, osize, rb);
+    } else {
+        x64_mov_ri(4, X64_RDX, 0);
+        x64_unary_r(X64_DIV, osize, rb);
+    }
+    if guard { obj_place(done); }
+    if op == .DIVS || op == .DIVU { cg_def(i, X64_RAX); } else { cg_def(i, X64_RDX); }
+}
+
+// SHL, SHRS or SHRU instruction i of a by b at position p. A constant
+// count is an immediate, else the count goes in rcx. Narrow values are
+// extended first for the right shifts.
+cg_shift :: (i: s64, op: IrOp, a: s64, b: s64, p: s64) {
+    size := ir_size_of_ty(ir_ins[i].ty);
+    k := X64_SHL;
+    if op == .SHRS { k = X64_SAR; }
+    if op == .SHRU { k = X64_SHR; }
+    count := -1;
+    if ir_ins[b].op == .CONST {
+        count = cg_const_bits(b) & 63;
+    } else {
+        cg_take(X64_RCX, p);
+        cg_copy_to(b, X64_RCX);
+    }
+    d := cg_def_from(i, a, p);
+    if size < 8 && op == .SHRS {
+        if size == 4 { x64_movsxd_rr(d, d); } else { x64_movsx_rr(8, size, d, d); }
+    } else if size < 8 && op == .SHRU {
+        if size == 4 { x64_mov_rr(4, d, d); } else { x64_movzx_rr(4, size, d, d); }
+    }
+    if count < 0 {
+        x64_shift_cl(k, 8, d);
+    } else if count != 0 {
+        x64_shift_ri(k, 8, d, count);
+    }
+    cg_def(i, d);
+}
+
+// FADD, FSUB, FMUL or FDIV instruction i of floats a and b at
+// position p.
+cg_fbin :: (i: s64, op: IrOp, a: s64, b: s64, p: s64) {
+    fs := ir_size_of_ty(ir_ins[i].ty);
+    k := X64_FADD;
+    if op == .FSUB { k = X64_FSUB; }
+    if op == .FMUL { k = X64_FMUL; }
+    if op == .FDIV { k = X64_FDIV; }
+    rb := cg_reg(b, p);
+    d := cg_def_from(i, a, p);
+    x64_fop_rr(k, fs, d - CG_X0, rb - CG_X0);
+    cg_def(i, d);
+}
+
+// OUT_OF_FRAME i of pointer a at position p: a - rsp, unsigned, against
+// the bytes from rsp to the caller's rsp (the frame, the pushed registers
+// and the return address), which the epilogue fills in (cg_param_fields).
+cg_out_of_frame :: (i: s64, a: s64, p: s64) {
+    d := cg_def_from(i, a, p);
+    x64_alu_rr(X64_SUB, 8, d, X64_RSP);
+    x64_alu_ri(X64_CMP, 8, d, 0x10000);
+    cg_param_fields[cg_nparam_fields] = obj_pos() - 4;
+    cg_param_disps[cg_nparam_fields] = 8;
+    cg_nparam_fields += 1;
+    cg_flags(i, X64_CC_AE, p);
+}
+
+// The condition code for the same test with the operands swapped:
+// L and G, LE and GE, B and A, BE and AE. Others stay.
+cg_mirror :: (cc: s64) -> s64 {
+    if cc == X64_CC_L { return X64_CC_G; }
+    if cc == X64_CC_G { return X64_CC_L; }
+    if cc == X64_CC_LE { return X64_CC_GE; }
+    if cc == X64_CC_GE { return X64_CC_LE; }
+    if cc == X64_CC_B { return X64_CC_A; }
+    if cc == X64_CC_A { return X64_CC_B; }
+    if cc == X64_CC_BE { return X64_CC_AE; }
+    if cc == X64_CC_AE { return X64_CC_BE; }
+    return cc;
+}
+
+// Integer compare instruction i (EQ, NE and the signed and unsigned
+// orders) of a and b at position p. Emits cmp or test and leaves the
+// result as flags through cg_flags.
+cg_compare :: (i: s64, op: IrOp, a0: s64, b0: s64, p: s64) {
+    a := a0;
+    b := b0;
+    size := ir_size_of_ty(ir_ins[a].ty);
+    cc := X64_CC_E;
+    if op == .NE { cc = X64_CC_NE; }
+    if op == .LTS { cc = X64_CC_L; }
+    if op == .LES { cc = X64_CC_LE; }
+    if op == .GTS { cc = X64_CC_G; }
+    if op == .GES { cc = X64_CC_GE; }
+    if op == .LTU { cc = X64_CC_B; }
+    if op == .LEU { cc = X64_CC_BE; }
+    if op == .GTU { cc = X64_CC_A; }
+    if op == .GEU { cc = X64_CC_AE; }
+    if cg_is_imm(a, size) && !cg_is_imm(b, size) {
+        a = b0;
+        b = a0;
+        cc = cg_mirror(cc);
+    }
+    ra := cg_reg(a, p);
+    if cg_is_imm(b, size) {
+        v := cg_const_value(b);
+        if v == 0 && (cc == X64_CC_E || cc == X64_CC_NE) {
+            x64_test_rr(size, ra, ra);
+        } else {
+            x64_alu_ri(X64_CMP, size, ra, v);
+        }
+    } else {
+        x64_alu_rr(X64_CMP, size, ra, cg_reg(b, p));
+    }
+    cg_flags(i, cc, p);
+}
+
+// The result of a compare from condition code cc, or the flags left for
+// the branch.
+cg_flags :: (i: s64, cc: s64, p: s64) {
+    if cg_can_fuse(i) {
+        cg_fused = i;
+        cg_fused_cc = cc;
+        return;
+    }
+    x := *ir_ins[i];
+    cg_release(cast(s64) x.a, p);
+    cg_release(cast(s64) x.b, p);
+    d := cg_new_reg(i, p);
+    x64_setcc_r(cc, d);
+    cg_def(i, d);
+}
+
+// Float compare instruction i (FLT, FLE, FGT, FGE, FEQ, FNE) of a and b
+// at position p, with ucomis. FEQ and FNE also test the parity flag, so
+// unordered values are not equal.
+cg_fcompare :: (i: s64, op: IrOp, a: s64, b: s64, p: s64) {
+    fs := ir_size_of_ty(ir_ins[a].ty);
+    ra := cg_reg(a, p) - CG_X0;
+    rb := cg_reg(b, p) - CG_X0;
+    if op == .FLT || op == .FLE {
+        x64_ucomi_rr(fs, rb, ra);
+    } else {
+        x64_ucomi_rr(fs, ra, rb);
+    }
+    if op == .FLT || op == .FGT {
+        cg_flags(i, X64_CC_A, p);
+        return;
+    }
+    if op == .FLE || op == .FGE {
+        cg_flags(i, X64_CC_AE, p);
+        return;
+    }
+    // Equal is ZF and not PF (unordered); not equal is the opposite.
+    cg_release(a, p);
+    cg_release(b, p);
+    d := cg_new_reg(i, p);
+    if op == .FEQ {
+        x64_setcc_r(X64_CC_E, d);
+        x64_setcc_r(X64_CC_NP, CG_R11);
+        x64_alu_rr(X64_AND, 4, d, CG_R11);
+    } else {
+        x64_setcc_r(X64_CC_NE, d);
+        x64_setcc_r(X64_CC_P, CG_R11);
+        x64_alu_rr(X64_OR, 4, d, CG_R11);
+    }
+    cg_def(i, d);
+}
+
+// A conversion instruction i of value a at position p: SEXT, ZEXT,
+// TRUNC, BITS, and to, from and between floats.
+cg_convert :: (i: s64, op: IrOp, a: s64, p: s64) {
+    t := ir_ins[i].ty;
+    s := ir_ins[a].ty;
+    ss := ir_size_of_ty(s);
+    if op == .SEXT {
+        d := cg_def_from(i, a, p);
+        if ss == 4 {
+            x64_movsxd_rr(d, d);
+        } else if ir_size_of_ty(t) == 8 {
+            x64_movsx_rr(8, ss, d, d);
+        } else {
+            x64_movsx_rr(4, ss, d, d);
+        }
+        cg_def(i, d);
+    } else if op == .ZEXT || (op == .BITS && t == .PTR && ss < 8) {
+        zd := cg_def_from(i, a, p);
+        if ss == 4 { x64_mov_rr(4, zd, zd); } else { x64_movzx_rr(4, ss, zd, zd); }
+        cg_def(i, zd);
+    } else if op == .TRUNC || op == .BITS {
+        cg_def(i, cg_def_from(i, a, p));
+    } else if op == .FEXT || op == .FTRUNC {
+        ra := cg_reg(a, p);
+        cg_release(a, p);
+        fd := cg_new_reg(i, p);
+        x64_fop_rr(X64_FCVT, ss, fd - CG_X0, ra - CG_X0);
+        cg_def(i, fd);
+    } else if op == .STOF || op == .UTOF {
+        cg_int_to_float(i, op, a, p);
+    } else if op == .FTOS {
+        sa := cg_reg(a, p);
+        cg_release(a, p);
+        sd := cg_new_reg(i, p);
+        x64_cvtts2si_rr(8, ss, sd, sa - CG_X0);
+        cg_def(i, sd);
+    } else if op == .FTOU {
+        cg_float_to_u64(i, a, p);
+    }
+}
+
+// STOF or UTOF instruction i of integer value a at position p.
+cg_int_to_float :: (i: s64, op: IrOp, a: s64, p: s64) {
+    ss := ir_size_of_ty(ir_ins[a].ty);
+    ts := ir_size_of_ty(ir_ins[i].ty);
+    ra := cg_reg(a, p);
+    cg_release(a, p);
+    d := cg_new_reg(i, p) - CG_X0;
+    if op == .STOF {
+        if ss == 8 {
+            x64_mov_rr(8, CG_R11, ra);
+        } else if ss == 4 {
+            x64_movsxd_rr(CG_R11, ra);
+        } else {
+            x64_movsx_rr(8, ss, CG_R11, ra);
+        }
+        x64_cvtsi2s_rr(ts, 8, d, CG_R11);
+    } else if ss < 8 {
+        if ss == 4 { x64_mov_rr(4, CG_R11, ra); } else { x64_movzx_rr(4, ss, CG_R11, ra); }
+        x64_cvtsi2s_rr(ts, 8, d, CG_R11);
+    } else {
+        // A u64 of 2^63 or more is halved, keeping its low bit, then doubled.
+        big := obj_label();
+        done := obj_label();
+        x64_mov_rr(8, CG_R11, ra);
+        x64_test_rr(8, CG_R11, CG_R11);
+        x64_jcc(X64_CC_S, big);
+        x64_cvtsi2s_rr(ts, 8, d, CG_R11);
+        x64_jmp(done);
+        obj_place(big);
+        x64_mov_rr(8, CG_R10, CG_R11);
+        x64_shift_ri(X64_SHR, 8, CG_R10, 1);
+        x64_alu_ri(X64_AND, 4, CG_R11, 1);
+        x64_alu_rr(X64_OR, 8, CG_R10, CG_R11);
+        x64_cvtsi2s_rr(ts, 8, d, CG_R10);
+        x64_fop_rr(X64_FADD, ts, d, d);
+        obj_place(done);
+    }
+    cg_def(i, d + CG_X0);
+}
+
+// FTOU instruction i of float value a at position p. As joy1: values of
+// 2^63 or more have 2^63 taken off, then the top bit is set again.
+cg_float_to_u64 :: (i: s64, a: s64, p: s64) {
+    ss := ir_size_of_ty(ir_ins[a].ty);
+    ra := cg_reg(a, p);
+    tmp := cg_alloc(true, p, false);
+    cg_lock = cg_lock | cg_bit(tmp);
+    cg_release(a, p);
+    d := cg_new_reg(i, p);
+    c := cg_f63_label;
+    if ss == 4 { c = cg_f63s_label; }
+    big := obj_label();
+    done := obj_label();
+    x64_ucomi_rm(ss, ra - CG_X0, x64_mem_rip(c, 0));
+    x64_jcc(X64_CC_AE, big);
+    x64_cvtts2si_rr(8, ss, d, ra - CG_X0);
+    x64_jmp(done);
+    obj_place(big);
+    x64_movs_rr(8, tmp - CG_X0, ra - CG_X0);
+    x64_fop_rm(X64_FSUB, ss, tmp - CG_X0, x64_mem_rip(c, 0));
+    x64_cvtts2si_rr(8, ss, d, tmp - CG_X0);
+    x64_mov_ri(8, CG_R11, CG_SIGN);
+    x64_alu_rr(X64_XOR, 8, d, CG_R11);
+    obj_place(done);
+    cg_def(i, d);
+}
+
+// STORE instruction: value b to address a at position p, as an
+// immediate, an integer register or an xmm register.
+cg_store :: (a: s64, b: s64, p: s64) {
+    t := ir_ins[b].ty;
+    size := ir_size_of_ty(t);
+    if cg_is_float(t) {
+        rb := cg_reg(b, p);
+        x64_movs_mr(size, cg_addr(a, p), rb - CG_X0);
+    } else if cg_vreg[b] == 0 && cg_is_imm(b, size) {
+        x64_mov_mi(size, cg_addr(a, p), cg_const_value(b));
+    } else {
+        rb := cg_reg(b, p);
+        x64_mov_mr(size, cg_addr(a, p), rb);
+    }
+}
+
+// Copies the size bytes at offset k through r11.
+cg_copy_piece :: (ma: X64_Mem, mb: X64_Mem, k: s64, size: s64) {
+    if size < 4 { x64_movzx_rm(4, size, CG_R11, cg_mem_add(mb, k)); } else { x64_mov_rm(size, CG_R11, cg_mem_add(mb, k)); }
+    x64_mov_mr(size, cg_mem_add(ma, k), CG_R11);
+}
+
+// Copies n bytes in pieces of 8, 4, 2 and 1, from the first byte up.
+cg_copy_small :: (ma: X64_Mem, mb: X64_Mem, n: s64) {
+    k := 0;
+    size := 8;
+    while size > 0 {
+        while k + size <= n {
+            cg_copy_piece(ma, mb, k, size);
+            k += size;
+        }
+        size = size / 2;
+    }
+}
+
+// The same pieces, from the last byte down.
+cg_copy_small_down :: (ma: X64_Mem, mb: X64_Mem, n: s64) {
+    k := n;
+    if (n & 1) != 0 {
+        k -= 1;
+        cg_copy_piece(ma, mb, k, 1);
+    }
+    if (n & 2) != 0 {
+        k -= 2;
+        cg_copy_piece(ma, mb, k, 2);
+    }
+    if (n & 4) != 0 {
+        k -= 4;
+        cg_copy_piece(ma, mb, k, 4);
+    }
+    while k > 0 {
+        k -= 8;
+        cg_copy_piece(ma, mb, k, 8);
+    }
+}
+
+// Copies n bytes from the address in b to the address in a, as if
+// through a temporary (spec.md, 14.1). Through pointers the two may
+// overlap: then the copy goes from the last byte down when the
+// destination is above the source.
+cg_copy :: (a: s64, b: s64, n: s64, p: s64) {
+    apart := cg_apart(a, b, n);
+    if apart && n <= 128 {
+        ma := cg_addr(a, p);
+        mb := cg_addr(b, p);
+        cg_copy_small(ma, mb, n);
+        return;
+    }
+    cg_take(X64_RDI, p);
+    cg_take(X64_RSI, p);
+    if n > 128 { cg_take(X64_RCX, p); }
+    cg_copy_to(a, X64_RDI);
+    cg_copy_to(b, X64_RSI);
+    cg_callee_used = cg_callee_used | ((cg_bit(X64_RDI) | cg_bit(X64_RSI)) & cg_callee_mask);
+    if apart {
+        x64_mov_ri(4, X64_RCX, n);
+        x64_rep_movsb();
+        return;
+    }
+    down := obj_label();
+    done := obj_label();
+    x64_alu_rr(X64_CMP, 8, X64_RDI, X64_RSI);
+    x64_jcc(X64_CC_A, down);
+    if n <= 128 {
+        cg_copy_small(x64_mem(X64_RDI, 0), x64_mem(X64_RSI, 0), n);
+        x64_jmp(done);
+        obj_place(down);
+        cg_copy_small_down(x64_mem(X64_RDI, 0), x64_mem(X64_RSI, 0), n);
+    } else {
+        x64_mov_ri(4, X64_RCX, n);
+        x64_rep_movsb();
+        x64_jmp(done);
+        obj_place(down);
+        x64_lea(8, X64_RDI, x64_mem(X64_RDI, n - 1));
+        x64_lea(8, X64_RSI, x64_mem(X64_RSI, n - 1));
+        x64_mov_ri(4, X64_RCX, n);
+        obj_byte(0xFD);     // std: rep movsb goes down
+        x64_rep_movsb();
+        obj_byte(0xFC);     // cld
+    }
+    obj_place(done);
+}
+
+// Stores n zero bytes at address a at position p: mov with immediate
+// zero up to 128 bytes, else rep stosb with rdi, rcx and rax.
+cg_zero :: (a: s64, n: s64, p: s64) {
+    if n <= 128 {
+        m := cg_addr(a, p);
+        k := 0;
+        size := 8;
+        while size > 0 {
+            while k + size <= n {
+                x64_mov_mi(size, cg_mem_add(m, k), 0);
+                k += size;
+            }
+            size = size / 2;
+        }
+        return;
+    }
+    cg_take(X64_RDI, p);
+    cg_take(X64_RCX, p);
+    cg_take(X64_RAX, p);
+    cg_copy_to(a, X64_RDI);
+    x64_mov_ri(4, X64_RAX, 0);
+    x64_mov_ri(4, X64_RCX, n);
+    x64_rep_stosb();
+    cg_callee_used = cg_callee_used | (cg_bit(X64_RDI) & cg_callee_mask);
+}
+
+// Value x to [rsp + off], 8 bytes (4 for an f32), through r11 when needed.
+x64_put :: (x: s64, off: s64) {
+    m := x64_mem(X64_RSP, off);
+    t := ir_ins[x].ty;
+    if cg_vreg[x] != 0 {
+        r := cg_vreg[x] - 1;
+        if r >= CG_X0 { x64_movs_mr(ir_size_of_ty(t), m, r - CG_X0); } else { x64_mov_mr(8, m, r); }
+        return;
+    }
+    if cg_home[x] != 0 {
+        x64_mov_mr(8, m, cg_home[x] - 1);
+        return;
+    }
+    op := ir_ins[x].op;
+    if op == .CONST {
+        bits := cg_const_bits(x);
+        if t == .F32 {
+            x64_mov_mi(4, m, bits);
+            return;
+        }
+        v := bits;
+        if t != .I64 && t != .PTR && t != .F64 { v = x64_signed(4, bits); }
+        if x64_fits32(v) {
+            x64_mov_mi(8, m, v);
+            return;
+        }
+    }
+    if cg_remat(x) {
+        if op == .CONST { cg_mov_const(CG_R11, cg_const_bits(x)); } else { tg_load(x, CG_R11); }
+    } else {
+        x64_mov_rm(8, CG_R11, x64_mem(X64_RSP, cg_slot[x] - 1));
+    }
+    x64_mov_mr(8, m, CG_R11);
+}
+

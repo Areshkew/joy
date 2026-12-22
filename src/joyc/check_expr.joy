@@ -1,0 +1,1051 @@
+// check_expr.joy: types of expressions.
+//
+// Types are checked both ways (bidirectional, P05): ck_expr gets the type
+// the context expects, or 0. Constants, float literals, null, .NAME and
+// .{} take their type from the context. When the checker knows the value
+// of an expression it marks the node with F_CK_CONST and keeps the value.
+// A check that failed returns ty_err; the error was reported then.
+
+// Checks e and returns its type: 0 for a call with no return value, a
+// tuple for a call with several.
+ck_expr :: (e: u32, expected: u32) -> u32 {
+    if ck_silent || !ck_deeper(ck_tok(e), 4) { return ty_err; }
+    ty: u32 = 0;
+    if nodes[e].kind == .NAME { ty = ck_variable(e); }
+    if ty == 0 { ty = ck_expr_now(e, expected); }
+    ck_depth -= 4;
+    return ty;
+}
+
+// The type of NAME e when it is a local or parameter of the procedure being
+// checked, else 0. Such a name is no type and no constant, so ck_expr_now
+// need not look for one.
+ck_variable :: (e: u32) -> u32 {
+    if ty_builtin_of[ck_nm(e)] != 0 { return 0; }
+    d := ck_lookup_local(ck_nm(e));
+    if d == 0 || (ck_decls[d].kind != .LOCAL && ck_decls[d].kind != .PARAM) { return 0; }
+    ty := ck_using_name(e, d);
+    if ty == 0 { ty = ck_check_name(e, d); }
+    node_type[e] = ty;
+    return ty;
+}
+
+// The type of expression e (expected: the type the context wants, or 0),
+// by its kind; ck_expr adds the depth check.
+ck_expr_now :: (e: u32, expected: u32) -> u32 {
+    ty := ty_err;
+    k := nodes[e].kind;
+    t := ck_tok(e);
+    if k == .NAME || k == .FIELD || k == .UNARY || k == .TYPE_OF || k == .T_SLICE || k == .T_ARRAY || k == .T_PROC
+            || k == .CALL || k == .T_POLY || k == .T_RESIZABLE {
+        tv := ck_type_as_value(e);
+        if tv != 0 { return tv; }
+        if ck_silent { return ty_err; }
+    }
+    if ck_is_constant(e) { ty = ck_constant(e, expected); }
+    else if k == .FLOAT { ty = ck_float(e, expected); }
+    else if k == .STRING {
+        ty = ty_string;
+        if expected == ty_ptr_u8 { ty = ty_ptr_u8; }
+    }
+    else if k == .BOOL { ty = ty_bool; }
+    else if k == .NULL { ty = ck_null(t, expected); }
+    else if k == .NAME {
+        d := ck_lookup(ck_nm(e));
+        ty = ck_using_name(e, d);
+        if ty == 0 { ty = ck_check_name(e, d); }
+    }
+    else if k == .FIELD { ty = ck_field(e); }
+    else if k == .ENUM_DOT { ty = ck_enum_dot(e, expected); }
+    else if k == .UNARY { ty = ck_unary(e, expected); }
+    else if k == .BINARY { ty = ck_binary(e, expected); }
+    else if k == .CALL { ty = ck_call(e); }
+    else if k == .INDEX { ty = ck_index(e); }
+    else if k == .SLICING { ty = ck_slicing(e); }
+    else if k == .DEREF {
+        base := ck_value(nodes[e].a, 0);
+        if base == ty_err { return ty_err; }
+        if ty_table[base].kind != .POINTER {
+            ck_fail_type(t, 531, "'.*' needs a pointer, got ", base, "");
+        } else if ck_complete(ty_table[base].elem, t) {
+            ty = ty_table[base].elem;
+        }
+    }
+    else if k == .CAST { ty = ck_cast(e); }
+    else if k == .LITERAL { ty = ck_literal(e, expected); }
+    else if k == .RUN { ty = ck_run_expr(e, expected); }
+    else if k == .IS_COMPILE_TIME { ty = ty_bool; }
+    else if k == .VARARGS { ty = ck_varargs(e, expected); }
+    else if k == .ARG_DEFAULT {
+        // The default value of a parameter, checked with the signature.
+        ty = ck_decls[node_ref[e]].ty;
+        if nodes[nodes[e].a].kind == .CALLER_LOCATION { ck_file_string(token_file(t)); }
+    }
+    else if k == .SPREAD { ck_fail(t, 541, "'..' passes a slice as the varargs of a call; it cannot be used here"); }
+    else if k == .CALLER_LOCATION { ck_fail(t, 545, "#caller_location can only be the default value of a parameter"); }
+    else if k == .NAMED { ck_fail(t, 538, "a named argument needs a procedure called by its name"); }
+    else if k == .T_POLY { ty = ck_check_name(e, ck_lookup_bind(ck_nm(e))); }
+    else { ck_failed(); }   // the parser makes only expressions here
+    node_type[e] = ty;
+    return ty;
+}
+
+// A type written where a value is expected is a value of type Type
+// (Joy-2), a constant: the type's index. Returns ty_type, or ty_err; 0
+// when e names no type.
+ck_type_as_value :: (e: u32) -> u32 {
+    tv := ck_type_expr(e);
+    if tv == 0 { return 0; }
+    ty := ty_err;
+    // A struct named as a value is laid out, and an enum's values are
+    // worked out, so its type info is the same at compile time and at run
+    // time (spec.md, 26.6).
+    if tv != ty_err && (ty_table[tv].kind == .STRUCT || ty_table[tv].kind == .ENUM) && !ck_complete(tv, ck_tok(e)) { tv = ty_err; }
+    if tv != ty_err {
+        ck_mark_const(e, false, cast(u64) tv);
+        ty = ty_type;
+    }
+    node_type[e] = ty;
+    return ty;
+}
+
+// null at token t: the pointer or procedure type the context wants.
+ck_null :: (t: s64, expected: u32) -> u32 {
+    ek := ty_table[expected].kind;
+    if expected == 0 || (ek != .POINTER && ek != .PROC) {
+        ck_fail(t, 506, "null needs a pointer type from the context");
+        return ty_err;
+    }
+    return expected;
+}
+
+// The type that expression e names (Joy-2, types as values): a type name,
+// Type, a constant of type Type, *T, []T, [N]T, a procedure type or
+// type_of(x). 0: e names no type; ty_err: it does, and that failed.
+ck_type_expr :: (e: u32) -> u32 {
+    k := nodes[e].kind;
+    t := ck_tok(e);
+    if k == .NAME {
+        name := ck_nm(e);
+        if ty_builtin_of[name] != 0 { return ty_builtin_of[name]; }
+        d := ck_lookup(name);
+        if d == 0 {
+            return ck_hidable_type(name);
+        }
+        return ck_type_of_decl(d, t);
+    }
+    if k == .FIELD {
+        m := ck_module_of(nodes[e].a);
+        d: u32 = 0;
+        if m < 0 {
+            // "Buffer(4, u8).T": a parameter of a struct instance.
+            d = ck_inst_field_decl(e);
+        } else {
+            d = ck_lookup_at(cast(u32) m, ck_nm(e));
+        }
+        if d == 0 { return 0; }
+        return ck_type_of_decl(d, t);
+    }
+    if k == .CALL {
+        // "Buffer(4, u8)": an instance of a polymorphic struct.
+        d := ck_callee_decl(nodes[e].a);
+        if d == 0 || ck_decls[d].kind != .PSTRUCT { return 0; }
+        return ck_resolve_inst(e);
+    }
+    if k == .T_POLY {
+        // "$T" in a pattern argument: the type bound to it.
+        d: u32 = 0;
+        if ck_poly_types { d = ck_lookup_bind(ck_nm(e)); }
+        if d != 0 && ck_decls[d].ty != ty_type { return 0; }
+        return ck_resolve_dollar(e);
+    }
+    if k == .UNARY {
+        if nodes[e].op != .STAR { return 0; }
+        inner := ck_type_expr(nodes[e].a);
+        if inner == 0 || inner == ty_err { return inner; }
+        return pointer_to(inner);
+    }
+    if k == .T_SLICE || k == .T_ARRAY || k == .T_PROC || k == .T_POINTER || k == .T_NAME || k == .T_QUALIFIED || k == .TYPE_OF
+            || k == .T_RESIZABLE {
+        return ck_resolve_type(e);
+    }
+    return 0;
+}
+
+// Is NAME e a member of a "using" parameter (Joy-2, spec.md 29.4)? Then
+// e becomes the FIELD "param.name" and the result is its type; 0 if it
+// is not one. d is what the name finds otherwise: a local, parameter or
+// name of the module there too is E0404, as for shadowing; the
+// runtime's names give way. The name of a using parameter is the
+// parameter.
+ck_using_name :: (e: u32, d: u32) -> u32 {
+    if ck_proc == 0 || !ck_flag(ck_decls[ck_proc].node, F_USING) { return 0; }
+    if d != 0 && ck_decls[d].kind == .PARAM && ck_flag(ck_decls[d].node, F_USING) { return 0; }
+    name := ck_nm(e);
+    t := ck_tok(e);
+    found: u32 = 0;
+    for i in ck_local_base..<ck_local_count {
+        p := ck_locals[i];
+        if ck_decls[p].kind == .PARAM && ck_flag(ck_decls[p].node, F_USING) && ck_type_has(ck_decls[p].ty, name, 0, t) {
+            if found != 0 {
+                ck_begin(t, 546);
+                err_text("'");
+                ck_name(name);
+                err_text("' is a member of both 'using' parameters '");
+                ck_name(ck_decls[found].name);
+                err_text("' and '");
+                ck_name(ck_decls[p].name);
+                err_text("'");
+                err_finish();
+                return ty_err;
+            }
+            found = p;
+        }
+    }
+    if ck_silent { return ty_err; }
+    if found == 0 { return 0; }
+    if d != 0 && cast(s64) ck_decls[d].module != rt_module {
+        ck_begin(t, 404);
+        err_text("'");
+        ck_name(name);
+        err_text("' is a member of 'using' parameter '");
+        ck_name(ck_decls[found].name);
+        err_text("' and also declared; Joy has no shadowing");
+        err_finish();
+        return ty_err;
+    }
+    p := new_node(.NAME, ck_tok(ck_decls[found].node));
+    ck_nodes_room();
+    nodes[e].kind = .FIELD;
+    nodes[e].a = p;
+    return ck_field(e);
+}
+
+// ck_expr for a place that needs one value.
+ck_value :: (e: u32, expected: u32) -> u32 {
+    ty := ck_expr(e, expected);
+    if ty == ty_err { return ty_err; }
+    if ty == 0 {
+        ck_fail(ck_tok(e), 507, "this call returns no value");
+        return ty_err;
+    }
+    if ty_table[ty].kind == .TUPLE {
+        ck_fail(ck_tok(e), 508, "this call returns several values; receive them with 'a, b := f();'");
+        return ty_err;
+    }
+    return ty;
+}
+
+// Checks e against type ty. False if that failed.
+ck_expect :: (e: u32, ty: u32) -> bool {
+    return ck_expect_type(e, ck_value(e, ty), ty);
+}
+
+// Reports an error if got is not want. A fixed array [N]T becomes a
+// slice []T where a slice is expected (joy1.md section 5).
+ck_expect_type :: (e: u32, got: u32, want: u32) -> bool {
+    if got == want { return true; }
+    if got == ty_err || want == ty_err {
+        ck_failed();
+        return false;
+    }
+    if ty_table[want].kind == .PROC && ty_table[want].c_abi && ty_table[got].kind == .PROC && c_abi_of(got) == want {
+        return ck_to_c_entry(e);
+    }
+    if ty_table[want].kind == .SLICE && ty_table[got].kind == .ARRAY && ty_table[got].elem == ty_table[want].elem {
+        return true;
+    }
+    // A [..]T is a []T of its items (Joy-2).
+    if ty_table[want].kind == .SLICE && ty_table[got].kind == .RESIZABLE && ty_table[got].elem == ty_table[want].elem {
+        return true;
+    }
+    if ty_table[want].kind == .STRUCT && ty_table[want].decl == ck_rt_any && got != 0 && ty_table[got].kind != .TUPLE {
+        // Any value becomes an Any: its type and its address (spec.md, 26.4).
+        ck_set_flag(e, F_CK_ANY);
+        return true;
+    }
+    ck_fail_expected(ck_tok(e), want, got);
+    return false;
+}
+
+// A Joy procedure where a #c_abi procedure is expected: its name gives
+// its C entry (ck_c_entry). Any other value of a Joy procedure type takes
+// the context, so it cannot be called by C code.
+ck_to_c_entry :: (e: u32) -> bool {
+    k := nodes[e].kind;
+    if k == .NAME || (k == .FIELD && ck_flag(e, F_CK_MODULE)) {
+        d := node_ref[e];
+        if ck_decls[d].kind == .PROC && !ty_table[ck_decls[d].ty].c_abi {
+            ck_c_entry(d);
+            ck_set_flag(e, F_CK_CENTRY);
+            return true;
+        }
+    }
+    ck_fail(ck_tok(e), 533, "only the name of a Joy procedure can become a #c_abi procedure; this value takes the context");
+    return false;
+}
+
+// An integer constant takes the expected integer type, or s64. Where a
+// float is expected it becomes that float.
+ck_constant :: (e: u32, expected: u32) -> u32 {
+    if !ck_fold(e) { return ty_err; }
+    neg := cv_neg;
+    mag := cv_mag;
+    if is_float(expected) {
+        bits := float_from_int(neg, mag, ty_table[expected].size == 4, ck_tok(e));
+        if ck_silent { return ty_err; }
+        ck_mark_const(e, false, bits);
+        return expected;
+    }
+    ty := ty_s64;
+    if is_int(expected) { ty = expected; }
+    if !ty_fits(neg, mag, ty) {
+        ck_fail_no_fit(ck_tok(e), neg, mag, ty);
+        return ty_err;
+    }
+    ck_mark_const(e, neg, mag);
+    return ty;
+}
+
+// A FLOAT literal: f32 or f64 from the context, else f64.
+ck_float :: (e: u32, expected: u32) -> u32 {
+    ty := ty_f64;
+    if is_float(expected) { ty = expected; }
+    t := ck_tok(e);
+    f := src_files[token_file(t)];
+    bits := float_from_text(*f.text[tokens[t].start], cast(s64) tokens[t].val, ty_table[ty].size == 4, t);
+    if ck_silent { return ty_err; }
+    ck_mark_const(e, false, bits);
+    return ty;
+}
+
+// A name used as a value; d is its declaration or 0.
+ck_check_name :: (e: u32, d: u32) -> u32 {
+    t := ck_tok(e);
+    name := ck_nm(e);
+    if d == 0 && name == ck_name_context && nodes[e].kind == .NAME {
+        // The built-in context (docs/plan/joyc-language.md): the memory at
+        // the hidden argument, read only.
+        ck_set_flag(e, F_CK_CONTEXT);
+        node_ref[e] = 0;
+        return ck_context_type(t);
+    }
+    if d == 0 {
+        ck_fail_unknown(t, 401, "unknown name '", name);
+        return ty_err;
+    }
+    node_ref[e] = d;
+    dd := *ck_decls[d];
+    k := dd.kind;
+    if k == .LOCAL || k == .PARAM { return dd.ty; }
+    if k == .GLOBAL {
+        if dd.state == 0 && !ck_global_ready(d) { return ty_err; }
+        if dd.state == 3 {
+            ck_failed();
+            return ty_err;
+        }
+        if dd.state != 2 {
+            ck_fail(t, 423, "the initial value of a global must be a constant");
+            return ty_err;
+        }
+        return dd.ty;
+    }
+    if k == .PROC || k == .FOREIGN {
+        if !ck_signature(d) { return ty_err; }
+        if ck_c_varargs(d) {
+            ck_fail_name(t, 553, "'", name, "' has C varargs, so it can only be called by its name, not used as a value");
+            return ty_err;
+        }
+        ret := ty_table[dd.ty].ret;
+        if ret != 0 && ty_table[ret].kind == .TUPLE {
+            ck_fail_name(t, 509, "'", name, "' returns several values, so it cannot be used as a value");
+            return ty_err;
+        }
+        return dd.ty;
+    }
+    if k == .CONST {
+        // A #run constant of a type other than an integer or Type (ct.joy).
+        if !ck_const_eval(d, t) { return ty_err; }
+        if dd.ty != 0 && dd.ty != ty_type {
+            if is_aggregate(dd.ty) {
+                ck_set_flag(e, F_CK_BLOB);
+                node_ref[e] = cast(u32) dd.mag;
+            } else {
+                ck_mark_const(e, false, dd.mag);
+            }
+            return dd.ty;
+        }
+    }
+    ck_fail_not_value(t, name, k);
+    return ty_err;
+}
+
+// The error for name at token t, of a declaration of kind k that is not
+// a value.
+ck_fail_not_value :: (t: s64, name: u32, k: Dk) {
+    if k == .POLY { ck_fail_name(t, 904, "'", name, "' is a polymorphic procedure: it can be called, but it is not a value"); }
+    else if k == .OVERLOAD { ck_fail_name(t, 544, "'", name, "' names several procedures (overloads): it can be called, but it is not a value"); }
+    else if k == .PSTRUCT { ck_fail_pstruct(t, name); }
+    else if k == .TYPE { ck_fail_name(t, 409, "'", name, "' is a type, not a value"); }
+    else if k == .LIBRARY { ck_fail_name(t, 409, "'", name, "' is a library, not a value"); }
+    else if k == .MODULE { ck_fail_name(t, 409, "'", name, "' is a module, not a value"); }
+    else { ck_fail_name(t, 409, "'", name, "' is not a value"); }
+}
+
+// The type named by expression e (a NAME or module.NAME), or 0.
+ck_type_named_by :: (e: u32) -> u32 {
+    k := nodes[e].kind;
+    d: u32 = 0;
+    if k == .NAME {
+        name := ck_nm(e);
+        if ty_builtin_of[name] != 0 { return ty_builtin_of[name]; }
+        d = ck_lookup(name);
+    } else if k == .FIELD {
+        m := ck_module_of(nodes[e].a);
+        if m < 0 { return 0; }
+        d = ck_lookup_at(cast(u32) m, ck_nm(e));
+    } else if k == .CALL {
+        // An instance of a polymorphic struct (Joy-2).
+        ty := ck_type_expr(e);
+        if ty == ty_err { return 0; }
+        return ty;
+    }
+    if d == 0 { return 0; }
+    ty := ck_type_of_decl(d, ck_tok(e));
+    if ty == ty_err { return 0; }
+    return ty;
+}
+
+// e is the value called name of enum ty: a constant.
+ck_enum_const :: (e: u32, ty: u32, name: u32) -> u32 {
+    t := ck_tok(e);
+    if !ck_complete(ty, t) { return ty_err; }
+    v := ck_find_enum_value(ty_table[ty].fields, name);
+    if v == 0 {
+        ck_begin(t, 510);
+        err_text("enum '");
+        ck_name(ty_table[ty].name);
+        err_text("' has no value '");
+        ck_name(name);
+        err_text("'");
+        err_finish();
+        return ty_err;
+    }
+    ck_mark_const(e, ty_values[v].neg, ty_values[v].mag);
+    return ty;
+}
+
+// a.name: a module member, an enum value, a struct member, or the data
+// or count of a slice.
+ck_field :: (e: u32) -> u32 {
+    base := nodes[e].a;
+    name := ck_nm(e);
+    t := ck_tok(e);
+    m := ck_module_of(base);
+    if m >= 0 {
+        d := ck_qualified(m, base, name, t);
+        if d == 0 { return ty_err; }
+        ck_set_flag(e, F_CK_MODULE);
+        return ck_check_name(e, d);
+    }
+    named := ck_type_named_by(base);
+    if named != 0 {
+        if ty_table[named].kind == .ENUM { return ck_enum_const(e, named, name); }
+        // A bool or enum parameter of a struct instance (an integer or a
+        // type is a constant found earlier).
+        bd := ck_inst_field_decl(e);
+        if bd != 0 { return ck_check_name(e, bd); }
+        ck_fail_type(ck_tok(base), 409, "'", named, "' is a type, not a value");
+        return ty_err;
+    }
+    bt := ck_value(base, 0);
+    if bt == ty_err { return ty_err; }
+    st := bt;
+    if ty_table[bt].kind == .POINTER {
+        ek := ty_table[ty_table[bt].elem].kind;
+        if ek == .STRUCT || ek == .SLICE || ek == .RESIZABLE {
+            st = ty_table[bt].elem;
+            ck_set_flag(e, F_CK_DEREF);
+        }
+    }
+    sk := ty_table[st].kind;
+    if sk == .STRUCT { return ck_struct_field(e, st); }
+    if sk == .RESIZABLE {
+        f := ck_find_field(ty_table[st].fields, name);
+        if f == 0 {
+            ck_fail_name(t, 513, "a [..] array has 'data', 'count', 'allocated' and 'allocator', not '", name, "'");
+            return ty_err;
+        }
+        node_ref[e] = f;
+        return ty_fields[f].ty;
+    }
+    if sk == .SLICE {
+        if name == ck_name_data { return pointer_to(ty_table[st].elem); }
+        if name == ck_name_count { return ty_s64; }
+        ck_fail_name(t, 513, "a slice has 'data' and 'count', not '", name, "'");
+        return ty_err;
+    }
+    ck_begin(t, 514);
+    err_text("'.");
+    ck_name(name);
+    err_text("' needs a struct or a pointer to a struct, got ");
+    ck_type(bt);
+    err_finish();
+    return ty_err;
+}
+
+// Member access e of struct type st: the member, or a member of a
+// "using" member u (Joy-2), when the base becomes "base.u", a FIELD node
+// made here. Returns its type.
+ck_struct_field :: (e: u32, st_in: u32) -> u32 {
+    name := ck_nm(e);
+    t := ck_tok(e);
+    st := st_in;
+    if !ck_complete(st, t) { return ty_err; }
+    f := ck_find_field(ty_table[st].fields, name);
+    while f == 0 {
+        u := ck_using_way(st, name, 0, t);
+        if ck_silent { return ty_err; }
+        if u == 0 {
+            ck_begin(t, 512);
+            err_text("struct '");
+            ck_name(ty_table[st].name);
+            err_text("' has no member '");
+            ck_name(name);
+            err_text("'");
+            err_finish();
+            return ty_err;
+        }
+        x := new_node(.FIELD, cast(s64) ty_fields[u].tok);
+        ck_nodes_room();
+        nodes[x].a = nodes[e].a;
+        node_ref[x] = u;
+        node_type[x] = ty_fields[u].ty;
+        if ck_flag(e, F_CK_DEREF) { ck_set_flag(x, F_CK_DEREF); }
+        ck_clear_flag(e, F_CK_DEREF);
+        nodes[e].a = x;
+        st = ty_fields[u].ty;
+        if ty_table[st].kind == .POINTER {
+            st = ty_table[st].elem;
+            ck_set_flag(e, F_CK_DEREF);
+        }
+        if !ck_complete(st, t) { return ty_err; }
+        f = ck_find_field(ty_table[st].fields, name);
+    }
+    node_ref[e] = f;
+    return ty_fields[f].ty;
+}
+
+// The type of .name expression e: the enum value of enum type expected.
+// Reports E0515 and returns ty_err if expected is not an enum.
+ck_enum_dot :: (e: u32, expected: u32) -> u32 {
+    if !is_enum(expected) {
+        ck_fail_name(ck_tok(e), 515, "'.", ck_nm(e), "' needs an enum type from the context");
+        return ty_err;
+    }
+    return ck_enum_const(e, expected, ck_nm(e));
+}
+
+// Can e take its type from the other side of a binary operator?
+ck_is_float_literal :: (e: u32) -> bool {
+    k := nodes[e].kind;
+    if k == .FLOAT { return true; }
+    return k == .UNARY && nodes[e].op == .MINUS && ck_is_float_literal(nodes[e].a);
+}
+
+// Can expression e take its type from the context? null, an enum .name,
+// a float literal, or an integer constant.
+ck_is_flexible :: (e: u32) -> bool {
+    k := nodes[e].kind;
+    return k == .NULL || k == .ENUM_DOT || ck_is_float_literal(e) || ck_is_constant(e);
+}
+
+// "'<op>' <message><type>".
+ck_fail_op :: (t: s64, op: Tk, message: *u8, ty: u32) {
+    ck_begin(t, 516);
+    err_text("'");
+    err_bytes(tk_spelling(op));
+    err_text("' ");
+    err_text(message);
+    if ty != 0 { ck_type(ty); }
+    err_finish();
+}
+
+// The type of unary expression e (expected: the type the context wants,
+// or 0). Handles - and ~ (numbers, flags; a constant gives a constant),
+// ! (needs bool) and * (address of a place). Returns ty_err after an
+// error.
+ck_unary :: (e: u32, expected: u32) -> u32 {
+    op := nodes[e].op;
+    a := nodes[e].a;
+    t := ck_tok(e);
+    if op == .MINUS || op == .TILDE {
+        ty := ck_value(a, expected);
+        if ty == ty_err { return ty_err; }
+        if op == .TILDE && is_flags(ty) {
+            // A constant gives a constant (spec 29.6), in the base type's
+            // bytes when it is unsigned.
+            if ck_is_marked_const(a) {
+                x := ck_consts[node_ref[a]].bits;
+                if ck_consts[node_ref[a]].neg { x = 0 - x; }
+                r := ~x;
+                if !ty_table[ty].signed && ty_table[ty].size < 8 {
+                    r = r & ((cast(u64) 1 << cast(u64) (ty_table[ty].size * 8)) - 1);
+                }
+                ck_mark_const(e, false, r);
+            }
+            return ty;
+        }
+        if op == .TILDE && !is_int(ty) {
+            ck_fail_op(t, op, "needs an integer, got ", ty);
+            return ty_err;
+        }
+        if !is_int(ty) && !is_float(ty) {
+            ck_fail_op(t, op, "needs an integer or a float, got ", ty);
+            return ty_err;
+        }
+        if ck_is_marked_const(a) && is_float(ty) {
+            // -1.5: flip the sign bit.
+            bits := ck_consts[node_ref[a]].bits ^ (cast(u64) 1 << cast(u64) (ty_table[ty].size * 8 - 1));
+            ck_mark_const(e, false, bits);
+        }
+        return ty;
+    }
+    if op == .BANG {
+        if !ck_expect(a, ty_bool) { return ty_err; }
+        return ty_bool;
+    }
+    // '*': the address of a place.
+    if ck_const_decl_of(a) != 0 {
+        ck_fail_name(t, 517, "'", ck_nm(a), "' is a constant; it has no address");
+        return ty_err;
+    }
+    ty := ck_value(a, 0);
+    if ty == ty_err { return ty_err; }
+    if !ck_is_place(a) {
+        ck_fail(t, 518, "'*' can only take the address of a variable, field, element or dereference");
+        return ty_err;
+    }
+    return pointer_to(ty);
+}
+
+// Variables, fields, elements and dereferences: they have an address.
+ck_is_place :: (e: u32) -> bool {
+    if ck_is_marked_const(e) { return false; }
+    k := nodes[e].kind;
+    if k == .NAME || (k == .FIELD && ck_flag(e, F_CK_MODULE)) {
+        dk := ck_decls[node_ref[e]].kind;
+        return dk == .LOCAL || dk == .PARAM || dk == .GLOBAL;
+    }
+    if k == .FIELD { return ck_flag(e, F_CK_DEREF) || ck_is_place(nodes[e].a); }
+    if k == .INDEX {
+        a := nodes[e].a;
+        if ty_table[node_type[a]].kind == .ARRAY { return ck_is_place(a); }
+        return true;
+    }
+    return k == .DEREF;
+}
+
+// Is operator op a comparison: == != < > <= >=?
+ck_is_comparison :: (op: Tk) -> bool {
+    return op == .EQ || op == .NE || op == .LT || op == .GT || op == .LE || op == .GE;
+}
+
+// Binary expression e (expected: the type the context wants, or 0).
+ck_binary :: (e: u32, expected: u32) -> u32 {
+    op := nodes[e].op;
+    a := nodes[e].a;
+    b := nodes[e].b;
+    t := ck_tok(e);
+    if op == .OROR || op == .ANDAND {
+        if !ck_expect(a, ty_bool) || !ck_expect(b, ty_bool) { return ty_err; }
+        return ty_bool;
+    }
+    if ck_is_comparison(op) {
+        ty := ck_pair(a, b, 0);
+        if ty == ty_err { return ty_err; }
+        k := ty_table[ty].kind;
+        ok := k == .INT || k == .FLOAT || k == .ENUM;
+        if op == .EQ || op == .NE {
+            ok = ok || k == .BOOL || k == .POINTER || k == .PROC || k == .TYPE;
+        }
+        if !ok {
+            ck_fail_op(t, op, "cannot compare ", ty);
+            return ty_err;
+        }
+        return ty_bool;
+    }
+    if op == .SHL || op == .SHR {
+        // The count never gives its type to the other side.
+        left := ck_value(a, expected);
+        if left == ty_err { return ty_err; }
+        right := ck_value(b, 0);
+        if right == ty_err { return ty_err; }
+        if !is_int(left) || !is_int(right) {
+            ck_fail_op(t, op, "needs integers", 0);
+            return ty_err;
+        }
+        return left;
+    }
+    ty := ck_pair(a, b, expected);
+    if ty == ty_err { return ty_err; }
+    if is_flags(ty) && (op == .PIPE || op == .AMP || op == .CARET) {
+        ck_flags_fold(e);
+        return ty;
+    }
+    if op == .PLUS || op == .MINUS || op == .STAR || op == .SLASH {
+        if !is_int(ty) && !is_float(ty) {
+            ck_fail_op(t, op, "needs integers or floats, got ", ty);
+            return ty_err;
+        }
+    } else if !is_int(ty) {
+        ck_fail_op(t, op, "needs integers, got ", ty);
+        return ty_err;
+    }
+    return ty;
+}
+
+// e: a | b, a & b or a ^ b on values of an enum_flags (Joy-2). Two
+// constants give a constant.
+ck_flags_fold :: (e: u32) {
+    op := nodes[e].op;
+    a := nodes[e].a;
+    b := nodes[e].b;
+    if !ck_is_marked_const(a) || !ck_is_marked_const(b) { return; }
+    x := ck_consts[node_ref[a]].bits;
+    if ck_consts[node_ref[a]].neg { x = 0 - x; }
+    y := ck_consts[node_ref[b]].bits;
+    if ck_consts[node_ref[b]].neg { y = 0 - y; }
+    r := x | y;
+    if op == .AMP { r = x & y; }
+    if op == .CARET { r = x ^ y; }
+    ck_mark_const(e, false, r);
+}
+
+// Checks two operands that must have the same type, and returns it. A
+// side that can take its type from the context takes the other side's
+// type. If both can, they take the expected number type, else f64 when
+// one is a float literal, else s64.
+ck_pair :: (left: u32, right: u32, expected: u32) -> u32 {
+    left_flexible := ck_is_flexible(left);
+    ty := ty_err;
+    if left_flexible && !ck_is_flexible(right) {
+        ty = ck_value(right, 0);
+        if ty == ty_err || !ck_expect(left, ty) { return ty_err; }
+    } else if !left_flexible {
+        ty = ck_value(left, 0);
+        if ty == ty_err || !ck_expect(right, ty) { return ty_err; }
+    } else {
+        ty = ty_s64;
+        if ck_is_float_literal(left) || ck_is_float_literal(right) { ty = ty_f64; }
+        if is_int(expected) || is_float(expected) || is_flags(expected) { ty = expected; }
+        if !ck_expect(left, ty) || !ck_expect(right, ty) { return ty_err; }
+    }
+    return ty;
+}
+
+// Checks call e: of a polymorph, an overload set, a procedure by its
+// name, or a procedure value. Returns the type of its result.
+ck_call :: (e: u32) -> u32 {
+    callee := nodes[e].a;
+    d, ok := ck_call_target(e);
+    if !ok { return ty_err; }
+    pt: u32 = 0;
+    if d != 0 && ck_decls[d].kind == .POLY {
+        r := ck_call_poly(e, d);
+        // runtime_fill_default(p): the IR copies the starting bytes of
+        // p's type, so they are made now, before code (ck_default_image).
+        if d == ck_rt_fill && r != ty_err && nodes[e].b != 0 {
+            fill_ty := node_type[nodes[e].b];
+            if fill_ty != 0 && ty_table[fill_ty].kind == .POINTER { ck_default_image(ty_table[fill_ty].elem); }
+        }
+        return r;
+    }
+    if d != 0 && ck_decls[d].kind == .OVERLOAD { return ck_call_overload(e, d); }
+    if d != 0 && (ck_decls[d].kind == .PROC || ck_decls[d].kind == .FOREIGN) {
+        if !ck_signature(d) { return ty_err; }
+        node_ref[callee] = d;
+        pt = ck_decls[d].ty;
+        node_type[callee] = pt;
+        // Named arguments, default values and varargs (check_args.joy).
+        if !ck_arrange(e, ck_decls[d].node, ck_decls[d].name) { return ty_err; }
+    } else {
+        pt = ck_callee_value(e, d);
+        if pt == ty_err { return ty_err; }
+    }
+    return ck_call_args(e, d, pt);
+}
+
+// The declaration that the callee of call e names, by its name or as a
+// module member, or 0 for another value; false after an error.
+ck_call_target :: (e: u32) -> u32, bool {
+    callee := nodes[e].a;
+    d: u32 = 0;
+    if nodes[callee].kind == .NAME {
+        d = ck_lookup(ck_nm(callee));
+        // A member of a "using" parameter is a procedure value (Joy-2).
+        if ck_proc != 0 && ck_flag(ck_decls[ck_proc].node, F_USING) {
+            ut := ck_using_name(callee, d);
+            if ut == ty_err { return 0, false; }
+            if ut != 0 {
+                node_type[callee] = ut;
+                d = 0;
+            }
+        }
+    } else if nodes[callee].kind == .FIELD {
+        m := ck_module_of(nodes[callee].a);
+        if m >= 0 {
+            d = ck_qualified(m, nodes[callee].a, ck_nm(callee), ck_tok(callee));
+            if d == 0 { return 0, false; }
+            ck_set_flag(callee, F_CK_MODULE);
+        }
+    }
+    return d, true;
+}
+
+// The procedure type of the callee of call e when it is a value, not a
+// procedure called by its name (d: its declaration, if any), or ty_err.
+ck_callee_value :: (e: u32, d: u32) -> u32 {
+    callee := nodes[e].a;
+    t := ck_tok(e);
+    if ck_has_named(e) {
+        ck_fail(t, 538, "named arguments and '..' need a procedure called by its name; a procedure value has no parameter names, default values or varargs");
+        return ty_err;
+    }
+    // m.CONST() is checked as the value m.CONST: "cannot call a value of
+    // type s64", as for CONST() (joy1 says "unknown name").
+    pt: u32 = 0;
+    if ck_flag(callee, F_CK_MODULE) && ck_decls[d].kind != .CONST {
+        pt = ck_check_name(callee, d);
+        node_type[callee] = pt;
+    } else {
+        pt = ck_value(callee, 0);
+    }
+    if pt == ty_err { return ty_err; }
+    if ty_table[pt].kind != .PROC {
+        ck_fail_type(t, 519, "cannot call a value of type ", pt, "");
+        return ty_err;
+    }
+    return pt;
+}
+
+// The arguments of call e of procedure type pt (d: its declaration, or 0
+// for a value): their number, then each against its parameter. Returns
+// the type of the result.
+ck_call_args :: (e: u32, d: u32, pt: u32) -> u32 {
+    t := ck_tok(e);
+    n := 0;
+    arg := nodes[e].b;
+    while arg != 0 {
+        n += 1;
+        arg = nodes[arg].next;
+    }
+    want := cast(s64) ty_table[pt].count;
+    if n != want {
+        ck_begin(t, 520);
+        if d != 0 {
+            err_text("'");
+            ck_name(ck_decls[d].name);
+            err_text("'");
+        } else {
+            err_text("the procedure");
+        }
+        err_text(" takes ");
+        err_dec(want);
+        err_text(" arguments, got ");
+        err_dec(n);
+        err_finish();
+        return ty_err;
+    }
+    f := ty_table[pt].fields;
+    arg = nodes[e].b;
+    while arg != 0 {
+        if !ck_expect(arg, ty_fields[f].ty) { return ty_err; }
+        f = ty_fields[f].next;
+        arg = nodes[arg].next;
+    }
+    return ty_table[pt].ret;
+}
+
+// The element type of an array, slice or pointer being indexed.
+ck_index :: (e: u32) -> u32 {
+    t := ck_tok(e);
+    bt := ck_value(nodes[e].a, 0);
+    if bt == ty_err { return ty_err; }
+    it := ck_value(nodes[e].b, 0);
+    if it == ty_err { return ty_err; }
+    if !is_int(it) {
+        ck_fail_type(ck_tok(nodes[e].b), 521, "an index must be an integer, got ", it, "");
+        return ty_err;
+    }
+    k := ty_table[bt].kind;
+    if k != .ARRAY && k != .SLICE && k != .POINTER && k != .RESIZABLE {
+        ck_fail_type(t, 522, "cannot index a value of type ", bt, "");
+        return ty_err;
+    }
+    if !ck_complete(ty_table[bt].elem, t) { return ty_err; }
+    return ty_table[bt].elem;
+}
+
+// s[lo..<hi] on a slice or a fixed array.
+ck_slicing :: (e: u32) -> u32 {
+    bt := ck_value(nodes[e].a, 0);
+    if bt == ty_err { return ty_err; }
+    if ty_table[bt].kind != .ARRAY && ty_table[bt].kind != .SLICE && ty_table[bt].kind != .RESIZABLE {
+        ck_fail_type(ck_tok(e), 523, "cannot slice a value of type ", bt, "");
+        return ty_err;
+    }
+    lo := ck_value(nodes[e].b, 0);
+    if lo == ty_err { return ty_err; }
+    if !is_int(lo) {
+        ck_fail_type(ck_tok(nodes[e].b), 521, "an index must be an integer, got ", lo, "");
+        return ty_err;
+    }
+    hi := ck_value(nodes[e].c, 0);
+    if hi == ty_err { return ty_err; }
+    if !is_int(hi) {
+        ck_fail_type(ck_tok(nodes[e].c), 521, "an index must be an integer, got ", hi, "");
+        return ty_err;
+    }
+    return slice_of(ty_table[bt].elem);
+}
+
+// cast(T) x (joy0.md section 5 and joy1.md section 3).
+ck_cast :: (e: u32) -> u32 {
+    t := ck_tok(e);
+    target := ck_resolve_type(nodes[e].b);
+    if !ck_complete(target, t) { return ty_err; }
+    source := ck_value(nodes[e].a, 0);
+    if source == ty_err { return ty_err; }
+    s := ty_table[source].kind;
+    k := ty_table[target].kind;
+    if ck_flag(e, F_CHECKED) {
+        // cast_checked(T) x (Joy-2): an integer T, from an integer, an enum
+        // or a float; the program stops if the value does not fit.
+        if k != .INT || (s != .INT && s != .ENUM && s != .FLOAT) {
+            ck_begin(t, 548);
+            err_text("cast_checked converts an integer, enum or float to an integer type, not ");
+            ck_type(source);
+            err_text(" to ");
+            ck_type(target);
+            err_finish();
+            return ty_err;
+        }
+        return target;
+    }
+    number := s == .INT || s == .FLOAT;
+    ok := source == target
+        || (number && (k == .INT || k == .FLOAT))
+        || (s == .POINTER && k == .POINTER)
+        || (s == .POINTER && target == ty_s64)
+        || (source == ty_s64 && k == .POINTER)
+        || ((s == .BOOL || s == .ENUM) && k == .INT)
+        || (s == .INT && k == .ENUM)
+        // The runtime's type_info indexes its table by a Type's number;
+        // programs never see the numbers (spec.md, 21.6).
+        || (s == .TYPE && target == ty_u32 && cast(s64) ck_module == rt_module);
+    if !ok {
+        ck_begin(t, 524);
+        err_text("cannot cast ");
+        ck_type(source);
+        err_text(" to ");
+        ck_type(target);
+        err_finish();
+        return ty_err;
+    }
+    return target;
+}
+
+// The members of a slice type, for []T{data, count}.
+ck_slice_fields :: (ty: u32) -> u32 {
+    data := ty_new_field(ck_name_data, pointer_to(ty_table[ty].elem), 0);
+    count := ty_new_field(ck_name_count, ty_s64, 0);
+    ty_fields[count].offset = 8;
+    ty_fields[data].next = count;
+    return data;
+}
+
+// T{values}, T{name = value}, .{...} and []T{data, count}. A NAMED value
+// gets its member in node_ref; values by position take the members in
+// order.
+ck_literal :: (e: u32, expected: u32) -> u32 {
+    t := ck_tok(e);
+    ty := expected;
+    if nodes[e].b == 0 {
+        k := ty_table[ty].kind;
+        if ty == 0 || (k != .STRUCT && k != .SLICE) {
+            ck_fail(t, 525, "'.{' needs a struct or slice type from the context");
+            return ty_err;
+        }
+    } else {
+        ty = ck_resolve_type(nodes[e].b);
+    }
+    if !ck_complete(ty, t) { return ty_err; }
+    fields: u32 = 0;
+    if ty_table[ty].kind == .STRUCT {
+        fields = ty_table[ty].fields;
+    } else if ty_table[ty].kind == .SLICE {
+        fields = ck_slice_fields(ty);
+    } else {
+        ck_fail_type(t, 526, "a literal needs a struct or slice type, got ", ty, "");
+        return ty_err;
+    }
+    first := nodes[e].a;
+    if ty_table[ty].is_union && first != 0 && nodes[first].next != 0 {
+        ck_fail_type(ck_tok(nodes[first].next), 547, "a literal of union ", ty, " takes at most one value");
+        return ty_err;
+    }
+    // Members not given start with their default values (Joy-2).
+    if ty_table[ty].kind == .STRUCT { ck_default_image(ty); }
+    by_name := first != 0 && nodes[first].kind == .NAMED;
+    f := fields;
+    v := first;
+    while v != 0 {
+        if (nodes[v].kind == .NAMED) != by_name {
+            ck_fail(ck_tok(v), 527, "a literal gives all values by position or all by name");
+            return ty_err;
+        }
+        if by_name {
+            f = ck_literal_named(v, first, fields, ty);
+            if f == 0 { return ty_err; }
+        } else {
+            if f == 0 {
+                ck_fail_type(ck_tok(v), 530, "too many values for ", ty, "");
+                return ty_err;
+            }
+            if !ck_expect(v, ty_fields[f].ty) { return ty_err; }
+        }
+        if !by_name { f = ty_fields[f].next; }
+        v = nodes[v].next;
+    }
+    return ty;
+}
+
+// Value v given by name in a literal of type ty, whose members start at
+// fields and whose values start at first. Returns its member, or 0 after
+// an error.
+ck_literal_named :: (v: u32, first: u32, fields: u32, ty: u32) -> u32 {
+    name := ck_nm(v);
+    f := ck_find_field(fields, name);
+    if f == 0 {
+        ck_begin(ck_tok(v), 528);
+        ck_type(ty);
+        err_text(" has no member '");
+        ck_name(name);
+        err_text("'");
+        err_finish();
+        return 0;
+    }
+    w := first;
+    while w != v {
+        if ck_nm(w) == name {
+            ck_fail_name(ck_tok(v), 529, "member '", name, "' is given twice");
+            return 0;
+        }
+        w = nodes[w].next;
+    }
+    if !ck_expect(nodes[v].a, ty_fields[f].ty) { return 0; }
+    node_type[v] = ty_fields[f].ty;
+    node_ref[v] = f;
+    return f;
+}

@@ -1,0 +1,360 @@
+// ABI-1: the generated call tests (milestone 2.4.7, docs/plan/joyc-abi-debug.md),
+// with --target linux-x64 ABI-2: the same for Linux x64 (docs/plan/phase3.md, 3.3),
+// and with --target macos-arm64 ABI-3: the same for macOS arm64 (3.8).
+//
+// Generates the cases (tests/abi/gen_abi.py) in tests/work/abi/, then:
+//
+//   abi_c.dll     cl /LD abi_c.c: the C side
+//   abi.exe       joyc build abi.joy: Joy calls C (c_f<n>), C calls Joy through
+//                 a pointer (c_call<n>(j_f<n>)), Joy calls C through a pointer
+//                 (j_call<n>(c_f<n>)), Joy calls C varargs procedures (c_v<n>)
+//   driver_dll    driver.c linked with the import library of
+//                 joyc build --dll abi.joy: C calls Joy, and both callbacks
+//   driver_link   driver.c and joyc build --obj abi.joy, linked by link.exe
+//   driver_lld    the same, linked by lld-link
+//   joy run       joyc run abi_run.joy: the calls of C, by the interpreter
+//
+// For Linux, gcc in WSL makes libabi_c.so and the drivers in tests/work/abi-linux/:
+//
+//   libabi_c.so   gcc -shared abi_c.c
+//   abi           joyc build --target linux-x64 abi.joy
+//   driver_so     driver.c linked with libabi_joy.so of joyc build --dll abi.joy
+//   driver_o      driver.c and abi_joy.o of joyc build --obj abi.joy
+//   driver_fixed  the same with -no-pie: a program at a fixed address
+//   joy run       as above, when this runner runs on Linux
+//
+// For macOS the same are made in tests/work/abi-macos/, but driver_fixed, by
+// Apple's clang, or on Windows by LLVM's, and tests/macos runs them.
+//
+// Each run must report no failed check and the number of checks the
+// generator expects on each side, and exit with code 0.
+//
+// Usage: joy run tests/abi/run_abi.joy [--joyc build/joyc/joyc.exe] [--count 1000]
+//        [--varargs 250] [--seed 1] [--target linux-x64 or macos-arm64]
+// Needs the Visual Studio C++ build tools and LLVM (lld-link), or for Linux
+// gcc in WSL.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+
+
+LLD_LINK :: "C:\\Program Files\\LLVM\\bin\\lld-link.exe";
+VSWHERE :: "C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe";
+
+Env :: struct {
+    keys: [..]string;
+    vals: [..]string;
+}
+
+Counts :: struct {
+    exe_joy: s64;
+    exe_c: s64;
+    driver_joy: s64;
+    driver_c: s64;
+    run_joy: s64;
+    run_c: s64;
+}
+
+concat :: (a: string, b: string) -> string {
+    sb: str.Builder;
+    str.append(*sb, a);
+    str.append(*sb, b);
+    return str.to_string(*sb);
+}
+
+utf8_replace :: (s: string) -> string {
+    if str.valid(s) { return s; }
+    b: str.Builder;
+    i := 0;
+    while i < s.count {
+        r, n := str.decode(s, i);
+        str.append_rune(*b, r);
+        i += n;
+    }
+    return str.to_string(*b);
+}
+
+text_of :: (s: string) -> string {
+    return kit.unix_lines(utf8_replace(s));
+}
+
+chars_tail :: (s: string, n: s64) -> string {
+    decoded := utf8_replace(s);
+    total := str.rune_count(decoded);
+    if total <= n { return decoded; }
+    skip := total - n;
+    i := 0;
+    k := 0;
+    while k < skip {
+        r, size := str.decode(decoded, i);
+        i += size;
+        k += 1;
+    }
+    return decoded[i..<decoded.count];
+}
+
+system: kit.System;     // --target
+
+work_dir :: () -> string {
+    return kit.path(kit.root(), "tests", "work", concat("abi", kit.target_suffix(system)));
+}
+
+env_get :: (env: Env, name: string) -> string {
+    wanted := kit.lower(name);
+    for i in 0..<env.keys.count {
+        if str.equal(kit.lower(env.keys[i]), wanted) { return env.vals[i]; }
+    }
+    return "";
+}
+
+msvc_env :: () -> Env {
+    r := kit.run(kit.words(VSWHERE, "-latest", "-products", "*", "-property", "installationPath"));
+    dir_vs := str.trim(text_of(r.output));
+    bat_dir := os.join(os.join(os.join(dir_vs, "VC"), "Auxiliary"), "Build");
+    cmd_text := "call .\\vcvars64.bat >nul 2>&1 && set";
+    r2 := kit.run(kit.words("cmd.exe", "/c", cmd_text), bat_dir);
+    env: Env;
+    for line in kit.lines(r2.output) {
+        eq := str.find_byte(line, #char "=");
+        if eq >= 0 {
+            array_add(*env.keys, line[0..<eq]);
+            array_add(*env.vals, line[eq + 1..<line.count]);
+        }
+    }
+    return env;
+}
+
+apply_env :: (env: Env) {
+    for i in 0..<env.keys.count {
+        if env.keys[i].count > 0 {
+            os.set_env(env.keys[i], env.vals[i]);
+        }
+    }
+}
+
+strip_quotes :: (s: string) -> string {
+    if s.count >= 2 && s[0] == #char "\"" && s[s.count - 1] == #char "\"" {
+        return s[1..<s.count - 1];
+    }
+    return s;
+}
+
+tool :: (env: Env, name: string) -> string {
+    path_value := env_get(env, "PATH");
+    dirs := str.split(path_value, ";");
+    for d in dirs {
+        dir := strip_quotes(d);
+        if dir.count == 0 { continue; }
+        candidate := os.join(dir, name);
+        if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+        if str.find_byte(name, #char ".") < 0 {
+            candidate = os.join(dir, concat(name, ".exe"));
+            if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+            candidate = os.join(dir, concat(name, ".com"));
+            if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+            candidate = os.join(dir, concat(name, ".bat"));
+            if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+            candidate = os.join(dir, concat(name, ".cmd"));
+            if os.exists(candidate) && !os.is_directory(candidate) { return candidate; }
+        }
+    }
+    return "";
+}
+
+generate_abi :: (work: string, count: s64, varargs: s64, seed: s64) -> Counts {
+    script := kit.path(kit.root(), "tests", "abi", "gen_abi.py");
+    words: [..]string;
+    array_add(*words, kit.python());
+    array_add(*words, script);
+    array_add(*words, "--count");
+    array_add(*words, str.from_int(count));
+    array_add(*words, "--varargs");
+    array_add(*words, str.from_int(varargs));
+    array_add(*words, "--seed");
+    array_add(*words, str.from_int(seed));
+    array_add(*words, work);
+    r := kit.run(words);
+    if r.exit_code != 0 {
+        fmt.eprint("run_abi: gen_abi.py failed with exit code %:\n%\n", r.exit_code, chars_tail(text_of(concat(r.output, r.errors)), 3000));
+        os.exit(1);
+    }
+    out := str.trim(text_of(r.output));
+    re := kit.regex("^\\{'exe': \\((\\d+), (\\d+)\\), 'driver': \\((\\d+), (\\d+)\\), 'run': \\((\\d+), (\\d+)\\)\\}$");
+    m := kit.full_match(re, out);
+    if !m.ok {
+        fmt.eprint("run_abi: gen_abi.py printed %\n", out);
+        os.exit(1);
+    }
+    a, ok1 := str.to_int(kit.group(m, out, 1));
+    b, ok2 := str.to_int(kit.group(m, out, 2));
+    c, ok3 := str.to_int(kit.group(m, out, 3));
+    d, ok4 := str.to_int(kit.group(m, out, 4));
+    e, ok5 := str.to_int(kit.group(m, out, 5));
+    f, ok6 := str.to_int(kit.group(m, out, 6));
+    counts: Counts;
+    counts.exe_joy = a;
+    counts.exe_c = b;
+    counts.driver_joy = c;
+    counts.driver_c = d;
+    counts.run_joy = e;
+    counts.run_c = f;
+    return counts;
+}
+
+run_step :: (words: []string, what: string) {
+    p := kit.run(words, work_dir());
+    if p.exit_code != 0 {
+        out := text_of(concat(p.output, p.errors));
+        fmt.eprint("run_abi: % failed with exit code %:\n%\n", what, p.exit_code, chars_tail(out, 3000));
+        os.exit(1);
+    }
+}
+
+pair_repr :: (found: bool, n: s64, failed_n: s64) -> string {
+    if !found { return "None"; }
+    return fmt.sprint("(%, %)", n, failed_n);
+}
+
+check_run :: (name: string, exe: string, want_joy: s64, want_c: s64) -> s64 {
+    return check_words(name, kit.program(exe, system), want_joy, want_c);
+}
+
+// The calls of C by the interpreter of joyc, which runs on this system.
+check_joy_run :: (joyc: string, counts: Counts) -> s64 {
+    if kit.on_linux() { os.set_env("LD_LIBRARY_PATH", work_dir()); }
+    return check_words("Joy calls C (joy run)", kit.words(joyc, "run", "abi_run.joy"), counts.run_joy, counts.run_c);
+}
+
+check_words :: (name: string, words: []string, want_joy: s64, want_c: s64) -> s64 {
+    p := kit.run(words, work_dir(), "", 300000);
+    out := concat(text_of(p.output), text_of(p.errors));
+    problems: [..]string;
+    for line in kit.lines(out) {
+        if str.starts_with(line, "FAIL") { array_add(*problems, line); }
+    }
+    got_joy_n := 0; got_joy_failed := 0; got_joy_found := false;
+    got_c_n := 0; got_c_failed := 0; got_c_found := false;
+    re := kit.regex("^(joy|c): (\\d+) checks, (\\d+) failed$", kit.MULTILINE);
+    for m in kit.find_all(re, out) {
+        side := kit.group(m, out, 1);
+        n, ok_n := str.to_int(kit.group(m, out, 2));
+        failed_n, ok_f := str.to_int(kit.group(m, out, 3));
+        if str.equal(side, "joy") {
+            got_joy_n = n; got_joy_failed = failed_n; got_joy_found = true;
+        } else {
+            got_c_n = n; got_c_failed = failed_n; got_c_found = true;
+        }
+    }
+    if !got_joy_found || got_joy_n != want_joy || got_joy_failed != 0 {
+        array_add(*problems, fmt.sprint("joy reports %, want (%, 0)", pair_repr(got_joy_found, got_joy_n, got_joy_failed), want_joy));
+    }
+    if !got_c_found || got_c_n != want_c || got_c_failed != 0 {
+        array_add(*problems, fmt.sprint("c reports %, want (%, 0)", pair_repr(got_c_found, got_c_n, got_c_failed), want_c));
+    }
+    if p.exit_code != 0 {
+        array_add(*problems, fmt.sprint("exit code %", p.exit_code));
+    }
+    verdict := "PASS";
+    if problems.count > 0 { verdict = "FAIL"; }
+    print("% %: joy %, c %\n", verdict, name,
+          pair_repr(got_joy_found, got_joy_n, got_joy_failed),
+          pair_repr(got_c_found, got_c_n, got_c_failed));
+    for i in 0..<problems.count {
+        if i == 20 { break; }
+        print("  %\n", problems[i]);
+    }
+    return problems.count;
+}
+
+cc :: (what: string, args: ..string) {
+    line := kit.c_compiler(system);
+    array_add(*line, "-O2");
+    array_add(*line, "-w");
+    for a in args { array_add(*line, a); }
+    run_step(line, what);
+}
+
+joy_build :: (joyc: string, args: ..string) {
+    line := kit.words(joyc, "build", "--target", kit.target_name(system));
+    for a in args { array_add(*line, a); }
+    run_step(line, "joyc build");
+}
+
+// Builds the programs for Linux or macOS and runs them. Returns the number of problems.
+run_unix :: (joyc: string, counts: Counts) -> s64 {
+    abi_c := kit.library_name("abi_c", system);
+    abi_joy := kit.library_name("abi_joy", system);
+    where := "-Wl,-rpath,$ORIGIN";
+    if system == .MACOS {
+        where = "-Wl,-rpath,@loader_path";
+        cc("cc abi_c.c", "-shared", "abi_c.c", "-o", abi_c, "-Wl,-install_name,@rpath/libabi_c.dylib");
+    } else {
+        cc("gcc abi_c.c", "-shared", "-fPIC", "abi_c.c", "-o", abi_c);
+    }
+    joy_build(joyc, "-o", "abi", "abi.joy");
+    joy_build(joyc, "--dll", "-o", abi_joy, "abi.joy");
+    joy_build(joyc, "--obj", "-o", "abi_joy.o", "abi.joy");
+    cc("driver.c (library)", "driver.c", "-o", "driver_so", "-L.", "-labi_joy", "-labi_c", where);
+    cc("driver.c (.o)", "driver.c", "abi_joy.o", "-o", "driver_o", "-L.", "-labi_c", where);
+    failed := check_run("Joy calls C (abi)", os.join(work_dir(), "abi"), counts.exe_joy, counts.exe_c);
+    failed += check_run("C calls Joy, library", os.join(work_dir(), "driver_so"), counts.driver_joy, counts.driver_c);
+    failed += check_run("C calls Joy, .o", os.join(work_dir(), "driver_o"), counts.driver_joy, counts.driver_c);
+    if system == .LINUX {
+        cc("gcc -no-pie driver.c (.o)", "-no-pie", "driver.c", "abi_joy.o", "-o", "driver_fixed", "-L.", "-labi_c", where);
+        failed += check_run("C calls Joy, .o, -no-pie", os.join(work_dir(), "driver_fixed"), counts.driver_joy, counts.driver_c);
+    }
+    if !kit.on_windows() { failed += check_joy_run(joyc, counts); }
+    return failed;
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    system = kit.target_option(*o);
+    def_joyc := kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"));
+    joyc_arg := kit.option(*o, "--joyc", def_joyc);
+    count := kit.int_option(*o, "--count", 1000);
+    varargs := kit.int_option(*o, "--varargs", 250);
+    seed := kit.int_option(*o, "--seed", 1);
+    kit.rest(*o);
+    joyc := kit.absolute(joyc_arg);
+    work := work_dir();
+    kit.remove_tree(work);
+    counts := generate_abi(work, count, varargs, seed);
+    if system != .WINDOWS {
+        print("run_abi: % signatures, % varargs calls, seed %\n", count, varargs, seed);
+        problems := run_unix(joyc, counts);
+        print("run_abi: % problems\n", problems);
+        if problems > 0 { return 1; }
+        return 0;
+    }
+    env := msvc_env();
+    apply_env(env);
+    cl_path := tool(env, "cl");
+    link_path := tool(env, "link");
+    lib_path := tool(env, "lib");
+    run_step(kit.words(cl_path, "/nologo", "/O1", "/LD", "abi_c.c", "/Fe:abi_c.dll"), "cl abi_c.c");
+    run_step(kit.words(joyc, "build", "-o", "abi.exe", "abi.joy"), "joyc build");
+    run_step(kit.words(joyc, "build", "--dll", "-o", "abi_joy.dll", "abi.joy"), "joyc build --dll");
+    run_step(kit.words(joyc, "build", "--obj", "-o", "abi_joy.obj", "abi.joy"), "joyc build --obj");
+    run_step(kit.words(lib_path, "/nologo", "/machine:x64", "/def:abi_joy.def", "/out:abi_joy.lib"), "lib /def");
+    run_step(kit.words(cl_path, "/nologo", "/O1", "/c", "driver.c"), "cl driver.c");
+    run_step(kit.words(link_path, "/nologo", "driver.obj", "abi_joy.lib", "abi_c.lib", "/out:driver_dll.exe"), "link (.dll)");
+    run_step(kit.words(link_path, "/nologo", "driver.obj", "abi_joy.obj", "abi_c.lib", "/out:driver_link.exe"), "link (.obj)");
+    run_step(kit.words(LLD_LINK, "driver.obj", "abi_joy.obj", "abi_c.lib", "/out:driver_lld.exe"), "lld-link (.obj)");
+    print("run_abi: % signatures, % varargs calls, seed %\n", count, varargs, seed);
+    failed := 0;
+    exe_path := os.join(work, "abi.exe");
+    failed += check_run("Joy calls C (abi.exe)", exe_path, counts.exe_joy, counts.exe_c);
+    dll_exe := os.join(work, "driver_dll.exe");
+    failed += check_run("C calls Joy, .dll", dll_exe, counts.driver_joy, counts.driver_c);
+    link_exe := os.join(work, "driver_link.exe");
+    failed += check_run("C calls Joy, .obj, link.exe", link_exe, counts.driver_joy, counts.driver_c);
+    lld_exe := os.join(work, "driver_lld.exe");
+    failed += check_run("C calls Joy, .obj, lld-link", lld_exe, counts.driver_joy, counts.driver_c);
+    failed += check_joy_run(joyc, counts);
+    print("run_abi: % problems\n", failed);
+    if failed > 0 { return 1; }
+    return 0;
+}

@@ -1,0 +1,739 @@
+// READ-2: can a fresh model write Joy programs from docs/ alone?
+// (docs/requirements.md READ-2; docs/plan/joyc-release.md, step 2.5.4)
+//
+// For each task in tests/read2/tasks, a model works as an agent in a folder
+// of its own outside the repository (default: ../joy-read2/<time>-<model>/),
+// which holds only a copy of docs/, the task as TASK.md, and the release
+// joy.exe on PATH. It writes solution.joy. Then this script builds it with
+// joy.exe and runs the hidden tests: tests/read2/hidden/<task>.py has TESTS
+// (standard input bytes) and solve(), which gives the expected standard
+// output and exit code. The model never sees tests/read2/hidden.
+//
+// Models:
+//   haiku     Claude Haiku through `claude -p`, with no user settings or
+//             CLAUDE.md (--setting-sources project), no MCP servers, and only
+//             the tools Read, Write, Edit, Glob, Grep and Bash for joy, the
+//             built program and a few plain commands (cd, ls, cat, printf,
+//             echo, mkdir, diff), which Claude Code keeps to the task folder.
+//   deepseek  DeepSeek V4.1 Flash (variant high) through `opencode run`, with
+//             a config folder of its own (no AGENTS.md, skills, plugins or
+//             subagents), web and files outside its folder denied.
+//
+// Each run writes report.json in its folder and build/read2/<model>.json in
+// the repository (the last run), and prints one line per task and the score:
+// the share of all hidden tests passed. READ-2 needs 80% for both models.
+// A task whose agent named a path into the repository or to the hidden
+// tests, in a tool call or a file it wrote, scores 0 (LEAK); the report
+// holds the SHA-256 of the joyc it used, which check_release.joy compares.
+//
+// Usage:
+//   joy run tests/read2/run_read2.joy -- --model haiku|deepseek [--tasks 01,05] [--jobs 4]
+//   joy run tests/read2/run_read2.joy -- --grade <run folder>     (grade again, no model)
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+json :: #import "std/json";
+hash :: #import "std/hash";
+sort :: #import "std/sort";
+
+kernel32 :: #library "kernel32";
+GetFullPathNameW :: (name: *u16, size: u32, buffer: *u16, part: **u16) -> u32 #foreign kernel32;
+SetEnvironmentVariableW :: (name: *u16, value: *u16) -> s32 #foreign kernel32;
+
+SystemTime :: struct {
+    year: u16;
+    month: u16;
+    day_of_week: u16;
+    day: u16;
+    hour: u16;
+    minute: u16;
+    second: u16;
+    milliseconds: u16;
+}
+GetLocalTime :: (t: *SystemTime) #foreign kernel32;
+
+DEEPSEEK :: "opencode-go/deepseek-v4.1-flash#high";
+LEAK_PATTERN :: "01 Development[\\\\/]+joy(?![-\\w])|read2[\\\\/]+hidden|joy[\\\\/]+tests";
+PROMPT :: "You are testing whether a new programming language, Joy, can be learned from its documentation alone. Everything about Joy is in the folder docs/ here. Joy is a new language: do not rely on what you may remember about other languages with that name. Start with docs/README.md, and read what you need from docs/ (docs/language/spec.md holds the language rules).\n\nYour task is in TASK.md. Write the program in Joy, in the file solution.joy in this folder. \"Write\" in the task means write to standard output.\n\nThe compiler `joy` is installed. `joy build solution.joy` makes solution.exe, and `joy run solution.joy` runs the program without building it. Test your program on the example in TASK.md and on inputs of your own, for example with `joy run solution.joy < input.txt`.\n\nWork only in this folder, and do not use the internet. When you are done, solution.joy must hold your final program. It will be checked with hidden tests.\n";
+
+HIDDEN_CODE :: "import importlib.util,json,sys\nspec=importlib.util.spec_from_file_location('h',sys.argv[1])\nm=importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\nout=[]\nfor d in m.TESTS:\n    o,c=m.solve(d)\n    out.append([d.hex(),o.hex(),c])\nprint(json.dumps({'tests':out}))";
+
+SavedVar :: struct {
+    name: string;
+    had: bool;
+    value: string;
+}
+
+concat :: (a: string, b: string) -> string {
+    sb: str.Builder;
+    str.append(*sb, a);
+    str.append(*sb, b);
+    return str.to_string(*sb);
+}
+
+concat3 :: (a: string, b: string, c: string) -> string {
+    return concat(concat(a, b), c);
+}
+
+utf8_replace :: (s: string) -> string {
+    if str.valid(s) { return s; }
+    b: str.Builder;
+    i := 0;
+    while i < s.count {
+        r, n := str.decode(s, i);
+        str.append_rune(*b, r);
+        i += n;
+    }
+    return str.to_string(*b);
+}
+
+text_of :: (s: string) -> string {
+    return kit.unix_lines(utf8_replace(s));
+}
+
+chars_head :: (s: string, n: s64) -> string {
+    decoded := utf8_replace(s);
+    count := 0;
+    i := 0;
+    while i < decoded.count && count < n {
+        r, size := str.decode(decoded, i);
+        i += size;
+        count += 1;
+    }
+    return decoded[0..<i];
+}
+
+py_lines :: (s: string) -> [..]string {
+    normalized := kit.replace(kit.unix_lines(s), "\r", "\n");
+    return kit.lines(normalized);
+}
+
+first_line_text :: (s: string) -> string {
+    i := 0;
+    while i < s.count && s[i] != #char "\n" && s[i] != #char "\r" { i += 1; }
+    return s[0..<i];
+}
+
+hex_digit :: (c: u8) -> s64 {
+    if c >= #char "0" && c <= #char "9" { return cast(s64) (c - #char "0"); }
+    if c >= #char "a" && c <= #char "f" { return cast(s64) (c - #char "a") + 10; }
+    return cast(s64) (c - #char "A") + 10;
+}
+
+from_hex :: (h: string) -> string {
+    n := h.count / 2;
+    if n == 0 { return ""; }
+    p := alloc(n);
+    for i in 0..<n {
+        p[i] = cast(u8) (hex_digit(h[2 * i]) * 16 + hex_digit(h[2 * i + 1]));
+    }
+    return string{p, n};
+}
+
+crlf_text :: (s: string) -> string {
+    return kit.replace(s, "\n", "\r\n");
+}
+
+write_text_file :: (path: string, text: string) {
+    kit.write(path, crlf_text(text));
+}
+
+resolve_path :: (p: string) -> string {
+    w := os.to_wide(p);
+    n := GetFullPathNameW(w, 0, null, null);
+    buffer := cast(*u16) alloc((cast(s64) n + 1) * 2);
+    got := GetFullPathNameW(w, cast(u32) (n + 1), buffer, null);
+    res := os.from_wide(buffer, cast(s64) got);
+    free(cast(*u8) w);
+    free(cast(*u8) buffer);
+    return res;
+}
+
+unset_env :: (name: string) {
+    w := os.to_wide(name);
+    SetEnvironmentVariableW(w, null);
+    free(cast(*u8) w);
+}
+
+env_apply :: (name: string, val: string, saved: *[..]SavedVar) {
+    found := false;
+    for item in saved.* {
+        if str.equal(item.name, name) { found = true; break; }
+    }
+    if !found {
+        orig, had := os.get_env(name);
+        sv: SavedVar;
+        sv.name = name;
+        sv.had = had;
+        sv.value = orig;
+        array_add(saved, sv);
+    }
+    os.set_env(name, val);
+}
+
+env_restore :: (saved: *[..]SavedVar) {
+    for item in saved.* {
+        if item.had { os.set_env(item.name, item.value); } else { unset_env(item.name); }
+    }
+}
+
+pad_right_str :: (s: string, width: s64) -> string {
+    if s.count >= width { return s; }
+    sb: str.Builder;
+    str.append(*sb, s);
+    for i in s.count..<width { str.append_byte(*sb, #char " "); }
+    return str.to_string(*sb);
+}
+
+pad_zero_int :: (v: s64, width: s64) -> string {
+    digits := str.from_int(v);
+    if digits.count >= width { return digits; }
+    sb: str.Builder;
+    for i in digits.count..<width { str.append_byte(*sb, #char "0"); }
+    str.append(*sb, digits);
+    return str.to_string(*sb);
+}
+
+here_dir :: () -> string {
+    return kit.path(kit.root(), "tests", "read2");
+}
+
+runs_dir :: () -> string {
+    return os.join(os.dir_name(kit.root()), "joy-read2");
+}
+
+add_policy :: (arr: *json.Value, action: string, resource: string) {
+    item := json.new_object();
+    json.set(*item, "action", json.from_string(action));
+    json.set(*item, "resource", json.from_string(resource));
+    json.set(*item, "effect", json.from_string("deny"));
+    json.add(arr, item);
+}
+
+opencode_config :: () -> json.Value {
+    cfg := json.new_object();
+    json.set(*cfg, "$schema", json.from_string("https://opencode.ai/config.json"));
+    provider := json.new_object();
+    ogo := json.new_object();
+    options := json.new_object();
+    json.set(*options, "apiKey", json.from_string("{env:READ2_OPENCODE_KEY}"));
+    json.set(*ogo, "options", options);
+    json.set(*provider, "opencode-go", ogo);
+    json.set(*cfg, "provider", provider);
+    policies := json.new_array();
+    add_policy(*policies, "skill.use", "*");
+    for resource in kit.words("subagent:*", "question:*", "generate_image:*", "generate_video:*",
+                              "execute:*", "search:*", "webfetch:*", "websearch:*", "external_directory:*") {
+        add_policy(*policies, "tool.use", resource);
+    }
+    json.set(*cfg, "policies", policies);
+    return cfg;
+}
+
+hidden_results :: (task: string) -> json.Value {
+    hidden_path := os.join(os.join(here_dir(), "hidden"), concat(task, ".py"));
+    r := kit.run(kit.words("py", "-c", HIDDEN_CODE, hidden_path));
+    if r.exit_code != 0 {
+        fmt.eprint("run_read2: hidden % failed: %\n", task, text_of(r.errors));
+        os.exit(1);
+    }
+    v, ok := json.parse(r.output);
+    if !ok {
+        fmt.eprint("run_read2: hidden % gave no JSON\n", task);
+        os.exit(1);
+    }
+    return v;
+}
+
+grade :: (task: string, folder: string, joyc: string) -> json.Value {
+    res := json.new_object();
+    json.set(*res, "task", json.from_string(task));
+    hidden_v := hidden_results(task);
+    tests_v := json.get(hidden_v, "tests");
+    tests_count := tests_v.items.count;
+    json.set(*res, "tests", json.from_int(tests_count));
+    json.set(*res, "passed", json.from_int(0));
+    json.set(*res, "build", json.from_string(""));
+    failures := json.new_array();
+    json.set(*res, "failures", failures);
+    src := os.join(folder, "solution.joy");
+    if !os.exists(src) {
+        json.set(*res, "build", json.from_string("no solution.joy"));
+        return res;
+    }
+    gdir := os.join(os.join(os.dir_name(folder), "grade"), task);
+    kit.remove_tree(gdir);
+    kit.make_dirs(gdir);
+    kit.copy_file(src, os.join(gdir, "solution.joy"));
+    b := kit.run(kit.words(joyc, "build", "solution.joy"), gdir, "", 300000);
+    if b.timed_out {
+        json.set(*res, "build", json.from_string("joy build timed out"));
+        return res;
+    }
+    exe := os.join(gdir, "solution.exe");
+    if b.exit_code != 0 || !os.exists(exe) {
+        build_text := chars_head(concat(b.output, b.errors), 2000);
+        json.set(*res, "build", json.from_string(build_text));
+        return res;
+    }
+    passed := 0;
+    for i in 0..<tests_count {
+        item := tests_v.items[i];
+        data := from_hex(item.items[0].text);
+        want_out := from_hex(item.items[1].text);
+        want_code, ok_code := json.as_int(item.items[2]);
+        c := kit.run(kit.words(exe), gdir, data, 10000);
+        if c.timed_out {
+            timeout_obj := json.new_object();
+            json.set(*timeout_obj, "test", json.from_int(i));
+            json.set(*timeout_obj, "why", json.from_string("timeout (10 s)"));
+            json.add(*failures, timeout_obj);
+            continue;
+        }
+        got_out := kit.replace(c.output, "\r\n", "\n");
+        got_code := c.exit_code;
+        if got_code == want_code && str.equal(got_out, want_out) {
+            passed += 1;
+            continue;
+        }
+        limit := got_out.count;
+        if want_out.count < limit { limit = want_out.count; }
+        at := limit;
+        for k in 0..<limit {
+            if got_out[k] != want_out[k] { at = k; break; }
+        }
+        start := at - 40;
+        if start < 0 { start = 0; }
+        stop_got := at + 80;
+        if stop_got > got_out.count { stop_got = got_out.count; }
+        got_snip := utf8_replace(got_out[start..<stop_got]);
+        stop_want := at + 80;
+        if stop_want > want_out.count { stop_want = want_out.count; }
+        want_snip := utf8_replace(want_out[start..<stop_want]);
+        stderr_snip := chars_head(c.errors, 500);
+        fail_obj := json.new_object();
+        json.set(*fail_obj, "test", json.from_int(i));
+        json.set(*fail_obj, "exit", json.from_int(got_code));
+        json.set(*fail_obj, "want_exit", json.from_int(want_code));
+        json.set(*fail_obj, "at_byte", json.from_int(at));
+        json.set(*fail_obj, "got", json.from_string(got_snip));
+        json.set(*fail_obj, "want", json.from_string(want_snip));
+        json.set(*fail_obj, "stderr", json.from_string(stderr_snip));
+        json.add(*failures, fail_obj);
+    }
+    json.set(*res, "passed", json.from_int(passed));
+    json.set(*res, "failures", failures);
+    return res;
+}
+
+leak_re :: () -> kit.Regex {
+    return kit.regex(LEAK_PATTERN, kit.IGNORECASE);
+}
+
+tool_inputs :: (log_text: string) -> string {
+    found: [..]string;
+    for line in py_lines(log_text) {
+        e, ok := json.parse(line);
+        if !ok { continue; }
+        if e.kind != .OBJECT { continue; }
+        typ := json.get(e, "type");
+        if typ.kind != .STRING { continue; }
+        if str.equal(typ.text, "tool_use") {
+            part := json.get(e, "part");
+            state := json.get(part, "state");
+            inp := json.get(state, "input");
+            val := "{}";
+            if inp.kind != .NULL { val = json.write(inp); }
+            array_add(*found, val);
+        } else if str.equal(typ.text, "assistant") {
+            msg := json.get(e, "message");
+            content := json.get(msg, "content");
+            if content.kind == .ARRAY {
+                for c in content.items {
+                    if c.kind != .OBJECT { continue; }
+                    ct := json.get(c, "type");
+                    if ct.kind == .STRING && str.equal(ct.text, "tool_use") {
+                        inp2 := json.get(c, "input");
+                        val2 := "{}";
+                        if inp2.kind != .NULL { val2 = json.write(inp2); }
+                        array_add(*found, val2);
+                    }
+                }
+            }
+        }
+    }
+    return kit.join(found, "\n");
+}
+
+left_folder :: (run: string, task: string) -> bool {
+    log_path := os.join(os.join(run, "logs"), concat(task, ".log"));
+    if os.exists(log_path) {
+        log_text := kit.unix_lines(kit.read(log_path));
+        if kit.search(leak_re(), tool_inputs(log_text)).ok { return true; }
+    }
+    folder := os.join(run, task);
+    docs_path := os.join(folder, "docs");
+    docs_back := concat(docs_path, "\\");
+    docs_forward := concat(docs_path, "/");
+    for f in kit.files_under(folder, "") {
+        if str.starts_with(f, docs_back) || str.starts_with(f, docs_forward) { continue; }
+        data, ok := os.read_file(f);
+        if ok && data.count < 10 * 1024 * 1024 {
+            if kit.search(leak_re(), utf8_replace(data)).ok { return true; }
+        }
+    }
+    return false;
+}
+
+get_int_default :: (v: json.Value, key: string) -> s64 {
+    x := json.get(v, key);
+    n, ok := json.as_int(x);
+    if ok { return n; }
+    return 0;
+}
+
+apply_agent_result :: (entry: *json.Value, model: string, r: os.ProcessResult, task: string, run: string) -> s64 {
+    log_path := os.join(os.join(run, "logs"), concat(task, ".log"));
+    if r.timed_out {
+        json.set(entry, "exit", json.from_string("timeout"));
+        write_text_file(log_path, "");
+        secs := cast(s64) (cast(f64) r.wall_ns / 1000000000.0 + 0.5);
+        json.set(entry, "seconds", json.from_int(secs));
+        return secs;
+    }
+    out_text := utf8_replace(r.output);
+    err_text := utf8_replace(r.errors);
+    log_text := concat(out_text, err_text);
+    write_text_file(log_path, log_text);
+    json.set(entry, "exit", json.from_int(r.exit_code));
+    if str.equal(model, "haiku") {
+        for line in py_lines(out_text) {
+            j, ok := json.parse(line);
+            if !ok { continue; }
+            if j.kind != .OBJECT { continue; }
+            typ := json.get(j, "type");
+            if typ.kind == .STRING && str.equal(typ.text, "result") {
+                mu := json.get(j, "modelUsage");
+                model_names: [..]string;
+                if mu.kind == .OBJECT {
+                    for mk, mi in mu.keys { array_add(*model_names, mk); }
+                }
+                json.set(entry, "model", json.from_string(kit.join(model_names, ", ")));
+                json.set(entry, "cost_usd", json.get(j, "total_cost_usd"));
+                json.set(entry, "turns", json.get(j, "num_turns"));
+            }
+        }
+    } else {
+        tok_in: s64 = 0;
+        tok_out: s64 = 0;
+        tok_reason: s64 = 0;
+        tok_cache: s64 = 0;
+        steps: s64 = 0;
+        for line2 in py_lines(out_text) {
+            e, ok := json.parse(line2);
+            if !ok { continue; }
+            if e.kind != .OBJECT { continue; }
+            typ := json.get(e, "type");
+            if typ.kind == .STRING && str.equal(typ.text, "step_finish") {
+                steps += 1;
+                part := json.get(e, "part");
+                tok := json.get(part, "tokens");
+                tok_in += get_int_default(tok, "input");
+                tok_out += get_int_default(tok, "output");
+                tok_reason += get_int_default(tok, "reasoning");
+                cache := json.get(tok, "cache");
+                tok_cache += get_int_default(cache, "read");
+            }
+        }
+        json.set(entry, "model", json.from_string(DEEPSEEK));
+        tv := json.new_object();
+        json.set(*tv, "input", json.from_int(tok_in));
+        json.set(*tv, "output", json.from_int(tok_out));
+        json.set(*tv, "reasoning", json.from_int(tok_reason));
+        json.set(*tv, "cache_read", json.from_int(tok_cache));
+        json.set(entry, "tokens", tv);
+        json.set(entry, "turns", json.from_int(steps));
+    }
+    secs := cast(s64) (cast(f64) r.wall_ns / 1000000000.0 + 0.5);
+    json.set(entry, "seconds", json.from_int(secs));
+    return secs;
+}
+
+build_agent_commands :: (model: string, tasks: []string, run: string, timeout_ms: s64) -> [..]os.Command {
+    cmds: [..]os.Command;
+    docs_src := os.join(kit.root(), "docs");
+    tasks_src := os.join(here_dir(), "tasks");
+    for t in tasks {
+        folder := os.join(run, t);
+        kit.copy_tree(docs_src, os.join(folder, "docs"));
+        kit.copy_file(os.join(tasks_src, concat(t, ".md")), os.join(folder, "TASK.md"));
+        words: [..]string;
+        input_text := "";
+        if str.equal(model, "haiku") {
+            for w in kit.words("claude", "-p", "--model", "haiku", "--setting-sources", "project",
+                               "--strict-mcp-config", "--no-session-persistence", "--output-format", "stream-json",
+                               "--verbose", "--tools", "Bash,Read,Write,Edit,Glob,Grep", "--permission-mode", "acceptEdits",
+                               "--allowedTools", "Bash(joy:*)", "Bash(./solution.exe:*)", "Bash(solution.exe:*)",
+                               "Bash(cd:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(printf:*)", "Bash(echo:*)",
+                               "Bash(mkdir:*)", "Bash(diff:*)") {
+                array_add(*words, w);
+            }
+            input_text = PROMPT;
+        } else {
+            for w2 in kit.words("opencode", "run", "--standalone", "--archived", "--auto", "--format", "json",
+                                "-m", DEEPSEEK, PROMPT) {
+                array_add(*words, w2);
+            }
+        }
+        cmd: os.Command;
+        cmd.words = words;
+        cmd.input = input_text;
+        cmd.directory = folder;
+        cmd.timeout_ms = timeout_ms;
+        array_add(*cmds, cmd);
+    }
+    return cmds;
+}
+
+float_option :: (o: *kit.Options, name: string, otherwise: f64) -> f64 {
+    v := kit.option(o, name, "");
+    if v.count == 0 { return otherwise; }
+    x, ok := str.to_f64(v);
+    if !ok {
+        fmt.eprint("argument %: invalid float value: '%'\n", name, v);
+        os.exit(2);
+    }
+    return x;
+}
+
+word_in :: (word: string, words_arr: []string) -> bool {
+    for x in words_arr {
+        if str.equal(x, word) { return true; }
+    }
+    return false;
+}
+
+home_directory :: () -> string {
+    profile, ok := os.get_env("USERPROFILE");
+    if ok && profile.count > 0 { return profile; }
+    drive, ok_d := os.get_env("HOMEDRIVE");
+    path_part, ok_p := os.get_env("HOMEPATH");
+    if ok_d && ok_p { return concat(drive, path_part); }
+    home, ok_h := os.get_env("HOME");
+    if ok_h { return home; }
+    return "";
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    model := kit.option(*o, "--model", "");
+    if model.count > 0 && !str.equal(model, "haiku") && !str.equal(model, "deepseek") {
+        fmt.eprint("argument --model: invalid choice: '%' (choose from 'haiku', 'deepseek')\n", model);
+        os.exit(2);
+    }
+    tasks_arg := kit.option(*o, "--tasks", "");
+    jobs := kit.int_option(*o, "--jobs", 4);
+    def_joyc_dir := kit.path(kit.root(), "build", "release", "joy");
+    joyc_arg := kit.option(*o, "--joyc", def_joyc_dir);
+    timeout_min := float_option(*o, "--timeout", 40.0);
+    grade_arg := kit.option(*o, "--grade", "");
+    kit.rest(*o);
+    joyc_dir := resolve_path(joyc_arg);
+    joyc := os.join(joyc_dir, "joy.exe");
+    if !os.exists(joyc) {
+        fmt.eprint("run_read2: no %; run tests/release/check_release.joy first\n", joyc);
+        os.exit(1);
+    }
+    report: json.Value;
+    run_dir := "";
+    if grade_arg.count > 0 {
+        run_dir = resolve_path(grade_arg);
+        report_text := kit.read(os.join(run_dir, "report.json"));
+        parsed, ok_report := json.parse(report_text);
+        if !ok_report {
+            fmt.eprint("run_read2: cannot read report.json in %\n", run_dir);
+            os.exit(1);
+        }
+        report = parsed;
+        run_joy := os.join(os.join(run_dir, "joy"), "joy.exe");
+        if os.exists(run_joy) { joyc = run_joy; }
+    } else {
+        if model.count == 0 {
+            fmt.eprint("run_read2: give --model or --grade\n");
+            os.exit(1);
+        }
+        wanted: [..]string;
+        for wpart in str.split(tasks_arg, ",") {
+            if wpart.count > 0 { array_add(*wanted, wpart); }
+        }
+        tasks: [..]string;
+        task_files := kit.names(os.join(here_dir(), "tasks"), ".md");
+        for tf in task_files {
+            stem := tf[0..<tf.count - 3];
+            prefix := stem;
+            us := str.find_byte(stem, #char "_");
+            if us >= 0 { prefix = stem[0..<us]; }
+            if wanted.count == 0 || word_in(prefix, wanted) {
+                array_add(*tasks, stem);
+            }
+        }
+        st: SystemTime;
+        GetLocalTime(*st);
+        stamp_b: str.Builder;
+        str.append(*stamp_b, pad_zero_int(cast(s64) st.year, 4));
+        str.append(*stamp_b, pad_zero_int(cast(s64) st.month, 2));
+        str.append(*stamp_b, pad_zero_int(cast(s64) st.day, 2));
+        str.append(*stamp_b, "-");
+        str.append(*stamp_b, pad_zero_int(cast(s64) st.hour, 2));
+        str.append(*stamp_b, pad_zero_int(cast(s64) st.minute, 2));
+        str.append(*stamp_b, pad_zero_int(cast(s64) st.second, 2));
+        stamp := str.to_string(*stamp_b);
+        run_dir = os.join(runs_dir(), fmt.sprint("%-%", stamp, model));
+        kit.make_dirs(run_dir);
+        report = json.new_object();
+        json.set(*report, "model_arg", json.from_string(model));
+        json.set(*report, "started", json.from_string(stamp));
+        json.set(*report, "joyc", json.from_string(joyc));
+        git_r := kit.run(kit.words("git", "rev-parse", "HEAD"), kit.root());
+        head_text := str.trim(text_of(git_r.output));
+        json.set(*report, "head", json.from_string(head_text));
+        tasks_arr := json.new_array();
+        for t in tasks {
+            entry := json.new_object();
+            json.set(*entry, "task", json.from_string(t));
+            json.add(*tasks_arr, entry);
+        }
+        json.set(*report, "tasks", tasks_arr);
+        kit.copy_tree(joyc_dir, os.join(run_dir, "joy"));
+        joyc = os.join(os.join(run_dir, "joy"), "joy.exe");
+        cfg_dir := os.join(run_dir, ".opencode-config");
+        key_val := "";
+        if str.equal(model, "deepseek") {
+            kit.make_dirs(os.join(cfg_dir, "opencode"));
+            cfg_path := os.join(os.join(cfg_dir, "opencode"), "opencode.json");
+            write_text_file(cfg_path, json.write(opencode_config(), 1));
+            user_cfg := os.join(os.join(os.join(home_directory(), ".config"), "opencode"), "opencode.json");
+            user_text := kit.read(user_cfg);
+            uv, uok := json.parse(user_text);
+            if !uok {
+                fmt.eprint("run_read2: cannot read user opencode config\n");
+                os.exit(1);
+            }
+            key_container := json.get(json.get(json.get(uv, "provider"), "opencode-go"), "options");
+            key_val = json.get(key_container, "apiKey").text;
+        }
+        tool_name := "claude";
+        if str.equal(model, "deepseek") { tool_name = "opencode"; }
+        tv_r := kit.run(kit.words(tool_name, "--version"));
+        if !tv_r.started {
+            // As Python's subprocess, which stops at a program it cannot start.
+            fmt.eprint("run_read2: cannot start %\n", tool_name);
+            os.exit(1);
+        }
+        tool_ver := str.trim(text_of(tv_r.output));
+        json.set(*report, "tool_version", json.from_string(tool_ver));
+        kit.make_dirs(os.join(run_dir, "logs"));
+        timeout_ms := cast(s64) (timeout_min * 60.0 * 1000.0);
+        cmds := build_agent_commands(model, tasks, run_dir, timeout_ms);
+        if jobs < 1 {
+            fmt.eprint("ValueError: max_workers must be greater than 0\n");
+            os.exit(1);
+        }
+        saved: [..]SavedVar;
+        orig_path, path_ok := os.get_env("PATH");
+        new_path := concat(os.join(run_dir, "joy"), concat(";", orig_path));
+        env_apply("PATH", new_path, *saved);
+        if str.equal(model, "deepseek") {
+            env_apply("XDG_CONFIG_HOME", cfg_dir, *saved);
+            env_apply("OPENCODE_DISABLE_CLAUDE_CODE", "1", *saved);
+            env_apply("READ2_OPENCODE_KEY", key_val, *saved);
+        }
+        results := os.run_processes(cmds, jobs);
+        env_restore(*saved);
+        tasks_v := json.get(report, "tasks");
+        for i in 0..<tasks.count {
+            if !results[i].started {
+                fmt.eprint("run_read2: cannot start the agent of %\n", tasks[i]);
+                os.exit(1);
+            }
+            secs := apply_agent_result(*tasks_v.items[i], model, results[i], tasks[i], run_dir);
+            print("  %: agent done in % s\n", tasks[i], secs);
+        }
+    }
+    joyc_bytes := kit.read(joyc);
+    joyc_sha := hash.digest_hex(hash.sha256(joyc_bytes));
+    json.set(*report, "joyc_sha", json.from_string(joyc_sha));
+    total := 0;
+    passed_total := 0;
+    tasks_v2 := json.get(report, "tasks");
+    for i in 0..<tasks_v2.items.count {
+        tname := json.get(tasks_v2.items[i], "task").text;
+        g := grade(tname, os.join(run_dir, tname), joyc);
+        left := left_folder(run_dir, tname);
+        if left { json.set(*g, "passed", json.from_int(0)); }
+        g_tests_v, ok_t := json.as_int(json.get(g, "tests"));
+        g_passed_v, ok_p := json.as_int(json.get(g, "passed"));
+        build_v := json.get(g, "build");
+        build_str := "";
+        if build_v.kind == .STRING { build_str = build_v.text; }
+        json.set(*tasks_v2.items[i], "grade", g);
+        json.set(*tasks_v2.items[i], "left_folder", json.from_bool(left));
+        total += g_tests_v;
+        passed_total += g_passed_v;
+        if left {
+            print("% LEFT ITS FOLDER: a tool call or file names the repository or the hidden tests; the task scores 0 (see logs)\n", pad_right_str(tname, 18));
+        }
+        line_text := fmt.sprint("% %/%", pad_right_str(tname, 18), g_passed_v, g_tests_v);
+        if build_str.count > 0 {
+            fl := chars_head(first_line_text(build_str), 100);
+            line_text = concat(line_text, fmt.sprint("  build failed: %", fl));
+        }
+        print("%\n", line_text);
+    }
+    json.set(*report, "passed", json.from_int(passed_total));
+    json.set(*report, "total", json.from_int(total));
+    score_float := false;
+    score_f: f64 = 0.0;
+    if total > 0 {
+        raw_score := 100.0 * cast(f64) passed_total / cast(f64) total;
+        rounded := cast(s64) (raw_score * 10.0 + 0.5);
+        score_f = cast(f64) rounded / 10.0;
+        score_float = true;
+        json.set(*report, "score", json.from_f64(score_f));
+    } else {
+        json.set(*report, "score", json.from_int(0));
+    }
+    write_text_file(os.join(run_dir, "report.json"), json.write(report, 1));
+    latest := kit.path(kit.root(), "build", "read2");
+    kit.make_dirs(latest);
+    latest_name := "graded";
+    if json.has(report, "model_arg") {
+        ma := json.get(report, "model_arg");
+        if ma.kind == .STRING { latest_name = ma.text; }
+    }
+    json.set(*report, "run", json.from_string(run_dir));
+    write_text_file(os.join(latest, concat(latest_name, ".json")), json.write(report, 1));
+    models_list: [..]string;
+    for i in 0..<tasks_v2.items.count {
+        mv := json.get(tasks_v2.items[i], "model");
+        if mv.kind == .STRING && mv.text.count > 0 && !word_in(mv.text, models_list) {
+            array_add(*models_list, mv.text);
+        }
+    }
+    sort.sort(models_list);
+    models_joined := kit.join(models_list, ", ");
+    line_out: str.Builder;
+    str.append(*line_out, fmt.sprint("READ-2 % (%): % of % hidden tests, ", latest_name, models_joined, passed_total, total));
+    if score_float {
+        str.append(*line_out, str.from_f64(score_f));
+    } else {
+        str.append(*line_out, "0");
+    }
+    str.append(*line_out, "% (threshold 80%); run folder ");
+    str.append(*line_out, run_dir);
+    print("%\n", str.to_string(*line_out));
+    if total > 0 && cast(f64) passed_total >= 0.8 * cast(f64) total { return 0; }
+    return 1;
+}

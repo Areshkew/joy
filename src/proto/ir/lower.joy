@@ -1,0 +1,494 @@
+// lower.joy: turns the SSA of one procedure into the flat code that
+// interp.joy runs.
+//
+// Each value keeps its own slot (the instruction number), so a call needs
+// one slot per value. Phis become copies on the edges into their block:
+// for a branch with copies on an edge, a small stub after the block does
+// the copies and jumps on. When a copy reads a slot that another copy of
+// the same edge writes, all copies go through new temporary slots first.
+
+// Flat code: 16 bytes.
+IrCode :: struct {
+    op: s32;
+    dst: s32;
+    a: s32;
+    b: s32;
+}
+
+ir_code: *IrCode;
+ir_ncode: s64;
+ir_code_cap: s64;
+ir_kslot: List;             // constants loaded when a call starts: slot
+ir_kval: List;              // and value
+ir_args: *s32;              // call arguments of the flat code
+ir_nargs: s64;
+ir_args_cap: s64;
+
+// Lowering state of one procedure.
+ir_order: *s32;             // instructions sorted by block
+ir_bstart: *s32;            // first entry of each block in ir_order
+ir_bpc: *s32;               // first code index of each block
+ir_uses: *s32;              // how many times each value is used
+ir_slot: *s32;              // the slot of each value
+ir_low_cap: s64;
+ir_fix_at: List;            // code entries whose a, b or dst is a block
+ir_fix_field: List;         // 1 a, 2 b, 3 dst
+ir_fix_block: List;
+ir_nslots: s64;
+
+ir_put :: (op: s64, dst: s64, a: s64, b: s64) -> s64 {
+    ir_code = cast(*IrCode) ir_grow(cast(*u8) ir_code, ir_ncode, *ir_code_cap, size_of(IrCode));
+    c := *ir_code[ir_ncode];
+    c.op = cast(s32) op;
+    c.dst = cast(s32) dst;
+    c.a = cast(s32) a;
+    c.b = cast(s32) b;
+    ir_ncode += 1;
+    return ir_ncode - 1;
+}
+
+ir_fix :: (at: s64, field: s64, blk: s64) {
+    list_push(*ir_fix_at, at);
+    list_push(*ir_fix_field, field);
+    list_push(*ir_fix_block, blk);
+}
+
+// The position of from among the predecessors of blk.
+ir_pred_index :: (blk: s64, from: s64) -> s64 {
+    e := cast(s64) ir_blocks[blk].first_pred;
+    i: s64 = 0;
+    while e >= 0 {
+        if cast(s64) ir_edges[e].from == from { return i; }
+        i += 1;
+        e = cast(s64) ir_edges[e].next;
+    }
+    return -1;
+}
+
+// Does the edge from -> to need copies?
+ir_edge_has_copies :: (from: s64, to: s64) -> bool {
+    pi := ir_pred_index(to, from);
+    j := cast(s64) ir_bstart[to];
+    while j < cast(s64) ir_bstart[to + 1] {
+        x := cast(s64) ir_order[j];
+        if ir_ins[x].op == OP_PHI && ir_alias[x] < 0 {
+            if ir_sl(cast(s64) ir_phiops[cast(s64) ir_ins[x].a + pi]) != ir_sl(x) { return true; }
+        }
+        j += 1;
+    }
+    return false;
+}
+
+// The copies of the edge from -> to.
+ir_edge_copies :: (from: s64, to: s64) {
+    pi := ir_pred_index(to, from);
+    clash := false;
+    j := cast(s64) ir_bstart[to];
+    while j < cast(s64) ir_bstart[to + 1] {
+        x := cast(s64) ir_order[j];
+        if ir_ins[x].op == OP_PHI && ir_alias[x] < 0 {
+            src := ir_sl(cast(s64) ir_phiops[cast(s64) ir_ins[x].a + pi]);
+            // Does a copy of this edge read a slot that another one writes?
+            if src != ir_sl(x) && ir_edge_writes(to, pi, src) { clash = true; }
+        }
+        j += 1;
+    }
+    first_temp := ir_nslots;
+    j = cast(s64) ir_bstart[to];
+    while j < cast(s64) ir_bstart[to + 1] {
+        x := cast(s64) ir_order[j];
+        if ir_ins[x].op == OP_PHI && ir_alias[x] < 0 {
+            src := ir_sl(cast(s64) ir_phiops[cast(s64) ir_ins[x].a + pi]);
+            if src != ir_sl(x) {
+                if clash {
+                    ir_put(OP_COPY, ir_nslots, src, 0);
+                    ir_nslots += 1;
+                } else {
+                    ir_put(OP_COPY, ir_sl(x), src, 0);
+                }
+            }
+        }
+        j += 1;
+    }
+    if !clash { return; }
+    t := first_temp;
+    j = cast(s64) ir_bstart[to];
+    while j < cast(s64) ir_bstart[to + 1] {
+        x := cast(s64) ir_order[j];
+        if ir_ins[x].op == OP_PHI && ir_alias[x] < 0 {
+            if ir_sl(cast(s64) ir_phiops[cast(s64) ir_ins[x].a + pi]) != ir_sl(x) {
+                ir_put(OP_COPY, ir_sl(x), t, 0);
+                t += 1;
+            }
+        }
+        j += 1;
+    }
+}
+
+ir_lower :: (f: *IrFunc) {
+    // Sort the instructions by block, keeping their order (counting sort).
+    if ir_low_cap < ir_nins + ir_nblocks + 2 {
+        ir_low_cap = (ir_nins + ir_nblocks + 2) * 2;
+        ir_order = cast(*s32) mem_alloc(ir_low_cap * 4);
+        ir_bstart = cast(*s32) mem_alloc(ir_low_cap * 4);
+        ir_bpc = cast(*s32) mem_alloc(ir_low_cap * 4);
+        ir_uses = cast(*s32) mem_alloc(ir_low_cap * 4);
+        ir_slot = cast(*s32) mem_alloc(ir_low_cap * 4);
+    }
+    ir_count_uses();
+    b: s64 = 0;
+    while b <= ir_nblocks {
+        ir_bstart[b] = 0;
+        b += 1;
+    }
+    i: s64 = 0;
+    while i < ir_nins {
+        ir_bstart[ir_iblock[i] + 1] += 1;
+        i += 1;
+    }
+    b = 0;
+    while b < ir_nblocks {
+        ir_bstart[b + 1] += ir_bstart[b];
+        b += 1;
+    }
+    i = 0;
+    while i < ir_nins {
+        blk := cast(s64) ir_iblock[i];
+        ir_order[ir_bstart[blk]] = cast(s32) i;
+        ir_bstart[blk] += 1;
+        i += 1;
+    }
+    b = ir_nblocks;
+    while b > 0 {
+        ir_bstart[b] = ir_bstart[b - 1];
+        b -= 1;
+    }
+    ir_bstart[0] = 0;
+
+    ir_nslots = ir_nins;
+    ir_fix_at.count = 0;
+    ir_fix_field.count = 0;
+    ir_fix_block.count = 0;
+    i = 0;
+    while i < ir_nins {
+        ir_slot[i] = cast(s32) i;
+        i += 1;
+    }
+    ir_resolve_slots();
+    ir_coalesce();
+    ir_resolve_slots();
+    f.code = ir_ncode;
+    f.kfirst = ir_kslot.count;
+    i = 0;
+    while i < ir_nins {
+        if ir_ins[i].op == OP_CONST && ir_uses[i] > 0 {
+            list_push(*ir_kslot, ir_sl(i));
+            list_push(*ir_kval, ir_consts.items[ir_ins[i].a]);
+        }
+        i += 1;
+    }
+    f.kcount = ir_kslot.count - f.kfirst;
+    b = 0;
+    while b < ir_nblocks {
+        ir_bpc[b] = cast(s32) ir_ncode;
+        blk := *ir_blocks[b];
+        t1 := cast(s64) blk.t1;
+        t2 := cast(s64) blk.t2;
+        // A compare used only by the branch at the end of its block is
+        // done by the branch itself.
+        fused: s64 = -1;
+        cv: s64 = -1;
+        if blk.term == OP_BR {
+            cv = ir_find(cast(s64) blk.cond);
+            if ir_is_compare(cast(s64) ir_ins[cv].op) && cast(s64) ir_iblock[cv] == b && ir_uses[cv] == 1 {
+                fused = cv;
+            }
+        }
+        j := cast(s64) ir_bstart[b];
+        while j < cast(s64) ir_bstart[b + 1] {
+            x := cast(s64) ir_order[j];
+            if x != fused { ir_lower_ins(x); }
+            j += 1;
+        }
+        if blk.term == OP_JMP {
+            // Nothing to do when the target is the next block. When the
+            // target only tests and branches (a loop head), the test is
+            // copied here and the jump goes away.
+            has := ir_edge_has_copies(b, t1);
+            test := ir_only_test(t1);
+            if test >= 0 && t1 != b + 1 {
+                ir_edge_copies(b, t1);
+                tb := *ir_blocks[t1];
+                ti := *ir_ins[test];
+                at := ir_put(cast(s64) ti.op + OP_FUSED, 0, ir_sl(cast(s64) ti.a), ir_sl(cast(s64) ti.b));
+                ir_fix(at, 3, cast(s64) tb.t1);
+                if cast(s64) tb.t2 != b + 1 { ir_fix(ir_put(OP_JMP, 0, 0, 0), 1, cast(s64) tb.t2); }
+            } else if t1 != b + 1 || has {
+                ir_edge_copies(b, t1);
+                ir_fix(ir_put(OP_JMP, 0, 0, 0), 1, t1);
+            }
+        } else if blk.term == OP_BR {
+            // The branch goes to t1 when true and falls through when false.
+            yes := ir_edge_has_copies(b, t1);
+            no := ir_edge_has_copies(b, t2);
+            at: s64;
+            if fused >= 0 {
+                fi := *ir_ins[fused];
+                at = ir_put(cast(s64) fi.op + OP_FUSED, 0, ir_sl(cast(s64) fi.a), ir_sl(cast(s64) fi.b));
+            } else {
+                at = ir_put(OP_BR, 0, ir_sl(cv), 0);
+            }
+            if no || t2 != b + 1 || yes {
+                ir_edge_copies(b, t2);
+                ir_fix(ir_put(OP_JMP, 0, 0, 0), 1, t2);
+            }
+            if yes {
+                ir_code[at].dst = cast(s32) ir_ncode;
+                ir_edge_copies(b, t1);
+                ir_fix(ir_put(OP_JMP, 0, 0, 0), 1, t1);
+            } else {
+                ir_fix(at, 3, t1);
+            }
+        } else {
+            v: s64 = -1;
+            if blk.term == OP_RET && blk.cond >= 0 { v = ir_sl(cast(s64) blk.cond); }
+            ir_put(OP_RET, 0, v, 0);
+        }
+        b += 1;
+    }
+    i = 0;
+    while i < ir_fix_at.count {
+        c := *ir_code[ir_fix_at.items[i]];
+        pc := ir_bpc[ir_fix_block.items[i]];
+        field := ir_fix_field.items[i];
+        if field == 1 { c.a = pc; }
+        else if field == 2 { c.b = pc; }
+        else { c.dst = pc; }
+        i += 1;
+    }
+    f.nslots = ir_nslots;
+}
+
+// The slot of value v. A removed phi has the slot of the value that
+// stands for it (ir_resolve_slots), so no search is needed.
+ir_sl :: (v: s64) -> s64 { return cast(s64) ir_slot[v]; }
+
+ir_resolve_slots :: () {
+    i: s64 = 0;
+    while i < ir_nins {
+        if ir_alias[i] >= 0 { ir_slot[i] = ir_slot[ir_find(i)]; }
+        i += 1;
+    }
+}
+
+// Does some copy of the edge (predecessor number pi of block to) write
+// slot sl?
+ir_edge_writes :: (to: s64, pi: s64, sl: s64) -> bool {
+    j := cast(s64) ir_bstart[to];
+    while j < cast(s64) ir_bstart[to + 1] {
+        x := cast(s64) ir_order[j];
+        if ir_ins[x].op == OP_PHI && ir_alias[x] < 0 && ir_sl(x) == sl {
+            if ir_sl(cast(s64) ir_phiops[cast(s64) ir_ins[x].a + pi]) != sl { return true; }
+        }
+        j += 1;
+    }
+    return false;
+}
+
+// Does an instruction of block b after value s read value p?
+ir_read_after :: (b: s64, s: s64, p: s64) -> bool {
+    after := false;
+    j := cast(s64) ir_bstart[b];
+    while j < cast(s64) ir_bstart[b + 1] {
+        x := cast(s64) ir_order[j];
+        if after && ir_reads(x, p) { return true; }
+        if x == s { after = true; }
+        j += 1;
+    }
+    return false;
+}
+
+// Does live instruction x read value p?
+ir_reads :: (x: s64, p: s64) -> bool {
+    i := *ir_ins[x];
+    op := cast(s64) i.op;
+    if ir_alias[x] >= 0 || op == OP_CONST || op == OP_PARAM || op == OP_LDF || op == OP_ZEROF || op == OP_PHI {
+        return false;
+    }
+    if op == OP_CALL {
+        k: s64 = 0;
+        while k < cast(s64) i.c {
+            if ir_find(ir_bargs.items[cast(s64) i.b + k]) == p { return true; }
+            k += 1;
+        }
+        return false;
+    }
+    if op == OP_STF { return ir_find(cast(s64) i.b) == p; }
+    if ir_find(cast(s64) i.a) == p { return true; }
+    if op == OP_NEG || op == OP_NOT || op == OP_EXT { return false; }
+    return ir_find(cast(s64) i.b) == p;
+}
+
+// Out-of-SSA coalescing: a value s that is used only as the operand of
+// phi p on the jump edge b -> p's block is written straight into p's slot,
+// which removes the copy. Only when nothing after s in b reads p, and no
+// other copy of the edge reads p.
+ir_coalesce :: () {
+    b: s64 = 0;
+    while b < ir_nblocks {
+        blk := *ir_blocks[b];
+        if blk.term == OP_JMP {
+            to := cast(s64) blk.t1;
+            pi := ir_pred_index(to, b);
+            j := cast(s64) ir_bstart[to];
+            while j < cast(s64) ir_bstart[to + 1] {
+                p := cast(s64) ir_order[j];
+                if ir_ins[p].op == OP_PHI && ir_alias[p] < 0 {
+                    s := ir_find(cast(s64) ir_phiops[cast(s64) ir_ins[p].a + pi]);
+                    sop := cast(s64) ir_ins[s].op;
+                    if s != p && cast(s64) ir_iblock[s] == b && ir_uses[s] == 1 &&
+                       sop != OP_PHI && sop != OP_PARAM && sop != OP_CONST && cast(s64) ir_slot[s] == s &&
+                       !ir_read_after(b, s, p) && !ir_edge_reads(to, pi, p) {
+                        ir_slot[s] = cast(s32) p;
+                    }
+                }
+                j += 1;
+            }
+        }
+        b += 1;
+    }
+}
+
+// Does a copy of the edge read value p (as the operand of another phi)?
+ir_edge_reads :: (to: s64, pi: s64, p: s64) -> bool {
+    j := cast(s64) ir_bstart[to];
+    while j < cast(s64) ir_bstart[to + 1] {
+        x := cast(s64) ir_order[j];
+        if x != p && ir_ins[x].op == OP_PHI && ir_alias[x] < 0 {
+            if ir_find(cast(s64) ir_phiops[cast(s64) ir_ins[x].a + pi]) == p { return true; }
+        }
+        j += 1;
+    }
+    return false;
+}
+
+// If block t holds nothing but phis and a compare that its branch does
+// (fused), with no copies on its two edges, returns the compare; else -1.
+ir_only_test :: (t: s64) -> s64 {
+    blk := *ir_blocks[t];
+    if blk.term != OP_BR { return -1; }
+    cv := ir_find(cast(s64) blk.cond);
+    if !ir_is_compare(cast(s64) ir_ins[cv].op) || cast(s64) ir_iblock[cv] != t || ir_uses[cv] != 1 { return -1; }
+    j := cast(s64) ir_bstart[t];
+    while j < cast(s64) ir_bstart[t + 1] {
+        x := cast(s64) ir_order[j];
+        op := cast(s64) ir_ins[x].op;
+        if x != cv && op != OP_PHI && op != OP_CONST && !(ir_pure(op) && ir_uses[x] == 0) { return -1; }
+        j += 1;
+    }
+    if ir_edge_has_copies(t, cast(s64) blk.t1) || ir_edge_has_copies(t, cast(s64) blk.t2) { return -1; }
+    return cv;
+}
+
+// Operations that only make a value: with no use they are left out.
+ir_pure :: (op: s64) -> bool {
+    return op == OP_CONST || op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_XOR ||
+        op == OP_AND || op == OP_OR || op == OP_SHL || op == OP_SHRU || op == OP_SHRS ||
+        op == OP_NEG || op == OP_NOT || op == OP_EXT || op == OP_LDF || ir_is_compare(op);
+}
+
+ir_is_compare :: (op: s64) -> bool {
+    return (op >= OP_LTU && op <= OP_NE) || (op >= OP_LEU && op <= OP_GES);
+}
+
+ir_use :: (v: s64) {
+    x := ir_find(v);
+    ir_uses[x] += 1;
+}
+
+// Counts the uses of every value by live instructions and terminators.
+ir_count_uses :: () {
+    i: s64 = 0;
+    while i < ir_nins {
+        ir_uses[i] = 0;
+        i += 1;
+    }
+    i = 0;
+    while i < ir_nins {
+        x := *ir_ins[i];
+        op := cast(s64) x.op;
+        if ir_alias[i] >= 0 || op == OP_CONST || op == OP_PARAM || op == OP_LDF || op == OP_ZEROF {
+            // no value operands
+        } else if op == OP_PHI {
+            k: s64 = 0;
+            while k < cast(s64) x.b {
+                ir_use(cast(s64) ir_phiops[cast(s64) x.a + k]);
+                k += 1;
+            }
+        } else if op == OP_CALL {
+            k: s64 = 0;
+            while k < cast(s64) x.c {
+                ir_use(ir_bargs.items[cast(s64) x.b + k]);
+                k += 1;
+            }
+        } else if op == OP_STF {
+            ir_use(cast(s64) x.b);
+        } else if op == OP_NEG || op == OP_NOT || op == OP_EXT {
+            ir_use(cast(s64) x.a);
+        } else {
+            ir_use(cast(s64) x.a);
+            ir_use(cast(s64) x.b);
+        }
+        i += 1;
+    }
+    b: s64 = 0;
+    while b < ir_nblocks {
+        blk := *ir_blocks[b];
+        if (blk.term == OP_BR || blk.term == OP_RET) && blk.cond >= 0 { ir_use(cast(s64) blk.cond); }
+        b += 1;
+    }
+}
+
+ir_lower_ins :: (x: s64) {
+    i := *ir_ins[x];
+    op := cast(s64) i.op;
+    ia := cast(s64) i.a;
+    ib := cast(s64) i.b;
+    kc := cast(s64) i.cls;
+    if op == OP_PHI || op == OP_PARAM || op == OP_CONST { return; }
+    if ir_pure(op) && ir_uses[x] == 0 { return; }
+    if op == OP_LDF {
+        ir_put(OP_LDF, ir_sl(x), ia, kc);
+        return;
+    }
+    if op == OP_STF {
+        ir_put(OP_STF, kc, ia, ir_sl(ib));
+        return;
+    }
+    if op == OP_ZEROF {
+        ir_put(OP_ZEROF, 0, ia, ib);
+        return;
+    }
+    if op == OP_EXT {
+        ir_put(OP_EXT, ir_sl(x), ir_sl(ia), ib);
+        return;
+    }
+    if op == OP_NEG || op == OP_NOT {
+        ir_put(op, ir_sl(x), ir_sl(ia), 0);
+        return;
+    }
+    if op == OP_CALL {
+        n := cast(s64) i.c;
+        ir_args = cast(*s32) ir_reserve(cast(*u8) ir_args, ir_nargs, ir_nargs + n + 1, *ir_args_cap, 4);
+        first := ir_nargs;
+        k: s64 = 0;
+        while k < n {
+            ir_args[ir_nargs] = cast(s32) ir_sl(ir_bargs.items[ib + k]);
+            ir_nargs += 1;
+            k += 1;
+        }
+        ir_put(OP_CALL, ir_sl(x), ia, first);
+        return;
+    }
+    ir_put(op, ir_sl(x), ir_sl(ia), ir_sl(ib));
+}

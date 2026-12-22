@@ -1,0 +1,984 @@
+// ir.joy: a prototype of Joy IR (docs/plan/architecture.md, decision A),
+// built from joy1's checked syntax tree. Milestone 1.5 measurement, not
+// part of the bootstrap chain.
+//
+// The IR is typed SSA. It is made straight from the tree with the method
+// of Braun et al. 2013 (P10): each block keeps the current value of each
+// variable; reading a variable in a block that does not define it looks
+// at the predecessors, making phis where they meet; a block is sealed
+// when all its predecessors are known, and phis asked for before that are
+// completed then. A phi whose operands are all the same value (or itself)
+// is replaced by that value.
+//
+// Instructions are 16 bytes (IrIns) in one array per procedure; the
+// value an instruction makes is its index in that array. Variables are
+// locals and parameters of integer, bool, enum and pointer types. Struct
+// locals live in frame memory and are read and written with LDF and STF.
+//
+// After a procedure is built, lower.joy turns it into the flat code that
+// interp.joy runs. Anything outside the supported subset marks the
+// procedure as unsupported, with the reason; it is not skipped silently.
+//
+// The prototype stores two numbers in Decl fields that joy1's checker
+// leaves unused after checking: Decl.mag of a procedure is its IrFunc
+// number + 1, and Decl.frame of a local or parameter its variable number + 1.
+
+// --- Value classes: the machine type of a value ---
+
+C_NONE :: 0;
+C_S8 :: 1;
+C_S16 :: 2;
+C_S32 :: 3;
+C_S64 :: 4;
+C_U8 :: 5;
+C_U16 :: 6;
+C_U32 :: 7;
+C_U64 :: 8;
+C_BOOL :: 9;
+C_PTR :: 10;
+
+// --- Operations. The order is the order the interpreter tests them. ---
+
+OP_COPY :: 1;       // dst = a
+OP_CONST :: 2;      // dst = b << 32 | a (code); builder: a = constant index
+OP_ADD :: 3;
+OP_LDF :: 4;        // dst = frame[a], class b
+OP_STF :: 5;        // frame[a] = slot b, class dst (code)
+OP_BR :: 6;         // code: if a goto dst, else on to the next instruction
+OP_JMP :: 7;        // goto a
+OP_LTU :: 8;
+OP_LTS :: 9;
+OP_EQ :: 10;
+OP_NE :: 11;
+OP_SUB :: 12;
+OP_MUL :: 13;
+OP_XOR :: 14;
+OP_AND :: 15;
+OP_OR :: 16;
+OP_SHL :: 17;
+OP_SHRU :: 18;
+OP_SHRS :: 19;
+OP_CALL :: 20;      // dst = func a (args at ir_args[b])
+OP_RET :: 21;       // return a (or nothing if a < 0)
+OP_LEU :: 22;
+OP_LES :: 23;
+OP_GTU :: 24;
+OP_GTS :: 25;
+OP_GEU :: 26;
+OP_GES :: 27;
+OP_DIVU :: 28;
+OP_DIVS :: 29;
+OP_REMU :: 30;
+OP_REMS :: 31;
+OP_NEG :: 32;
+OP_NOT :: 33;
+OP_EXT :: 34;       // dst = a made normal for class b
+OP_ZEROF :: 35;     // frame[a .. a+b] = 0
+OP_FUSED :: 50;     // code: compare op + 50 = branch to dst if a op b
+OP_BLTU :: 58;
+OP_BLTS :: 59;
+OP_BEQ :: 60;
+OP_BNE :: 61;
+OP_BLEU :: 72;
+OP_BLES :: 73;
+OP_BGTU :: 74;
+OP_BGTS :: 75;
+OP_BGEU :: 76;
+OP_BGES :: 77;
+OP_PHI :: 40;       // builder only: operands ir_phiops[a ..< a+b]
+OP_PARAM :: 41;     // builder only: parameter number a
+
+// Builder instruction: 16 bytes.
+IrIns :: struct {
+    op: u8;
+    cls: u8;
+    a: s32;
+    b: s32;
+    c: s32;
+}
+
+IrBlock :: struct {
+    first_pred: s32;    // edge list in order, or -1
+    last_pred: s32;
+    npreds: s32;
+    sealed: bool;
+    term: s32;          // 0 none, OP_JMP, OP_BR, OP_RET
+    cond: s32;          // BR: the condition; RET: the value or -1
+    t1: s32;            // JMP target; BR: true target
+    t2: s32;            // BR: false target
+    inc: s32;           // incomplete phis list, or -1
+}
+
+IrEdge :: struct {
+    from: s32;
+    next: s32;
+}
+
+IrIncomplete :: struct {
+    var: s32;
+    phi: s32;
+    next: s32;
+}
+
+IrFunc :: struct {
+    decl: *Decl;
+    code: s64;          // first code index
+    nslots: s64;        // value slots of a call
+    nparams: s64;
+    frame: s64;         // bytes of frame memory (struct locals)
+    builtin: s64;       // 1: print_u64
+    kfirst: s64;        // its constants: ir_kslot and ir_kval [kfirst ..< kfirst + kcount]
+    kcount: s64;
+    bad: *u8;           // why it cannot be run, or null
+    bad_pos: s64;
+}
+
+// --- Program-wide state ---
+
+ir_funcs: *IrFunc;
+ir_nfuncs: s64;
+ir_consts: List;            // constant values (builder CONST)
+ir_total_ins: s64;          // builder instructions, all procedures
+ir_lower_ticks: s64;        // time spent in ir_lower
+
+// --- State of the procedure being built ---
+
+ir_fn: *IrFunc;
+ir_ins: *IrIns;
+ir_nins: s64;
+ir_ins_cap: s64;
+ir_iblock: *s32;            // block of each instruction
+ir_alias: *s32;             // a removed phi: the value it stands for; else -1
+ir_meta_cap: s64;
+ir_blocks: *IrBlock;
+ir_nblocks: s64;
+ir_blocks_cap: s64;
+ir_edges: *IrEdge;
+ir_nedges: s64;
+ir_edges_cap: s64;
+ir_defs: *s32;              // [block * ir_maxvars + var]: current value or -1
+ir_defs_cap: s64;
+ir_maxvars: s64;
+ir_nvars: s64;
+ir_phiops: *s32;
+ir_nphiops: s64;
+ir_phiops_cap: s64;
+ir_incs: *IrIncomplete;
+ir_nincs: s64;
+ir_incs_cap: s64;
+ir_bargs: List;             // call arguments while building
+ir_cur: s64;                // current block, or -1 after a jump or return
+ir_kh_val: *s64;            // constants of this procedure: value
+ir_kh_ins: *s64;            // its CONST instruction
+ir_kh_gen: *s64;            // the stamp of the procedure that owns the entry
+ir_kh_cap: s64;
+ir_kh_used: s64;
+ir_kh_stamp: s64;
+ir_zero: s64;               // the value 0, made in the entry block
+ir_loop_break: s64;
+ir_loop_continue: s64;
+
+// A bigger copy of an array when it is full.
+ir_grow :: (data: *u8, used: s64, cap: *s64, size: s64) -> *u8 {
+    if used < cap.* { return data; }
+    n := cap.* * 2;
+    if n < 64 { n = 64; }
+    p := mem_alloc(n * size);
+    mem_copy(p, data, used * size);
+    cap.* = n;
+    return p;
+}
+
+// Room for need items: a bigger copy when cap is too small.
+ir_reserve :: (data: *u8, used: s64, need: s64, cap: *s64, size: s64) -> *u8 {
+    if need <= cap.* { return data; }
+    n := cap.* * 2;
+    if n < need { n = need * 2; }
+    p := mem_alloc(n * size);
+    mem_copy(p, data, used * size);
+    cap.* = n;
+    return p;
+}
+
+ir_bad :: (pos: s64, why: *u8) {
+    if ir_fn.bad == null {
+        ir_fn.bad = why;
+        ir_fn.bad_pos = pos;
+    }
+}
+
+ir_class :: (ty: *Type) -> s64 {
+    t := ty;
+    if t == null { return C_NONE; }
+    if t.kind == TY_ENUM { t = t.elem; }
+    if t.kind == TY_BOOL { return C_BOOL; }
+    if t.kind == TY_POINTER || t.kind == TY_PROC { return C_PTR; }
+    if t.kind != TY_INT { return C_NONE; }
+    k := C_S8;
+    if t.size == 2 { k = C_S16; }
+    else if t.size == 4 { k = C_S32; }
+    else if t.size == 8 { k = C_S64; }
+    if !t.signed { k += 4; }
+    return k;
+}
+
+ir_signed :: (k: s64) -> bool { return k >= C_S8 && k <= C_S64; }
+ir_narrow :: (k: s64) -> bool { return k != C_S64 && k != C_U64 && k != C_BOOL && k != C_PTR && k != C_NONE; }
+
+// --- Blocks, edges, instructions ---
+
+ir_new_block :: () -> s64 {
+    ir_blocks = cast(*IrBlock) ir_grow(cast(*u8) ir_blocks, ir_nblocks, *ir_blocks_cap, size_of(IrBlock));
+    b := *ir_blocks[ir_nblocks];
+    b.first_pred = -1;
+    b.last_pred = -1;
+    b.npreds = 0;
+    b.sealed = false;
+    b.term = 0;
+    b.cond = -1;
+    b.t1 = -1;
+    b.t2 = -1;
+    b.inc = -1;
+    need := (ir_nblocks + 1) * ir_maxvars;
+    if ir_defs_cap < need {
+        cap := ir_defs_cap * 2;
+        if cap < need { cap = need * 2; }
+        defs := cast(*s32) mem_alloc(cap * 4);
+        mem_copy(cast(*u8) defs, cast(*u8) ir_defs, ir_nblocks * ir_maxvars * 4);
+        ir_defs = defs;
+        ir_defs_cap = cap;
+    }
+    i := ir_nblocks * ir_maxvars;
+    while i < need {
+        ir_defs[i] = -1;
+        i += 1;
+    }
+    ir_nblocks += 1;
+    return ir_nblocks - 1;
+}
+
+ir_add_edge :: (from: s64, to: s64) {
+    ir_edges = cast(*IrEdge) ir_grow(cast(*u8) ir_edges, ir_nedges, *ir_edges_cap, size_of(IrEdge));
+    e := *ir_edges[ir_nedges];
+    e.from = cast(s32) from;
+    e.next = -1;
+    b := *ir_blocks[to];
+    if b.last_pred < 0 { b.first_pred = cast(s32) ir_nedges; }
+    else { ir_edges[b.last_pred].next = cast(s32) ir_nedges; }
+    b.last_pred = cast(s32) ir_nedges;
+    b.npreds += 1;
+    ir_nedges += 1;
+}
+
+// An instruction in block blk. Returns its value.
+ir_emit_in :: (blk: s64, op: s64, k: s64, a: s64, b: s64, c: s64) -> s64 {
+    ir_ins = cast(*IrIns) ir_grow(cast(*u8) ir_ins, ir_nins, *ir_ins_cap, size_of(IrIns));
+    if ir_nins == ir_meta_cap {
+        cap := ir_meta_cap;
+        ir_iblock = cast(*s32) ir_grow(cast(*u8) ir_iblock, ir_nins, *cap, 4);
+        cap = ir_meta_cap;
+        ir_alias = cast(*s32) ir_grow(cast(*u8) ir_alias, ir_nins, *cap, 4);
+        ir_meta_cap = cap;
+    }
+    i := *ir_ins[ir_nins];
+    i.op = cast(u8) op;
+    i.cls = cast(u8) k;
+    i.a = cast(s32) a;
+    i.b = cast(s32) b;
+    i.c = cast(s32) c;
+    ir_iblock[ir_nins] = cast(s32) blk;
+    ir_alias[ir_nins] = -1;
+    ir_nins += 1;
+    return ir_nins - 1;
+}
+
+// Code after a jump or return goes to a new block that nothing reaches.
+ir_need_block :: () {
+    if ir_cur < 0 {
+        ir_cur = ir_new_block();
+        ir_blocks[ir_cur].sealed = true;
+    }
+}
+
+ir_emit :: (op: s64, k: s64, a: s64, b: s64) -> s64 {
+    ir_need_block();
+    return ir_emit_in(ir_cur, op, k, a, b, 0);
+}
+
+// A constant. Each value is made once per procedure, in the entry block,
+// so it costs nothing at each use. The constants of the procedure are
+// found again through a hash table (open addressing); an entry belongs
+// to the procedure when its stamp is ir_kh_stamp, so the table is never
+// cleared.
+ir_const :: (v: s64, k: s64) -> s64 {
+    if (ir_kh_used + 1) * 2 > ir_kh_cap { ir_kh_grow(); }
+    i := ir_kh_index(v);
+    while ir_kh_gen[i] == ir_kh_stamp {
+        if ir_kh_val[i] == v { return ir_kh_ins[i]; }
+        i = (i + 1) & (ir_kh_cap - 1);
+    }
+    list_push(*ir_consts, v);
+    x := ir_emit_in(0, OP_CONST, k, ir_consts.count - 1, 0, 0);
+    ir_kh_gen[i] = ir_kh_stamp;
+    ir_kh_val[i] = v;
+    ir_kh_ins[i] = x;
+    ir_kh_used += 1;
+    return x;
+}
+
+ir_kh_index :: (v: s64) -> s64 {
+    h := v * -7046029254386353131;     // 0x9E3779B97F4A7C15
+    return (h >> 24) & (ir_kh_cap - 1);
+}
+
+ir_kh_grow :: () {
+    old_val := ir_kh_val;
+    old_ins := ir_kh_ins;
+    old_gen := ir_kh_gen;
+    old_cap := ir_kh_cap;
+    ir_kh_cap = old_cap * 2;
+    if ir_kh_cap < 64 { ir_kh_cap = 64; }
+    ir_kh_val = cast(*s64) mem_alloc(ir_kh_cap * 8);
+    ir_kh_ins = cast(*s64) mem_alloc(ir_kh_cap * 8);
+    ir_kh_gen = cast(*s64) mem_alloc(ir_kh_cap * 8);
+    j: s64 = 0;
+    while j < old_cap {
+        if old_gen[j] == ir_kh_stamp {
+            i := ir_kh_index(old_val[j]);
+            while ir_kh_gen[i] == ir_kh_stamp { i = (i + 1) & (ir_kh_cap - 1); }
+            ir_kh_gen[i] = ir_kh_stamp;
+            ir_kh_val[i] = old_val[j];
+            ir_kh_ins[i] = old_ins[j];
+        }
+        j += 1;
+    }
+}
+
+ir_jump :: (target: s64) {
+    ir_need_block();
+    b := *ir_blocks[ir_cur];
+    b.term = OP_JMP;
+    b.t1 = cast(s32) target;
+    ir_add_edge(ir_cur, target);
+    ir_cur = -1;
+}
+
+ir_branch :: (cond: s64, yes: s64, no: s64) {
+    ir_need_block();
+    b := *ir_blocks[ir_cur];
+    b.term = OP_BR;
+    b.cond = cast(s32) cond;
+    b.t1 = cast(s32) yes;
+    b.t2 = cast(s32) no;
+    ir_add_edge(ir_cur, yes);
+    ir_add_edge(ir_cur, no);
+    ir_cur = -1;
+}
+
+// --- Variables (Braun et al. 2013, algorithms 1 to 4) ---
+
+ir_find :: (v: s64) -> s64 {
+    x := v;
+    while ir_alias[x] >= 0 { x = cast(s64) ir_alias[x]; }
+    return x;
+}
+
+ir_write :: (var: s64, blk: s64, v: s64) {
+    ir_defs[blk * ir_maxvars + var] = cast(s32) v;
+}
+
+ir_read :: (var: s64, blk: s64) -> s64 {
+    d := cast(s64) ir_defs[blk * ir_maxvars + var];
+    if d >= 0 { return ir_find(d); }
+    return ir_read_rec(var, blk);
+}
+
+ir_read_rec :: (var: s64, blk: s64) -> s64 {
+    b := *ir_blocks[blk];
+    v: s64;
+    if !b.sealed {
+        v = ir_emit_in(blk, OP_PHI, C_NONE, 0, 0, var);
+        ir_incs = cast(*IrIncomplete) ir_grow(cast(*u8) ir_incs, ir_nincs, *ir_incs_cap, size_of(IrIncomplete));
+        n := *ir_incs[ir_nincs];
+        n.var = cast(s32) var;
+        n.phi = cast(s32) v;
+        n.next = b.inc;
+        b.inc = cast(s32) ir_nincs;
+        ir_nincs += 1;
+    } else if b.npreds == 0 {
+        v = ir_zero;
+    } else if b.npreds == 1 {
+        v = ir_read(var, cast(s64) ir_edges[b.first_pred].from);
+    } else {
+        v = ir_emit_in(blk, OP_PHI, C_NONE, 0, 0, var);
+        ir_write(var, blk, v);
+        v = ir_phi_operands(var, v);
+    }
+    ir_write(var, blk, v);
+    return v;
+}
+
+// Fills the operands of phi from the predecessors of its block, then
+// removes it if it is trivial. Returns the value that stands for it.
+ir_phi_operands :: (var: s64, phi: s64) -> s64 {
+    blk := cast(s64) ir_iblock[phi];
+    n := cast(s64) ir_blocks[blk].npreds;
+    start := ir_nphiops;
+    ir_phiops = cast(*s32) ir_reserve(cast(*u8) ir_phiops, ir_nphiops, start + n, *ir_phiops_cap, 4);
+    ir_nphiops = start + n;
+    ir_ins[phi].a = cast(s32) start;
+    ir_ins[phi].b = cast(s32) n;
+    e := cast(s64) ir_blocks[blk].first_pred;
+    i: s64 = 0;
+    while e >= 0 {
+        v := ir_read(var, cast(s64) ir_edges[e].from);
+        ir_phiops[start + i] = cast(s32) v;
+        i += 1;
+        e = cast(s64) ir_edges[e].next;
+    }
+    return ir_try_trivial(phi);
+}
+
+ir_try_trivial :: (phi: s64) -> s64 {
+    same: s64 = -1;
+    start := cast(s64) ir_ins[phi].a;
+    n := cast(s64) ir_ins[phi].b;
+    i: s64 = 0;
+    while i < n {
+        o := ir_find(cast(s64) ir_phiops[start + i]);
+        if o != same && o != phi {
+            if same >= 0 { return phi; }
+            same = o;
+        }
+        i += 1;
+    }
+    if same < 0 { same = ir_zero; }
+    ir_alias[phi] = cast(s32) same;
+    return same;
+}
+
+ir_seal :: (blk: s64) {
+    i := cast(s64) ir_blocks[blk].inc;
+    while i >= 0 {
+        ir_phi_operands(cast(s64) ir_incs[i].var, cast(s64) ir_incs[i].phi);
+        i = cast(s64) ir_incs[i].next;
+    }
+    ir_blocks[blk].inc = -1;
+    ir_blocks[blk].sealed = true;
+}
+
+// Removing one phi can make another trivial (Braun et al., algorithm 3
+// follows the users; here a pass over all phis is repeated instead).
+ir_remove_trivial :: () {
+    changed := true;
+    while changed {
+        changed = false;
+        i: s64 = 0;
+        while i < ir_nins {
+            if ir_ins[i].op == OP_PHI && ir_alias[i] < 0 && ir_ins[i].b > 0 {
+                if ir_try_trivial(i) != i { changed = true; }
+            }
+            i += 1;
+        }
+    }
+}
+
+// --- Variables of the syntax tree ---
+
+ir_var_of :: (d: *Decl) -> s64 {
+    if d.frame == 0 {
+        d.frame = ir_nvars + 1;
+        ir_nvars += 1;
+    }
+    return d.frame - 1;
+}
+
+// How many variables the statements of a list can declare, counting
+// the hidden counter of each range loop. An upper bound is enough.
+ir_count_vars :: (list: *Node) -> s64 {
+    n: s64 = 0;
+    x := list;
+    while x != null {
+        n += ir_count_stmt(x);
+        x = x.next;
+    }
+    return n;
+}
+
+ir_count_stmt :: (x: *Node) -> s64 {
+    k := x.kind;
+    if k == S_VAR { return 1; }
+    if k == S_MULTI { return 8; }
+    if k == S_FOR { return 3 + ir_count_vars(x.list.list); }
+    if k == S_BLOCK { return ir_count_vars(x.list); }
+    if k == S_WHILE { return ir_count_vars(x.b.list); }
+    if k == S_IF {
+        n := ir_count_vars(x.b.list);
+        if x.c != null { n += ir_count_stmt(x.c); }
+        return n;
+    }
+    return 0;
+}
+
+// --- Building a procedure ---
+
+// Is d a struct local (kept in frame memory)?
+ir_is_struct_local :: (d: *Decl) -> bool {
+    return d != null && d.kind == DK_LOCAL && d.ty.kind == TY_STRUCT;
+}
+
+// The frame offset of a field chain on a struct local, or -1.
+ir_field_offset :: (e: *Node) -> s64 {
+    if e.kind == N_NAME {
+        if ir_is_struct_local(e.decl) { return ir_fn.decl.frame - e.decl.offset; }
+        return -1;
+    }
+    if e.kind == N_FIELD && e.op == 0 {
+        base := ir_field_offset(e.a);
+        if base < 0 { return -1; }
+        return base + e.ival;
+    }
+    return -1;
+}
+
+ir_build_proc :: (f: *IrFunc) {
+    ir_fn = f;
+    d := f.decl;
+    n := d.node;
+    ir_nins = 0;
+    ir_nblocks = 0;
+    ir_nedges = 0;
+    ir_nphiops = 0;
+    ir_nincs = 0;
+    ir_nvars = 0;
+    ir_maxvars = ir_count_vars(n.a.list) + 1;
+    q := n.list;
+    while q != null {
+        ir_maxvars += 1;
+        q = q.next;
+    }
+    ir_loop_break = -1;
+    ir_loop_continue = -1;
+    f.frame = d.frame;
+    ir_cur = ir_new_block();
+    ir_blocks[ir_cur].sealed = true;
+    p := n.list;
+    while p != null {
+        if ir_class(p.decl.ty) == C_NONE { ir_bad(p.pos, "a parameter that is not an integer, bool or pointer"); }
+        v := ir_emit(OP_PARAM, ir_class(p.decl.ty), f.nparams, 0);
+        ir_write(ir_var_of(p.decl), ir_cur, v);
+        f.nparams += 1;
+        p = p.next;
+    }
+    ir_kh_stamp += 1;
+    ir_kh_used = 0;
+    ir_zero = ir_const(0, C_S64);
+    if d.ty.ret != null && ir_class(d.ty.ret) == C_NONE { ir_bad(n.pos, "a return type that is not an integer, bool or pointer"); }
+    ir_block(n.a);
+    if ir_cur >= 0 {
+        ir_blocks[ir_cur].term = OP_RET;
+        ir_blocks[ir_cur].cond = -1;
+        ir_cur = -1;
+    }
+    ir_remove_trivial();
+    ir_total_ins += ir_nins;
+    if f.bad == null {
+        t0: s64;
+        t1: s64;
+        QueryPerformanceCounter(*t0);
+        ir_lower(f);
+        QueryPerformanceCounter(*t1);
+        ir_lower_ticks += t1 - t0;
+    }
+}
+
+ir_block :: (b: *Node) {
+    s := b.list;
+    while s != null {
+        ir_stmt(s);
+        s = s.next;
+    }
+}
+
+ir_stmt :: (s: *Node) {
+    k := s.kind;
+    if k == S_VAR {
+        d := s.decl;
+        if ir_is_struct_local(d) {
+            off := ir_fn.decl.frame - d.offset;
+            ir_emit(OP_ZEROF, C_NONE, off, d.ty.size);
+            if s.a != null {
+                if s.a.kind != N_LITERAL { ir_bad(s.pos, "a struct value that is not a literal"); return; }
+                item := s.a.list;
+                while item != null {
+                    if ir_class(item.ty) == C_NONE { ir_bad(item.pos, "a struct member that is not an integer, bool or pointer"); return; }
+                    v := ir_expr(item.a);
+                    ir_emit_in(ir_cur, OP_STF, ir_class(item.ty), off + item.ival, v, 0);
+                    item = item.next;
+                }
+            }
+            return;
+        }
+        if ir_class(d.ty) == C_NONE { ir_bad(s.pos, "a local that is not an integer, bool, pointer or struct"); return; }
+        v := ir_zero;
+        if s.a != null { v = ir_expr(s.a); }
+        ir_need_block();
+        ir_write(ir_var_of(d), ir_cur, v);
+    } else if k == S_ASSIGN {
+        ir_assign(s);
+    } else if k == S_EXPR {
+        ir_expr(s.a);
+    } else if k == S_IF {
+        cond := ir_expr(s.a);
+        yes := ir_new_block();
+        after := ir_new_block();
+        no := after;
+        if s.c != null { no = ir_new_block(); }
+        ir_branch(cond, yes, no);
+        ir_seal(yes);
+        ir_cur = yes;
+        ir_block(s.b);
+        if ir_cur >= 0 { ir_jump(after); }
+        if s.c != null {
+            ir_seal(no);
+            ir_cur = no;
+            if s.c.kind == S_BLOCK { ir_block(s.c); } else { ir_stmt(s.c); }
+            if ir_cur >= 0 { ir_jump(after); }
+        }
+        ir_seal(after);
+        ir_cur = after;
+    } else if k == S_WHILE {
+        head := ir_new_block();
+        ir_jump(head);
+        ir_cur = head;
+        cond := ir_expr(s.a);
+        body := ir_new_block();
+        exit := ir_new_block();
+        ir_branch(cond, body, exit);
+        ir_seal(body);
+        ir_cur = body;
+        saved_break := ir_loop_break;
+        saved_continue := ir_loop_continue;
+        ir_loop_break = exit;
+        ir_loop_continue = head;
+        ir_block(s.b);
+        if ir_cur >= 0 { ir_jump(head); }
+        ir_loop_break = saved_break;
+        ir_loop_continue = saved_continue;
+        ir_seal(head);
+        ir_seal(exit);
+        ir_cur = exit;
+    } else if k == S_FOR {
+        ir_for(s);
+    } else if k == S_BREAK {
+        ir_jump(ir_loop_break);
+    } else if k == S_CONTINUE {
+        ir_jump(ir_loop_continue);
+    } else if k == S_RETURN {
+        v: s64 = -1;
+        if s.list != null {
+            if s.list.next != null { ir_bad(s.pos, "a return of several values"); return; }
+            v = ir_expr(s.list);
+        }
+        ir_need_block();
+        ir_blocks[ir_cur].term = OP_RET;
+        ir_blocks[ir_cur].cond = cast(s32) v;
+        ir_cur = -1;
+    } else if k == S_BLOCK {
+        ir_block(s);
+    } else if k == S_MULTI {
+        ir_bad(s.pos, "several return values");
+    } else if k == S_DEFER {
+        ir_bad(s.pos, "defer");
+    } else if k == S_SWITCH {
+        ir_bad(s.pos, "switch");
+    } else {
+        ir_bad(s.pos, "this statement");
+    }
+}
+
+ir_assign :: (s: *Node) {
+    target := s.a;
+    if target.kind == N_NAME && target.decl != null &&
+       (target.decl.kind == DK_LOCAL || target.decl.kind == DK_PARAM) && ir_class(target.ty) != C_NONE {
+        var := ir_var_of(target.decl);
+        v := ir_expr(s.b);
+        if s.op != 0 {
+            ir_need_block();
+            v = ir_arith(s.op, ir_class(target.ty), ir_read(var, ir_cur), v);
+        }
+        ir_need_block();
+        ir_write(var, ir_cur, v);
+        return;
+    }
+    off := ir_field_offset(target);
+    k := ir_class(target.ty);
+    if off >= 0 && k != C_NONE {
+        v := ir_expr(s.b);
+        ir_need_block();
+        if s.op != 0 {
+            old := ir_emit(OP_LDF, k, off, k);
+            v = ir_arith(s.op, k, old, v);
+        }
+        ir_emit_in(ir_cur, OP_STF, k, off, v, 0);
+        return;
+    }
+    ir_bad(s.pos, "an assignment to something other than a variable or a field of a struct local");
+}
+
+// for i in a..<b and for i in a..b (joy1.md section 11). The counter is
+// a hidden variable; i is a copy of it, so changing i does not change
+// the loop.
+ir_for :: (s: *Node) {
+    if s.op == 0 { ir_bad(s.pos, "a for loop over a slice or array"); return; }
+    k := ir_class(s.decl.ty);
+    counter := ir_nvars;
+    ir_nvars += 1;
+    first := ir_expr(s.a);
+    last := ir_expr(s.b);
+    ir_need_block();
+    ir_write(counter, ir_cur, first);
+    head := ir_new_block();
+    ir_jump(head);
+    ir_cur = head;
+    c := ir_read(counter, head);
+    op := OP_LTS;
+    if s.op == P_RANGE { op = OP_LES; }
+    if !ir_signed(k) {
+        op = OP_LTU;
+        if s.op == P_RANGE { op = OP_LEU; }
+    }
+    cond := ir_emit(op, C_BOOL, c, last);
+    body := ir_new_block();
+    exit := ir_new_block();
+    next := ir_new_block();
+    ir_branch(cond, body, exit);
+    ir_seal(body);
+    ir_cur = body;
+    ir_write(ir_var_of(s.decl), body, c);
+    saved_break := ir_loop_break;
+    saved_continue := ir_loop_continue;
+    ir_loop_break = exit;
+    ir_loop_continue = next;
+    ir_block(s.list);
+    if ir_cur >= 0 { ir_jump(next); }
+    ir_loop_break = saved_break;
+    ir_loop_continue = saved_continue;
+    ir_seal(next);
+    ir_cur = next;
+    c2 := ir_read(counter, next);
+    if s.op == P_RANGE {
+        done := ir_emit(OP_EQ, C_BOOL, c2, last);
+        more := ir_new_block();
+        ir_branch(done, exit, more);
+        ir_seal(more);
+        ir_cur = more;
+    }
+    one := ir_const(1, k);
+    ir_write(counter, ir_cur, ir_arith(#char "+", k, c2, one));
+    ir_jump(head);
+    ir_seal(head);
+    ir_seal(exit);
+    ir_cur = exit;
+}
+
+// a op b for an arithmetic operator, made normal for class k.
+ir_arith :: (op: s64, k: s64, a: s64, b: s64) -> s64 {
+    signed := ir_signed(k);
+    o: s64 = 0;
+    normal := false;
+    if op == #char "+" { o = OP_ADD; normal = true; }
+    else if op == #char "-" { o = OP_SUB; normal = true; }
+    else if op == #char "*" { o = OP_MUL; normal = true; }
+    else if op == #char "/" { o = OP_DIVU; if signed { o = OP_DIVS; } normal = true; }
+    else if op == #char "%" { o = OP_REMU; if signed { o = OP_REMS; } normal = true; }
+    else if op == #char "&" { o = OP_AND; }
+    else if op == #char "|" { o = OP_OR; }
+    else if op == #char "^" { o = OP_XOR; }
+    else if op == P_SHL { o = OP_SHL; normal = true; }
+    else if op == P_SHR { o = OP_SHRU; if signed { o = OP_SHRS; } }
+    v := ir_emit(o, k, a, b);
+    if normal && ir_narrow(k) { v = ir_emit(OP_EXT, k, v, k); }
+    return v;
+}
+
+ir_compare :: (op: s64, k: s64, a: s64, b: s64) -> s64 {
+    o: s64 = 0;
+    if op == P_EQ { o = OP_EQ; }
+    else if op == P_NE { o = OP_NE; }
+    else {
+        if op == #char "<" { o = OP_LTS; }
+        else if op == P_LE { o = OP_LES; }
+        else if op == #char ">" { o = OP_GTS; }
+        else { o = OP_GES; }
+        if !ir_signed(k) {
+            if o == OP_LTS { o = OP_LTU; }
+            else if o == OP_LES { o = OP_LEU; }
+            else if o == OP_GTS { o = OP_GTU; }
+            else { o = OP_GEU; }
+        }
+    }
+    return ir_emit(o, C_BOOL, a, b);
+}
+
+ir_expr :: (e: *Node) -> s64 {
+    k := e.kind;
+    if k == N_CONST {
+        if is_float(e.ty) { ir_bad(e.pos, "floats"); return ir_zero; }
+        return ir_const(const_bits(e.neg, e.ival), ir_class(e.ty));
+    }
+    if k == N_BOOL { return ir_const(e.ival, C_BOOL); }
+    if k == N_NULL { return ir_const(0, C_PTR); }
+    if k == N_NAME {
+        d := e.decl;
+        if d != null && (d.kind == DK_LOCAL || d.kind == DK_PARAM) && ir_class(d.ty) != C_NONE {
+            ir_need_block();
+            return ir_read(ir_var_of(d), ir_cur);
+        }
+        ir_bad(e.pos, "a name that is not an integer, bool or pointer local");
+        return ir_zero;
+    }
+    if k == N_FIELD {
+        off := ir_field_offset(e);
+        kc := ir_class(e.ty);
+        if off < 0 || kc == C_NONE { ir_bad(e.pos, "a field that is not on a struct local"); return ir_zero; }
+        return ir_emit(OP_LDF, kc, off, kc);
+    }
+    if k == N_BINARY {
+        op := e.op;
+        if op == P_ANDAND || op == P_OROR { return ir_logic(e); }
+        a := ir_expr(e.a);
+        b := ir_expr(e.b);
+        ka := ir_class(e.a.ty);
+        if op == P_EQ || op == P_NE || op == #char "<" || op == #char ">" || op == P_LE || op == P_GE {
+            return ir_compare(op, ka, a, b);
+        }
+        if ir_class(e.ty) == C_NONE { ir_bad(e.pos, "this operator on this type"); return ir_zero; }
+        return ir_arith(op, ir_class(e.ty), a, b);
+    }
+    if k == N_UNARY {
+        kc := ir_class(e.ty);
+        if e.op == #char "*" || kc == C_NONE { ir_bad(e.pos, "this unary operator"); return ir_zero; }
+        a := ir_expr(e.a);
+        if e.op == #char "!" { return ir_emit(OP_XOR, C_BOOL, a, ir_const(1, C_BOOL)); }
+        v: s64;
+        if e.op == #char "-" { v = ir_emit(OP_NEG, kc, a, 0); }
+        else { v = ir_emit(OP_NOT, kc, a, 0); }
+        if ir_narrow(kc) { v = ir_emit(OP_EXT, kc, v, kc); }
+        return v;
+    }
+    if k == N_CAST {
+        to := ir_class(e.ty);
+        from := ir_class(e.a.ty);
+        if to == C_NONE || from == C_NONE { ir_bad(e.pos, "a cast that is not between integers, bools or pointers"); return ir_zero; }
+        a := ir_expr(e.a);
+        if ir_narrow(to) && to != from { return ir_emit(OP_EXT, to, a, to); }
+        return a;
+    }
+    if k == N_CALL { return ir_call(e); }
+    ir_bad(e.pos, "this expression");
+    return ir_zero;
+}
+
+// a && b, a || b: the right side runs only when needed.
+ir_logic :: (e: *Node) -> s64 {
+    a := ir_expr(e.a);
+    ir_need_block();
+    left := ir_cur;
+    right := ir_new_block();
+    join := ir_new_block();
+    if e.op == P_ANDAND { ir_branch(a, right, join); } else { ir_branch(a, join, right); }
+    ir_seal(right);
+    ir_cur = right;
+    b := ir_expr(e.b);
+    ir_need_block();
+    right_end := ir_cur;
+    ir_jump(join);
+    ir_seal(join);
+    ir_cur = join;
+    // join's predecessors, in order: left, right_end.
+    phi := ir_emit_in(join, OP_PHI, C_BOOL, 0, 0, -1);
+    start := ir_nphiops;
+    ir_phiops = cast(*s32) ir_reserve(cast(*u8) ir_phiops, ir_nphiops, start + 2, *ir_phiops_cap, 4);
+    ir_nphiops = start + 2;
+    ir_phiops[start] = cast(s32) a;
+    ir_phiops[start + 1] = cast(s32) b;
+    ir_ins[phi].a = cast(s32) start;
+    ir_ins[phi].b = 2;
+    if left == right_end { ir_bad(e.pos, "internal: && or || joined badly"); }
+    return phi;
+}
+
+ir_call :: (e: *Node) -> s64 {
+    callee := e.a;
+    d := callee.decl;
+    if callee.kind != N_NAME || d == null || (d.kind != DK_PROC && d.kind != DK_FOREIGN) {
+        ir_bad(e.pos, "a call through a procedure value");
+        return ir_zero;
+    }
+    if d.mag == 0 { ir_bad(e.pos, "a call to a foreign procedure"); return ir_zero; }
+    // The arguments first, then their values in one run of ir_bargs: a
+    // call inside an argument adds its own run.
+    vals: [16]s64;
+    n: s64 = 0;
+    a := e.list;
+    while a != null {
+        if ir_class(a.ty) == C_NONE { ir_bad(a.pos, "an argument that is not an integer, bool or pointer"); }
+        if n == 16 { ir_bad(a.pos, "more than 16 arguments"); return ir_zero; }
+        vals[n] = ir_expr(a);
+        n += 1;
+        a = a.next;
+    }
+    first := ir_bargs.count;
+    for v in vals[0..<n] { list_push(*ir_bargs, v); }
+    ir_need_block();
+    k := C_NONE;
+    if d.ty.ret != null { k = ir_class(d.ty.ret); }
+    return ir_emit_in(ir_cur, OP_CALL, k, d.mag - 1, first, n);
+}
+
+// Makes an IrFunc for every procedure of the program, then builds them.
+ir_build_program :: () {
+    count: s64 = 0;
+    i: s64 = 0;
+    while i < modules.count {
+        m := cast(*Module) modules.items[i];
+        j: s64 = 0;
+        while j < m.decls.count {
+            d := cast(*Decl) m.decls.items[j];
+            if d.kind == DK_PROC { count += 1; }
+            j += 1;
+        }
+        i += 1;
+    }
+    ir_funcs = cast(*IrFunc) mem_alloc(count * size_of(IrFunc));
+    i = 0;
+    while i < modules.count {
+        m := cast(*Module) modules.items[i];
+        j: s64 = 0;
+        while j < m.decls.count {
+            d := cast(*Decl) m.decls.items[j];
+            if d.kind == DK_PROC {
+                f := *ir_funcs[ir_nfuncs];
+                f.decl = d;
+                ir_nfuncs += 1;
+                d.mag = ir_nfuncs;
+                if cstr_eq(d.name.text, "print_u64") {
+                    f.builtin = 1;
+                    f.nparams = 1;
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < ir_nfuncs {
+        f := *ir_funcs[i];
+        if f.builtin == 0 {
+            ir_bargs.count = 0;
+            ir_build_proc(f);
+        }
+        i += 1;
+    }
+}

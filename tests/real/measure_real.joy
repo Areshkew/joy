@@ -1,0 +1,235 @@
+// Compile time and memory of the Joy `real` program (docs/plan/joyc-std.md,
+// step 2.6.5), measured as docs/measurements/baseline-v2.md measured the
+// other compilers, with tcc measured again beside it as the reference.
+//
+//   prep     joyc and tcc each build `real` 5 times, each process in a
+//            Windows job object (os.run_process): the program must print
+//            the checksum of gen_real.py's Python model; peak commit, job
+//            CPU time and exe size are the medians of the 5. joyc's `run`
+//            of the program is checked too.
+//   session  3 sessions of hyperfine 2.0.0 (-N, --warmup 3, --runs 10,
+//            --prepare deletes the outputs), with JOY_ENV_PAD at 0, 1,024
+//            and 4,096 characters, --gap seconds apart (300, as in v2).
+//   report   The runs of all sessions pooled: median and 95% bootstrap
+//            interval of the median; the ratio to tcc per session, and the
+//            median of the three ratios.
+//
+// Writes build/real.json. Work files:
+// tests/work/real/. Run gen_real.py first.
+//
+// Usage: joy run tests/real/measure_real.joy [-- --joyc build/joyc/joyc.exe] [--gap 300]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+json :: #import "std/json";
+fmt :: #import "std/fmt";
+random :: #import "std/random";
+time :: #import "std/time";
+
+ROOT: string;
+REAL: string;
+WORK: string;
+NAMES: [2]string;
+RNG: random.Random;
+
+// The build of row name: its command and the files to delete before it.
+row_words :: (joyc: string, name: string) -> [..]string {
+    if str.equal(name, "joy") { return kit.words(joyc, "build", "-o", "real_joy.exe", kit.path(REAL, "real.joy")); }
+    return kit.words(kit.tcc(), "-g", kit.path(REAL, "real.c"), "-o", "real_tcc.exe");
+}
+
+row_junk :: (name: string) -> [..]string {
+    if str.equal(name, "joy") { return kit.words("real_joy.exe", "real_joy.pdb"); }
+    return kit.words("real_tcc.exe");
+}
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    REAL = kit.path(kit.bench_src(), "real");
+    WORK = kit.path(ROOT, "tests", "work", "real");
+    NAMES[0] = "joy";
+    NAMES[1] = "tcc";
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(ROOT, "build", "joyc", kit.exe_name("joyc"))));
+    gap := kit.int_option(*o, "--gap", 300);
+    kit.rest(*o);
+    expected, ok := json.parse(kit.read(kit.path(REAL, "expected.json")));
+    want := json.get(expected, "checksum").text;
+    kit.remove_tree(WORK);
+    kit.make_dirs(WORK);
+    prep_rows := prep(joyc, want);
+    sessions: [..]json.Value;
+    for k in 1..3 {
+        if k > 1 { time.sleep_ms(gap * 1000); }
+        array_add(*sessions, session(joyc, k));
+    }
+    lines := json.get(expected, "lines");
+    result := json.new_object();
+    json.set(*result, "date", json.from_string(kit.today_text()));
+    json.set(*result, "joyc", json.from_string(joyc));
+    json.set(*result, "joyc_head", json.from_string(str.trim(kit.run(kit.words("git", "rev-parse", "HEAD"), ROOT).output)));
+    json.set(*result, "checksum", json.from_string(want));
+    json.set(*result, "machine", kit.machine_info());
+    rows := report(prep_rows, sessions, json.get(lines, "joy"), json.get(lines, "c"));
+    json.set(*result, "rows", rows);
+    all := json.new_array();
+    for s in sessions { json.add(*all, s); }
+    json.set(*result, "sessions", all);
+    kit.write(kit.path(ROOT, "build", "real.json"), json.write(result, 2));
+    for name in NAMES {
+        r := json.get(rows, name);
+        print("%: median % s (% to %), % lines/s, peak commit % MB, exe % bytes\n", name,
+            kit.fixed(num(r, "median_s"), 3), kit.fixed(num(r, "ci_low_s"), 3), kit.fixed(num(r, "ci_high_s"), 3),
+            kit.grouped(cast(s64) kit.round_to(num(r, "lines_per_s"), 0)), kit.fixed(num(r, "job_peak_commit_mb"), 1),
+            kit.grouped(cast(s64) num(r, "exe_bytes")));
+    }
+    joy := json.get(rows, "joy");
+    per: [..]string;
+    for x in json.get(joy, "times_tcc_per_session").items { array_add(*per, kit.fixed(x.number, 2)); }
+    print("joy: % times tcc (sessions: %)\n", kit.fixed(num(joy, "times_tcc"), 2), kit.join(per, ", "));
+    return 0;
+}
+
+num :: (v: json.Value, key: string) -> f64 {
+    return json.get(v, key).number;
+}
+
+prep :: (joyc: string, want: string) -> json.Value {
+    out := json.new_object();
+    kit.bench_env(0);
+    for name in NAMES {
+        cmd := row_words(joyc, name);
+        junk := row_junk(name);
+        walls: [..]f64;
+        cpus: [..]f64;
+        sets: [..]f64;
+        commits: [..]f64;
+        sizes: [..]f64;
+        for i in 0..<5 {
+            clean(junk);
+            m := kit.run(cmd, WORK);
+            if m.exit_code != 0 {
+                print("measure_real: % build failed: %\n", name, first(kit.join(kit.words(m.output, m.errors), ""), 300));
+                os.exit(1);
+            }
+            got := str.trim(kit.run(kit.words(kit.path(WORK, junk[0])), WORK).output);
+            if !str.equal(got, want) {
+                print("measure_real: % printed '%', want %\n", name, got, want);
+                os.exit(1);
+            }
+            info, info_ok := os.file_info(kit.path(WORK, junk[0]));
+            array_add(*walls, cast(f64) m.wall_ns / 1000000000.0);
+            array_add(*cpus, cast(f64) m.cpu_ns / 1000000000.0);
+            array_add(*sets, cast(f64) m.peak_working_set / 1048576.0);
+            array_add(*commits, cast(f64) m.peak_memory / 1048576.0);
+            array_add(*sizes, cast(f64) info.size);
+        }
+        r := json.new_object();
+        json.set(*r, "command", json.from_string(kit.to_cmdline(cmd)));
+        json.set(*r, "wall_s", json.from_f64(kit.median(walls)));
+        json.set(*r, "job_cpu_s", json.from_f64(kit.median(cpus)));
+        json.set(*r, "peak_ws_mb", json.from_f64(kit.median(sets)));
+        json.set(*r, "job_peak_commit_mb", json.from_f64(kit.median(commits)));
+        json.set(*r, "exe_bytes", json.from_int(cast(s64) kit.median(sizes)));
+        json.set(*out, name, r);
+        print("prep %: %\n", name, kit.py_repr(r));
+    }
+    got := str.trim(kit.run(kit.words(joyc, "run", kit.path(REAL, "real.joy")), WORK).output);
+    if !str.equal(got, want) {
+        print("measure_real: joyc run printed '%', want %\n", got, want);
+        os.exit(1);
+    }
+    return out;
+}
+
+clean :: (junk: []string) {
+    for j in junk { kit.remove_tree(kit.path(WORK, j)); }
+}
+
+first :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[0..<n];
+}
+
+session :: (joyc: string, k: s64) -> json.Value {
+    kit.bench_env(kit.env_pad(k));
+    times := json.new_object();
+    for name in NAMES {
+        js := kit.path(WORK, fmt.sprint("s%_%.json", k, name));
+        prepare: [..]string;
+        array_add(*prepare, "cmd");
+        array_add(*prepare, "/c");
+        array_add(*prepare, "del");
+        array_add(*prepare, "/f");
+        array_add(*prepare, "/q");
+        for j in row_junk(name) { array_add(*prepare, j); }
+        array_add(*prepare, "2>nul");
+        w := kit.words(kit.hyperfine(), "-N", "--style", "basic", "--runs", "10", "--warmup", "3",
+                       "--export-json", js, "--prepare", kit.join(prepare, " "), kit.to_cmdline(row_words(joyc, name)));
+        r, started := os.run_process(w, "", -1, WORK);
+        print("%", r.output);
+        if r.exit_code != 0 {
+            print("measure_real: hyperfine failed on %\n%\n", name, r.errors);
+            os.exit(1);
+        }
+        v, ok := json.parse(kit.read(js));
+        ts := json.new_array();
+        for m in json.get(json.get(v, "results").items[0], "measurements").items {
+            json.add(*ts, json.get(json.get(m, "time_wall_clock"), "value"));
+        }
+        json.set(*times, name, ts);
+    }
+    s := json.new_object();
+    json.set(*s, "time", json.from_string(kit.now_text("T")));
+    json.set(*s, "env_pad_chars", json.from_int(kit.env_pad(k)));
+    json.set(*s, "machine", kit.machine_state());
+    json.set(*s, "times_s", times);
+    return s;
+}
+
+floats :: (v: json.Value) -> [..]f64 {
+    out: [..]f64;
+    for x in v.items { array_add(*out, x.number); }
+    return out;
+}
+
+report :: (prep_rows: json.Value, sessions: []json.Value, joy_lines: json.Value, c_lines: json.Value) -> json.Value {
+    random.set_seed(*RNG, 1);
+    out := json.new_object();
+    for name in NAMES {
+        xs: [..]f64;
+        medians := json.new_array();
+        for s in sessions {
+            t := floats(json.get(json.get(s, "times_s"), name));
+            for x in t { array_add(*xs, x); }
+            json.add(*medians, json.from_f64(kit.median(t)));
+        }
+        lo, hi := kit.boot_ci(xs, *RNG);
+        r := json.get(prep_rows, name);
+        lines := joy_lines;
+        if !str.equal(name, "joy") { lines = c_lines; }
+        m := kit.median(xs);
+        json.set(*r, "runs", json.from_int(xs.count));
+        json.set(*r, "median_s", json.from_f64(m));
+        json.set(*r, "ci_low_s", json.from_f64(lo));
+        json.set(*r, "ci_high_s", json.from_f64(hi));
+        json.set(*r, "session_medians_s", medians);
+        json.set(*r, "lines", lines);
+        json.set(*r, "lines_per_s", json.from_f64(lines.number / m));
+        json.set(*out, name, r);
+    }
+    ratios: [..]f64;
+    per := json.new_array();
+    for s in sessions {
+        times := json.get(s, "times_s");
+        x := kit.median(floats(json.get(times, "joy"))) / kit.median(floats(json.get(times, "tcc")));
+        array_add(*ratios, x);
+        json.add(*per, json.from_f64(x));
+    }
+    joy := json.get(out, "joy");
+    json.set(*joy, "times_tcc_per_session", per);
+    json.set(*joy, "times_tcc", json.from_f64(kit.median(ratios)));
+    json.set(*out, "joy", joy);
+    return out;
+}

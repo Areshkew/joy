@@ -1,0 +1,715 @@
+// chain.joy: the whole chain from the seed, with no Python, on Windows x64
+// and Linux x64 (docs/plan/bootstrap.md, "The chain on Windows x64" and
+// "The chain on Linux x64"; docs/plan/joyc-language.md, "build.joy
+// (META-2)"; decisions.md D31).
+//
+// Written in Joy-0, so the seed joy0 builds it. Run it in the repository
+// root, after this start (docs/plan/bootstrap.md, "Running the chain"):
+//
+//     fasm src\seed\joy0.asm build\joy0-start.exe
+//     build\joy0-start.exe build\chain.asm bootstrap\chain.joy
+//     fasm build\chain.asm build\chain.exe
+//     build\chain.exe [--fasm <FASM.EXE>] [--out <folder>]
+//
+// chain.exe runs the steps of the chain, each in its own process, into the
+// folder build\chain (or --out):
+//
+//     A  fasm builds the seed:              joy0.exe
+//     B  joy0 builds src/boot0, src/joy1:   joy1.asm, then fasm: joy1.exe
+//     C  joy1 builds src/joyc:              joyc-a.asm, then fasm: joyc-a.exe
+//     D  joyc-a build (reads build.joy):    joyc-b.exe
+//     E  joyc-b build (reads build.joy):    joyc-c.exe
+//
+// fasm writes the PE time stamp from the clock, and a checksum that holds
+// it; chain.exe sets both to 0 in joy0.exe, joy1.exe and joyc-a.exe, as
+// bootstrap/build_seed.py does. It prints the size and SHA-256 of each
+// file, and exits with 0 when joyc-b.exe and joyc-c.exe are the same
+// bytes (BOOT-3), 1 when they differ or a step fails, 2 on a bad command
+// line. The source files are named relative to the root, in name order,
+// as bootstrap/build_joy1.py names them.
+//
+// fasm is found at ..\joy-tools\fasm\FASM.EXE unless --fasm names it.
+//
+// On Linux the files have no ".exe" and no time stamp. fasm takes
+// src/seed/linux.asm, which makes a Linux program of the text it is given
+// and has the procedures of kernel32.dll below. joyc-a is built from the
+// files of src/joyc for Linux, with bootstrap/joyc_linux.joy in place of
+// ir_host_linux.joy. fasm is ../joy-tools/fasm/fasm.
+
+kernel32 :: #library "kernel32.dll";
+GetStdHandle :: (which: s32) -> *u8 #foreign kernel32;
+WriteFile :: (h: *u8, buf: *u8, n: u32, done: *u32, ov: *u8) -> s32 #foreign kernel32;
+ReadFile :: (h: *u8, buf: *u8, n: u32, done: *u32, ov: *u8) -> s32 #foreign kernel32;
+CreateFileA :: (path: *u8, access: u32, share: u32, sec: *u8, mode: u32, flags: u32, template: *u8) -> *u8 #foreign kernel32;
+CloseHandle :: (h: *u8) -> s32 #foreign kernel32;
+GetFileSizeEx :: (h: *u8, size: *s64) -> s32 #foreign kernel32;
+VirtualAlloc :: (addr: *u8, size: s64, kind: u32, protect: u32) -> *u8 #foreign kernel32;
+VirtualFree :: (addr: *u8, size: s64, kind: u32) -> s32 #foreign kernel32;
+GetCommandLineA :: () -> *u8 #foreign kernel32;
+CreateDirectoryA :: (path: *u8, sec: *u8) -> s32 #foreign kernel32;
+CreateProcessA :: (app: *u8, line: *u8, psec: *u8, tsec: *u8, inherit: s32, flags: u32, env: *u8, dir: *u8, start: *u8, info: *ProcInfo) -> s32 #foreign kernel32;
+WaitForSingleObject :: (h: *u8, ms: u32) -> u32 #foreign kernel32;
+GetExitCodeProcess :: (h: *u8, code: *u32) -> s32 #foreign kernel32;
+FindFirstFileA :: (pattern: *u8, found: *u8) -> *u8 #foreign kernel32;
+FindNextFileA :: (h: *u8, found: *u8) -> s32 #foreign kernel32;
+FindClose :: (h: *u8) -> s32 #foreign kernel32;
+GetVersion :: () -> u32 #foreign kernel32;
+
+STD_OUTPUT :: -11;
+GENERIC_READ :: 0x80000000;
+GENERIC_WRITE :: 0x40000000;
+OPEN_EXISTING :: 3;
+CREATE_ALWAYS :: 2;
+NORMAL :: 0x80;
+MEM_COMMIT_RESERVE :: 0x3000;
+MEM_RELEASE :: 0x8000;
+PAGE_READWRITE :: 4;
+FIND_DATA_SIZE :: 320;
+FIND_DATA_NAME :: 44;
+DIRECTORY :: 0x10;
+MAX_LINE :: 32000;
+MAX_NAMES :: 256;
+
+ProcInfo :: struct {
+    process: *u8;
+    thread: *u8;
+    ids: s64;
+}
+
+// --- Output ---
+
+print :: (s: *u8) {
+    n: s64 = 0;
+    while s[n] != 0 { n = n + 1; }
+    done: u32;
+    WriteFile(GetStdHandle(STD_OUTPUT), s, cast(u32) n, *done, null);
+}
+
+digits: [24]u8;
+
+print_dec :: (v: s64) {
+    k: s64 = 23;
+    digits[k] = 0;
+    x: s64 = v;
+    while true {
+        k = k - 1;
+        digits[k] = cast(u8) (x % 10) + #char "0";
+        x = x / 10;
+        if x == 0 { break; }
+    }
+    print(*digits[k]);
+}
+
+// --- Paths and the command line of a step ---
+
+on_linux: bool;         // set by main: GetVersion of linux.asm gives 0
+fasm_path: *u8 = "..\\joy-tools\\fasm\\FASM.EXE";
+out_dir: *u8 = "build\\chain";
+
+// The texts a, b and c as one, in new memory.
+join :: (a: *u8, b: *u8, c: *u8) -> *u8 {
+    n: s64 = 0;
+    i: s64 = 0;
+    while a[i] != 0 { i = i + 1; }
+    n = n + i;
+    i = 0;
+    while b[i] != 0 { i = i + 1; }
+    n = n + i;
+    i = 0;
+    while c[i] != 0 { i = i + 1; }
+    n = n + i;
+    r := alloc(n + 1);
+    n = 0;
+    i = 0;
+    while a[i] != 0 {
+        r[n] = a[i];
+        n = n + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while b[i] != 0 {
+        r[n] = b[i];
+        n = n + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while c[i] != 0 {
+        r[n] = c[i];
+        n = n + 1;
+        i = i + 1;
+    }
+    r[n] = 0;
+    return r;
+}
+
+// The path of name in out_dir.
+out_path :: (name: *u8) -> *u8 {
+    if on_linux { return join(out_dir, "/", name); }
+    return join(out_dir, "\\", name);
+}
+
+// The path of program name in out_dir.
+out_program :: (name: *u8) -> *u8 {
+    if on_linux { return out_path(name); }
+    return out_path(join(name, ".exe", ""));
+}
+
+// Small memory that is never freed.
+pool: *u8;
+pool_used: s64;
+POOL_SIZE :: 1048576;
+
+alloc :: (n: s64) -> *u8 {
+    if pool == null { pool = VirtualAlloc(null, POOL_SIZE, MEM_COMMIT_RESERVE, PAGE_READWRITE); }
+    if pool_used + n > POOL_SIZE {
+        print("chain: error: out of memory\n");
+        return null;
+    }
+    r := *pool[pool_used];
+    pool_used = pool_used + (n + 7) / 8 * 8;
+    return r;
+}
+
+line: [MAX_LINE]u8;
+line_len: s64;
+line_ok: bool;
+
+// Starts a command line with program path.
+line_start :: (path: *u8) {
+    line_len = 0;
+    line_ok = true;
+    line_word(path);
+}
+
+// Adds word w, in quotes.
+line_word :: (w: *u8) {
+    n: s64 = 0;
+    while w[n] != 0 { n = n + 1; }
+    if line_len + n + 4 >= MAX_LINE {
+        line_ok = false;
+        return;
+    }
+    if line_len > 0 {
+        line[line_len] = #char " ";
+        line_len = line_len + 1;
+    }
+    line[line_len] = #char "\"";
+    i: s64 = 0;
+    while i < n {
+        line[line_len + 1 + i] = w[i];
+        i = i + 1;
+    }
+    line[line_len + 1 + n] = #char "\"";
+    line_len = line_len + n + 2;
+    line[line_len] = 0;
+}
+
+// Is the file with this name of n bytes not for this chain? The files of
+// joyc for the other system are not, and ir_host_linux.joy needs libc.
+left_out :: (name: *u8, n: s64) -> bool {
+    if n > 12 && compare(*name[n - 12], "_windows.joy") == 0 { return on_linux; }
+    if n > 10 && compare(*name[n - 10], "_macos.joy") == 0 { return true; }
+    if n > 10 && compare(*name[n - 10], "_linux.joy") == 0 { return !on_linux || compare(name, "ir_host_linux.joy") == 0; }
+    return false;
+}
+
+// Adds every .joy file of folder dir (forward slashes), in name order,
+// as "dir/name".
+names: [MAX_NAMES]*u8;
+found: [FIND_DATA_SIZE]u8;
+
+line_folder :: (dir: *u8) -> bool {
+    d: s64 = 0;
+    while dir[d] != 0 { d = d + 1; }
+    pattern := alloc(d + 8);
+    i: s64 = 0;
+    while i < d {
+        pattern[i] = dir[i];
+        i = i + 1;
+    }
+    tail: *u8 = "/*.joy";
+    i = 0;
+    while i < 7 {
+        pattern[d + i] = tail[i];
+        i = i + 1;
+    }
+    h := FindFirstFileA(pattern, *found[0]);
+    if cast(s64) h == -1 { return false; }
+    count: s64 = 0;
+    while true {
+        attributes := cast(*u32) *found[0];
+        name := *found[FIND_DATA_NAME];
+        n: s64 = 0;
+        while name[n] != 0 { n = n + 1; }
+        // "*.joy" also finds longer endings such as ".joyx".
+        if (attributes.* & DIRECTORY) == 0 && !left_out(name, n) && n > 4 && name[n - 4] == #char "." && name[n - 3] == #char "j" && name[n - 2] == #char "o" && name[n - 1] == #char "y" {
+            if count == MAX_NAMES {
+                FindClose(h);
+                return false;
+            }
+            p := alloc(d + n + 2);
+            i = 0;
+            while i < d {
+                p[i] = dir[i];
+                i = i + 1;
+            }
+            p[d] = #char "/";
+            i = 0;
+            while i < n {
+                p[d + 1 + i] = name[i];
+                i = i + 1;
+            }
+            p[d + 1 + n] = 0;
+            names[count] = p;
+            count = count + 1;
+        }
+        if FindNextFileA(h, *found[0]) == 0 { break; }
+    }
+    FindClose(h);
+    // Insertion sort by bytes, as Python sorts the names.
+    i = 1;
+    while i < count {
+        j := i;
+        while j > 0 && compare(names[j - 1], names[j]) > 0 {
+            x := names[j];
+            names[j] = names[j - 1];
+            names[j - 1] = x;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < count {
+        line_word(names[i]);
+        i = i + 1;
+    }
+    return count > 0;
+}
+
+compare :: (a: *u8, b: *u8) -> s64 {
+    i: s64 = 0;
+    while a[i] == b[i] && a[i] != 0 { i = i + 1; }
+    return cast(s64) a[i] - cast(s64) b[i];
+}
+
+// --- Running a step ---
+
+start_info: [104]u8;    // STARTUPINFOA, zero but its size
+
+// Runs the command line in line with program app; true if it exits with 0.
+run :: (step: *u8, app: *u8) -> bool {
+    print("chain: ");
+    print(step);
+    print("\n");
+    if !line_ok {
+        print("chain: error: the command line is too long\n");
+        return false;
+    }
+    size := cast(*u32) *start_info[0];
+    size.* = 104;
+    info: ProcInfo;
+    if CreateProcessA(app, *line[0], null, null, 1, 0, null, null, *start_info[0], *info) == 0 {
+        print("chain: error: cannot start ");
+        print(app);
+        print("\n");
+        return false;
+    }
+    WaitForSingleObject(info.process, 0xFFFFFFFF);
+    code: u32 = 0;
+    GetExitCodeProcess(info.process, *code);
+    CloseHandle(info.process);
+    CloseHandle(info.thread);
+    if code != 0 {
+        print("chain: error: ");
+        print(step);
+        print(" failed with exit code ");
+        print_dec(cast(s64) code);
+        print("\n");
+        return false;
+    }
+    return true;
+}
+
+// Runs fasm on asm, writing exe. fasm for Linux has 16 MB of memory unless
+// -m gives it more (in KB), too little for joyc-a.
+assemble :: (step: *u8, asm: *u8, exe: *u8) -> bool {
+    line_start(fasm_path);
+    if on_linux {
+        line_word("-m");
+        line_word("262144");
+        line_word("-d");
+        line_word(join("PROGRAM='", asm, "'"));
+        asm = "src/seed/linux.asm";
+    }
+    line_word(asm);
+    line_word(exe);
+    return run(step, fasm_path);
+}
+
+// --- Files ---
+
+// The bytes of the file at path, in new memory with 64 more bytes after
+// them (room for SHA-256 padding); file_len is set. null if it cannot be read.
+file_len: s64;
+
+read_file :: (path: *u8) -> *u8 {
+    h := CreateFileA(path, GENERIC_READ, 1, null, OPEN_EXISTING, NORMAL, null);
+    if cast(s64) h == -1 { return null; }
+    size: s64 = 0;
+    if GetFileSizeEx(h, *size) == 0 {
+        CloseHandle(h);
+        return null;
+    }
+    data := VirtualAlloc(null, size + 128, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+    got: s64 = 0;
+    while got < size {
+        done: u32 = 0;
+        want: s64 = size - got;
+        if want > 0x40000000 { want = 0x40000000; }
+        if ReadFile(h, *data[got], cast(u32) want, *done, null) == 0 || done == 0 {
+            CloseHandle(h);
+            return null;
+        }
+        got = got + cast(s64) done;
+    }
+    CloseHandle(h);
+    file_len = size;
+    return data;
+}
+
+write_file :: (path: *u8, data: *u8, n: s64) -> bool {
+    h := CreateFileA(path, GENERIC_WRITE, 0, null, CREATE_ALWAYS, NORMAL, null);
+    if cast(s64) h == -1 { return false; }
+    done: u32 = 0;
+    ok := WriteFile(h, data, cast(u32) n, *done, null) != 0 && cast(s64) done == n;
+    CloseHandle(h);
+    return ok;
+}
+
+get_u32 :: (p: *u8) -> s64 {
+    return cast(s64) p[0] | (cast(s64) p[1] << 8) | (cast(s64) p[2] << 16) | (cast(s64) p[3] << 24);
+}
+
+// Sets the PE time stamp and checksum of the .exe at path to 0. A Linux
+// program has none.
+zero_stamp :: (path: *u8) -> bool {
+    if on_linux { return true; }
+    data := read_file(path);
+    if data == null { return false; }
+    n := file_len;
+    ok := n > 0x40;
+    pe: s64 = 0;
+    if ok {
+        pe = get_u32(*data[0x3C]);
+        ok = pe + 92 <= n && data[pe] == #char "P" && data[pe + 1] == #char "E" && data[pe + 2] == 0 && data[pe + 3] == 0;
+    }
+    if ok {
+        i: s64 = 0;
+        while i < 4 {
+            data[pe + 8 + i] = 0;     // TimeDateStamp
+            data[pe + 88 + i] = 0;    // CheckSum
+            i = i + 1;
+        }
+        ok = write_file(path, data, n);
+    }
+    VirtualFree(data, 0, MEM_RELEASE);
+    if !ok {
+        print("chain: error: cannot set the time stamp of ");
+        print(path);
+        print("\n");
+    }
+    return ok;
+}
+
+// --- SHA-256 (FIPS 180-4) ---
+
+k256: [64]u32;
+h256: [8]u32;
+w256: [64]u32;
+
+sha_init_k :: () {
+    k256[0] = 0x428a2f98; k256[1] = 0x71374491; k256[2] = 0xb5c0fbcf; k256[3] = 0xe9b5dba5;
+    k256[4] = 0x3956c25b; k256[5] = 0x59f111f1; k256[6] = 0x923f82a4; k256[7] = 0xab1c5ed5;
+    k256[8] = 0xd807aa98; k256[9] = 0x12835b01; k256[10] = 0x243185be; k256[11] = 0x550c7dc3;
+    k256[12] = 0x72be5d74; k256[13] = 0x80deb1fe; k256[14] = 0x9bdc06a7; k256[15] = 0xc19bf174;
+    k256[16] = 0xe49b69c1; k256[17] = 0xefbe4786; k256[18] = 0x0fc19dc6; k256[19] = 0x240ca1cc;
+    k256[20] = 0x2de92c6f; k256[21] = 0x4a7484aa; k256[22] = 0x5cb0a9dc; k256[23] = 0x76f988da;
+    k256[24] = 0x983e5152; k256[25] = 0xa831c66d; k256[26] = 0xb00327c8; k256[27] = 0xbf597fc7;
+    k256[28] = 0xc6e00bf3; k256[29] = 0xd5a79147; k256[30] = 0x06ca6351; k256[31] = 0x14292967;
+    k256[32] = 0x27b70a85; k256[33] = 0x2e1b2138; k256[34] = 0x4d2c6dfc; k256[35] = 0x53380d13;
+    k256[36] = 0x650a7354; k256[37] = 0x766a0abb; k256[38] = 0x81c2c92e; k256[39] = 0x92722c85;
+    k256[40] = 0xa2bfe8a1; k256[41] = 0xa81a664b; k256[42] = 0xc24b8b70; k256[43] = 0xc76c51a3;
+    k256[44] = 0xd192e819; k256[45] = 0xd6990624; k256[46] = 0xf40e3585; k256[47] = 0x106aa070;
+    k256[48] = 0x19a4c116; k256[49] = 0x1e376c08; k256[50] = 0x2748774c; k256[51] = 0x34b0bcb5;
+    k256[52] = 0x391c0cb3; k256[53] = 0x4ed8aa4a; k256[54] = 0x5b9cca4f; k256[55] = 0x682e6ff3;
+    k256[56] = 0x748f82ee; k256[57] = 0x78a5636f; k256[58] = 0x84c87814; k256[59] = 0x8cc70208;
+    k256[60] = 0x90befffa; k256[61] = 0xa4506ceb; k256[62] = 0xbef9a3f7; k256[63] = 0xc67178f2;
+}
+
+rotr :: (x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32 - n));
+}
+
+sha_block :: (p: *u8) {
+    i: s64 = 0;
+    while i < 16 {
+        w256[i] = (cast(u32) p[i * 4] << 24) | (cast(u32) p[i * 4 + 1] << 16) | (cast(u32) p[i * 4 + 2] << 8) | cast(u32) p[i * 4 + 3];
+        i = i + 1;
+    }
+    while i < 64 {
+        x := w256[i - 15];
+        y := w256[i - 2];
+        s0 := rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3);
+        s1 := rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10);
+        w256[i] = w256[i - 16] + s0 + w256[i - 7] + s1;
+        i = i + 1;
+    }
+    a := h256[0];
+    b := h256[1];
+    c := h256[2];
+    d := h256[3];
+    e := h256[4];
+    f := h256[5];
+    g := h256[6];
+    h := h256[7];
+    i = 0;
+    while i < 64 {
+        t1 := h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k256[i] + w256[i];
+        t2 := (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+        i = i + 1;
+    }
+    h256[0] = h256[0] + a;
+    h256[1] = h256[1] + b;
+    h256[2] = h256[2] + c;
+    h256[3] = h256[3] + d;
+    h256[4] = h256[4] + e;
+    h256[5] = h256[5] + f;
+    h256[6] = h256[6] + g;
+    h256[7] = h256[7] + h;
+}
+
+hex: *u8 = "0123456789abcdef";
+sha_text: [65]u8;
+
+// The SHA-256 of the n bytes at data, which have 64 bytes of room after
+// them, as 64 hex digits in sha_text.
+sha256 :: (data: *u8, n: s64) {
+    sha_init_k();
+    h256[0] = 0x6a09e667; h256[1] = 0xbb67ae85; h256[2] = 0x3c6ef372; h256[3] = 0xa54ff53a;
+    h256[4] = 0x510e527f; h256[5] = 0x9b05688c; h256[6] = 0x1f83d9ab; h256[7] = 0x5be0cd19;
+    full: s64 = n / 64 * 64;
+    i: s64 = 0;
+    while i < full {
+        sha_block(*data[i]);
+        i = i + 64;
+    }
+    // The last block or two: the rest, 0x80, zeros, the length in bits.
+    last: [128]u8;
+    rest: s64 = n - full;
+    i = 0;
+    while i < rest {
+        last[i] = data[full + i];
+        i = i + 1;
+    }
+    last[rest] = 0x80;
+    blocks: s64 = 1;
+    if rest >= 56 { blocks = 2; }
+    bits: s64 = n * 8;
+    i = 0;
+    while i < 8 {
+        last[blocks * 64 - 1 - i] = cast(u8) ((bits >> (i * 8)) & 0xFF);
+        i = i + 1;
+    }
+    sha_block(*last[0]);
+    if blocks == 2 { sha_block(*last[64]); }
+    i = 0;
+    while i < 8 {
+        j: s64 = 0;
+        while j < 8 {
+            sha_text[i * 8 + j] = hex[cast(s64) ((h256[i] >> cast(u32) (28 - j * 4)) & 0xF)];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    sha_text[64] = 0;
+}
+
+// Prints "<path>  <size> bytes  sha256 <hex>". False if it cannot be read.
+show :: (path: *u8) -> bool {
+    data := read_file(path);
+    if data == null {
+        print("chain: error: cannot read ");
+        print(path);
+        print("\n");
+        return false;
+    }
+    sha256(data, file_len);
+    print(path);
+    print("  ");
+    print_dec(file_len);
+    print(" bytes  sha256 ");
+    print(*sha_text[0]);
+    print("\n");
+    VirtualFree(data, 0, MEM_RELEASE);
+    return true;
+}
+
+// Are the files at a and b the same bytes?
+same_files :: (a: *u8, b: *u8) -> bool {
+    da := read_file(a);
+    if da == null { return false; }
+    na := file_len;
+    db := read_file(b);
+    if db == null { return false; }
+    same := na == file_len;
+    i: s64 = 0;
+    while same && i < na {
+        if da[i] != db[i] { same = false; }
+        i = i + 1;
+    }
+    VirtualFree(da, 0, MEM_RELEASE);
+    VirtualFree(db, 0, MEM_RELEASE);
+    return same;
+}
+
+// --- The command line ---
+
+// The words of the command line, quotes taken off, as joy0 splits them
+// (docs/language/joy0.md, section 8).
+arg_words: [64]*u8;
+arg_count: s64;
+
+split_args :: () -> bool {
+    cl := GetCommandLineA();
+    n: s64 = 0;
+    while cl[n] != 0 { n = n + 1; }
+    buf := alloc(n + 2);
+    i: s64 = 0;
+    o: s64 = 0;
+    arg_count = 0;
+    while cl[i] != 0 {
+        if cl[i] == #char " " || cl[i] == #char "\t" {
+            i = i + 1;
+        } else {
+            if arg_count == 64 { return false; }
+            arg_words[arg_count] = *buf[o];
+            arg_count = arg_count + 1;
+            quoted := false;
+            while cl[i] != 0 && (quoted || (cl[i] != #char " " && cl[i] != #char "\t")) {
+                if cl[i] == #char "\"" {
+                    quoted = !quoted;
+                } else {
+                    buf[o] = cl[i];
+                    o = o + 1;
+                }
+                i = i + 1;
+            }
+            buf[o] = 0;
+            o = o + 1;
+        }
+    }
+    return true;
+}
+
+// --- The chain ---
+
+main :: () -> s64 {
+    on_linux = GetVersion() == 0;
+    if on_linux {
+        fasm_path = "../joy-tools/fasm/fasm";
+        out_dir = "build/chain";
+    }
+    if !split_args() {
+        print("chain: error: too many arguments\n");
+        return 2;
+    }
+    a: s64 = 1;
+    while a < arg_count {
+        if compare(arg_words[a], "--fasm") == 0 && a + 1 < arg_count {
+            fasm_path = arg_words[a + 1];
+            a = a + 2;
+        } else if compare(arg_words[a], "--out") == 0 && a + 1 < arg_count {
+            out_dir = arg_words[a + 1];
+            a = a + 2;
+        } else {
+            print("usage: chain [--fasm <FASM.EXE>] [--out <folder>]\n");
+            return 2;
+        }
+    }
+    CreateDirectoryA("build", null);
+    CreateDirectoryA(out_dir, null);
+
+    joy0_asm: *u8 = "src\\seed\\joy0.asm";
+    if on_linux { joy0_asm = "joy0.asm"; }      // fasm looks next to linux.asm
+    joy0 := out_program("joy0");
+    joy1_asm := out_path("joy1.asm");
+    joy1 := out_program("joy1");
+    joyc_asm := out_path("joyc-a.asm");
+    joyc_a := out_program("joyc-a");
+    // joyc-b and joyc-c have the same name, so their debug entries name
+    // the same PDB, joyc.pdb.
+    CreateDirectoryA(out_path("b"), null);
+    CreateDirectoryA(out_path("c"), null);
+    joyc_b := out_path("b\\joyc.exe");
+    joyc_c := out_path("c\\joyc.exe");
+    if on_linux {
+        joyc_b = out_path("b/joyc");
+        joyc_c = out_path("c/joyc");
+    }
+
+    // A: the seed.
+    if !assemble("A: fasm builds joy0 from src/seed", joy0_asm, joy0) { return 1; }
+    if !zero_stamp(joy0) || !show(joy0) { return 1; }
+
+    // B: joy1.
+    line_start(joy0);
+    line_word(joy1_asm);
+    if !line_folder("src/boot0") || !line_folder("src/joy1") {
+        print("chain: error: cannot list src/boot0 and src/joy1\n");
+        return 1;
+    }
+    if !run("B: joy0 builds joy1 from src/boot0 and src/joy1", joy0) { return 1; }
+    if !assemble("B: fasm builds joy1", joy1_asm, joy1) { return 1; }
+    if !zero_stamp(joy1) || !show(joy1) { return 1; }
+
+    // C: joyc-a.
+    line_start(joy1);
+    line_word(joyc_asm);
+    if on_linux { line_word("bootstrap/joyc_linux.joy"); }
+    if !line_folder("src/joyc") {
+        print("chain: error: cannot list src/joyc\n");
+        return 1;
+    }
+    if !run("C: joy1 builds joyc-a from src/joyc", joy1) { return 1; }
+    if !assemble("C: fasm builds joyc-a", joyc_asm, joyc_a) { return 1; }
+    if !zero_stamp(joyc_a) || !show(joyc_a) { return 1; }
+
+    // D and E: joyc builds itself from build.joy.
+    line_start(joyc_a);
+    line_word("build");
+    line_word("-o");
+    line_word(joyc_b);
+    if !run("D: joyc-a build (build.joy)", joyc_a) { return 1; }
+    if !show(joyc_b) { return 1; }
+    line_start(joyc_b);
+    line_word("build");
+    line_word("-o");
+    line_word(joyc_c);
+    if !run("E: joyc-b build (build.joy)", joyc_b) { return 1; }
+    if !show(joyc_c) { return 1; }
+
+    if !same_files(joyc_b, joyc_c) {
+        print("chain: FAIL, joyc-b and joyc-c differ\n");
+        return 1;
+    }
+    print("chain: joyc-b and joyc-c are the same (BOOT-3)\n");
+    return 0;
+}

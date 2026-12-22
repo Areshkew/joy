@@ -1,0 +1,106 @@
+// pe_test.joy: makes a small .exe with the encoder (src/joyc/x64.joy) and
+// the PE writer (src/joyc/pe.joy). tests/joyc/check_encoder.joy builds it
+// with sys.joy, x64.joy and pe.joy, runs it twice, compares the two files
+// and runs the .exe.
+//
+//     pe_test <out.exe>
+//
+// The .exe prints "hello from joyc <i>" for i = 0, 1, 2 with WriteFile
+// (kernel32) and strlen (ntdll), and exits with ExitProcess(158): a counter
+// in .data that starts at 100 and counts the lines, plus 1 + 2 + ... + 10.
+// It uses .rdata (the message, the loop limit), .data (the counter, the
+// address of the message) and the zero tail (the handle, the line buffer),
+// a forward and a backward call, short and near jumps, rep movsb and
+// rip-relative operands with an immediate after the displacement.
+
+main :: () -> s64 {
+    arena_init(*misc);
+    args_split();
+    if arg_count != 2 {
+        write_error("usage: pe_test <out.exe>\n");
+        return 2;
+    }
+    obj_init();
+    x64_unwind_init();
+
+    get_std_handle := obj_import("KERNEL32.DLL", "GetStdHandle");
+    write_file := obj_import("KERNEL32.DLL", "WriteFile");
+    str_len := obj_import("ntdll.dll", "strlen");
+    exit_process := obj_import("kernel32.dll", "ExitProcess");
+
+    message := obj_data_label(SECT_RDATA);
+    obj_bytes(SECT_RDATA, "hello from joyc #\r\n\0");
+    obj_align(SECT_RDATA, 4);
+    limit := obj_data_label(SECT_RDATA);
+    obj_int(SECT_RDATA, 3, 4);
+
+    counter := obj_data_label(SECT_DATA);
+    obj_int(SECT_DATA, 100, 4);
+    obj_align(SECT_DATA, 8);
+    message_address := obj_data_label(SECT_DATA);
+    obj_addr(SECT_DATA, message);
+
+    handle := obj_bss(8, 8);
+    written := obj_bss(4, 4);
+    buffer := obj_bss(64, 16);
+
+    print_line := obj_label();
+
+    // The entry point.
+    start := obj_label();
+    obj_place(start);
+    x64_alu_ri(X64_SUB, 8, X64_RSP, 40);
+    x64_mov_ri(4, X64_RCX, -11);
+    x64_call_m(x64_mem_rip(get_std_handle, 0));
+    x64_mov_mr(8, x64_mem_rip(handle, 0), X64_RAX);
+    x64_alu_rr(X64_XOR, 4, X64_RBX, X64_RBX);
+    lines := obj_label();
+    obj_place(lines);
+    x64_mov_rr(4, X64_RCX, X64_RBX);
+    x64_call(print_line);
+    x64_alu_ri(X64_ADD, 4, X64_RBX, 1);
+    x64_alu_rm(X64_CMP, 4, X64_RBX, x64_mem_rip(limit, 0));
+    x64_jcc(X64_CC_L, lines);
+    // eax = 1 + 2 + ... + 10
+    x64_alu_rr(X64_XOR, 4, X64_RAX, X64_RAX);
+    x64_mov_ri(4, X64_RCX, 1);
+    sum := obj_label();
+    obj_place(sum);
+    x64_alu_rr(X64_ADD, 4, X64_RAX, X64_RCX);
+    x64_alu_ri(X64_ADD, 4, X64_RCX, 1);
+    x64_alu_ri(X64_CMP, 4, X64_RCX, 10);
+    x64_jcc(X64_CC_LE, sum);
+    x64_alu_rm(X64_ADD, 4, X64_RAX, x64_mem_rip(counter, 0));
+    x64_mov_rr(4, X64_RCX, X64_RAX);
+    x64_call_m(x64_mem_rip(exit_process, 0));
+
+    // print_line(ecx = the digit)
+    obj_place(print_line);
+    x64_push(X64_RBX);
+    x64_alu_ri(X64_SUB, 8, X64_RSP, 48);
+    x64_mov_rr(4, X64_RBX, X64_RCX);
+    x64_mov_rm(8, X64_RCX, x64_mem_rip(message_address, 0));
+    x64_call_m(x64_mem_rip(str_len, 0));
+    x64_mov_rr(8, X64_R8, X64_RAX);
+    x64_mov_rm(8, X64_RSI, x64_mem_rip(message_address, 0));
+    x64_lea(8, X64_RDI, x64_mem_rip(buffer, 0));
+    x64_mov_rr(8, X64_RCX, X64_R8);
+    x64_rep_movsb();
+    // buffer[length - 3] = '0' + digit
+    x64_alu_ri(X64_ADD, 4, X64_RBX, #char "0");
+    x64_lea(8, X64_RDI, x64_mem_rip(buffer, 0));
+    x64_mov_mr(1, x64_mem_index(X64_RDI, X64_R8, 1, -3), X64_RBX);
+    // WriteFile(handle, buffer, length, *written, null)
+    x64_mov_rm(8, X64_RCX, x64_mem_rip(handle, 0));
+    x64_lea(8, X64_RDX, x64_mem_rip(buffer, 0));
+    x64_lea(8, X64_R9, x64_mem_rip(written, 0));
+    x64_mov_mi(8, x64_mem(X64_RSP, 32), 0);
+    x64_call_m(x64_mem_rip(write_file, 0));
+    x64_alu_mi(X64_ADD, 4, x64_mem_rip(counter, 0), 1);
+    x64_alu_ri(X64_ADD, 8, X64_RSP, 48);
+    x64_pop(X64_RBX);
+    x64_ret();
+
+    if !pe_write(arg_words[1], start) { return 1; }
+    return 0;
+}

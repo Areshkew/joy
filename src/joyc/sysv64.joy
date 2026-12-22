@@ -1,0 +1,278 @@
+// sysv64.joy: Linux x64 for joyc's code generator: the register tables of
+// the System V calling rules (docs/specs/sysv-amd64-abi.md), the start code,
+// the system calls and the names of C libraries. cg_call.joy places the
+// arguments; elf.joy writes the file.
+//
+// The runtime and std call the kernel only. They declare a system call as a
+// #foreign procedure of the library "linux", with the kernel's name for it:
+// its code is a stub in .text (sysv64_syscall).
+
+// Fills the register tables (cg.joy, cg_call.joy): the caller-saved and
+// callee-saved registers for allocation, the float registers xmm0 to xmm7,
+// and the argument registers of each class, counted on their own.
+sysv64_init_regs :: () {
+    cg_caller_regs[0] = X64_RAX;
+    cg_caller_regs[1] = X64_RCX;
+    cg_caller_regs[2] = X64_RDX;
+    cg_caller_regs[3] = X64_RSI;
+    cg_caller_regs[4] = X64_RDI;
+    cg_caller_regs[5] = X64_R8;
+    cg_caller_regs[6] = X64_R9;
+    cg_callee_regs[0] = X64_RBX;
+    cg_callee_regs[1] = X64_R12;
+    cg_callee_regs[2] = X64_R13;
+    cg_callee_regs[3] = X64_R14;
+    cg_callee_regs[4] = X64_R15;
+    cg_callee_regs[5] = X64_RBP;
+    cg_ncaller = 7;
+    cg_ncallee = 6;
+    cg_nfloat = 8;
+    cg_int_args[0] = X64_RDI;
+    cg_int_args[1] = X64_RSI;
+    cg_int_args[2] = X64_RDX;
+    cg_int_args[3] = X64_RCX;
+    cg_int_args[4] = X64_R8;
+    cg_int_args[5] = X64_R9;
+    cg_nint_args = 6;
+    cg_nfloat_args = 8;
+    cg_arg_by_place = false;
+    cg_shadow = 0;
+    x64_unwind_all = true;
+}
+
+// The start code: the kernel starts it with argc at [rsp], then the
+// addresses of the arguments and the environment, and rsp a multiple of
+// 16. It calls runtime_init, runtime_crash_setup with that address, main
+// and exit_group. A program that calls C libraries starts at sysv64_c_start
+// instead.
+//
+// In a .so or .o it is what the loader calls first, with argc and argv, by
+// its .init_array: runtime_library_setup. The runtime starts at the first
+// call of an #export procedure (ir_lazy_init).
+sysv64_start_code :: () {
+    cg_start_label = obj_label();
+    obj_place(cg_start_label);
+    x64_unwind_begin(obj_code.used);
+    if out_kind != OUT_EXE {
+        x64_jmp(cg_proc_label(cast(s64) ck_rt_decl("runtime_library_setup", .PROC)));
+        x64_unwind_end(obj_code.used, 0);
+        return;
+    }
+    x64_call(cg_proc_label(cast(s64) ck_rt_init));
+    x64_mov_rr(8, X64_RDI, X64_RSP);
+    x64_call(cg_proc_label(cast(s64) ck_rt_crash_setup));
+    x64_start_main();
+    x64_mov_rr(4, X64_RDI, X64_RAX);
+    sysv64_kernel_call(231);
+    x64_unwind_end(obj_code.used, 0);
+}
+
+// The start code of a program that calls C libraries: the dynamic linker
+// jumps to it, as the kernel to the other, with the procedure to run at
+// the end in rdx. libc must start first, so it calls __libc_start_main(main,
+// argc, argv, null, null, rdx, rsp), where main is a C procedure that does
+// what the other start code does and returns main's result: then libc's
+// exit writes the buffered output of C.
+sysv64_c_start :: () {
+    start_main := obj_import("libc.so.6", "__libc_start_main");
+    c_main := obj_label();
+    cg_start_label = obj_label();
+    obj_place(cg_start_label);
+    x64_unwind_begin(obj_code.used);
+    x64_mov_rr(8, X64_R9, X64_RDX);
+    x64_mov_rm(8, X64_RSI, x64_mem(X64_RSP, 0));
+    x64_lea(8, X64_RDX, x64_mem(X64_RSP, 8));
+    x64_lea(8, X64_RDI, x64_mem_rip(c_main, 0));
+    x64_mov_ri(4, X64_RCX, 0);
+    x64_mov_ri(4, X64_R8, 0);
+    x64_push(X64_RSP);
+    x64_push(X64_RSP);
+    x64_call_m(x64_mem_rip(start_main, 0));
+    obj_byte(0xCC);
+    x64_unwind_end(obj_code.used, 0);
+
+    obj_place(c_main);
+    x64_unwind_begin(obj_code.used);
+    x64_push(X64_RSI);
+    x64_unwind_alloc(1, 8);
+    x64_call(cg_proc_label(cast(s64) ck_rt_init));
+    x64_mov_rm(8, X64_RDI, x64_mem(X64_RSP, 0));
+    x64_alu_ri(X64_SUB, 8, X64_RDI, 8);
+    x64_call(cg_proc_label(cast(s64) ck_rt_crash_setup));
+    x64_start_main();
+    x64_pop(X64_RCX);
+    x64_ret();
+    x64_unwind_end(obj_code.used, 1);
+}
+
+// The file name of C library name for the dynamic linker: name if it has
+// ".so" in it, else "lib<name>.so".
+sysv64_library :: (name: *u8) -> *u8 {
+    for i in 0..<cstr_len(name) {
+        if name[i] == #char "." && name[i + 1] == #char "s" && name[i + 2] == #char "o" { return name; }
+    }
+    return pkg_cat(pkg_cat("lib", name), ".so");
+}
+
+// mov eax, number; syscall. The kernel changes rax, rcx and r11.
+sysv64_kernel_call :: (number: s64) {
+    x64_mov_ri(4, X64_RAX, number);
+    obj_byte(0x0F);
+    obj_byte(0x05);
+}
+
+SYSV64_INTS :: 6;       // the integer and float argument registers
+SYSV64_FLOATS :: 8;
+
+// How the C rules pass aggregate type t (sysv-amd64-abi.md, 3.2.3): the
+// number of 8-byte parts that go in registers, and the type of each, I64
+// for one with an integer or pointer in it, else a float; 0 for one passed
+// in memory. A tuple is memory too: C has none.
+sysv64_parts :: (t: u32) -> s64, IrTy, IrTy {
+    size := ty_table[t].size;
+    if size == 0 || size > 16 || ty_table[t].kind == .TUPLE { return 0, .NONE, .NONE; }
+    ints: [2]bool;
+    ints[0] = false;
+    ints[1] = false;
+    sysv64_classify(t, 0, *ints[0]);
+    if size <= 8 { return 1, sysv64_part(ints[0], size), .NONE; }
+    return 2, sysv64_part(ints[0], 8), sysv64_part(ints[1], size - 8);
+}
+
+// The type of a part of size bytes, integer or not.
+sysv64_part :: (integer: bool, size: s64) -> IrTy {
+    if integer { return .I64; }
+    if size >= 8 { return .F64; }
+    return .F32;
+}
+
+// Sets ints[k] for each part k of an aggregate that the value of type t at
+// offset off of it makes an integer part.
+sysv64_classify :: (t: u32, off: s64, ints: *bool) {
+    x := *ty_table[t];
+    if x.kind == .STRUCT || x.kind == .RESIZABLE {
+        f := x.fields;
+        while f != 0 {
+            sysv64_classify(ty_fields[f].ty, off + ty_fields[f].offset, ints);
+            f = ty_fields[f].next;
+        }
+    } else if x.kind == .ARRAY {
+        size := ty_table[x.elem].size;
+        if size == 0 { return; }
+        for i in 0..<cast(s64) x.count { sysv64_classify(x.elem, off + i * size, ints); }
+    } else if x.kind == .SLICE {
+        ints[0] = true;
+        ints[1] = true;
+    } else if x.kind != .FLOAT && x.size > 0 {
+        ints[off / 8] = true;
+    }
+}
+
+// Is d a #foreign procedure of the library "linux"? Then it is called as a
+// procedure, with cg_proc_label.
+sysv64_is_syscall :: (d: s64) -> bool {
+    dll, name := ir_foreign_names(cast(u32) d);
+    return ir_dll_exact(dll, "linux");
+}
+
+// The stub of system call d. The kernel takes the fourth argument in r10,
+// as syscall itself changes rcx. "joy_stack" is no system call: it gives the
+// address of its own return address, where a stack trace starts. "joy_swap"
+// is an atomic exchange: it puts its second argument at the address in the
+// first, and gives what was there. "joy_syscall" and "joy_call" are for the
+// interpreter (ir_host_linux.joy). The other names with "joy_" are for
+// compile-time code (ct_syscall.joy): no program gets to a call of them.
+sysv64_syscall :: (d: s64) {
+    dll, name := ir_foreign_names(cast(u32) d);
+    start := obj_pos();
+    prologue := 0;
+    dbg_proc_start();
+    x64_unwind_begin(start);
+    obj_place(cg_proc_label(d));
+    if same_cstr(name, "joy_stack") {
+        x64_mov_rr(8, X64_RAX, X64_RSP);
+    } else if same_cstr(name, "joy_swap") {
+        x64_mov_rr(8, X64_RAX, X64_RSI);
+        x64_rm(0, true, 0x87, X64_RAX, x64_mem(X64_RDI, 0), false, 0);      // xchg
+    } else if same_cstr(name, "joy_syscall") {
+        // rdi has the address of the number and the six arguments.
+        x64_mov_rm(8, X64_RAX, x64_mem(X64_RDI, 0));
+        x64_mov_rm(8, X64_RSI, x64_mem(X64_RDI, 16));
+        x64_mov_rm(8, X64_RDX, x64_mem(X64_RDI, 24));
+        x64_mov_rm(8, CG_R10, x64_mem(X64_RDI, 32));
+        x64_mov_rm(8, X64_R8, x64_mem(X64_RDI, 40));
+        x64_mov_rm(8, X64_R9, x64_mem(X64_RDI, 48));
+        x64_mov_rm(8, X64_RDI, x64_mem(X64_RDI, 8));
+        obj_byte(0x0F);     // syscall
+        obj_byte(0x05);
+    } else if same_cstr(name, "joy_call") {
+        prologue = sysv64_joy_call(start);
+    } else if same_cstr(name, "joy_heap") || same_cstr(name, "joy_start") {
+        x64_mov_ri(4, X64_RAX, 0);
+    } else {
+        x64_mov_rr(8, CG_R10, X64_RCX);
+        sysv64_kernel_call(sysv64_number(name));
+    }
+    x64_ret();
+    x64_unwind_end(obj_pos(), prologue);
+    dbg_proc_done(cast(u32) d, start, obj_pos());
+}
+
+// The code of "joy_call", which starts at code offset start: calls the C
+// procedure at rdi with the arguments of the IrCallBlock (ir_host_linux.joy)
+// at rsi, and puts the result registers in the block. al is the number of
+// float registers, for C varargs. Returns the size of its prologue.
+sysv64_joy_call :: (start: s64) -> s64 {
+    x64_push(X64_RBP);
+    x64_unwind_push(obj_pos() - start, X64_RBP);
+    x64_push(X64_RBX);
+    prologue := obj_pos() - start;
+    x64_unwind_push(prologue, X64_RBX);
+    x64_mov_rr(8, X64_RBP, X64_RSP);
+    x64_mov_rr(8, CG_R11, X64_RDI);
+    x64_mov_rr(8, X64_RBX, X64_RSI);
+    x64_mov_rm(8, X64_RCX, x64_mem(X64_RBX, 120));      // the stack arguments
+    x64_mov_rm(8, X64_RSI, x64_mem(X64_RBX, 112));
+    x64_alu_rr(X64_SUB, 8, X64_RSP, X64_RCX);
+    x64_mov_rr(8, X64_RDI, X64_RSP);
+    x64_rep_movsb();
+    for k in 0..<SYSV64_FLOATS { x64_movs_rm(8, k, x64_mem(X64_RBX, 48 + 8 * k)); }
+    for k in 0..<SYSV64_INTS { x64_mov_rm(8, cg_int_args[k], x64_mem(X64_RBX, 8 * k)); }
+    x64_mov_ri(4, X64_RAX, SYSV64_FLOATS);
+    x64_call_r(CG_R11);
+    x64_mov_mr(8, x64_mem(X64_RBX, 0), X64_RAX);
+    x64_mov_mr(8, x64_mem(X64_RBX, 8), X64_RDX);
+    x64_movs_mr(8, x64_mem(X64_RBX, 48), 0);
+    x64_movs_mr(8, x64_mem(X64_RBX, 56), 1);
+    x64_mov_rr(8, X64_RSP, X64_RBP);
+    x64_pop(X64_RBX);
+    x64_pop(X64_RBP);
+    return prologue;
+}
+
+// The number of the system call name (arch/x86/entry/syscalls/
+// syscall_64.tbl of Linux). Stops for a name that is not in the list.
+sysv64_number :: (name: *u8) -> s64 {
+    list: *u8 = "read 0 write 1 close 3 fstat 5 lseek 8 mmap 9 mprotect 10 munmap 11 rt_sigaction 13 rt_sigreturn 15 pread64 17 sched_yield 24 pipe2 293 madvise 28 dup2 33 nanosleep 35 getpid 39 fork 57 execve 59 exit 60 wait4 61 kill 62 fcntl 72 fsync 74 ftruncate 77 getcwd 79 chdir 80 rename 82 mkdir 83 rmdir 84 unlink 87 readlink 89 getrlimit 97 setrlimit 160 sigaltstack 131 getdents64 217 clock_gettime 228 exit_group 231 openat 257 newfstatat 262 poll 7 access 21 chmod 90 setpgid 109 prctl 157 waitid 247 memfd_create 319 ";
+    n := cstr_len(name);
+    i := 0;
+    while list[i] != 0 {
+        same := true;
+        for k in 0..<n {
+            if same && list[i + k] != name[k] { same = false; }
+        }
+        found := same && list[i + n] == #char " ";
+        while list[i] != #char " " { i += 1; }
+        i += 1;
+        number := 0;
+        while list[i] != #char " " {
+            number = number * 10 + cast(s64) (list[i] - #char "0");
+            i += 1;
+        }
+        i += 1;
+        if found { return number; }
+    }
+    write_error(pkg_cat(pkg_cat("joy: error: joyc does not know the Linux system call '", name), "'\n"));
+    exit(EXIT_COMPILE_ERROR);
+    return 0;
+}

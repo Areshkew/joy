@@ -1,0 +1,618 @@
+// The release check of joyc (milestone 2.5, docs/plan/joyc-release.md).
+//
+// Runs every row of the 2.5 exit test on a clean checkout of HEAD and
+// prints pass, FAIL or pending for each, with its numbers:
+//
+//   1. git clone of this repository (HEAD) to build/release/checkout.
+//   2. BOOT-4 (b): the chain from the seed with no Python, bootstrap/chain.joy
+//      (fasm, joy0, chain-start.exe), in the checkout.
+//   3. The release joyc: the joyc given by --joyc builds the checkout, and
+//      the joyc that makes builds it again (two steps, so the release is
+//      joyc built by itself whatever the given joyc is).
+//   4. BOOT-4 (a): the release joyc builds the checkout ("joyc build" at its
+//      root): the same bytes as itself. BUILD-1 is measured on that build.
+//      BOOT-4 (b): the joyc of the chain is the same bytes as the release.
+//      BOOT-4 (c): the second DDC (docs/plan/bootstrap.md, D15): the Python
+//      Joy-0 interpreter bootstrap/joy0i/joy0i.py runs joy1 from source,
+//      which builds joyc-a.asm; fasm makes joyc-a.exe, and joyc-a builds
+//      joyc. It must be the same bytes as the release; the seed and joy0
+//      are not used.
+//   5. The release folder, build/release/joy: joy.exe (the release joyc
+//      under the user command's name, D35), lib/ and LICENSE. SIZE-1 is its
+//      size. Every later row uses the joy.exe of this folder.
+//   6. SIZE-2: a hello world, with and without --no-debug. SEC-3: the
+//      checkout's tests/release/check_pe.joy reads the headers of both,
+//      of a .dll (tests/abi/joylib/joylib.joy) and of joy.exe.
+//   7. SPEED-2: the release joyc builds the checkout, 3 warmups and --runs
+//      runs, median.
+//   8. SPEED-1 and MEM-2: the release joyc builds big100k.joy, and tcc -g
+//      builds big100k.c, 3 warmups and --runs runs each, each process in a
+//      Windows job object (os.run_process). Each run of this program is one
+//      session; the times are kept in build/release/speed_sessions.json for
+//      the same release joyc, and SPEED-1 takes the median of all of them
+//      once there are 3 sessions.
+//   9. BOOT-5: the checkout's tests/joyc/check_repro.joy with the release
+//      joyc, waiting --wait seconds between the builds.
+//  10. RATCHET (D36; docs/plan/joyc-std.md, "Budgets"): the numbers of the
+//      last release are in tests/release/baseline.json. The row fails if
+//      one of these grew more than 5% from it: big100k build time (the
+//      joyc median of SPEED-1), self-build time (SPEED-2), MEM-2 peak
+//      commit, the size of joy.exe, the hello world (debug build) and the
+//      lines of src/joyc. Growth past a margin needs a decision entry
+//      naming the reason; then --accept writes this run's numbers into
+//      baseline.json (also the ones that shrank), to commit with that
+//      entry. A release runs --accept too, so the baseline follows the
+//      numbers down.
+//  11. READ-2: the last run of tests/read2/run_read2.joy for each model
+//      (build/read2/haiku.json and deepseek.json); it spends tokens, so it
+//      is run on its own, and this row only reads the results. A run
+//      counts only if it used this release joyc (the same SHA-256; else
+//      pending), and fails if a task's agent left its folder.
+//
+// On Linux it runs the rows that have a meaning there (docs/plan/phase3.md,
+// 3.4 and 3.5): BUILD-1, BOOT-4, SIZE-1, SIZE-2, SPEED-1, SPEED-2, MEM-2, BOOT-5
+// and RATCHET, with tests/release/baseline_linux.json. There SIZE-2 counts
+// the part of the file that is loaded, as the debug information is in the
+// file and not in a PDB; MEM-2 is the peak resident memory; and big100k.joy
+// writes with a system call in place of kernel32.
+//
+// Writes build/release/report.json. Exits with 0 only if every row passes.
+//
+// Usage: joy run tests/release/check_release.joy [-- --joyc build/joyc/joyc.exe] [--runs 10] [--wait 61] [--accept]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+json :: #import "std/json";
+fmt :: #import "std/fmt";
+map :: #import "std/map";
+time :: #import "std/time";
+sort :: #import "std/sort";
+
+ROOT: string;
+WORK: string;
+TMP: string;
+OLD_TEMP: string;
+OLD_TMP: string;
+ROWS: json.Value;
+KB :: 1024;
+MB :: 1048576;
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    WORK = kit.path(ROOT, "build", "release");
+    o := kit.options();
+    given := kit.absolute(kit.option(*o, "--joyc", kit.path(ROOT, "build", "joyc", kit.exe_name("joyc"))));
+    runs := kit.int_option(*o, "--runs", 10);
+    wait_text := kit.option(*o, "--wait", "61");
+    accept := kit.flag(*o, "--accept");
+    kit.rest(*o);
+    wait_s, wait_ok := str.to_f64(wait_text);
+    if !wait_ok {
+        print("--wait needs a number, not %\n", wait_text);
+        return 2;
+    }
+    ROWS = json.new_array();
+    now := json.new_object();
+    old_temp, temp_ok := os.get_env("TEMP");
+    old_tmp, tmp_ok := os.get_env("TMP");
+    OLD_TEMP = old_temp;
+    OLD_TMP = old_tmp;
+
+    head := str.trim(step("git rev-parse", kit.words("git", "rev-parse", "HEAD"), ROOT, false));
+    dirty := str.trim(step("git status", kit.words("git", "status", "--porcelain"), ROOT, false)).count > 0;
+    note := "";
+    if dirty { note = " (uncommitted changes are not checked)"; }
+    print("check_release: HEAD %\n", kit.join(kit.words(clip(head, 12), note), ""));
+
+    // 1. A clean checkout.
+    kit.make_dirs(WORK);
+    co := kit.path(WORK, "checkout");
+    kit.remove_tree(co);
+    step("git clone", kit.words("git", "clone", "-q", ROOT, co), WORK, false);
+    TMP = kit.path(WORK, "tmp");
+    kit.remove_tree(TMP);
+    kit.make_dirs(TMP);
+
+    // 2. The chain from the seed (BOOT-4 (b)).
+    kit.make_dirs(kit.path(co, "build"));
+    chain(co);
+
+    // 3. The release joyc: the given joyc, copied into the checkout so that
+    // it finds the checkout's lib, builds joyc, and that joyc builds it again.
+    r0 := kit.path(co, "build", "r0", kit.exe_name("joyc"));
+    r1 := kit.path(co, "build", "r1", kit.exe_name("joyc"));
+    r2 := kit.path(co, "build", "r2", kit.exe_name("joyc"));
+    kit.copy_program(given, r0);
+    kit.make_dirs(os.dir_name(r1));
+    kit.make_dirs(os.dir_name(r2));
+    step("joyc build (r1)", kit.words(r0, "build", "-o", r1), co, true);
+    step("joyc build (r2)", kit.words(r1, "build", "-o", r2), co, true);
+
+    // 4. BOOT-4 (a) and BUILD-1: "joyc build" at the checkout's root.
+    made_bytes := 0;
+    made := build_self(co, r2, *made_bytes);
+    exe := kit.path(co, kit.exe_name("joyc"));
+    pdb := kit.path(co, "joyc.pdb");
+    debug_bytes := size_of_file(exe) + size_of_file(pdb);
+    row("BUILD-1", fmt.sprint("% bytes written (%), % times the .exe and PDB", kit.grouped(made_bytes), kit.join(made, ", "),
+        kit.fixed(cast(f64) made_bytes / cast(f64) debug_bytes, 2)), "2.00 times", verdict(made_bytes <= 2 * debug_bytes));
+    release_sha := kit.sha256_file(r2);
+    self_same := str.equal(kit.sha256_file(exe), release_sha);
+    row("BOOT-4 (a)", fmt.sprint("the release joyc rebuilds itself: % bytes, SHA-256 %", same_word(self_same), release_sha[0..<16]),
+        "same bytes", verdict(self_same));
+    chain_rows(co, release_sha);
+
+    // 5. The release folder (SIZE-1).
+    rel := kit.path(WORK, "joy");
+    kit.remove_tree(rel);
+    kit.make_dirs(rel);
+    kit.copy_program(r2, kit.path(rel, kit.exe_name("joy")));
+    kit.copy_tree(kit.path(co, "lib"), kit.path(rel, "lib"));
+    kit.copy_file(kit.path(co, "LICENSE"), kit.path(rel, "LICENSE"));
+    joyc := kit.path(rel, kit.exe_name("joy"));
+    size := 0;
+    for f in kit.files_under(rel) { size += size_of_file(f); }
+    row("SIZE-1", fmt.sprint("% bytes (% MB) in %", kit.grouped(size), kit.fixed(cast(f64) size / cast(f64) MB, 2), rel[ROOT.count + 1..<rel.count]),
+        "10 MB", verdict(size <= 10 * MB));
+    json.set(*now, "joy_exe_bytes", json.from_int(size_of_file(joyc)));
+    src_lines := 0;
+    for n in kit.names(kit.path(co, "src", "joyc"), ".joy") { src_lines += kit.lines(kit.read(kit.path(co, "src", "joyc", n))).count; }
+    json.set(*now, "src_joyc_lines", json.from_int(src_lines));
+
+    // 6. SIZE-2: a hello world.
+    s2 := kit.path(WORK, "size2");
+    kit.remove_tree(s2);
+    kit.make_dirs(s2);
+    kit.copy_file(kit.path(co, "tests", "bench", "hello.joy"), kit.path(s2, "hello.joy"));
+    debug_size := 0;
+    nodebug_size := 0;
+    for mode in kit.words("debug", "nodebug") {
+        name := fmt.sprint("hello_%.exe", mode);
+        w := kit.words(joyc, "build");
+        if str.equal(mode, "nodebug") { array_add(*w, "--no-debug"); }
+        array_add(*w, "-o");
+        array_add(*w, name);
+        array_add(*w, "hello.joy");
+        step("joyc build hello", w, s2, true);
+        said := step("hello", kit.words(kit.path(s2, name)), s2, false);
+        if !str.equal(said, "hello, world\n") {
+            print("check_release: % printed '%'\n", name, said);
+            return 1;
+        }
+        if str.equal(mode, "debug") { debug_size = size_loaded(kit.path(s2, name)); } else { nodebug_size = size_loaded(kit.path(s2, name)); }
+    }
+    row("SIZE-2", fmt.sprint("hello world % bytes (% with --no-debug)", kit.grouped(debug_size), kit.grouped(nodebug_size)),
+        "16 KB --no-debug, 20 KB debug (D41)", verdict(nodebug_size <= 16 * KB && debug_size <= 20 * KB));
+    json.set(*now, "hello_bytes", json.from_int(debug_size));
+    if !kit.on_linux() { pe_row(co, s2, joyc); }
+
+    // 7. SPEED-2: the release joyc builds itself.
+    s2out := kit.path(co, "build", "speed2", kit.exe_name("joyc"));
+    kit.make_dirs(os.dir_name(s2out));
+    self_walls: [..]f64;
+    self_commits: [..]f64;
+    timed(kit.words(joyc, "build", "-o", s2out), co, runs, kit.words(s2out, kit.path(co, "build", "speed2", "joyc.pdb")), *self_walls, *self_commits);
+    t := kit.median(self_walls);
+    row("SPEED-2", fmt.sprint("% s, median of %", kit.fixed(t, 3), runs), "1 s", verdict(t < 1.0));
+    json.set(*now, "self_build_s", json.from_f64(kit.round_to(t, 3)));
+
+    later_rows(joyc, co, runs, release_sha, *now, head, accept, wait_text, wait_s);
+
+    report := json.new_object();
+    json.set(*report, "head", json.from_string(head));
+    json.set(*report, "dirty", json.from_bool(dirty));
+    json.set(*report, "joyc_sha", json.from_string(release_sha));
+    json.set(*report, "rows", ROWS);
+    kit.write(kit.path(WORK, "report.json"), json.write(report, 2));
+    bad: [..]string;
+    for x in ROWS.items {
+        if !str.equal(json.get(x, "result").text, "pass") { array_add(*bad, json.get(x, "row").text); }
+    }
+    if bad.count == 0 { print("check_release: all rows pass\n"); } else { print("check_release: not passed: %\n", kit.join(bad, ", ")); }
+    if bad.count > 0 { return 1; }
+    return 0;
+}
+
+// The chain from the seed, in the checkout co: build/chain.
+chain :: (co: string) {
+    kit.check_fasm(kit.fasm_path());
+    joy0_start := kit.path(co, "build", kit.exe_name("joy0-start"));
+    chain_start := kit.path(co, "build", kit.exe_name("chain-start"));
+    step("fasm (start)", kit.fasm_command(kit.path(co, "src", "seed", "joy0.asm"), joy0_start, co), co, false);
+    step("joy0 (start)", kit.words(joy0_start, kit.path("build", "chain.asm"), "bootstrap/chain.joy"), co, false);
+    step("fasm (start)", kit.fasm_command(kit.path("build", "chain.asm"), chain_start, co), co, false);
+    step("chain", kit.words(chain_start, "--fasm", kit.fasm_path(), "--out", "build/chain"), co, false);
+}
+
+// BOOT-4 (b) and (c) against the release joyc.
+chain_rows :: (co: string, release_sha: string) {
+    chain_joyc := kit.path(co, "build", "chain", "c", kit.exe_name("joyc"));
+    chain_sha := kit.sha256_file(chain_joyc);
+    chain_same := str.equal(chain_sha, release_sha);
+    row("BOOT-4 (b)", fmt.sprint("joyc of the chain from the seed: % bytes, SHA-256 %", same_word(chain_same), chain_sha[0..<16]),
+        "same bytes", verdict(chain_same));
+
+    // BOOT-4 (c): the second DDC, with joy0i.py in place of joy0.
+    d2 := kit.path(co, "build", "ddc2");
+    kit.make_dirs(kit.path(d2, "b"));
+    ddc: [..]string;
+    python := "py";
+    if kit.on_linux() { python = "python3"; }
+    array_add(*ddc, python);
+    array_add(*ddc, "bootstrap/joy0i/joy0i.py");
+    for n in kit.names(kit.path(co, "src", "boot0"), ".joy") { array_add(*ddc, fmt.sprint("src/boot0/%", n)); }
+    for n in kit.names(kit.path(co, "src", "joy1"), ".joy") { array_add(*ddc, fmt.sprint("src/joy1/%", n)); }
+    array_add(*ddc, "--");
+    array_add(*ddc, kit.path("build", "ddc2", "joyc-a.asm"));
+    if kit.on_linux() { array_add(*ddc, "bootstrap/joyc_linux.joy"); }
+    for n in kit.joyc_files(kit.path(co, "src", "joyc"), kit.host()) {
+        if !str.equal(n, "ir_host_linux.joy") { array_add(*ddc, fmt.sprint("src/joyc/%", n)); }
+    }
+    t0 := time.monotonic_ns();
+    step("joy0i: joy1 builds joyc-a.asm", ddc, co, false);
+    seconds := cast(f64) (time.monotonic_ns() - t0) / 1000000000.0;
+    joyc_a := kit.path(d2, kit.exe_name("joyc-a"));
+    joyc_b := kit.path(d2, "b", kit.exe_name("joyc"));
+    step("fasm (ddc2)", kit.fasm_command(kit.path("build", "ddc2", "joyc-a.asm"), joyc_a, co), co, false);
+    if !kit.on_linux() { zero_pe_stamp(joyc_a); }
+    same_a := str.equal(kit.sha256_file(joyc_a), kit.sha256_file(kit.path(co, "build", "chain", kit.exe_name("joyc-a"))));
+    step("joyc-a build (ddc2)", kit.words(joyc_a, "build", "-o", joyc_b), co, true);
+    ddc2 := kit.sha256_file(joyc_b);
+    ddc_same := str.equal(ddc2, release_sha);
+    a_words := "the same as";
+    if !same_a { a_words = "DIFFERENT from"; }
+    row("BOOT-4 (c)", fmt.sprint("second DDC, joy0i.py runs joy1 (% s): % bytes, SHA-256 % (joyc-a % the chain's)",
+        kit.fixed(seconds, 0), same_word(ddc_same), ddc2[0..<16], a_words), "same bytes", verdict(ddc_same));
+}
+
+// The hello world and a .dll, by tests/release/check_pe.joy (SEC-3).
+pe_row :: (co: string, s2: string, joyc: string) {
+    kit.copy_file(kit.path(co, "tests", "abi", "joylib", "joylib.joy"), kit.path(s2, "joylib.joy"));
+    step("joyc build --dll", kit.words(joyc, "build", "--dll", "-o", "joylib.dll", "joylib.joy"), s2, true);
+    pe := kit.run(kit.words(joyc, "run", kit.path(co, "tests", "release", "check_pe.joy"), "--",
+                            "hello_debug.exe", "hello_nodebug.exe", "joylib.dll", joyc), s2);
+    pe_text := "4 files: dynamic base, high entropy, NX, base relocations, no section both writable and executable";
+    if pe.exit_code != 0 { pe_text = str.trim(pe.output); }
+    row("SEC-3", pe_text, "all hold", verdict(pe.exit_code == 0));
+}
+
+// The size of the program at p; on Linux the size of what is loaded: the
+// end of the last PT_LOAD segment in the file.
+size_loaded :: (p: string) -> s64 {
+    if !kit.on_linux() { return size_of_file(p); }
+    data := kit.read(p);
+    end := 0;
+    for i in 0..<number(data, 56, 2) {
+        h := number(data, 32, 8) + 56 * i;
+        if number(data, h, 4) != 1 { continue; }
+        stop := number(data, h + 8, 8) + number(data, h + 32, 8);
+        if stop > end { end = stop; }
+    }
+    return end;
+}
+
+// The little-endian number of n bytes at byte at of data.
+number :: (data: string, at: s64, n: s64) -> s64 {
+    v := 0;
+    for i in 0..<n { v = v | (cast(s64) data[at + i] << cast(u64) (8 * i)); }
+    return v;
+}
+
+// Rows 8 to 11: SPEED-1 and MEM-2, BOOT-5, RATCHET and READ-2.
+later_rows :: (joyc: string, co: string, runs: s64, release_sha: string, now: *json.Value, head: string, accept: bool,
+               wait_text: string, wait_s: f64) {
+    // 8. SPEED-1 and MEM-2: big100k.
+    sp := kit.path(WORK, "speed");
+    kit.make_dirs(sp);
+    src := kit.bench_src();
+    big := kit.path(src, "big100k", "big100k.joy");
+    lines := kit.lines(kit.read(big)).count;
+    expected, expected_ok := json.parse(kit.read(kit.path(src, "big100k", "expected.json")));
+    want := json.get(expected, "checksum").text;
+    out := kit.path(sp, "big.exe");
+    if kit.on_linux() {
+        text := kit.read(big);
+        big = kit.path(sp, "big100k.joy");
+        head_text := "linux :: #library \"linux\";\nwrite :: (fd: s32, bytes: *u8, n: s64) -> s64 #foreign linux;\n\nprint :: (s: string) {\n    write(1, s.data, s.count);\n}\n\n";
+        kit.write(big, kit.join(kit.words(head_text, text[str.find(text, "print_u64 ::")..<text.count]), ""));
+        lines = kit.lines(kit.read(big)).count;
+    }
+    joy_walls: [..]f64;
+    joy_commits: [..]f64;
+    timed(kit.words(joyc, "build", "-o", out, big), sp, runs, kit.words(out, kit.path(sp, "big.pdb")), *joy_walls, *joy_commits);
+    got := str.trim(step("big100k", kit.words(out), sp, false));
+    if !str.equal(got, want) {
+        print("check_release: big100k printed '%', want %\n", got, want);
+        os.exit(1);
+    }
+    tout := kit.path(sp, "big_tcc.exe");
+    tcc_walls: [..]f64;
+    tcc_commits: [..]f64;
+    tcc_words := kit.tcc_words();
+    for w in kit.words("-g", kit.path(src, "big100k", "big100k.c"), "-o", tout) { array_add(*tcc_words, w); }
+    timed(tcc_words, sp, runs, kit.words(tout), *tcc_walls, *tcc_commits);
+    mem := kit.median(joy_commits);
+    mem_kind := "commit";
+    if kit.on_linux() { mem_kind = "resident memory"; }
+    row("MEM-2", fmt.sprint("% MB peak %, median of %", kit.fixed(mem, 1), mem_kind, runs), "64 MB", verdict(mem <= 64.0));
+    json.set(now, "mem2_mb", json.from_f64(kit.round_to(mem, 1)));
+    store := kit.path(WORK, "speed_sessions.json");
+    data := json.new_object();
+    if os.exists(store) {
+        v, v_ok := json.parse(kit.read(store));
+        if v_ok { data = v; }
+    }
+    if !str.equal(json.get(data, "joyc_sha").text, release_sha) {
+        data = json.new_object();
+        json.set(*data, "joyc_sha", json.from_string(release_sha));
+        json.set(*data, "sessions", json.new_array());
+    }
+    entry := json.new_object();
+    json.set(*entry, "time", json.from_string(kit.now_text("T")));
+    json.set(*entry, "joyc_s", float_list(joy_walls));
+    json.set(*entry, "tcc_s", float_list(tcc_walls));
+    sessions := json.get(data, "sessions");
+    json.add(*sessions, entry);
+    json.set(*data, "sessions", sessions);
+    kit.write(store, json.write(data, 2));
+    n := sessions.items.count;
+    js: [..]f64;
+    ts: [..]f64;
+    for s in sessions.items {
+        for x in json.get(s, "joyc_s").items { array_add(*js, x.number); }
+        for x in json.get(s, "tcc_s").items { array_add(*ts, x.number); }
+    }
+    jt := kit.median(js);
+    tt := kit.median(ts);
+    lps := cast(f64) lines / jt;
+    ratio := jt / tt;
+    json.set(now, "big100k_s", json.from_f64(kit.round_to(jt, 3)));
+    good := lps >= 250000.0 && ratio <= 3.0;
+    speed_result := "FAIL";
+    if good && n >= 3 { speed_result = "pass"; }
+    if good && n < 3 { speed_result = "pending"; }
+    session_text := fmt.sprint("% sessions", n);
+    if n < 3 { session_text = fmt.sprint("% of 3 sessions", n); }
+    row("SPEED-1", fmt.sprint("% lines per second, % times tcc (% s against % s; % runs in %)",
+        kit.grouped(cast(s64) kit.round_to(lps, 0)), kit.fixed(ratio, 2), kit.fixed(jt, 3), kit.fixed(tt, 3), js.count, session_text),
+        "250,000 lines per second and 3.0 times tcc", speed_result);
+
+    // 9. BOOT-5.
+    repro := kit.run(kit.words(joyc, "run", kit.path(co, "tests", "joyc", "check_repro.joy"), "--", "--joyc", joyc, "--wait", wait_text), co);
+    repro_lines := kit.lines(str.trim(repro.output));
+    last := "";
+    if repro_lines.count > 0 { last = repro_lines[repro_lines.count - 1]; }
+    row("BOOT-5", fmt.sprint("%, % s between builds", last, g_text(wait_s)), "all outputs the same", verdict(repro.exit_code == 0));
+
+    // 10. RATCHET: no number grew more than 5% from the last release.
+    baseline_name := "baseline.json";
+    if kit.on_linux() { baseline_name = "baseline_linux.json"; }
+    baseline_path := kit.path(ROOT, "tests", "release", baseline_name);
+    base := now.*;      // the first run with --accept makes the file
+    if !accept || os.exists(baseline_path) {
+        v, v_ok := json.parse(kit.read(baseline_path));
+        base = v;
+    }
+    parts: [..]string;
+    grew: [..]string;
+    ratchet(*parts, *grew, now.*, base, "big100k_s", "big100k build", kit.fixed(json.get(now.*, "big100k_s").number, 3), " s");
+    ratchet(*parts, *grew, now.*, base, "self_build_s", "self-build", kit.fixed(json.get(now.*, "self_build_s").number, 3), " s");
+    ratchet(*parts, *grew, now.*, base, "mem2_mb", "MEM-2", kit.fixed(json.get(now.*, "mem2_mb").number, 1), " MB");
+    ratchet(*parts, *grew, now.*, base, "joy_exe_bytes", kit.exe_name("joy"), kit.grouped(cast(s64) json.get(now.*, "joy_exe_bytes").number), " bytes");
+    ratchet(*parts, *grew, now.*, base, "hello_bytes", "hello world", kit.grouped(cast(s64) json.get(now.*, "hello_bytes").number), " bytes");
+    ratchet(*parts, *grew, now.*, base, "src_joyc_lines", "src/joyc", kit.grouped(cast(s64) json.get(now.*, "src_joyc_lines").number), " lines");
+    if accept {
+        b := json.new_object();
+        json.set(*b, "head", json.from_string(head));
+        json.set(*b, "joyc_sha", json.from_string(release_sha[0..<16]));
+        for k, i in now.keys { json.set(*b, k, now.items[i]); }
+        kit.write(baseline_path, fmt.sprint("%\n", json.write(b, 2)));
+        array_add(*parts, fmt.sprint("written to tests/release/%", baseline_name));
+    }
+    text := kit.join(parts, "; ");
+    if grew.count > 0 && !accept { text = fmt.sprint("%; grew past 5%%: %", text, kit.join(grew, ", ")); }
+    row("RATCHET", text, fmt.sprint("5%% over the baseline of %", clip(json.get(base, "head").text, 7)), verdict(accept || grew.count == 0));
+    if !kit.on_linux() { read2_row(release_sha); }
+}
+
+// 11. READ-2: the last run for each model.
+read2_row :: (release_sha: string) {
+    read_parts: [..]string;
+    state := 1;     // 1 pass, 0 pending, -1 FAIL
+    for m in kit.words("haiku", "deepseek") {
+        f := kit.path(ROOT, "build", "read2", fmt.sprint("%.json", m));
+        if !os.exists(f) {
+            array_add(*read_parts, fmt.sprint("% not run", m));
+            if state == 1 { state = 0; }
+            continue;
+        }
+        r, r_ok := json.parse(kit.read(f));
+        model_names: [..]string;
+        left := 0;
+        tasks := json.get(r, "tasks");
+        for e in tasks.items {
+            mn := json.get(e, "model");
+            if mn.kind == .STRING && mn.text.count > 0 && !has(model_names, mn.text) { array_add(*model_names, mn.text); }
+            lf := json.get(e, "left_folder");
+            if lf.kind != .NULL && !(lf.kind == .BOOL && !lf.b) && !(lf.kind == .NUMBER && lf.number == 0.0) { left += 1; }
+        }
+        sort.sort(model_names);
+        passed := json.get(r, "passed").number;
+        total := json.get(r, "total").number;
+        left_text := "";
+        if left > 0 { left_text = fmt.sprint(", % tasks left their folder", left); }
+        part := kit.join(kit.words(kit.join(model_names, ", "), " ", kit.py_repr(json.get(r, "passed")), "/",
+            kit.py_repr(json.get(r, "total")), " (", kit.py_repr(json.get(r, "score")), "%, HEAD ", clip(json.get(r, "head").text, 7),
+            left_text, ")"), "");
+        if passed < 0.8 * total || tasks.items.count < 20 || left > 0 {
+            state = -1;
+        } else if !str.equal(json.get(r, "joyc_sha").text, release_sha) {
+            part = fmt.sprint("% with another joyc", part);
+            if state == 1 { state = 0; }
+        }
+        array_add(*read_parts, part);
+    }
+    read_result := "pass";
+    if state == 0 { read_result = "pending"; }
+    if state < 0 { read_result = "FAIL"; }
+    row("READ-2", kit.join(read_parts, "; "), "80% of hidden tests, Claude Haiku and DeepSeek", read_result);
+}
+
+// "joyc build" at the checkout's root with the release joyc r2: the
+// files it wrote or changed under the checkout and the tmp folder,
+// relative to build/release, sorted, and their bytes in made_bytes.
+build_self :: (co: string, r2: string, made_bytes: *s64) -> [..]string {
+    before: map.Map(string, os.FileInfo);
+    files(co, *before);
+    files(TMP, *before);
+    step("joyc build (self)", kit.words(r2, "build"), co, true);
+    after: map.Map(string, os.FileInfo);
+    files(co, *after);
+    files(TMP, *after);
+    made: [..]string;
+    for p, i in after.keys {
+        a := after.values[i];
+        b, was := map.get(*before, p);
+        if !was || b.size != a.size || b.modified_ns != a.modified_ns {
+            array_add(*made, p[WORK.count + 1..<p.count]);
+            made_bytes.* += a.size;
+        }
+    }
+    sort.sort(made);
+    return made;
+}
+
+// The first n bytes of s, or all of s when it is shorter (Python's s[:n]).
+clip :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[0..<n];
+}
+
+has :: (xs: []string, x: string) -> bool {
+    for y in xs { if str.equal(x, y) { return true; } }
+    return false;
+}
+
+verdict :: (ok: bool) -> string {
+    if ok { return "pass"; }
+    return "FAIL";
+}
+
+same_word :: (same: bool) -> string {
+    if same { return "same"; }
+    return "DIFFERENT";
+}
+
+// Prints and keeps one row: name, value, threshold and result (pass, FAIL
+// or pending).
+row :: (name: string, value: string, limit: string, result: string) {
+    r := json.new_object();
+    json.set(*r, "row", json.from_string(name));
+    json.set(*r, "value", json.from_string(value));
+    json.set(*r, "threshold", json.from_string(limit));
+    json.set(*r, "result", json.from_string(result));
+    json.add(*ROWS, r);
+    print("% % %  (threshold: %)\n", fmt.pad_right(name, 11), fmt.pad_right(result, 8), value, limit);
+}
+
+// One number of the ratchet: its text with the change from the baseline,
+// and its name in grew when it grew more than 5%.
+ratchet :: (parts: *[..]string, grew: *[..]string, now: json.Value, base: json.Value, key: string, name: string, value: string, unit: string) {
+    change := json.get(now, key).number / json.get(base, key).number - 1.0;
+    sign := "+";
+    if change < 0.0 { sign = ""; }
+    array_add(parts, kit.join(kit.words(name, " ", value, unit, " (", sign, kit.fixed(change * 100.0, 1), "%)"), ""));
+    if change > 0.05 { array_add(grew, name); }
+}
+
+// Python's "{:g}" for the numbers --wait takes: no ".0" on a whole number.
+g_text :: (x: f64) -> string {
+    if x == cast(f64) cast(s64) x { return fmt.sprint("%", cast(s64) x); }
+    return str.from_f64(x);
+}
+
+float_list :: (xs: []f64) -> json.Value {
+    v := json.new_array();
+    for x in xs { json.add(*v, json.from_f64(x)); }
+    return v;
+}
+
+size_of_file :: (p: string) -> s64 {
+    info, ok := os.file_info(p);
+    return info.size;
+}
+
+// The size and change time of every file under folder, .git left out.
+files :: (folder: string, into: *map.Map(string, os.FileInfo)) {
+    all, ok := os.list_directory(folder);
+    for n in all {
+        p := os.join(folder, n);
+        info, info_ok := os.file_info(p);
+        if info.is_directory {
+            if !str.equal(n, ".git") { files(p, into); }
+        } else {
+            map.put(into, p, info);
+        }
+    }
+}
+
+// Runs a step; with tmp, TEMP and TMP name build/release/tmp for it. A
+// step that fails shows the end of its output and stops the check. Gives
+// its standard output.
+step :: (name: string, w: []string, directory: string, tmp: bool) -> string {
+    if tmp {
+        os.set_env("TEMP", TMP);
+        os.set_env("TMP", TMP);
+    }
+    r := kit.run(w, directory);
+    if tmp {
+        os.set_env("TEMP", OLD_TEMP);
+        os.set_env("TMP", OLD_TMP);
+    }
+    if r.exit_code != 0 {
+        print("%", tail(r.output, 3000));
+        print("%", tail(r.errors, 3000));
+        print("check_release: % failed with exit code %\n", name, r.exit_code);
+        os.exit(1);
+    }
+    return r.output;
+}
+
+tail :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[s.count - n..<s.count];
+}
+
+// 3 warmups and runs runs of w, with TEMP and TMP in build/release/tmp;
+// the files outs are deleted before each. Adds each run's wall time (s)
+// and the peak commit of its job (MB).
+timed :: (w: []string, directory: string, runs: s64, outs: []string, walls: *[..]f64, commits: *[..]f64) {
+    os.set_env("TEMP", TMP);
+    os.set_env("TMP", TMP);
+    for k in 0..<3 + runs {
+        for x in outs { kit.remove_tree(x); }
+        m := kit.run(w, directory);
+        if m.exit_code != 0 || m.timed_out {
+            print("check_release: % failed: %\n", kit.join(w, " "), tail(kit.join(kit.words(m.output, m.errors), ""), 300));
+            os.exit(1);
+        }
+        if k >= 3 {
+            array_add(walls, cast(f64) m.wall_ns / 1000000000.0);
+            array_add(commits, cast(f64) m.peak_memory / 1048576.0);
+        }
+    }
+    os.set_env("TEMP", OLD_TEMP);
+    os.set_env("TMP", OLD_TMP);
+}
+
+// Sets the PE time stamp and the checksum that holds it to 0.
+zero_pe_stamp :: (p: string) {
+    data := kit.read(p);
+    pe := cast(s64) data[0x3C] | (cast(s64) data[0x3D] << 8) | (cast(s64) data[0x3E] << 16) | (cast(s64) data[0x3F] << 24);
+    for i in 0..<4 {
+        data[pe + 8 + i] = 0;
+        data[pe + 88 + i] = 0;
+    }
+    kit.write(p, data);
+}

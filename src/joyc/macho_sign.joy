@@ -1,0 +1,181 @@
+// macho_sign.joy: the signature of a macOS program or library
+// (docs/specs/macos.md, "Code signature"). An arm64 Mac runs no file
+// without one. It is ad hoc, as the one Apple's linker makes: it names no
+// signer, and has the SHA-256 hash of each page of the file.
+//
+// The signature is a SuperBlob with one blob, the CodeDirectory. Its
+// numbers are big endian:
+//   0   the SuperBlob: magic, size, 1 blob, then its kind and offset
+//   20  the CodeDirectory: 88 bytes of fields
+//   108 the identifier, which is the file's name, and a zero byte
+//   then the hash of each page
+
+SIGN_PAGE :: 4096;              // the bytes of a page
+SIGN_DIRECTORY :: 20;           // where the CodeDirectory starts
+SIGN_FIELDS :: 88;              // the size of its fields
+
+// The size of the signature of a file with limit bytes before it and an
+// identifier of name bytes.
+sign_size :: (limit: s64, name: s64) -> s64 {
+    return obj_align_up(SIGN_DIRECTORY + SIGN_FIELDS + name + 1 + 32 * sign_pages(limit), 16);
+}
+
+// The number of pages of a file with limit bytes before its signature.
+sign_pages :: (limit: s64) -> s64 { return (limit + SIGN_PAGE - 1) / SIGN_PAGE; }
+
+// Appends the signature to the file in out, which is complete but for its
+// UUID, the 16 bytes at offset uuid of page 0: they come from the hashes
+// of the pages. text is the size of __TEXT.
+sign_file :: (out: *Arena, uuid: s64, name: string, text: s64) {
+    limit := out.used;
+    n := sign_pages(limit);
+    hashes := SIGN_FIELDS + name.count + 1;
+    arena_commit(out, limit + sign_size(limit, name.count));
+    sign_int(out, 0xFADE0CC0, 4);               // CSMAGIC_EMBEDDED_SIGNATURE
+    sign_int(out, SIGN_DIRECTORY + hashes + 32 * n, 4);
+    sign_int(out, 1, 4);
+    sign_int(out, 0, 4);                        // CSSLOT_CODEDIRECTORY
+    sign_int(out, SIGN_DIRECTORY, 4);
+    sign_int(out, 0xFADE0C02, 4);               // CSMAGIC_CODEDIRECTORY
+    sign_int(out, hashes + 32 * n, 4);
+    sign_int(out, 0x20400, 4);                  // the version that has the fields of __TEXT
+    sign_int(out, 0x20002, 4);                  // CS_ADHOC and CS_LINKER_SIGNED
+    sign_int(out, hashes, 4);
+    sign_int(out, SIGN_FIELDS, 4);              // the identifier
+    sign_int(out, 0, 4);                        // no hashes of other files
+    sign_int(out, n, 4);
+    sign_int(out, limit, 4);
+    sign_int(out, 0x2002000C, 4);               // hashes of 32 bytes, SHA-256, pages of 1 << 12 bytes
+    obj_append(out, 0, 24);                     // no scatter list, no team, no 64-bit limit
+    sign_int(out, 0, 8);                        // __TEXT: its offset, its size and its flags
+    sign_int(out, text, 8);
+    if out_kind == OUT_EXE { sign_int(out, 1, 8); } else { sign_int(out, 0, 8); }    // CS_EXECSEG_MAIN_BINARY
+    dwarf_text(out, name);
+
+    p := *out.base[out.used];
+    out.used = limit + sign_size(limit, name.count);
+    sha_init();
+    for i in 0..<n {
+        size := limit - i * SIGN_PAGE;
+        if size > SIGN_PAGE { size = SIGN_PAGE; }
+        sha256(*out.base[i * SIGN_PAGE], size, *p[32 * i]);
+    }
+    sign_uuid(*out.base[uuid], p, n);
+    size := limit;
+    if size > SIGN_PAGE { size = SIGN_PAGE; }
+    sha256(out.base, size, p);
+}
+
+// Stores the UUID at p: the start of the hash of the n page hashes, as a
+// UUID of version 8 (RFC 9562, 5.8).
+sign_uuid :: (p: *u8, hashes: *u8, n: s64) {
+    digest: [32]u8;
+    sha256(hashes, 32 * n, *digest[0]);
+    for i in 0..<16 { p[i] = digest[i]; }
+    p[6] = (p[6] & 15) | 0x80;
+    p[8] = (p[8] & 63) | 0x80;
+}
+
+// Appends the n low bytes of v, big endian, to arena out.
+sign_int :: (out: *Arena, v: s64, n: s64) {
+    for i in 0..<n { obj_append(out, v >> (8 * (n - 1 - i)), 1); }
+}
+
+// --- SHA-256 (FIPS 180-4) ---
+
+sha_k: [64]u32;                 // the round constants
+sha_w: [64]u32;                 // the message schedule of a block
+sha_h: [8]u32;                  // the state
+
+// The round constants (section 4.2.2).
+sha_init :: () {
+    sha_k[0] = 0x428A2F98; sha_k[1] = 0x71374491; sha_k[2] = 0xB5C0FBCF; sha_k[3] = 0xE9B5DBA5;
+    sha_k[4] = 0x3956C25B; sha_k[5] = 0x59F111F1; sha_k[6] = 0x923F82A4; sha_k[7] = 0xAB1C5ED5;
+    sha_k[8] = 0xD807AA98; sha_k[9] = 0x12835B01; sha_k[10] = 0x243185BE; sha_k[11] = 0x550C7DC3;
+    sha_k[12] = 0x72BE5D74; sha_k[13] = 0x80DEB1FE; sha_k[14] = 0x9BDC06A7; sha_k[15] = 0xC19BF174;
+    sha_k[16] = 0xE49B69C1; sha_k[17] = 0xEFBE4786; sha_k[18] = 0x0FC19DC6; sha_k[19] = 0x240CA1CC;
+    sha_k[20] = 0x2DE92C6F; sha_k[21] = 0x4A7484AA; sha_k[22] = 0x5CB0A9DC; sha_k[23] = 0x76F988DA;
+    sha_k[24] = 0x983E5152; sha_k[25] = 0xA831C66D; sha_k[26] = 0xB00327C8; sha_k[27] = 0xBF597FC7;
+    sha_k[28] = 0xC6E00BF3; sha_k[29] = 0xD5A79147; sha_k[30] = 0x06CA6351; sha_k[31] = 0x14292967;
+    sha_k[32] = 0x27B70A85; sha_k[33] = 0x2E1B2138; sha_k[34] = 0x4D2C6DFC; sha_k[35] = 0x53380D13;
+    sha_k[36] = 0x650A7354; sha_k[37] = 0x766A0ABB; sha_k[38] = 0x81C2C92E; sha_k[39] = 0x92722C85;
+    sha_k[40] = 0xA2BFE8A1; sha_k[41] = 0xA81A664B; sha_k[42] = 0xC24B8B70; sha_k[43] = 0xC76C51A3;
+    sha_k[44] = 0xD192E819; sha_k[45] = 0xD6990624; sha_k[46] = 0xF40E3585; sha_k[47] = 0x106AA070;
+    sha_k[48] = 0x19A4C116; sha_k[49] = 0x1E376C08; sha_k[50] = 0x2748774C; sha_k[51] = 0x34B0BCB5;
+    sha_k[52] = 0x391C0CB3; sha_k[53] = 0x4ED8AA4A; sha_k[54] = 0x5B9CCA4F; sha_k[55] = 0x682E6FF3;
+    sha_k[56] = 0x748F82EE; sha_k[57] = 0x78A5636F; sha_k[58] = 0x84C87814; sha_k[59] = 0x8CC70208;
+    sha_k[60] = 0x90BEFFFA; sha_k[61] = 0xA4506CEB; sha_k[62] = 0xBEF9A3F7; sha_k[63] = 0xC67178F2;
+}
+
+// Stores the hash of the n bytes at data in the 32 bytes at digest. The
+// last block or two are the bytes that are left, 0x80, zeros, and the
+// number of bits (section 5.1.1).
+sha256 :: (data: *u8, n: s64, digest: *u8) {
+    sha_h[0] = 0x6A09E667;
+    sha_h[1] = 0xBB67AE85;
+    sha_h[2] = 0x3C6EF372;
+    sha_h[3] = 0xA54FF53A;
+    sha_h[4] = 0x510E527F;
+    sha_h[5] = 0x9B05688C;
+    sha_h[6] = 0x1F83D9AB;
+    sha_h[7] = 0x5BE0CD19;
+    full := n & ~63;
+    for i in 0..<full / 64 { sha_block(*data[64 * i]); }
+    last: [128]u8;
+    left := n - full;
+    for i in 0..<left { last[i] = data[full + i]; }
+    last[left] = 0x80;
+    size := 64;
+    if left >= 56 { size = 128; }
+    for i in 0..<8 { last[size - 1 - i] = cast(u8) ((8 * n) >> (8 * i)); }
+    sha_block(*last[0]);
+    if size == 128 { sha_block(*last[64]); }
+    for i in 0..<32 { digest[i] = cast(u8) (sha_h[i / 4] >> cast(u32) (24 - 8 * (i % 4))); }
+}
+
+// Adds the 64 bytes at p to the state (section 6.2.2).
+sha_block :: (p: *u8) {
+    w := *sha_w[0];
+    for i in 0..<16 {
+        q := *p[4 * i];
+        w[i] = (cast(u32) q[0] << 24) | (cast(u32) q[1] << 16) | (cast(u32) q[2] << 8) | cast(u32) q[3];
+    }
+    for i in 16..<64 {
+        x := w[i - 15];
+        y := w[i - 2];
+        s0 := ((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14)) ^ (x >> 3);
+        s1 := ((y >> 17) | (y << 15)) ^ ((y >> 19) | (y << 13)) ^ (y >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a := sha_h[0];
+    b := sha_h[1];
+    c := sha_h[2];
+    d := sha_h[3];
+    e := sha_h[4];
+    f := sha_h[5];
+    g := sha_h[6];
+    h := sha_h[7];
+    k := *sha_k[0];
+    for i in 0..<64 {
+        s1 := ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+        t1 := h + s1 + ((e & f) ^ (~e & g)) + k[i] + w[i];
+        s0 := ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+        t2 := s0 + ((a & b) ^ (a & c) ^ (b & c));
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+    sha_h[0] += a;
+    sha_h[1] += b;
+    sha_h[2] += c;
+    sha_h[3] += d;
+    sha_h[4] += e;
+    sha_h[5] += f;
+    sha_h[6] += g;
+    sha_h[7] += h;
+}

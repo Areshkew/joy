@@ -1,0 +1,500 @@
+// META-1 random check: #run and the built program give the same bits.
+//
+// Usage: joy run tests/joyc/meta_fuzz.joy [--joyc <exe>] [--count N]
+//        [--seed S] [--timeout T] [--jobs N]
+//
+// Makes N random programs (default 200, seeds S to S+N-1, default S = 1).
+// Each program has a few random procedures over one number type (s8 to
+// u64, f32, f64). Each procedure is called once by "#run", which makes a
+// constant, and once by main at run time. main prints the bits of both
+// values and exits 1 if any pair differs. Floats are compared as bits.
+//
+// A program passes when joyc build succeeds and the .exe exits 0 with the
+// same output as joyc run. Work files go to tests/work/meta_fuzz/; a
+// failing program stays there as fail_<seed>.joy.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+random :: #import "std/random";
+fmt :: #import "std/fmt";
+
+ROOT: string;
+WORK_DIR: string;
+PRINT_FILE: string;
+
+SeedJob :: struct {
+    seed: s64;
+    work: string;
+    src: string;
+    exe: string;
+    status: s64;        // 0 pending, 1 failed, 2 built and exe run, 3 joyc run done
+    err: string;
+    exe_exit: s64;
+    exe_out: string;
+    run_exit: s64;
+    run_out: string;
+    run_err: string;
+}
+
+mf_is_float :: (ty: string) -> bool {
+    return str.equal(ty, "f32") || str.equal(ty, "f64");
+}
+
+mf_bits :: (ty: string) -> s64 {
+    if str.equal(ty, "s8") || str.equal(ty, "u8") { return 8; }
+    if str.equal(ty, "s16") || str.equal(ty, "u16") { return 16; }
+    if str.equal(ty, "s32") || str.equal(ty, "u32") { return 32; }
+    return 64;
+}
+
+mf_max_hi :: (ty: string) -> u64 {
+    n := mf_bits(ty);
+    if ty[0] == #char "s" {
+        if n == 64 { return cast(u64) 0x7FFFFFFFFFFFFFFF; }
+        return (cast(u64) 1 << cast(u64) (n - 1)) - 1;
+    }
+    if n == 64 { return ~cast(u64) 0; }
+    return (cast(u64) 1 << cast(u64) n) - 1;
+}
+
+mf_bit_len :: (n: u64) -> s64 {
+    k := 0;
+    x := n;
+    while x > 0 {
+        k += 1;
+        x = x >> 1;
+    }
+    return k;
+}
+
+mf_below_u64 :: (r: *random.Random, n: u64) -> u64 {
+    bits := mf_bit_len(n);
+    while true {
+        x := random.bits(r, bits);
+        if x < n { return x; }
+    }
+    return 0;
+}
+
+// Python's getrandbits(65) < 2^64: three words, the last one's top bit
+// decides; the low 64 bits are the first two words.
+mf_randint_max :: (r: *random.Random) -> u64 {
+    while true {
+        w0 := random.next_u32(r);
+        w1 := random.next_u32(r);
+        w2 := random.next_u32(r);
+        if (w2 >> 31) == 0 {
+            return (cast(u64) w0) | (cast(u64) w1 << 32);
+        }
+    }
+    return 0;
+}
+
+// Python's randint(0, hi) for a hi that may be 2^64 - 1.
+mf_randint_u64 :: (r: *random.Random, hi: u64) -> u64 {
+    if hi == ~cast(u64) 0 { return mf_randint_max(r); }
+    return mf_below_u64(r, hi + 1);
+}
+
+gen_literal :: (r: *random.Random, ty: string) -> string {
+    if mf_is_float(ty) {
+        vals: [8]string;
+        vals[0] = "0.5"; vals[1] = "1.25"; vals[2] = "3.0"; vals[3] = "0.1";
+        vals[4] = "7.75"; vals[5] = "100.0"; vals[6] = "2.5e-3"; vals[7] = "1.0e10";
+        idx := cast(s64) random.below(r, 8);
+        return vals[idx];
+    }
+    hi := mf_max_hi(ty);
+    rv := mf_randint_u64(r, hi);
+    vals: [10]u64;
+    vals[0] = 0; vals[1] = 1; vals[2] = 2; vals[3] = 3; vals[4] = 7;
+    vals[5] = 10; vals[6] = 100; vals[7] = hi; vals[8] = hi / 3; vals[9] = rv;
+    idx := cast(s64) random.below(r, 10);
+    return str.from_u64(vals[idx]);
+}
+
+gen_atom :: (r: *random.Random, ty: string, const_ok: bool) -> string {
+    limit := 5;
+    if !const_ok { limit = 3; }
+    k := random.int_between(r, 0, limit);
+    if k <= 1 {
+        names: [4]string;
+        names[0] = "x"; names[1] = "y"; names[2] = "a"; names[3] = "b";
+        return names[cast(s64) random.below(r, 4)];
+    }
+    if k == 2 { return "arr[i % 8]"; }
+    if k == 3 { return fmt.sprint("cast(%) i", ty); }
+    return gen_literal(r, ty);
+}
+
+gen_expr :: (r: *random.Random, ty: string, depth: s64, const_ok: bool) -> string {
+    if depth == 0 { return gen_atom(r, ty, const_ok); }
+    if random.next_f64(r) < 0.3 { return gen_atom(r, ty, const_ok); }
+    left := gen_expr(r, ty, depth - 1, false);
+    right := gen_expr(r, ty, depth - 1, true);
+    if random.next_f64(r) < 0.5 {
+        tmp := left;
+        left = right;
+        right = tmp;
+    }
+    if mf_is_float(ty) {
+        ops: [4]string;
+        ops[0] = "+"; ops[1] = "-"; ops[2] = "*"; ops[3] = "/";
+        op := ops[cast(s64) random.below(r, 4)];
+        return fmt.sprint("(% % %)", left, op, right);
+    }
+    ops: [11]string;
+    ops[0] = "+"; ops[1] = "-"; ops[2] = "*"; ops[3] = "&"; ops[4] = "|";
+    ops[5] = "^"; ops[6] = "/"; ops[7] = "%"; ops[8] = "<<"; ops[9] = ">>"; ops[10] = "~";
+    op := ops[cast(s64) random.below(r, 11)];
+    if str.equal(op, "/") || str.equal(op, "%") {
+        sub := gen_expr(r, ty, depth - 1, false);
+        return fmt.sprint("(% % ((% & 7) + 1))", left, op, sub);
+    }
+    if str.equal(op, "<<") || str.equal(op, ">>") {
+        sub := gen_expr(r, ty, depth - 1, false);
+        sh := random.int_between(r, 0, mf_bits(ty) - 1);
+        return fmt.sprint("(% % %)", sub, op, sh);
+    }
+    if str.equal(op, "~") {
+        sub := gen_expr(r, ty, depth - 1, false);
+        return fmt.sprint("(~%)", sub);
+    }
+    return fmt.sprint("(% % %)", left, op, right);
+}
+
+gen_cond :: (r: *random.Random, ty: string) -> string {
+    yes := mf_is_float(ty);
+    if !yes { yes = random.next_f64(r) < 0.5; }
+    if yes {
+        l := gen_expr(r, ty, 1, false);
+        ops: [6]string;
+        ops[0] = "<"; ops[1] = "<="; ops[2] = ">"; ops[3] = ">="; ops[4] = "=="; ops[5] = "!=";
+        op := ops[cast(s64) random.below(r, 6)];
+        rr := gen_expr(r, ty, 1, true);
+        return fmt.sprint("% % %", l, op, rr);
+    }
+    e := gen_expr(r, ty, 1, false);
+    return fmt.sprint("(% & 1) == 0", e);
+}
+
+gen_procedure :: (r: *random.Random, k: s64, ty: string) -> string {
+    ln: [..]string;
+    array_add(*ln, fmt.sprint("f% :: (a: %, b: %, n: s64) -> % {", k, ty, ty, ty));
+    array_add(*ln, fmt.sprint("    x: % = a;", ty));
+    array_add(*ln, fmt.sprint("    y: % = b;", ty));
+    array_add(*ln, fmt.sprint("    arr: [8]%;", ty));
+    array_add(*ln, "    for i in 0..<n {");
+    ex1 := gen_expr(r, ty, 3, false);
+    array_add(*ln, fmt.sprint("        x = %;", ex1));
+    ex2 := gen_expr(r, ty, 2, false);
+    array_add(*ln, fmt.sprint("        arr[i %% 8] = %;", ex2));
+    cc := gen_cond(r, ty);
+    ey := gen_expr(r, ty, 2, false);
+    ez := gen_expr(r, ty, 2, false);
+    array_add(*ln, fmt.sprint("        if % { y = %; } else { y = %; }", cc, ey, ez));
+    array_add(*ln, "    }");
+    array_add(*ln, "    i := n;");
+    er := gen_expr(r, ty, 2, false);
+    array_add(*ln, fmt.sprint("    return %;", er));
+    array_add(*ln, "}");
+    return kit.join(ln, "\n");
+}
+
+gen_procedure2 :: (r: *random.Random, k: s64, ty: string) -> string {
+    op := "+";
+    if !mf_is_float(ty) {
+        ops: [3]string;
+        ops[0] = "+"; ops[1] = "^"; ops[2] = "-";
+        op = ops[cast(s64) random.below(r, 3)];
+    }
+    ln: [..]string;
+    base_lit := gen_literal(r, ty);
+    array_add(*ln, fmt.sprint("S% :: struct { base: % = %; scale: s64 = 3; }", k, ty, base_lit));
+    array_add(*ln, fmt.sprint("E% :: enum_flags { A; B; C; D; }", k));
+    array_add(*ln, fmt.sprint("h% :: (using s: *S%, v: %, times: s64 = 2) -> % {", k, k, ty, ty));
+    array_add(*ln, "    t := v;");
+    array_add(*ln, fmt.sprint("    for j in 0..<times { t = t % base; }", op));
+    array_add(*ln, "    return t;");
+    array_add(*ln, "}");
+    array_add(*ln, fmt.sprint("m% :: (p: $T, q: T) -> T { return p % q; }", k, op));
+    array_add(*ln, fmt.sprint("f% :: (a: %, b: %, n: s64) -> % {", k, ty, ty, ty));
+    array_add(*ln, fmt.sprint("    x: % = a;", ty));
+    array_add(*ln, fmt.sprint("    y: % = b;", ty));
+    array_add(*ln, fmt.sprint("    arr: [8]%;", ty));
+    array_add(*ln, fmt.sprint("    list: [..]%;", ty));
+    array_add(*ln, "    defer array_free(*list);");
+    array_add(*ln, fmt.sprint("    st: S%;", k));
+    array_add(*ln, fmt.sprint("    fl: E%;", k));
+    array_add(*ln, "    outer: for < i in 0..<n {");
+    ex1 := gen_expr(r, ty, 3, false);
+    array_add(*ln, fmt.sprint("        x = %;", ex1));
+    ex2 := gen_expr(r, ty, 2, false);
+    array_add(*ln, fmt.sprint("        arr[i %% 8] = %;", ex2));
+    array_add(*ln, "        array_add(*list, x);");
+    c1 := gen_cond(r, ty);
+    array_add(*ln, fmt.sprint("        if % { fl = fl | .B; } else { fl = fl ^ .A; }", c1));
+    array_add(*ln, "        for j in 0..<3 {");
+    c2 := gen_cond(r, ty);
+    array_add(*ln, fmt.sprint("            if j == i %% 3 && % { continue outer; }", c2));
+    rn := random.int_between(r, 0, 20);
+    array_add(*ln, fmt.sprint("            if i == % && j == 2 { break outer; }", rn));
+    array_add(*ln, "        }");
+    ex3 := gen_expr(r, ty, 1, false);
+    array_add(*ln, fmt.sprint("        y = h%(times = i %% 3, v = m%(y, %), s = *st);", k, k, ex3));
+    array_add(*ln, "    }");
+    array_add(*ln, fmt.sprint("    for v in list { y = y % v; }", op));
+    array_add(*ln, "    i := n;");
+    ex4 := gen_expr(r, ty, 2, false);
+    array_add(*ln, fmt.sprint("    return % % cast(%) list.count % cast(%) cast(s64) fl;", ex4, op, ty, op, ty));
+    array_add(*ln, "}");
+    return kit.join(ln, "\n");
+}
+
+bits_text :: (ty: string, v: string) -> string {
+    if str.equal(ty, "f64") { return fmt.sprint("bits64(%)", v); }
+    if str.equal(ty, "f32") { return fmt.sprint("cast(u64) bits32(%)", v); }
+    return fmt.sprint("cast(u64) %", v);
+}
+
+gen_program :: (seed: s64) -> string {
+    r := random.make(seed);
+    rp := *r;
+    out: [..]string;
+    body: [..]string;
+    array_add(*out, fmt.sprint("// meta_fuzz seed %", seed));
+    array_add(*out, "#load \"print.joy\";");
+    array_add(*out, "");
+    array_add(*out, "bits64 :: (v: f64) -> u64 { return (cast(*u64) *v).*; }");
+    array_add(*out, "bits32 :: (v: f32) -> u32 { return (cast(*u32) *v).*; }");
+    array_add(*out, "");
+    array_add(*body, "main :: () -> s64 {");
+    array_add(*body, "    bad := 0;");
+    types: [10]string;
+    types[0] = "s8"; types[1] = "u8"; types[2] = "s16"; types[3] = "u16"; types[4] = "s32";
+    types[5] = "u32"; types[6] = "s64"; types[7] = "u64"; types[8] = "f32"; types[9] = "f64";
+    count := random.int_between(rp, 2, 4);
+    for k in 0..<count {
+        ty := types[cast(s64) random.below(rp, 10)];
+        proc := "";
+        if random.next_f64(rp) < 0.5 {
+            proc = gen_procedure(rp, k, ty);
+        } else {
+            proc = gen_procedure2(rp, k, ty);
+        }
+        array_add(*out, proc);
+        lit1 := gen_literal(rp, ty);
+        lit2 := gen_literal(rp, ty);
+        narg := random.int_between(rp, 0, 40);
+        args := fmt.sprint("%, %, %", lit1, lit2, narg);
+        array_add(*out, fmt.sprint("K% :: #run f%(%);", k, k, args));
+        array_add(*out, "");
+        bc := bits_text(ty, fmt.sprint("c%", k));
+        br := bits_text(ty, fmt.sprint("r%", k));
+        array_add(*body, fmt.sprint("    c%: % = K%;", k, ty, k));
+        array_add(*body, fmt.sprint("    r% := f%(%);", k, k, args));
+        array_add(*body, fmt.sprint("    print_hex(%); print(\" \"); print_hex(%); print(\"\\n\");", bc, br));
+        array_add(*body, fmt.sprint("    if % != % { bad = 1; }", bc, br));
+    }
+    array_add(*body, "    return bad;");
+    array_add(*body, "}");
+    array_add(*body, "");
+    for s in body { array_add(*out, s); }
+    return kit.join(out, "\n");
+}
+
+py_bytes_repr :: (s: string) -> string {
+    has_s := false;
+    has_d := false;
+    for c in s {
+        if c == #char "'" { has_s = true; }
+        if c == #char "\"" { has_d = true; }
+    }
+    q: u8 = #char "'";
+    if has_s && !has_d { q = #char "\""; }
+    b: str.Builder;
+    str.append_byte(*b, #char "b");
+    str.append_byte(*b, q);
+    hexd := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" { str.append(*b, "\\\\"); }
+        else if c == q { str.append_byte(*b, #char "\\"); str.append_byte(*b, q); }
+        else if c == 9 { str.append(*b, "\\t"); }
+        else if c == 10 { str.append(*b, "\\n"); }
+        else if c == 13 { str.append(*b, "\\r"); }
+        else if c >= 32 && c < 127 { str.append_byte(*b, c); }
+        else {
+            str.append(*b, "\\x");
+            str.append_byte(*b, hexd[c >> 4]);
+            str.append_byte(*b, hexd[c & 15]);
+        }
+    }
+    str.append_byte(*b, q);
+    return str.to_string(*b);
+}
+
+slice_up_to :: (s: string, n: s64) -> string {
+    if s.count <= n { return s; }
+    return s[0..<n];
+}
+
+concat2 :: (a: string, b: string) -> string {
+    c: str.Builder;
+    str.append(*c, a);
+    str.append(*c, b);
+    return str.to_string(*c);
+}
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    WORK_DIR = kit.path(ROOT, "tests", "work", "meta_fuzz");
+    PRINT_FILE = kit.path(ROOT, "tests", "joy2", "meta", "lib", "print.joy");
+    o := kit.options();
+    joyc_opt := kit.option(*o, "--joyc", "");
+    count := kit.int_option(*o, "--count", 200);
+    seed_start := kit.int_option(*o, "--seed", 1);
+    timeout_sec := kit.int_option(*o, "--timeout", 60);
+    jobs_opt := kit.int_option(*o, "--jobs", -1);
+    kit.rest(*o);
+    workers := jobs_opt;
+    if workers < 0 { workers = kit.cpu_count(); }
+    joyc := joyc_opt;
+    if joyc.count == 0 {
+        joyc = kit.path(ROOT, "build", "joyc", kit.exe_name("joyc"));
+    } else if !kit.is_absolute(joyc) {
+        joyc = os.join(os.current_directory(), joyc);
+    }
+    jobs: [..]SeedJob;
+    if count > 0 { kit.make_dirs(WORK_DIR); }
+    for i in 0..<count {
+        sd := seed_start + i;
+        jb: SeedJob;
+        jb.seed = sd;
+        jb.work = os.join(WORK_DIR, fmt.sprint("s%", sd));
+        jb.src = os.join(jb.work, "p.joy");
+        jb.exe = os.join(jb.work, "p.exe");
+        jb.status = 0;
+        kit.remove_tree(jb.work);
+        kit.make_dirs(jb.work);
+        kit.copy_file(PRINT_FILE, os.join(jb.work, "print.joy"));
+        kit.write(jb.src, gen_program(sd));
+        array_add(*jobs, jb);
+    }
+    if jobs.count > 0 {
+        build_cmds: [..]os.Command;
+        for jb in jobs {
+            c: os.Command;
+            cw: [..]string;
+            array_add(*cw, joyc);
+            array_add(*cw, "build");
+            array_add(*cw, "-o");
+            array_add(*cw, jb.exe);
+            array_add(*cw, jb.src);
+            c.words = cw;
+            c.directory = jb.work;
+            c.timeout_ms = timeout_sec * 1000;
+            c.input = "";
+            array_add(*build_cmds, c);
+        }
+        build_res := os.run_processes(build_cmds, workers);
+        for r, i in build_res {
+            if r.timed_out {
+                jobs[i].status = 1;
+                jobs[i].err = fmt.sprint("timed out after % s", timeout_sec);
+            } else if r.exit_code != 0 {
+                combined := concat2(r.output, r.errors);
+                jobs[i].status = 1;
+                jobs[i].err = fmt.sprint("build exit %: %", r.exit_code, py_bytes_repr(slice_up_to(combined, 300)));
+            }
+        }
+        exe_cmds: [..]os.Command;
+        exe_which: [..]s64;
+        for jb, i in jobs {
+            if jb.status != 0 { continue; }
+            c: os.Command;
+            cw: [..]string;
+            array_add(*cw, jb.exe);
+            c.words = cw;
+            c.directory = jb.work;
+            c.timeout_ms = timeout_sec * 1000;
+            c.input = "";
+            array_add(*exe_cmds, c);
+            array_add(*exe_which, i);
+        }
+        if exe_cmds.count > 0 {
+            exe_res := os.run_processes(exe_cmds, workers);
+            for r, j in exe_res {
+                idx := exe_which[j];
+                if r.timed_out {
+                    jobs[idx].status = 1;
+                    jobs[idx].err = fmt.sprint("timed out after % s", timeout_sec);
+                } else {
+                    jobs[idx].exe_exit = r.exit_code;
+                    jobs[idx].exe_out = r.output;
+                    jobs[idx].status = 2;
+                }
+            }
+        }
+        run_cmds: [..]os.Command;
+        run_which: [..]s64;
+        for jb, i in jobs {
+            if jb.status != 2 { continue; }
+            c: os.Command;
+            cw: [..]string;
+            array_add(*cw, joyc);
+            array_add(*cw, "run");
+            array_add(*cw, jb.src);
+            c.words = cw;
+            c.directory = jb.work;
+            c.timeout_ms = timeout_sec * 1000;
+            c.input = "";
+            array_add(*run_cmds, c);
+            array_add(*run_which, i);
+        }
+        if run_cmds.count > 0 {
+            run_res := os.run_processes(run_cmds, workers);
+            for r, j in run_res {
+                idx := run_which[j];
+                if r.timed_out {
+                    jobs[idx].status = 1;
+                    jobs[idx].err = fmt.sprint("timed out after % s", timeout_sec);
+                } else {
+                    jobs[idx].run_exit = r.exit_code;
+                    jobs[idx].run_out = r.output;
+                    jobs[idx].run_err = r.errors;
+                    jobs[idx].status = 3;
+                }
+            }
+        }
+        for i in 0..<jobs.count {
+            if jobs[i].status != 3 { continue; }
+            if jobs[i].exe_exit != 0 {
+                jobs[i].status = 1;
+                jobs[i].err = fmt.sprint(".exe exit % (a #run value differs): %", jobs[i].exe_exit,
+                                         py_bytes_repr(slice_up_to(jobs[i].exe_out, 300)));
+            } else if jobs[i].run_exit != 0 {
+                combined := concat2(jobs[i].run_out, jobs[i].run_err);
+                jobs[i].status = 1;
+                jobs[i].err = fmt.sprint("joyc run exit %: %", jobs[i].run_exit,
+                                         py_bytes_repr(slice_up_to(combined, 300)));
+            } else if !str.equal(jobs[i].exe_out, jobs[i].run_out) {
+                jobs[i].status = 1;
+                jobs[i].err = "joyc run output differs from the .exe";
+            }
+        }
+    }
+    failed := 0;
+    for jb in jobs {
+        if jb.status == 1 {
+            failed += 1;
+            kit.copy_file(os.join(jb.work, "p.joy"), os.join(WORK_DIR, fmt.sprint("fail_%", jb.seed)));
+            print("FAIL seed %: %\n", jb.seed, jb.err);
+        } else {
+            kit.remove_tree(jb.work);
+        }
+    }
+    print("meta_fuzz: % programs, % passed, % failed\n", jobs.count, jobs.count - failed, failed);
+    if failed == 0 { return 0; }
+    return 1;
+}

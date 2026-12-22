@@ -1,0 +1,536 @@
+// load.joy: reads the program's files and modules, lexes and parses them
+// (docs/language/joy1.md, sections 4 and 12; docs/plan/joyc-front-end.md).
+//
+// The files given on the command line form module 0. A "#load" file is
+// read relative to the file that loads it and joins that file's module.
+// "name :: #import "dir";" makes the folder dir, relative to the file, a
+// module: its .joy files in name order. A file is loaded once and a folder
+// is one module, both by full path. Modules are imported depth first after
+// their importer is parsed; a module that is still being imported means an
+// import cycle. This follows joy1 (src/joy1/module.joy), with the same
+// messages and positions.
+
+MAX_MODULES :: 1024;
+module_dirs: [MAX_MODULES]*u8;      // full path of the folder; null for module 0
+module_states: [MAX_MODULES]u8;     // 0 not imported yet, 1 importing, 2 done
+
+// Reads the file at path into module m and lexes it. Returns false if it
+// cannot be read. A file that is already loaded is not read again.
+load_file :: (m: s64, path: *u8) -> bool {
+    full := path_full(path);
+    if full == null { return false; }
+    for i in 0..<src_count {
+        if same_cstr(src_files[i].full, full) { return true; }
+    }
+    t0 := tm_now();
+    text, len := file_read(path);
+    t0 = tm_add(TM_READ, t0);
+    if text == null { return false; }
+    if src_count == MAX_FILES {
+        write_error("joy: error: too many files\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    f := cast(*SrcFile) arena_alloc(*misc, size_of(SrcFile));
+    f.path = path;
+    f.full = full;
+    f.text = text;
+    f.len = len;
+    f.module = cast(u32) m;
+    src_files[src_count] = f;
+    src_count += 1;
+    lex_file(src_count - 1);
+    tm_add(TM_LEX, t0);
+    return true;
+}
+
+// Reads the files given on the command line and everything they load and
+// import, then the runtime module. Exits with code 2 if one of them cannot
+// be read.
+load_program :: (paths: **u8, count: s64) {
+    module_count = 1;
+    for i in 0..<count {
+        if !load_file(0, paths[i]) { fail_read(paths[i]); }
+    }
+    parse_module(0);
+    import_modules(0);
+    load_runtime();
+}
+
+// The runtime module (docs/plan/joyc-language.md, "The implicit context"):
+// the .joy files of the folder lib/runtime, found from the folder of
+// joyc.exe up. Every program gets it. Every other module sees its names
+// after its own (check.joy, ck_lookup).
+rt_module: s64;
+
+// Finds the folder lib/runtime and makes it a module (rt_module), or
+// uses the module of that folder if a program imported it. Stops if
+// the folder is not found.
+load_runtime :: () {
+    dir := lib_find("runtime");
+    if dir == null {
+        write_error("joy: error: cannot find lib/runtime in the folder of joy or a folder above it\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    // A program may import the folder itself; it is one module.
+    rt_module = find_module(dir);
+    if rt_module < 0 { rt_module = new_module(dir, 0); }
+}
+
+// The folder lib/<name> of joyc's library with at least one .joy file,
+// found from the folder of joyc.exe up, or null. lib/runtime and lib/build
+// are there.
+lib_find :: (name: *u8) -> *u8 {
+    buf := exe_path();
+    if buf == null { return null; }
+    n := cstr_len(buf);
+    // buf[0 ..< n] becomes the folder of joyc.exe, with its last separator.
+    while n > 0 && buf[n - 1] != #char "\\" && buf[n - 1] != #char "/" { n -= 1; }
+    k := cstr_len(name);
+    while n > 0 {
+        dir := arena_alloc(*misc, n + k + 5);
+        for i in 0..<n { dir[i] = buf[i]; }
+        dir[n] = #char "l";
+        dir[n + 1] = #char "i";
+        dir[n + 2] = #char "b";
+        dir[n + 3] = #char "/";
+        for i in 0..<k { dir[n + 4 + i] = name[i]; }
+        dir[n + 4 + k] = 0;
+        found, count := list_joy_files(dir);
+        if count > 0 { return dir; }
+        n -= 1;
+        while n > 0 && buf[n - 1] != #char "\\" && buf[n - 1] != #char "/" { n -= 1; }
+    }
+    return null;
+}
+
+// Parses the files of module m, and the files their #load lines add.
+parse_module :: (m: s64) {
+    i := 0;
+    while i < src_count {
+        f := src_files[i];
+        if cast(s64) f.module == m {
+            t0 := tm_now();
+            parse_file(i);
+            tm_add(TM_PARSE, t0);
+            d := f.decls;
+            while d != 0 {
+                if nodes[d].kind == .D_LOAD {
+                    t := cast(s64) nodes[d].tok;
+                    path := path_join(f.path, strings[tokens[t + 1].val].data);
+                    if !load_file(m, path) {
+                        err_begin(t, 301);
+                        err_text("cannot read file '");
+                        err_text(path);
+                        err_text("'");
+                        err_finish();
+                    }
+                }
+                d = nodes[d].next;
+            }
+        }
+        i += 1;
+    }
+}
+
+// Imports the modules that module m imports, and theirs, depth first.
+import_modules :: (m: s64) {
+    module_states[m] = 1;
+    for i in 0..<src_count {
+        f := src_files[i];
+        if cast(s64) f.module != m { continue; }
+        d := f.decls;
+        while d != 0 {
+            if nodes[d].kind == .D_IMPORT {
+                t := cast(s64) nodes[d].tok;
+                dir := import_dir(f.path, strings[tokens[t + 3].val].data);
+                target := find_module(dir);
+                if target < 0 {
+                    target = new_module(dir, t);
+                } else if module_states[target] == 1 {
+                    error_at(t, 303, "import cycle: this module is already being imported");
+                }
+                if target >= 0 { nodes[d].c = cast(u32) (target + 1); }
+            }
+            d = nodes[d].next;
+        }
+    }
+    module_states[m] = 2;
+}
+
+// The folder of "#import "name"" in the file at path: the folder name
+// relative to the file when it has .joy files, otherwise joyc's library
+// folder lib/<name> when that has them (lib/build: "build :: #import
+// "build";"), otherwise the relative folder, for its error.
+import_dir :: (path: *u8, name: *u8) -> *u8 {
+    dir := path_join(path, name);
+    found, count := list_joy_files(dir);
+    if count > 0 { return dir; }
+    lib := lib_find(name);
+    if lib != null { return lib; }
+    package := pkg_dir(name);
+    if package != null { return package; }
+    return dir;
+}
+
+// --- Packages (docs/plan/packages-and-builds.md) ---
+//
+// The joy.lock of the current folder, which "joy get" writes (lib/pkg),
+// names the version of each package with a line "package <name> <version>
+// <commit> <sha256> <url>"; a line it cannot read stops the build. An
+// import of such a name, when no folder of that name is next to the
+// importing file and joyc's library has none (so a package cannot replace
+// a library module), is the package: the folder
+// vendor/<name> that "joy vendor" made, when vendor/<name>.sha holds the
+// same SHA-256 (else the build stops), or else the folder <sha256> of the
+// store (pkg_store), when <sha256>.ok says
+// it is complete. A package's joy.pkg may
+// say "needs <action> <what>"; each must have a line "grant <name> <action>
+// <what> <sha256>" in joy.lock for that content, or the build stops.
+
+MAX_PACKAGES :: 256;
+pkg_read_done: bool;
+pkg_count: s64;
+pkg_names: [MAX_PACKAGES]*u8;
+pkg_shas: [MAX_PACKAGES]*u8;
+pkg_checked: [MAX_PACKAGES]bool;
+pkg_full_dirs: [MAX_PACKAGES]*u8;   // the full path of the folder a build uses, once imported
+pkg_lock_words: **u8;           // the words of joy.lock, zero-ended, a null after each line
+pkg_lock_count: s64;
+
+// The folder of package name of joy.lock, after checking its rights, or
+// null when joy.lock has no such package. Stops when the folder is missing.
+pkg_dir :: (name: *u8) -> *u8 {
+    pkg_read_lock();
+    for i in 0..<pkg_count {
+        if !same_cstr(pkg_names[i], name) { continue; }
+        dir := pkg_cat("vendor/", name);
+        vendored, vendored_count := list_joy_files(dir);
+        if vendored_count > 0 {
+            mark, mark_len := file_read(pkg_cat(dir, ".sha"));
+            if mark == null || mark_len < 64 || !pkg_same_bytes(mark, pkg_shas[i], 64) {
+                write_error(pkg_cat(pkg_cat("joy: error: vendor/", name), " is not the version of joy.lock; run 'joy vendor'\n"));
+                exit(EXIT_FILE_ERROR);
+            }
+        } else {
+            dir = pkg_cat(pkg_cat(pkg_store(), PATH_SEPARATOR), pkg_shas[i]);
+            stored, stored_count := list_joy_files(dir);
+            done, done_len := file_read(pkg_cat(dir, ".ok"));
+            if stored_count <= 0 || done == null {
+                write_error(pkg_cat(pkg_cat(pkg_cat("joy: error: package '", name), pkg_cat("' of joy.lock is not in the store (", dir)),
+                    "); run 'joy get'\n"));
+                exit(EXIT_FILE_ERROR);
+            }
+        }
+        if !pkg_checked[i] {
+            pkg_checked[i] = true;
+            pkg_full_dirs[i] = path_full(dir);
+            pkg_check_needs(name, pkg_shas[i], dir);
+        }
+        return dir;
+    }
+    return null;
+}
+
+// Reads joy.lock of the current folder once, if there is one: its words,
+// and the name and SHA-256 of each package line.
+pkg_read_lock :: () {
+    if pkg_read_done { return; }
+    pkg_read_done = true;
+    text, n := file_read("joy.lock");
+    if text == null { return; }
+    pkg_lock_words, pkg_lock_count = pkg_words(text, n);
+    i := 0;
+    line := 1;
+    while i < pkg_lock_count {
+        w := pkg_lock_words;
+        if w[i] != null && w[i][0] != #char "#" && !pkg_lock_line(i) {
+            write_error(pkg_cat(pkg_cat("joy: error: joy.lock:", pkg_number(line)), ": not a joy.lock line; run 'joy get'\n"));
+            exit(EXIT_FILE_ERROR);
+        }
+        while i < pkg_lock_count && pkg_lock_words[i] != null { i += 1; }
+        i += 1;
+        line += 1;
+    }
+}
+
+// Reads the line of joy.lock that starts at word i: a package line adds
+// a package. Gives false for a line that is not a package line with a
+// good name and a SHA-256, nor a grant line, or for too many packages.
+pkg_lock_line :: (i: s64) -> bool {
+    w := pkg_lock_words;
+    if same_cstr(w[i], "grant") { return pkg_line_has(w, i, 5) && pkg_good_name(w[i + 1]) && pkg_is_sha(w[i + 4]); }
+    if !same_cstr(w[i], "package") || !pkg_line_has(w, i, 6) { return false; }
+    if !pkg_good_name(w[i + 1]) || !pkg_is_sha(w[i + 4]) || pkg_count == MAX_PACKAGES { return false; }
+    pkg_names[pkg_count] = w[i + 1];
+    pkg_shas[pkg_count] = w[i + 4];
+    pkg_count += 1;
+    return true;
+}
+
+// Whether s can name a package: 1 to 64 letters, digits, '_' and '-'.
+pkg_good_name :: (s: *u8) -> bool {
+    n := cstr_len(s);
+    if n == 0 || n > 64 { return false; }
+    for k in 0..<n {
+        c := s[k];
+        ok := (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z") || (c >= #char "0" && c <= #char "9") ||
+              c == #char "_" || c == #char "-";
+        if !ok { return false; }
+    }
+    return true;
+}
+
+// Whether s is a SHA-256 in 64 lowercase hex digits.
+pkg_is_sha :: (s: *u8) -> bool {
+    if cstr_len(s) != 64 { return false; }
+    for k in 0..<64 {
+        c := s[k];
+        if !((c >= #char "0" && c <= #char "9") || (c >= #char "a" && c <= #char "f")) { return false; }
+    }
+    return true;
+}
+
+// The decimal text of n, n >= 0.
+pkg_number :: (n: s64) -> *u8 {
+    digits: [24]u8;
+    k := 0;
+    v := n;
+    while true {
+        digits[k] = cast(u8) (v % 10) + #char "0";
+        k += 1;
+        v /= 10;
+        if v == 0 { break; }
+    }
+    out := arena_alloc(*misc, k + 1);
+    for j in 0..<k { out[j] = digits[k - 1 - j]; }
+    out[k] = 0;
+    return out;
+}
+
+// The words of text, n bytes, split at spaces, tabs and line ends, each
+// zero-ended in place, with a null after the words of each line; and
+// their count with the nulls.
+pkg_words :: (text: *u8, n: s64) -> **u8, s64 {
+    words := cast(**u8) arena_alloc(*misc, (n + 2) * 8);
+    count := 0;
+    i := 0;
+    while i < n {
+        c := text[i];
+        if c == #char "\n" {
+            words[count] = null;
+            count += 1;
+            text[i] = 0;
+            i += 1;
+        } else if c == #char " " || c == #char "\t" || c == #char "\r" {
+            text[i] = 0;
+            i += 1;
+        } else {
+            words[count] = *text[i];
+            count += 1;
+            while i < n && text[i] != #char " " && text[i] != #char "\t" && text[i] != #char "\r" && text[i] != #char "\n" { i += 1; }
+        }
+    }
+    words[count] = null;
+    return words, count + 1;
+}
+
+// Stops the build when the joy.pkg of package name (content sha, in
+// folder dir) needs a right that joy.lock does not grant for that content.
+pkg_check_needs :: (name: *u8, sha: *u8, dir: *u8) {
+    text, n := file_read(pkg_cat(dir, "/joy.pkg"));
+    if text == null { return; }
+    words, count := pkg_words(text, n);
+    i := 0;
+    while i < count {
+        if pkg_line_has(words, i, 3) && same_cstr(words[i], "needs") && !pkg_granted(name, words[i + 1], words[i + 2], sha) {
+            what := pkg_cat(pkg_cat(words[i + 1], " "), words[i + 2]);
+            write_error(pkg_cat(pkg_cat(pkg_cat("joy: error: package '", name), pkg_cat("' needs the right '", what)),
+                pkg_cat(pkg_cat("', which joy.lock does not grant for this version; add 'grant ", name),
+                    pkg_cat(pkg_cat(" ", what), "' to joy.pkg and run 'joy get'\n"))));
+            exit(EXIT_FILE_ERROR);
+        }
+        while i < count && words[i] != null { i += 1; }
+        i += 1;
+    }
+}
+
+// Whether joy.lock has the line "grant <name> <action> <what> <sha>".
+pkg_granted :: (name: *u8, action: *u8, what: *u8, sha: *u8) -> bool {
+    i := 0;
+    while i < pkg_lock_count {
+        w := pkg_lock_words;
+        if pkg_line_has(w, i, 5) && same_cstr(w[i], "grant") && same_cstr(w[i + 1], name) && same_cstr(w[i + 2], action) &&
+                same_cstr(w[i + 3], what) && same_cstr(w[i + 4], sha) {
+            return true;
+        }
+        while i < pkg_lock_count && pkg_lock_words[i] != null { i += 1; }
+        i += 1;
+    }
+    return false;
+}
+
+// Whether the line that starts at words[i] has at least n words.
+pkg_line_has :: (words: **u8, i: s64, n: s64) -> bool {
+    for k in 0..<n {
+        if words[i + k] == null { return false; }
+    }
+    return true;
+}
+
+// The name of a package's file in the program's output (dbg_path):
+// "packages\<name>\<path in the package>", the same wherever the store or
+// vendor/ is (PKG-2); or null for a file of no package.
+pkg_display :: (path: *u8) -> *u8 {
+    full := path_full(path);
+    if full == null { return null; }
+    for i in 0..<pkg_count {
+        dir := pkg_full_dirs[i];
+        if dir == null { continue; }
+        n := cstr_len(dir);
+        if cstr_len(full) <= n + 1 || dbg_fold(full[n]) != 92 { continue; }
+        same := true;
+        for k in 0..<n {
+            if dbg_fold(full[k]) != dbg_fold(dir[k]) { same = false; }
+        }
+        if same { return pkg_cat(pkg_cat(pkg_cat("packages\\", pkg_names[i]), "\\"), *full[n + 1]); }
+    }
+    return null;
+}
+
+// Whether the first n bytes of a and b are the same.
+pkg_same_bytes :: (a: *u8, b: *u8, n: s64) -> bool {
+    for k in 0..<n {
+        if a[k] != b[k] { return false; }
+    }
+    return true;
+}
+
+// a followed by b, a new zero-ended string.
+pkg_cat :: (a: *u8, b: *u8) -> *u8 {
+    n := cstr_len(a);
+    k := cstr_len(b);
+    result := arena_alloc(*misc, n + k + 1);
+    for i in 0..<n { result[i] = a[i]; }
+    for i in 0..<k { result[n + i] = b[i]; }
+    result[n + k] = 0;
+    return result;
+}
+
+// The module of folder dir, or -1 if it is not loaded yet.
+find_module :: (dir: *u8) -> s64 {
+    full := path_full(dir);
+    if full == null { return -1; }
+    for k in 1..<module_count {
+        if same_cstr(module_dirs[k], full) { return k; }
+    }
+    return -1;
+}
+
+// Loads, parses and imports the folder dir as a new module. Returns its
+// index, or -1 after an error at token t.
+new_module :: (dir: *u8, t: s64) -> s64 {
+    full := path_full(dir);
+    count := 0;
+    paths: **u8 = null;
+    if full != null { paths, count = list_joy_files(dir); }
+    if full == null || count < 0 {
+        err_begin(t, 302);
+        err_text("cannot read folder '");
+        err_text(dir);
+        err_text("'");
+        err_finish();
+        return -1;
+    }
+    if module_count == MAX_MODULES {
+        write_error("joy: error: too many modules\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    m := module_count;
+    module_count += 1;
+    module_dirs[m] = full;
+    for i in 0..<count {
+        if !load_file(m, paths[i]) { fail_read(paths[i]); }
+    }
+    parse_module(m);
+    import_modules(m);
+    return m;
+}
+
+// --- Paths and folders ---
+
+// The folder part of base (up to its last '/' or '\') followed by name.
+path_join :: (base: *u8, name: *u8) -> *u8 {
+    d := cstr_len(base);
+    while d > 0 && base[d - 1] != #char "/" && base[d - 1] != #char "\\" { d -= 1; }
+    n := cstr_len(name);
+    result := arena_alloc(*misc, d + n + 1);
+    for i in 0..<d { result[i] = base[i]; }
+    for i in 0..<n { result[d + i] = name[i]; }
+    return result;
+}
+
+MAX_FOLDER_FILES :: 4096;
+
+// Whether the zero-ended string s is longer than end and ends in it.
+ends_in :: (s: *u8, end: *u8) -> bool {
+    n := cstr_len(s);
+    k := cstr_len(end);
+    return n > k && same_cstr(*s[n - k], end);
+}
+
+// Whether the file of a folder is for the build's target (D26): a name
+// that ends in _windows.joy, _linux.joy, _macos.joy or _wasi.joy is for that
+// system only.
+for_target :: (name: *u8) -> bool {
+    if ends_in(name, "_windows.joy") { return target_os == TARGET_WINDOWS; }
+    if ends_in(name, "_linux.joy") { return target_os == TARGET_LINUX; }
+    if ends_in(name, "_macos.joy") { return target_os == TARGET_MACOS; }
+    if ends_in(name, "_wasi.joy") { return target_os == TARGET_WASI; }
+    return true;
+}
+
+// The paths "dir/<name>" of the files in folder dir whose names end in
+// ".joy" and that are for the target, sorted by name byte by byte, and
+// their count; the count is -1 if the folder cannot be read.
+list_joy_files :: (dir: *u8) -> **u8, s64 {
+    files, file_count := folder_files(dir);
+    if file_count < 0 { return null, -1; }
+    found_paths := cast(**u8) arena_alloc(*misc, (file_count + 1) * 8);
+    count := 0;
+    folder := pkg_cat(dir, "/");
+    for i in 0..<file_count {
+        // "*.joy" of Windows also matches longer endings such as ".joyx".
+        if ends_in(files[i], ".joy") && for_target(files[i]) {
+            found_paths[count] = pkg_cat(folder, files[i]);
+            count += 1;
+        }
+    }
+    // Insertion sort by the name; the folder part is the same for all.
+    for i in 1..<count {
+        j := i;
+        while j > 0 && cstr_compare(found_paths[j - 1], found_paths[j]) > 0 {
+            x := found_paths[j];
+            found_paths[j] = found_paths[j - 1];
+            found_paths[j - 1] = x;
+            j -= 1;
+        }
+    }
+    return found_paths, count;
+}
+
+// Stops: a folder has more than MAX_FOLDER_FILES files.
+too_many_files :: () {
+    write_error("joy: error: too many files in one folder\n");
+    exit(EXIT_FILE_ERROR);
+}
+
+// Compares two 0-terminated texts byte by byte: -1, 0 or 1.
+cstr_compare :: (a: *u8, b: *u8) -> s64 {
+    i := 0;
+    while a[i] == b[i] {
+        if a[i] == 0 { return 0; }
+        i += 1;
+    }
+    if a[i] < b[i] { return -1; }
+    return 1;
+}

@@ -1,0 +1,696 @@
+// Compares joyc's checker with joy1 on a corpus (milestone 2.1).
+//
+// For each program the script runs "joy1 <out.asm> <files>" and
+// "joyc check <files>". They must agree on accept or reject, and for a
+// rejected program the first error must be in the same file and on the same
+// line. A test file whose first line is "// error: N" must also have its
+// first error on line N (of any file, as tests/run_joy0_tests.py). Column
+// and message differences are listed too, as notes. Every difference is
+// printed.
+//
+// Known joy1 bugs, where joyc is right and joy1 is not, are not hidden:
+// each has a small repro program (KNOWN below) that runs with the corpus,
+// and its difference is printed as KNOWN. It passes only while joyc gives
+// the stated result; any other difference is a DIFF.
+//
+// The corpus:
+//     tests/joy0/*.joy (not the "// Joy-0 only:" tests) and tests/joy1/*.joy
+//     src/boot0 + src/joy1, as one program (joy1 itself)
+//     the joyc sources given by --joyc-src, as one program
+//     big10k.joy and big100k.joy (../joy-tools/bench-src)
+//     the wrong and fixed examples of docs/errors/E04xx..E07xx.md
+//     the repros of the known joy1 bugs (KNOWN)
+//
+// Usage: joy run tests/joyc/check_corpus.joy --joyc build/joyc/joyc.exe
+//     [--joyc-src F1 F2 ...] [--joy1 build/joy1.exe] [--work DIR] [--notes]
+// Without --joyc-src the joyc program is src/joyc/*.joy.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+srt :: #import "std/sort";
+
+CcKnown :: struct {
+    name: string;
+    files_paths: [..]string;
+    files_texts: [..]string;
+    has_files: bool;
+    want_accept: bool;
+    want_code: string;
+    want_line: s64;
+    why: string;
+}
+
+CcCase :: struct {
+    name: string;
+    files: [..]string;
+    want_line: s64;
+    has_want: bool;
+}
+
+CcArgs :: struct {
+    joyc: string;
+    joy1: string;
+    work: string;
+    joyc_src: [..]string;
+    notes: bool;
+}
+
+CcBlock :: struct {
+    kind: string;
+    path: string;
+    line: s64;
+    has_line: bool;
+    text: string;
+}
+
+CcFirst :: struct {
+    ok: bool;
+    file: string;
+    line: string;
+    col: string;
+    code: string;
+    has_code: bool;
+    msg: string;
+    full: string;
+}
+
+CcEval :: struct {
+    name: string;
+    j1_code: s64;
+    jc_code: s64;
+    diffs: [..]string;
+    notes: [..]string;
+}
+
+cc_cat :: (a: string, b: string) -> string {
+    out: str.Builder;
+    str.append(*out, a);
+    str.append(*out, b);
+    return str.to_string(*out);
+}
+
+cc_cat3 :: (a: string, b: string, c: string) -> string {
+    out: str.Builder;
+    str.append(*out, a);
+    str.append(*out, b);
+    str.append(*out, c);
+    return str.to_string(*out);
+}
+
+cc_decode_utf8 :: (s: string) -> string {
+    out: str.Builder;
+    at := 0;
+    while at < s.count {
+        r, n, good := str.decode_checked(s, at);
+        if good {
+            str.append(*out, s[at..<at + n]);
+        } else {
+            str.append_byte(*out, 0xEF);
+            str.append_byte(*out, 0xBF);
+            str.append_byte(*out, 0xBD);
+        }
+        at += n;
+    }
+    return str.to_string(*out);
+}
+
+cc_decode_ascii :: (s: string) -> string {
+    out: str.Builder;
+    for c in s {
+        if c < 0x80 {
+            str.append_byte(*out, c);
+        } else {
+            str.append_byte(*out, 0xEF);
+            str.append_byte(*out, 0xBF);
+            str.append_byte(*out, 0xBD);
+        }
+    }
+    return str.to_string(*out);
+}
+
+cc_repr_str :: (s: string) -> string {
+    has_single := false;
+    has_double := false;
+    for c in s {
+        if c == #char "'" { has_single = true; }
+        if c == #char "\"" { has_double = true; }
+    }
+    quote: u8 = #char "'";
+    if has_single && !has_double { quote = #char "\""; }
+    out: str.Builder;
+    str.append_byte(*out, quote);
+    hexdigits := "0123456789abcdef";
+    for c in s {
+        if c == #char "\\" {
+            str.append(*out, "\\\\");
+        } else if c == 9 {
+            str.append(*out, "\\t");
+        } else if c == 10 {
+            str.append(*out, "\\n");
+        } else if c == 13 {
+            str.append(*out, "\\r");
+        } else if c == quote {
+            str.append_byte(*out, #char "\\");
+            str.append_byte(*out, c);
+        } else if c < 0x20 || c == 0x7F {
+            str.append(*out, "\\x");
+            str.append_byte(*out, hexdigits[c >> 4]);
+            str.append_byte(*out, hexdigits[c & 15]);
+        } else {
+            str.append_byte(*out, c);
+        }
+    }
+    str.append_byte(*out, quote);
+    return str.to_string(*out);
+}
+
+cc_read_text :: (p: string) -> string {
+    s := kit.read(p);
+    return kit.replace(kit.unix_lines(s), "\r", "\n");
+}
+
+cc_is_py_space :: (c: u8) -> bool {
+    return c == #char " " || (c >= 9 && c <= 13) || (c >= 28 && c <= 31);
+}
+
+cc_py_strip :: (s: string) -> string {
+    a := 0;
+    e := s.count;
+    while a < e && cc_is_py_space(s[a]) { a += 1; }
+    while e > a && cc_is_py_space(s[e - 1]) { e -= 1; }
+    return s[a..<e];
+}
+
+cc_normcase :: (s: string) -> string {
+    out: str.Builder;
+    for c in s {
+        if c >= #char "A" && c <= #char "Z" { str.append_byte(*out, c + 32); }
+        else if c == #char "/" { str.append_byte(*out, #char "\\"); }
+        else { str.append_byte(*out, c); }
+    }
+    return str.to_string(*out);
+}
+
+cc_same_file :: (a: string, b: string) -> bool {
+    return str.equal(cc_normcase(kit.absolute(a)), cc_normcase(kit.absolute(b)));
+}
+
+cc_is_word_byte :: (c: u8) -> bool {
+    return (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z") ||
+           (c >= #char "0" && c <= #char "9") || c == #char "_" || c >= 0x80;
+}
+
+cc_sub_word :: (name: string, collapse: bool) -> string {
+    out: str.Builder;
+    prev_bad := false;
+    for c in name {
+        if cc_is_word_byte(c) {
+            str.append_byte(*out, c);
+            prev_bad = false;
+        } else {
+            if !collapse || !prev_bad { str.append_byte(*out, #char "_"); }
+            prev_bad = true;
+        }
+    }
+    return str.to_string(*out);
+}
+
+cc_split_ws :: (s: string) -> [..]string {
+    out: [..]string;
+    at := 0;
+    while at < s.count {
+        while at < s.count && cc_is_py_space(s[at]) { at += 1; }
+        if at >= s.count { break; }
+        end := at;
+        while end < s.count && !cc_is_py_space(s[end]) { end += 1; }
+        array_add(*out, s[at..<end]);
+        at = end;
+    }
+    return out;
+}
+
+// The line in a test's first line "// error: N", or -1; and whether its
+// second line is "// Joy-0 only:".
+cc_header :: (path: string) -> s64, bool {
+    data := kit.read(path);
+    nl := str.find_byte(data, 10);
+    first_raw := data;
+    rest := "";
+    if nl >= 0 {
+        first_raw = data[0..<nl];
+        rest = data[nl + 1..<data.count];
+    }
+    first := cc_py_strip(cc_decode_ascii(first_raw));
+    line := -1;
+    prefix := "// error: ";
+    if str.starts_with(first, prefix) && first.count > prefix.count {
+        tail := first[prefix.count..<first.count];
+        all_digits := true;
+        for c in tail {
+            if c < #char "0" || c > #char "9" { all_digits = false; }
+        }
+        if all_digits {
+            num, ok := str.to_int(tail);
+            if ok { line = num; }
+        }
+    }
+    nl2 := str.find_byte(rest, 10);
+    second_raw := rest;
+    if nl2 >= 0 { second_raw = rest[0..<nl2]; }
+    joy0_only := str.starts_with(second_raw, "// Joy-0 only:");
+    return line, joy0_only;
+}
+
+cc_first_error :: (text: string, err_re: kit.Regex) -> CcFirst {
+    fe: CcFirst;
+    for line in kit.lines(text) {
+        trimmed := cc_py_strip(line);
+        m := kit.match(err_re, trimmed);
+        if m.ok {
+            fe.ok = true;
+            fe.file = kit.group(m, trimmed, 1);
+            fe.line = kit.group(m, trimmed, 2);
+            fe.col = kit.group(m, trimmed, 3);
+            fe.has_code = kit.has_group(m, 4);
+            fe.code = kit.group(m, trimmed, 4);
+            fe.msg = kit.group(m, trimmed, 5);
+            fe.full = kit.group(m, trimmed, 0);
+            return fe;
+        }
+    }
+    return fe;
+}
+
+// Python's str of the first line of text.strip().splitlines()[:1].
+cc_first_line_list :: (text: string) -> string {
+    stripped := cc_py_strip(text);
+    ls := kit.lines(stripped);
+    if ls.count == 0 { return "[]"; }
+    return cc_cat3("[", cc_repr_str(ls[0]), "]");
+}
+
+cc_known_index :: (known: []CcKnown, name: string) -> s64 {
+    for k, i in known {
+        if str.equal(k.name, name) { return i; }
+    }
+    return -1;
+}
+
+cc_known_add :: (out: *[..]CcKnown, name: string, has_files: bool, want_accept: bool, want_code: string, want_line: s64, why: string, p0: string, t0: string, has_second: bool, p1: string, t1: string) {
+    kd: CcKnown;
+    kd.name = name;
+    kd.has_files = has_files;
+    if has_files {
+        array_add(*kd.files_paths, p0);
+        array_add(*kd.files_texts, t0);
+    }
+    if has_second {
+        array_add(*kd.files_paths, p1);
+        array_add(*kd.files_texts, t1);
+    }
+    kd.want_accept = want_accept;
+    kd.want_code = want_code;
+    kd.want_line = want_line;
+    kd.why = why;
+    array_add(out, kd);
+}
+
+cc_build_known :: () -> [..]CcKnown {
+    out: [..]CcKnown;
+    cc_known_add(*out, "known: array size wraps", true, false, "E0504", 2, "joy1 multiplies array sizes with no check; the size wraps to a negative number, so the local passes the 4,096-byte limit and joy1 accepts it", "main.joy", "main :: () -> s64 {\n    a: [2][0x7FFFFFFF][0x7FFFFFFF][0x7FFFFFFF]u8;\n    return 0;\n}\n", false, "", "");
+    cc_known_add(*out, "known: defer declares inside a block", true, false, "E0605", 3, "joy1 rejects a declaration only as the deferred statement itself, not inside a block, an if or a for in it (joy1.md section 9)", "main.joy", "main :: () -> s64 {\n    defer {\n        x := 1;\n    }\n    return 0;\n}\n", false, "", "");
+    cc_known_add(*out, "known: call of a module's procedure variable", true, true, "", 0, "joy1's check_call looks the name of geo.op up in the calling module: unknown name 'op'", "main.joy", "geo :: #import \"geo\";\nmain :: () -> s64 {\n    if geo.op == null { return 0; }\n    return geo.op(1);\n}\n", true, "geo/a.joy", "op: (s64) -> s64 = null;\n");
+    cc_known_add(*out, "known: signature checked in the wrong module", true, false, "E0423", 2, "joy1 works out geo.len's signature in the importing module: unknown type 'Vec' in geo/a.joy", "main.joy", "geo :: #import \"geo\";\nf: (geo.Vec) -> s64 = geo.len;\nmain :: () -> s64 {\n    return 0;\n}\n", true, "geo/a.joy", "Vec :: struct { x: s64; }\nlen :: (v: Vec) -> s64 { return v.x; }\n");
+    cc_known_add(*out, "known: m.CONST() wording", true, false, "E0519", 2, "joy1 looks N up in the calling module: unknown name 'N'; joyc says what N() says in N's own module: cannot call a value of type s64", "main.joy", "m :: #import \"lib\";\nmain :: () -> s64 { return m.N(); }\n", true, "lib/a.joy", "N :: 5;\n");
+    cc_known_add(*out, "E0424 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know member default values", "", "", false, "", "");
+    cc_known_add(*out, "E0425 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know union", "", "", false, "", "");
+    cc_known_add(*out, "E0504 wrong", false, false, "E0504", 2, "joy1 does not limit the size of a type (see 'array size wraps')", "", "", false, "", "");
+    cc_known_add(*out, "E0532 wrong", false, false, "E0532", 3, "joy1 has no depth limit; a little deeper it crashes on the stack", "", "", false, "", "");
+    cc_known_add(*out, "E0533 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know #c_abi", "", "", false, "", "");
+    cc_known_add(*out, "E0534 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know Type", "", "", false, "", "");
+    cc_known_add(*out, "E0535 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know named arguments", "", "", false, "", "");
+    cc_known_add(*out, "E0535 wrong", false, false, "E0535", 3, "not a joy1 bug: the example is Joy-2, and joy1 does not know named arguments", "", "", false, "", "");
+    cc_known_add(*out, "E0536 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know named arguments", "", "", false, "", "");
+    cc_known_add(*out, "E0536 wrong", false, false, "E0536", 3, "not a joy1 bug: the example is Joy-2, and joy1 does not know named arguments", "", "", false, "", "");
+    cc_known_add(*out, "E0537 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know named arguments", "", "", false, "", "");
+    cc_known_add(*out, "E0537 wrong", false, false, "E0537", 3, "not a joy1 bug: the example is Joy-2, and joy1 does not know named arguments", "", "", false, "", "");
+    cc_known_add(*out, "E0540 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know varargs", "", "", false, "", "");
+    cc_known_add(*out, "E0541 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know varargs", "", "", false, "", "");
+    cc_known_add(*out, "E0541 wrong", false, false, "E0541", 4, "not a joy1 bug: the example is Joy-2, and joy1 does not know varargs", "", "", false, "", "");
+    cc_known_add(*out, "E0542 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know overloading", "", "", false, "", "");
+    cc_known_add(*out, "E0542 wrong", false, false, "E0542", 4, "not a joy1 bug: the example is Joy-2, and joy1 does not know overloading", "", "", false, "", "");
+    cc_known_add(*out, "E0543 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know overloading", "", "", false, "", "");
+    cc_known_add(*out, "E0543 wrong", false, false, "E0543", 4, "not a joy1 bug: the example is Joy-2, and joy1 does not know overloading", "", "", false, "", "");
+    cc_known_add(*out, "E0544 wrong", false, false, "E0544", 4, "not a joy1 bug: the example is Joy-2, and joy1 does not know overloading", "", "", false, "", "");
+    cc_known_add(*out, "E0545 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know #caller_location", "", "", false, "", "");
+    cc_known_add(*out, "E0546 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know using", "", "", false, "", "");
+    cc_known_add(*out, "E0546 wrong", false, false, "E0546", 5, "not a joy1 bug: the example is Joy-2, and joy1 does not know using", "", "", false, "", "");
+    cc_known_add(*out, "E0547 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know union", "", "", false, "", "");
+    cc_known_add(*out, "E0547 wrong", false, false, "E0547", 2, "not a joy1 bug: the example is Joy-2, and joy1 does not know union", "", "", false, "", "");
+    cc_known_add(*out, "E0549 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know Any", "", "", false, "", "");
+    cc_known_add(*out, "E0549 wrong", false, false, "E0549", 3, "not a joy1 bug: the example is Joy-2, and joy1 does not know Any", "", "", false, "", "");
+    cc_known_add(*out, "E0554 fixed", false, true, "", 0, "not a joy1 bug: the example uses alloc, which joy1 does not know", "", "", false, "", "");
+    cc_known_add(*out, "E0554 wrong", false, false, "E0554", 4, "joy1 does not check a returned pointer into the frame (E0554 came in 2.10.4)", "", "", false, "", "");
+    cc_known_add(*out, "E0550 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know polymorphs", "", "", false, "", "");
+    cc_known_add(*out, "E0551 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know #export", "", "", false, "", "");
+    cc_known_add(*out, "E0551 wrong", false, false, "E0551", 2, "not a joy1 bug: the example is Joy-2, and joy1 does not know #export", "", "", false, "", "");
+    cc_known_add(*out, "E0552 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know varargs", "", "", false, "", "");
+    cc_known_add(*out, "E0552 wrong", false, false, "E0552", 5, "not a joy1 bug: the example is Joy-2, and joy1 does not know varargs", "", "", false, "", "");
+    cc_known_add(*out, "E0553 wrong", false, false, "E0553", 4, "not a joy1 bug: the example is Joy-2, and joy1 does not know varargs", "", "", false, "", "");
+    cc_known_add(*out, "E0623 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know #must_use", "", "", false, "", "");
+    cc_known_add(*out, "E0623 wrong", false, false, "E0623", 3, "not a joy1 bug: the example is Joy-2, and joy1 does not know #must_use", "", "", false, "", "");
+    cc_known_add(*out, "E0427 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know #private", "", "", false, "", "");
+    cc_known_add(*out, "E0427 wrong", false, false, "E0427", 3, "not a joy1 bug: the example is Joy-2, and joy1 does not know #private", "", "", false, "", "");
+    cc_known_add(*out, "E0624 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know loop labels", "", "", false, "", "");
+    cc_known_add(*out, "E0624 wrong", false, false, "E0624", 4, "not a joy1 bug: the example is Joy-2, and joy1 does not know loop labels", "", "", false, "", "");
+    cc_known_add(*out, "E0626 fixed", false, true, "", 0, "not a joy1 bug: the example is Joy-2, and joy1 does not know loop labels", "", "", false, "", "");
+    cc_known_add(*out, "E0626 wrong", false, false, "E0626", 3, "not a joy1 bug: the example is Joy-2, and joy1 does not know loop labels", "", "", false, "", "");
+    return out;
+}
+
+cc_eval :: (cs: CcCase, j1_code: s64, j1_raw: string, jc_code: s64, jc_raw: string, known: []CcKnown, err_re: kit.Regex) -> CcEval {
+    diffs: [..]string;
+    notes: [..]string;
+    j1_out := cc_decode_utf8(j1_raw);
+    jc_out := cc_decode_utf8(jc_raw);
+    j1 := cc_first_error(j1_out, err_re);
+    jc := cc_first_error(jc_out, err_re);
+    if j1_code != jc_code {
+        array_add(*diffs, fmt.sprint("joy1 exit %, joyc exit %\n  joy1: %\n  joyc: %",
+            j1_code, jc_code, cc_first_line_list(j1_out), cc_first_line_list(jc_out)));
+    } else if j1_code == 1 {
+        if !j1.ok || !jc.ok {
+            array_add(*diffs, fmt.sprint("no error line\n  joy1: %\n  joyc: %",
+                cc_py_strip(j1_out), cc_py_strip(jc_out)));
+        } else {
+            if !cc_same_file(j1.file, jc.file) || !str.equal(j1.line, jc.line) {
+                array_add(*diffs, fmt.sprint("first error differs\n  joy1: %\n  joyc: %", j1.full, jc.full));
+            } else if !str.equal(j1.col, jc.col) || !str.equal(j1.msg, jc.msg) {
+                array_add(*notes, fmt.sprint("column or message differs\n  joy1: %\n  joyc: %", j1.full, jc.full));
+            }
+        }
+    }
+    if cs.has_want {
+        detail := fmt.sprint("exit %", jc_code);
+        if jc.ok { detail = jc.full; }
+        bad := jc_code != 1 || !jc.ok;
+        if !bad {
+            lnum, lok := str.to_int(jc.line);
+            if !lok || lnum != cs.want_line { bad = true; }
+        }
+        if bad {
+            array_add(*diffs, fmt.sprint("the test wants its first error on line %; joyc: %", cs.want_line, detail));
+        }
+    }
+    ki := cc_known_index(known, cs.name);
+    if ki >= 0 && (diffs.count > 0 || notes.count > 0) {
+        kn := known[ki];
+        right := false;
+        if kn.want_accept {
+            right = jc_code == 0;
+        } else if jc_code == 1 && jc.ok && jc.has_code && str.equal(jc.code, kn.want_code) {
+            lnum2, lok2 := str.to_int(jc.line);
+            if lok2 && lnum2 == kn.want_line { right = true; }
+        }
+        if right {
+            comb: [..]string;
+            for d in diffs { array_add(*comb, d); }
+            for nn in notes { array_add(*comb, nn); }
+            out_notes: [..]string;
+            array_add(*out_notes, fmt.sprint("KNOWN joy1 bug: %\n  %", kn.why, kit.join(comb, "\n  ")));
+            ev: CcEval;
+            ev.name = cs.name;
+            ev.j1_code = j1_code;
+            ev.jc_code = jc_code;
+            ev.notes = out_notes;
+            return ev;
+        }
+        array_add(*diffs, "joyc does not give the result stated in KNOWN");
+    }
+    ev2: CcEval;
+    ev2.name = cs.name;
+    ev2.j1_code = j1_code;
+    ev2.jc_code = jc_code;
+    ev2.diffs = diffs;
+    ev2.notes = notes;
+    return ev2;
+}
+
+cc_add_page_cases :: (work: string, cases: *[..]CcCase) {
+    pdir := kit.path(kit.root(), "docs", "errors");
+    block_re := kit.regex("```joy([^\\n]*)\\n(.*?)^```", kit.MULTILINE | kit.DOTALL);
+    for pn in kit.names(pdir, ".md") {
+        okname := str.starts_with(pn, "E04") || str.starts_with(pn, "E05") ||
+                  str.starts_with(pn, "E06") || str.starts_with(pn, "E07");
+        if !okname { continue; }
+        pstem := pn[0..<pn.count - 3];
+        text := cc_read_text(os.join(pdir, pn));
+        hpaths: [..]string;
+        htexts: [..]string;
+        examples: [..]CcBlock;
+        for bm in kit.find_all(block_re, text) {
+            info := kit.group(bm, text, 1);
+            content := kit.group(bm, text, 2);
+            kind := "file";
+            bpath := "main.joy";
+            bline := 0;
+            bhas := false;
+            for w in cc_split_ws(info) {
+                if str.equal(w, "wrong") || str.equal(w, "fixed") {
+                    kind = w;
+                } else if str.starts_with(w, "file=") {
+                    bpath = w[5..<w.count];
+                } else if str.starts_with(w, "line=") {
+                    num, lok := str.to_int(w[5..<w.count]);
+                    if lok { bline = num; }
+                    bhas = true;
+                }
+            }
+            if str.equal(kind, "file") {
+                array_add(*hpaths, bpath);
+                array_add(*htexts, content);
+            } else {
+                bl: CcBlock;
+                bl.kind = kind;
+                bl.path = bpath;
+                bl.line = bline;
+                bl.has_line = bhas;
+                bl.text = content;
+                array_add(*examples, bl);
+            }
+        }
+        for ex in examples {
+            folder := kit.path(work, "pages", pstem, ex.kind);
+            for hp, hi in hpaths {
+                kit.write(os.join(folder, hp), htexts[hi]);
+            }
+            epath := os.join(folder, ex.path);
+            kit.write(epath, ex.text);
+            cc: CcCase;
+            cc.name = fmt.sprint("% %", pstem, ex.kind);
+            array_add(*cc.files, epath);
+            cc.want_line = ex.line;
+            cc.has_want = ex.has_line;
+            array_add(cases, cc);
+        }
+    }
+}
+
+cc_corpus :: (a: CcArgs, known: []CcKnown) -> [..]CcCase {
+    cases: [..]CcCase;
+    folders: [..]string;
+    array_add(*folders, "joy0");
+    array_add(*folders, "joy1");
+    for folder in folders {
+        dir := kit.path(kit.root(), "tests", folder);
+        for nm in kit.names(dir, ".joy") {
+            full := os.join(dir, nm);
+            hline, jonly := cc_header(full);
+            if jonly { continue; }
+            c: CcCase;
+            c.name = fmt.sprint("tests/%/%", folder, nm);
+            c.has_want = hline >= 0;
+            c.want_line = hline;
+            array_add(*c.files, full);
+            array_add(*cases, c);
+        }
+    }
+    c1: CcCase;
+    c1.name = "src/boot0 + src/joy1";
+    c1.has_want = false;
+    c1.want_line = 0;
+    bdir := kit.path(kit.root(), "src", "boot0");
+    jdir := kit.path(kit.root(), "src", "joy1");
+    for nmb in kit.names(bdir, ".joy") { array_add(*c1.files, os.join(bdir, nmb)); }
+    for nmj in kit.names(jdir, ".joy") { array_add(*c1.files, os.join(jdir, nmj)); }
+    array_add(*cases, c1);
+    c2: CcCase;
+    c2.name = "joyc";
+    c2.has_want = false;
+    c2.want_line = 0;
+    if a.joyc_src.count > 0 {
+        for sf in a.joyc_src { array_add(*c2.files, sf); }
+    } else {
+        cdir := kit.path(kit.root(), "src", "joyc");
+        for nmc in kit.joyc_files(cdir) { array_add(*c2.files, os.join(cdir, nmc)); }
+    }
+    array_add(*cases, c2);
+    bench := kit.path(os.dir_name(kit.root()), "joy-tools", "bench-src");
+    bigs: [..]string;
+    array_add(*bigs, "big10k");
+    array_add(*bigs, "big100k");
+    for bn in bigs {
+        cb: CcCase;
+        cb.name = bn;
+        cb.has_want = false;
+        cb.want_line = 0;
+        array_add(*cb.files, kit.path(bench, bn, cc_cat(bn, ".joy")));
+        array_add(*cases, cb);
+    }
+    cc_add_page_cases(a.work, *cases);
+    for kn in known {
+        if !kn.has_files { continue; }
+        kfolder := kit.path(a.work, "known", cc_sub_word(kn.name, true));
+        for fp, fi in kn.files_paths {
+            kit.write(os.join(kfolder, fp), kn.files_texts[fi]);
+        }
+        ck: CcCase;
+        ck.name = kn.name;
+        ck.has_want = false;
+        ck.want_line = 0;
+        array_add(*ck.files, os.join(kfolder, kn.files_paths[0]));
+        array_add(*cases, ck);
+    }
+    return cases;
+}
+
+main :: () -> s64 {
+    opts := kit.options();
+    src_words: [..]string;
+    scan_i := 0;
+    while scan_i < opts.words.count {
+        w := opts.words[scan_i];
+        if str.equal(w, "--joyc-src") {
+            j := scan_i + 1;
+            while j < opts.words.count && !str.starts_with(opts.words[j], "--") {
+                array_add(*src_words, opts.words[j]);
+                j += 1;
+            }
+            shift := j - scan_i;
+            k := scan_i;
+            while k + shift < opts.words.count {
+                opts.words[k] = opts.words[k + shift];
+                k += 1;
+            }
+            opts.words.count -= shift;
+        } else if str.starts_with(w, "--joyc-src=") {
+            array_add(*src_words, w[11..<w.count]);
+            k2 := scan_i;
+            while k2 + 1 < opts.words.count {
+                opts.words[k2] = opts.words[k2 + 1];
+                k2 += 1;
+            }
+            opts.words.count -= 1;
+        } else {
+            scan_i += 1;
+        }
+    }
+    has_joyc_opt := false;
+    for w in opts.words {
+        if str.equal(w, "--joyc") || str.starts_with(w, "--joyc=") { has_joyc_opt = true; }
+    }
+    if !has_joyc_opt {
+        fmt.eprint("usage: joy run tests/joyc/check_corpus.joy --joyc <exe> [--joyc-src F1 F2 ...] [--joy1 <exe>] [--work DIR] [--notes]\n");
+        fmt.eprint("error: the following arguments are required: --joyc\n");
+        return 2;
+    }
+    joyc_raw := kit.option(*opts, "--joyc", "");
+    joy1_raw := kit.option(*opts, "--joy1", kit.path(kit.root(), "build", kit.exe_name("joy1")));
+    work_raw := kit.option(*opts, "--work", kit.path(kit.root(), "tests", "work", "check_corpus"));
+    notes_flag := kit.flag(*opts, "--notes");
+    left := kit.rest(*opts);
+    if left.count > 0 {
+        fmt.eprint("error: unrecognized arguments: %\n", left[0]);
+        return 2;
+    }
+
+    a: CcArgs;
+    a.joyc = kit.absolute(joyc_raw);
+    a.joy1 = kit.absolute(joy1_raw);
+    a.work = kit.absolute(work_raw);
+    for sp in src_words { array_add(*a.joyc_src, kit.absolute(sp)); }
+    a.notes = notes_flag;
+    kit.make_dirs(a.work);
+
+    known := cc_build_known();
+    cases := cc_corpus(a, known);
+    workers := kit.cpu_count();
+    if workers < 1 { workers = 4; }
+
+    cmds1: [..]os.Command;
+    asm_paths: [..]string;
+    for cs in cases {
+        asm := kit.path(a.work, cc_cat(cc_sub_word(cs.name, false), ".asm"));
+        array_add(*asm_paths, asm);
+        cw1: [..]string;
+        array_add(*cw1, a.joy1);
+        array_add(*cw1, asm);
+        for fp in cs.files { array_add(*cw1, fp); }
+        cmd1: os.Command;
+        cmd1.words = cw1;
+        cmd1.directory = a.work;
+        array_add(*cmds1, cmd1);
+    }
+    res1 := os.run_processes(cmds1, workers);
+
+    cmds2: [..]os.Command;
+    for cs2 in cases {
+        cw2: [..]string;
+        array_add(*cw2, a.joyc);
+        array_add(*cw2, "check");
+        for fp2 in cs2.files { array_add(*cw2, fp2); }
+        cmd2: os.Command;
+        cmd2.words = cw2;
+        cmd2.directory = a.work;
+        array_add(*cmds2, cmd2);
+    }
+    res2 := os.run_processes(cmds2, workers);
+    for ap in asm_paths {
+        if os.exists(ap) { os.delete_file(ap); }
+    }
+
+    err_re := kit.regex("^(.*?):(\\d+):(\\d+): error(?: (E\\d{4}))?: (.*)$");
+    accepted := 0;
+    rejected := 0;
+    differ := 0;
+    noted := 0;
+    known_c := 0;
+    for cs3, idx in cases {
+        raw1 := cc_cat(res1[idx].errors, res1[idx].output);
+        raw2 := cc_cat(res2[idx].errors, res2[idx].output);
+        ev := cc_eval(cs3, res1[idx].exit_code, raw1, res2[idx].exit_code, raw2, known, err_re);
+        if ev.notes.count > 0 && str.starts_with(ev.notes[0], "KNOWN") {
+            known_c += 1;
+            print("%: %\n", ev.name, ev.notes[0]);
+            continue;
+        }
+        if ev.diffs.count > 0 {
+            differ += 1;
+            for df in ev.diffs { print("DIFF %: %\n", ev.name, df); }
+        } else {
+            if ev.j1_code == 0 { accepted += 1; } else { rejected += 1; }
+        }
+        if ev.notes.count > 0 {
+            noted += 1;
+            if a.notes {
+                for nt in ev.notes { print("NOTE %: %\n", ev.name, nt); }
+            }
+        }
+    }
+    print("% programs: % agree (% accepted, % rejected), % known joy1 bugs, % differ, % with column or message notes\n",
+        cases.count, accepted + rejected, accepted, rejected, known_c, differ, noted);
+    if differ > 0 { return 1; }
+    return 0;
+}

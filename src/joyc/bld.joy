@@ -1,0 +1,342 @@
+// bld.joy: "joyc build" with no input files (docs/plan/joyc-language.md,
+// "build.joy (META-2)"; docs/language/spec.md, section 27).
+//
+// joyc reads build.joy in the current folder as module 0, adds a source
+// file "build.joy@configure" that holds "#run configure();", and checks
+// the program. That #run is the last top-level #run, so it runs after the
+// others. The build module (lib/build/build.joy) declares its procedures
+// as foreign procedures of the library "joyc"; the host-call table
+// (ct.joy, ir_ct_classify) sends them here, and only in this mode. They
+// collect the files, the output and the #run limits. Then joyc starts
+// itself again with those files, "joyc build -o <out> <files>", and gives
+// back its exit code. So the program is built by the same code as a build
+// with input files, and the files are named as configure named them.
+
+bld_mode: bool;                 // joyc reads build.joy now
+bld_files: **u8;                // the files configure added, in order
+bld_count: s64;
+bld_output: *u8;                // set_output, or null
+bld_steps: s64;                 // set_run_limits, or 0
+bld_bytes: s64;
+bld_folder: bool;               // add_folder was called
+bld_os: s64;                    // the target of the program; build.joy runs for target_os
+
+BLD_MAX_FILES :: 4096;
+BLD_ADD_FILE :: 15;             // host-call kinds (ct.joy)
+BLD_ADD_FOLDER :: 16;
+BLD_SET_OUTPUT :: 17;
+BLD_SET_LIMITS :: 18;
+BLD_SET_KIND :: 32;
+BLD_SET_DEBUG :: 33;
+BLD_SET_CHECK :: 34;
+BLD_SET_TARGET :: 35;
+BLD_HOST_OS :: 37;
+BLD_DENY :: 30;                 // a build call outside build.joy
+
+// The host-call kind of build procedure fname, declared with nparams
+// parameters (lib/build/build.joy).
+bld_kind :: (fname: *u8, nparams: s64) -> s64 {
+    if same_cstr(fname, "build_host_os") && nparams == 0 { return BLD_HOST_OS; }
+    k := CT_DENY_OTHER;
+    want := 1;
+    if same_cstr(fname, "build_add_file") { k = BLD_ADD_FILE; }
+    if same_cstr(fname, "build_add_folder") { k = BLD_ADD_FOLDER; }
+    if same_cstr(fname, "build_set_output") { k = BLD_SET_OUTPUT; }
+    if same_cstr(fname, "build_set_output_kind") { k = BLD_SET_KIND; }
+    if same_cstr(fname, "build_set_debug") { k = BLD_SET_DEBUG; }
+    if same_cstr(fname, "build_set_run_limits") {
+        k = BLD_SET_LIMITS;
+        want = 2;
+    }
+    if same_cstr(fname, "build_set_check") {
+        k = BLD_SET_CHECK;
+        want = 2;
+    }
+    if same_cstr(fname, "build_set_target") {
+        k = BLD_SET_TARGET;
+        want = 2;
+    }
+    if k == CT_DENY_OTHER { return k; }
+    if !bld_mode { return BLD_DENY; }
+    if nparams != want { return CT_DENY_PARAMS; }
+    return k;
+}
+
+// A build call of compile-time code (ct.joy, ir_ct_foreign).
+bld_call :: (d: u32, k: s64, v: *u64) -> u64 {
+    if k == BLD_HOST_OS { return HOST_OS; }
+    if k == BLD_SET_LIMITS {
+        steps := cast(s64) v[0];
+        bytes := cast(s64) v[1];
+        if steps <= 0 || bytes <= 0 {
+            ir_ct_fail(801, "this #run calls build.set_run_limits with a limit that is not above 0", "", "");
+        }
+        bld_steps = steps;
+        bld_bytes = bytes;
+        return 0;
+    }
+    if k == BLD_SET_KIND {
+        // OutputKind of lib/build/build.joy: EXE, DLL, OBJ.
+        if v[0] > 2 { ir_ct_fail(801, "this #run calls build.set_output_kind with a value that is not an OutputKind", "", ""); }
+        out_kind = cast(s64) v[0];
+        return 0;
+    }
+    if k == BLD_SET_TARGET {
+        // TargetOS and TargetArch of lib/runtime.
+        x64 := v[0] <= TARGET_LINUX && v[1] == TARGET_X64;
+        macos := v[0] == TARGET_MACOS && v[1] == TARGET_ARM64;
+        if !x64 && !macos && (v[0] != TARGET_WASI || v[1] != TARGET_WASM32) { ir_ct_fail(801, "this #run calls build.set_target with a target joyc does not build: .WINDOWS or .LINUX on .X64, .MACOS on .ARM64, or .WASI on .WASM32", "", ""); }
+        if bld_folder { ir_ct_fail(801, "this #run calls build.set_target after build.add_folder, which leaves out the files of other targets; call set_target first", "", ""); }
+        bld_os = cast(s64) v[0];
+        return 0;
+    }
+    if k == BLD_SET_DEBUG {
+        dbg_on = (v[0] & 255) != 0;
+        return 0;
+    }
+    if k == BLD_SET_CHECK {
+        // Check of lib/build/build.joy: BOUNDS, CASTS, MEMORY, ESCAPES.
+        if v[0] > 3 { ir_ct_fail(801, "this #run calls build.set_check with a value that is not a Check", "", ""); }
+        bit := cast(s64) 1 << cast(s64) v[0];
+        if (v[1] & 255) != 0 { ir_checks_off = ir_checks_off & ~bit; } else { ir_checks_off = ir_checks_off | bit; }
+        return 0;
+    }
+    ir_ct_host_cstr(d, v[0]);
+    path := bld_copy(cast(*u8) cast(s64) v[0]);
+    bld_check_path(path);
+    if k == BLD_SET_OUTPUT {
+        bld_output = path;
+    } else if k == BLD_ADD_FILE {
+        if file_size_of(path) < 0 { ir_ct_fail(801, "build.add_file: cannot read file '", path, "'"); }
+        bld_add(path);
+    } else {
+        own_os := target_os;
+        target_os = bld_os;
+        paths, count := list_joy_files(path);
+        target_os = own_os;
+        if count < 0 { ir_ct_fail(801, "build.add_folder: cannot read folder '", path, "'"); }
+        bld_folder = true;
+        for i in 0..<count { bld_add(paths[i]); }
+    }
+    return 0;
+}
+
+// A copy of the zero-ended string s, in the misc arena.
+bld_copy :: (s: *u8) -> *u8 {
+    n := cstr_len(s);
+    r := arena_alloc(*misc, n + 1);
+    for i in 0..<n { r[i] = s[i]; }
+    r[n] = 0;
+    return r;
+}
+
+// Adds file path to the files of build.joy (bld_files). More than
+// BLD_MAX_FILES files is error E0801.
+bld_add :: (path: *u8) {
+    if bld_count == BLD_MAX_FILES { ir_ct_fail(801, "build.joy adds more than 4096 files", "", ""); }
+    if bld_files == null { bld_files = cast(**u8) arena_alloc(*misc, BLD_MAX_FILES * 8); }
+    bld_files[bld_count] = path;
+    bld_count += 1;
+}
+
+// A path of build.joy is relative, has no ".." part, and stays inside the
+// folder of build.joy (which is the folder of its #run).
+bld_check_path :: (path: *u8) {
+    ok := path[0] != 0 && path[0] != #char "/" && path[0] != #char "\\";
+    i := 0;
+    part := 0;      // bytes of the part so far
+    dots := 0;      // of which dots
+    while ok {
+        c := path[i];
+        if c == #char ":" { ok = false; }
+        if c == 0 || c == #char "/" || c == #char "\\" {
+            if part == 2 && dots == 2 { ok = false; }
+            part = 0;
+            dots = 0;
+            if c == 0 { break; }
+        } else {
+            part += 1;
+            if c == #char "." { dots += 1; }
+        }
+        i += 1;
+    }
+    if !ok {
+        ir_ct_fail(801, "build.joy names '", path, "': a path of build.joy must be relative, inside its folder, with no '..'");
+    }
+    ir_ct_check_path(path);
+}
+
+// The size of the file at path, or -1 if it cannot be opened.
+file_size_of :: (path: *u8) -> s64 {
+    h := CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+    if cast(s64) h == -1 { return -1; }
+    size: s64 = 0;
+    GetFileSizeEx(h, *size);
+    CloseHandle(h);
+    return size;
+}
+
+// "--target <target>", and "--no-check <group>" for each
+// group of run-time checks that is off (Check of lib/build: bounds,
+// casts, memory, escapes).
+bld_check_words :: () {
+    bld_word("--target");
+    if bld_os == TARGET_LINUX { bld_word("linux-x64"); }
+    if bld_os == TARGET_MACOS { bld_word("macos-arm64"); }
+    if bld_os == TARGET_WINDOWS { bld_word("windows-x64"); }
+    if bld_os == TARGET_WASI { bld_word("wasm32-wasi"); }
+    for g in 0..<4 {
+        if (ir_checks_off & (cast(s64) 1 << cast(s64) g)) != 0 {
+            bld_word("--no-check");
+            if g == 0 { bld_word("bounds"); }
+            if g == 1 { bld_word("casts"); }
+            if g == 2 { bld_word("memory"); }
+            if g == 3 { bld_word("escapes"); }
+        }
+    }
+}
+
+// joyc build [options] with no input files.
+bld_main :: (out: *u8, want_ir: bool, want_verify: bool, map_path: *u8) -> s64 {
+    if file_size_of("build.joy") < 0 {
+        write_error("joy build: error: no input files, and no build.joy in this folder\n");
+        return EXIT_FILE_ERROR;
+    }
+    bld_mode = true;
+    bld_os = target_os;
+    lexer_init();
+    parser_init();
+    first: *u8 = "build.joy";
+    load_program(*first, 1);
+    if error_count > 0 { return EXIT_COMPILE_ERROR; }
+    bld_add_configure();
+    if error_count > 0 { return EXIT_COMPILE_ERROR; }
+    check_program();
+    if error_count > 0 { return EXIT_COMPILE_ERROR; }
+    if bld_count == 0 {
+        write_error("joy build: error: configure in build.joy added no files\n");
+        return EXIT_COMPILE_ERROR;
+    }
+    if out == null { out = bld_output; }
+
+    // The command line of the second joyc.
+    exe := exe_path();
+    if exe == null {
+        write_error("joy build: error: cannot find joy itself\n");
+        return EXIT_FILE_ERROR;
+    }
+    bld_words_init();
+    bld_word(exe);
+    bld_word("build");
+    if out != null {
+        bld_word("-o");
+        bld_word(out);
+    }
+    if want_ir { bld_word("--ir"); }
+    if want_verify { bld_word("--verify"); }
+    if !dbg_on { bld_word("--no-debug"); }
+    if cg_guard { bld_word("--guard"); }
+    bld_check_words();
+    if out_kind == OUT_DLL { bld_word("--dll"); }
+    if out_kind == OUT_OBJ { bld_word("--obj"); }
+    if map_path != null {
+        bld_word("--map");
+        bld_word(map_path);
+    }
+    if bld_steps > 0 {
+        bld_word("--run-steps");
+        bld_word(bld_dec(bld_steps));
+        bld_word("--run-memory");
+        bld_word(bld_dec(bld_bytes));
+    }
+    for i in 0..<bld_count { bld_word(bld_files[i]); }
+    code := process_run(exe, bld_words, bld_nwords);
+    if code < 0 {
+        write_error("joy build: error: cannot start joy again\n");
+        return EXIT_FILE_ERROR;
+    }
+    return code;
+}
+
+// The source file "build.joy@configure", "#run configure();", in module 0,
+// with build.joy's folder for its file reads.
+bld_add_configure :: () {
+    if src_count == MAX_FILES {
+        write_error("joy: error: too many files\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    of := src_files[0];
+    text: *u8 = "#run configure();\n";
+    len := cstr_len(text);
+    copy := arena_alloc(*misc, len + 4);
+    for i in 0..<len { copy[i] = text[i]; }
+    f := cast(*SrcFile) arena_alloc(*misc, size_of(SrcFile));
+    f.path = bld_join(of.path, "@configure");
+    f.full = bld_join(of.full, "@configure");
+    f.text = copy;
+    f.len = len;
+    f.module = 0;
+    src_files[src_count] = f;
+    src_count += 1;
+    lex_file(src_count - 1);
+    parse_file(src_count - 1);
+}
+
+// A new zero-ended string made of the strings a and b, one after the
+// other, in the misc arena.
+bld_join :: (a: *u8, b: *u8) -> *u8 {
+    na := cstr_len(a);
+    nb := cstr_len(b);
+    r := arena_alloc(*misc, na + nb + 1);
+    for i in 0..<na { r[i] = a[i]; }
+    for i in 0..<nb { r[na + i] = b[i]; }
+    r[na + nb] = 0;
+    return r;
+}
+
+bld_words: **u8;        // the words of a command line for process_run
+bld_nwords: s64;
+
+BLD_MAX_WORDS :: 64;    // more than the options of a build
+
+// Starts a command line: no words yet.
+bld_words_init :: () {
+    bld_words = cast(**u8) arena_alloc(*misc, (BLD_MAX_WORDS + bld_count) * 8);
+    bld_nwords = 0;
+}
+
+// Adds word w to the command line.
+bld_word :: (w: *u8) {
+    bld_words[bld_nwords] = w;
+    bld_nwords += 1;
+}
+
+// The decimal text of v, as a new zero-ended string in the misc arena.
+bld_dec :: (v: s64) -> *u8 {
+    r := arena_alloc(*misc, 24);
+    digits: [24]u8;
+    k := 0;
+    x := v;
+    while true {
+        digits[k] = cast(u8) (x % 10) + #char "0";
+        k += 1;
+        x = x / 10;
+        if x == 0 { break; }
+    }
+    for i in 0..<k { r[i] = digits[k - 1 - i]; }
+    r[k] = 0;
+    return r;
+}
+
+// The value of decimal word s, or -1 if it is not one (or too big).
+bld_parse :: (s: *u8) -> s64 {
+    v := 0;
+    i := 0;
+    if s[0] == 0 { return -1; }
+    while s[i] != 0 {
+        if s[i] < #char "0" || s[i] > #char "9" || i >= 18 { return -1; }
+        v = v * 10 + cast(s64) (s[i] - #char "0");
+        i += 1;
+    }
+    return v;
+}

@@ -1,0 +1,164 @@
+// macho_obj.joy: the Mach-O .o writer of joyc (docs/specs/macos.md,
+// "Object files"), as elf_obj.joy is for Linux. With out_kind OUT_OBJ,
+// joyc build puts the code and data it would put in an executable into an
+// object file that a C program links with Apple's clang:
+//
+//   sections, all in one segment with no name: 1 __TEXT,__text, 2
+//   __DATA,__const (.rdata: it has addresses in it), 3 __DATA,__data: the
+//   numbers are those of SECT_*; then 4 __DATA,__mod_init_func, with the
+//   address of the start code, and 5 __DATA,__bss, which must be last
+//   symbols: a local one for the start code and per label that the code has
+//   the page of, then each #export procedure, then each import (undefined)
+//   relocations: ARM64_RELOC_PAGE21 and PAGEOFF12 for the two halves of an
+//   address in the code, GOT_LOAD_PAGE21 and GOT_LOAD_PAGEOFF12 for those
+//   of the slot of an import, which the linker makes, and UNSIGNED for an
+//   address in data, against the section it is in, or against its symbol
+//   for the start code: for macOS 12 and later a linker stores the offset
+//   of that symbol in place of the address
+//
+// The local symbols share a name that starts with "l": the linker leaves
+// such symbols out of its output. Only the exports can collide with a C
+// name. The fields of the instructions must be 0: a linker adds them.
+
+MACHO_OBJ_HEAD :: 640;          // the header and the load commands, 632 bytes, up to a multiple of 16
+MACHO_OBJ_INIT :: 4;            // the number of __mod_init_func
+
+macho_obj_relocs: [5]Arena;     // the relocations of sections 1 to 4
+macho_obj_symbol: *s64;         // per label: its symbol + 1, or 0
+
+// Writes the .o to path; start is the code label of the start code. false
+// (after a message on standard error) if a label is not placed or the file
+// cannot be written.
+macho_write_obj :: (path: *u8, start: s64) -> bool {
+    if !obj_jumps_placed("macho") { return false; }
+    macho_at[SECT_TEXT] = 0;
+    macho_at[SECT_RDATA] = obj_align_up(obj_code.used, 16);
+    macho_at[SECT_DATA] = obj_align_up(macho_at[SECT_RDATA] + obj_rdata.used, 16);
+    init := obj_align_up(macho_at[SECT_DATA] + obj_data.used, 16);
+    macho_at[SECT_BSS] = init + 16;
+    macho_obj_symbols(start);
+    for s in SECT_TEXT..MACHO_OBJ_INIT { arena_init(*macho_obj_relocs[s]); }
+    if !macho_obj_relocate() { return false; }
+    obj_append(*macho_obj_relocs[MACHO_OBJ_INIT], 0, 4);
+    obj_append(*macho_obj_relocs[MACHO_OBJ_INIT], 0x0E000000 + macho_obj_symbol[start] - 1, 4);
+    macho_obj_commands(init);
+
+    arena_init(*macho_out);
+    macho_header(1, 0);                         // MH_OBJECT
+    macho_bytes(MACHO_OBJ_HEAD, *obj_code);
+    macho_bytes(MACHO_OBJ_HEAD + macho_at[SECT_RDATA], *obj_rdata);
+    macho_bytes(MACHO_OBJ_HEAD + macho_at[SECT_DATA], *obj_data);
+    obj_append(*macho_out, 0, MACHO_OBJ_HEAD + init + 8 - macho_out.used);
+    for s in SECT_TEXT..MACHO_OBJ_INIT { macho_bytes(macho_out.used, *macho_obj_relocs[s]); }
+    for i in MACHO_SYMBOLS..MACHO_STRINGS { macho_bytes(macho_place[i], *macho_tab[i]); }
+    return macho_save(path);
+}
+
+// The load commands: the segment, whose bytes end after __mod_init_func at
+// address init, the version and the symbols. The relocations follow the
+// segment in the file, then the symbols.
+macho_obj_commands :: (init: s64) {
+    arena_init(*macho_commands);
+    macho_ncommands = 0;
+    macho_segment("", 0, macho_at[SECT_BSS] + obj_bss_size, MACHO_OBJ_HEAD, init + 8, 7, 5, 0);
+    pos := MACHO_OBJ_HEAD + init + 8;
+    pos = macho_obj_section("__text", SECT_TEXT, macho_at[SECT_TEXT], obj_code.used, pos);
+    pos = macho_obj_section("__const", SECT_RDATA, macho_at[SECT_RDATA], obj_rdata.used, pos);
+    pos = macho_obj_section("__data", SECT_DATA, macho_at[SECT_DATA], obj_data.used, pos);
+    pos = macho_obj_section("__mod_init_func", MACHO_OBJ_INIT, init, 8, pos);
+    macho_section("__bss", "__DATA", macho_at[SECT_BSS], obj_bss_size, 0, 1);
+    macho_version();
+    macho_place_tables(MACHO_SYMBOLS, pos);
+    macho_symbol_commands();
+}
+
+// The header of section number s, whose relocations are at offset pos of
+// the file: the offset after them.
+macho_obj_section :: (name: string, s: s64, addr: s64, size: s64, pos: s64) -> s64 {
+    if s == SECT_TEXT {
+        macho_section(name, "__TEXT", addr, size, MACHO_OBJ_HEAD + addr, 0x80000400);
+    } else if s == MACHO_OBJ_INIT {
+        macho_section(name, "__DATA", addr, size, MACHO_OBJ_HEAD + addr, 9);
+    } else {
+        macho_section(name, "__DATA", addr, size, MACHO_OBJ_HEAD + addr, 0);
+    }
+    n := macho_obj_relocs[s].used;
+    if n > 0 {
+        obj_set(macho_commands.base, macho_commands.used - 24, pos, 4);
+        obj_set(macho_commands.base, macho_commands.used - 20, n / 8, 4);
+    }
+    return pos + n;
+}
+
+// The number in the file of section sect.
+macho_obj_number :: (sect: s64) -> s64 {
+    if sect == SECT_BSS { return MACHO_OBJ_INIT + 1; }
+    return sect;
+}
+
+// Makes the symbols, and macho_obj_symbol. start is the label of the start
+// code.
+macho_obj_symbols :: (start: s64) {
+    for i in MACHO_SYMBOLS..MACHO_STRINGS { arena_init(*macho_tab[i]); }
+    obj_append(*macho_tab[MACHO_STRINGS], 0, 1);
+    dwarf_text(*macho_tab[MACHO_STRINGS], "l_joy");
+    macho_obj_symbol = cast(*s64) arena_alloc(*misc, (obj_label_count + 1) * 8);
+    for i in 0..<obj_label_count { macho_obj_symbol[i] = 0; }
+    macho_nlocal = 0;
+    macho_obj_local(start);
+    for i in 0..<obj_reloc_count {
+        if obj_relocs()[i].kind != RELOC_ABS64 { macho_obj_local(obj_relocs()[i].label); }
+    }
+    macho_externals();
+    imports := cast(*ObjImport) obj_import_arena.base;
+    for i in 0..<obj_import_count {
+        macho_obj_symbol[imports[i].label] = macho_nlocal + obj_export_count + i + 1;
+    }
+}
+
+// Makes the local symbol of label id, if it is placed and has none.
+macho_obj_local :: (id: s64) {
+    l := *obj_labels()[id];
+    if l.sect == SECT_NONE || macho_obj_symbol[id] > 0 { return; }
+    symbols := *macho_tab[MACHO_SYMBOLS];
+    obj_append(symbols, 1, 4);                  // the name after the first zero byte
+    obj_append(symbols, 0xE + (macho_obj_number(l.sect) << 8), 4);
+    obj_append(symbols, macho_at[l.sect] + l.pos, 8);
+    macho_nlocal += 1;
+    macho_obj_symbol[id] = macho_nlocal;
+}
+
+// The relocations of obj.joy, the last one first, as clang has them. An
+// address in data has its place in this file. false (after a message) if a
+// label is not placed.
+macho_obj_relocate :: () -> bool {
+    i := obj_reloc_count - 1;
+    while i >= 0 {
+        r := *obj_relocs()[i];
+        l := *obj_labels()[r.label];
+        a := *macho_obj_relocs[r.sect];
+        if l.sect == SECT_NONE && (macho_obj_symbol[r.label] == 0 || r.kind == RELOC_ABS64) {
+            write_error("joy: macho: a relocation to a label that is not placed\n");
+            return false;
+        }
+        info := macho_obj_symbol[r.label] - 1;
+        if r.kind == RELOC_ABS64 {
+            obj_set(obj_sect_base(r.sect), r.pos, macho_at[l.sect] + l.pos + r.addend, 8);
+            info = 0x06000000 + macho_obj_number(l.sect);
+        } else if r.kind == RELOC_PAGE21 {
+            info += 0x3D000000;
+        } else {
+            info += 0x4C000000;                 // PAGEOFF12
+        }
+        if l.sect == SECT_NONE { info += 0x20000000; }      // GOT_LOAD_PAGE21 or GOT_LOAD_PAGEOFF12
+        if r.kind != RELOC_ABS64 && r.addend != 0 {
+            if r.addend < -0x800000 || r.addend > 0x7FFFFF { obj_bad("an addend of more than 8 MB"); }
+            obj_append(a, r.pos, 4);
+            obj_append(a, 0xA4000000 + (r.addend & 0xFFFFFF), 4);       // ARM64_RELOC_ADDEND
+        }
+        obj_append(a, r.pos, 4);
+        obj_append(a, info, 4);
+        i -= 1;
+    }
+    return true;
+}

@@ -1,0 +1,257 @@
+// runtime_linux.joy: what the runtime (runtime.joy) needs of Linux x64:
+// system calls. A #foreign procedure of the library "linux" is the system
+// call of that name (joyc's sysv64.joy); an error is a result from -4095
+// to -1.
+
+rt_linux :: #library "linux";
+rt_exit :: (code: u32) #foreign rt_linux "exit_group";
+rt_write :: (fd: s32, p: *u8, n: s64) -> s64 #foreign rt_linux "write";
+rt_mmap :: (p: *u8, size: s64, protect: s64, flags: s64, fd: s64, offset: s64) -> s64 #foreign rt_linux "mmap";
+rt_munmap :: (p: *u8, size: s64) -> s64 #foreign rt_linux "munmap";
+rt_mprotect :: (p: *u8, size: s64, protect: s64) -> s64 #foreign rt_linux "mprotect";
+rt_madvise :: (p: *u8, size: s64, advice: s64) -> s64 #foreign rt_linux "madvise";
+rt_sigaction :: (signal: s64, action: *RtSigaction, old: *u8, mask_size: s64) -> s64 #foreign rt_linux "rt_sigaction";
+rt_sigreturn :: () #foreign rt_linux "rt_sigreturn";
+rt_sigaltstack :: (stack: *RtSigstack, old: *u8) -> s64 #foreign rt_linux "sigaltstack";
+rt_getrlimit :: (what: s64, limit: *u64) -> s64 #foreign rt_linux "getrlimit";
+rt_sched_yield :: () -> s64 #foreign rt_linux "sched_yield";
+rt_stack :: () -> *u64 #foreign rt_linux "joy_stack";    // the address of its own return address
+rt_swap :: (p: **u8, value: s64) -> s64 #foreign rt_linux "joy_swap";    // atomic: value to p, and gives what was there
+// joyc's own, for compile-time code (joyc's ct_syscall.joy): its heap, and
+// what the kernel would put on the stack.
+rt_run_heap :: (mode: s64, size: s64, old_memory: *u8) -> *u8 #foreign rt_linux "joy_heap";
+rt_run_start :: () -> *u64 #foreign rt_linux "joy_start";
+
+RT_PAGE :: 4096;
+RT_PROT_READ_WRITE :: 3;
+RT_MAP_PRIVATE_ANONYMOUS :: 0x22;
+RT_MADV_DONTNEED :: 4;
+
+// The arguments of the program as the kernel gives them: their number,
+// then the address of each, a null, the address of each string
+// "<name>=<value>" of the environment, and a null.
+runtime_start_stack: *u64;
+
+runtime_start :: () -> *u64 {
+    if #is_compile_time { return rt_run_start(); }
+    return runtime_start_stack;
+}
+
+// Writes all n bytes at p to file fd; stops at an error.
+rt_write_all :: (fd: s32, p: *u8, n: s64) {
+    done := 0;
+    while done < n {
+        k := rt_write(fd, *p[done], n - done);
+        if k == -4 { continue; }        // EINTR
+        if k <= 0 { return; }
+        done += k;
+    }
+}
+
+runtime_write :: (p: *u8, n: s64) { rt_write_all(2, p, n); }
+
+rt_out :: (p: *u8, n: s64) { rt_write_all(1, p, n); }
+
+// size bytes of zeroed memory on pages of its own, or null.
+rt_pages_get :: (size: s64) -> *u8 {
+    p := rt_mmap(null, size, RT_PROT_READ_WRITE, RT_MAP_PRIVATE_ANONYMOUS, -1, 0);
+    if p < 0 { return null; }
+    return cast(*u8) p;
+}
+
+// Gives the pages at p, from rt_pages_get(size), back.
+rt_pages_free :: (p: *u8, size: s64) { rt_munmap(p, size); }
+
+// A use of the page at p stops the program.
+rt_page_guard :: (p: *u8) { rt_mprotect(p, RT_PAGE, 0); }
+
+// Takes the memory of the pages at p away; their addresses stay in use,
+// so they are never given again.
+rt_pages_drop :: (p: *u8, size: s64) {
+    rt_madvise(p, size, RT_MADV_DONTNEED);
+    rt_mprotect(p, size, 0);
+}
+
+// The threads are those of C code that calls Joy procedures. A lock is 1
+// while a thread has it.
+rt_lock :: (lock: **u8) {
+    if #is_compile_time { return; }
+    while rt_swap(lock, 1) != 0 { rt_sched_yield(); }
+}
+
+rt_unlock :: (lock: **u8) { lock.* = null; }
+
+// --- Stack traces and crashes (docs/plan/joyc-abi-debug.md) ---
+
+// An entry of the frame table (joyc's elf.joy): the code from begin to
+// end, the bytes its prologue takes with sub rsp after its pushes, the
+// registers it pushes (bit r for register r) and the prologue's size.
+RtFrame :: struct {
+    begin: u32;
+    end: u32;
+    size: u32;
+    pushed: u16;
+    prologue: u16;
+}
+
+// The frame entry of the code offset off, or null. The entries are in code
+// order and leave no gap but in front of the first.
+rt_frame_at :: (off: u64) -> *RtFrame {
+    t := runtime_trace;
+    frames := cast(*RtFrame) *t[cast(s64) (cast(*u32) *t[28]).*];
+    lo := 0;
+    hi := cast(s64) (cast(*u32) *t[24]).*;
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        if cast(u64) frames[mid].begin <= off { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo == 0 || off >= cast(u64) frames[lo - 1].end { return null; }
+    return *frames[lo - 1];
+}
+
+// From code address pc.* with stack pointer sp.* to the caller: its
+// return address and the stack pointer after the return. False in the
+// start code, or outside the program's code.
+rt_unwind :: (pc: *u64, sp: *u64) -> bool {
+    code := (cast(*u64) *runtime_trace[16]).*;
+    if pc.* < code { return false; }
+    f := rt_frame_at(pc.* - code);
+    if f == null || f.begin == 0 { return false; }
+    // In the prologue, only the instructions before pc have run.
+    done := cast(s64) (pc.* - code) - cast(s64) f.begin;
+    at := 0;
+    for r in 0..<16 {
+        if (cast(s64) f.pushed >> r) & 1 != 0 {
+            at += 1;
+            if r >= 8 { at += 1; }
+            if at <= done { sp.* += 8; }
+        }
+    }
+    if done >= cast(s64) f.prologue { sp.* += cast(u64) f.size; }
+    pc.* = (cast(*u64) cast(s64) sp.*).*;
+    sp.* += 8;
+    return true;
+}
+
+// Puts in frames the return addresses from the caller of rt_track_do's
+// caller (runtime_track_proc), or from the frame above it, 0 for none.
+rt_track_stack :: (frames: *u64) {
+    for f in 0..<RT_TRACK_FRAMES { frames[f] = 0; }
+    if runtime_trace == null { return; }
+    at := rt_stack();
+    pc := at.*;
+    sp := cast(u64) cast(s64) at + 8;
+    for f in 0..<RT_TRACK_FRAMES + 3 {
+        if f >= 3 { frames[f - 3] = pc; }
+        if !rt_unwind(*pc, *sp) { return; }
+    }
+}
+
+// Writes the stack trace from the caller on standard error: a line
+// "  <file>:<line>: <procedure>" for each frame of a procedure of the
+// program, innermost first, at most RT_TRACE_MAX of them and then "  ..."
+// if there are more. joy run prints the interpreter's own trace in place
+// of this one, by the same rules.
+runtime_trace_print :: () {
+    if runtime_trace == null { return; }
+    at := rt_stack();
+    rt_trace_walk(at.*, cast(u64) cast(s64) at + 8, false);
+}
+
+// Walks the stack from code address pc0 with stack pointer sp0. fault:
+// pc0 is the instruction that faulted, not a return address.
+rt_trace_walk :: (pc0: u64, sp0: u64, fault: bool) {
+    pc := pc0;
+    sp := sp0;
+    first := fault;
+    if fault && pc == 0 {
+        // A call through a null procedure value: the return address is at
+        // sp, in the frame of the caller.
+        pc = (cast(*u64) cast(s64) sp).*;
+        sp += 8;
+        first = false;
+    }
+    shown := 0;
+    while true {
+        at := pc - 1;
+        if first { at = pc; }
+        if rt_trace_frame(at, shown < RT_TRACE_MAX) {
+            if shown == RT_TRACE_MAX {
+                runtime_write_text("  ...\n");
+                return;
+            }
+            shown += 1;
+        }
+        first = false;
+        if !rt_unwind(*pc, *sp) { return; }
+    }
+}
+
+RtSigaction :: struct {
+    handler: (s32, *u8, *u8) #c_abi;
+    flags: u64;
+    restorer: () #c_abi;
+    mask: u64;
+}
+
+RtSigstack :: struct {
+    base: *u8;
+    flags: s64;
+    size: s64;
+}
+
+// SA_SIGINFO, SA_ONSTACK, SA_RESTORER and SA_RESETHAND: the signal has its
+// default action again when the handler starts.
+RT_SA_FLAGS :: 0x8C000004;
+RT_CRASH_STACK :: 32768;
+rt_crash_stack: [32768]u8;      // the handler's stack, as the program's may be full
+
+// Run by the start code of a program after runtime_init, with the address
+// of what the kernel put on the stack: a signal of a fault that nothing
+// handles prints its name and the stack trace.
+runtime_crash_setup :: (stack: *u64) #c_abi {
+    runtime_start_stack = stack;
+    s: RtSigstack;
+    s.base = cast(*u8) *rt_crash_stack;
+    s.size = RT_CRASH_STACK;
+    rt_sigaltstack(*s, null);
+    a: RtSigaction;
+    a.handler = runtime_crash;
+    a.flags = RT_SA_FLAGS;
+    a.restorer = rt_sigreturn;
+    rt_sigaction(4, *a, null, 8);       // SIGILL
+    rt_sigaction(7, *a, null, 8);       // SIGBUS
+    rt_sigaction(8, *a, null, 8);       // SIGFPE
+    rt_sigaction(11, *a, null, 8);      // SIGSEGV
+}
+
+// Called by the loader of a .so or .o with argc and argv, which the kernel
+// put after argc.
+runtime_library_setup :: (count: s64, arguments: *u64) #c_abi { runtime_start_stack = *arguments[-1]; }
+
+// "<what> (signal <number>)" and the stack trace from the instruction that
+// faulted. When it returns, that instruction runs again and the signal
+// ends the program, as it does with no handler.
+runtime_crash :: (signal: s32, info: *u8, registers: *u8) #c_abi {
+    what := "access violation";
+    if signal == 4 { what = "illegal instruction"; }
+    if signal == 8 { what = "integer division by zero"; }
+    if signal == 11 && rt_past_stack((cast(*u64) *info[16]).*) { what = "stack overflow"; }
+    runtime_write_text(what);
+    runtime_write_text(" (signal ");
+    runtime_write_number(cast(u64) signal, 10);
+    runtime_write_text(")\n");
+    // rsp and rip in the ucontext_t.
+    if runtime_trace != null { rt_trace_walk((cast(*u64) *registers[168]).*, (cast(*u64) *registers[160]).*, true); }
+}
+
+// Is address a, which faulted, below the program's stack, where it may not
+// grow: at most 16 MB past its limit?
+rt_past_stack :: (a: u64) -> bool {
+    limit: [2]u64;
+    rt_getrlimit(3, cast(*u64) *limit);
+    size := (cast(*u64) *limit).*;
+    if size > 0x10000000000 { size = 0; }
+    top := cast(u64) cast(s64) runtime_start_stack;
+    return a < top && a > top - size - 0x1000000;
+}

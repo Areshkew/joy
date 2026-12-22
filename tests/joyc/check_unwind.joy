@@ -1,0 +1,336 @@
+// check_unwind: checks the unwind data of .exe files that joyc wrote
+// (milestone 2.4.2).
+//
+// For every RUNTIME_FUNCTION that llvm-readobj lists, the prologue bytes at
+// the procedure's start must be what its unwind codes say: the pushes, then
+// "sub rsp, N" or the stack probe ("mov eax, N; call; sub rsp, rax"), with
+// the code offsets and the prologue size of the UNWIND_INFO. The entries
+// must be sorted and must not overlap, and every procedure must end after
+// its prologue.
+//
+// Usage: joy run tests/joyc/check_unwind.joy [-- [--readobj PATH] file.exe ...]
+// Exit code 0 when every file passes.
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+
+READOBJ :: "C:\\Program Files\\LLVM\\bin\\llvm-readobj.exe";
+
+Sec :: struct {
+    rva: s64;
+    size: s64;
+    raw: s64;
+}
+
+Code :: struct {
+    off: s64;
+    op: string;
+    value: string;
+}
+
+Func :: struct {
+    start: s64;
+    end: s64;
+    prolog: s64;
+    codes: [..]Code;
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    readobj := kit.option(*o, "--readobj", READOBJ);
+    files := kit.rest(*o);
+    if files.count == 0 {
+        fmt.eprint("check_unwind: no files given\n");
+        return 2;
+    }
+    failed := 0;
+    for path in files {
+        problems, n := check(path, readobj);
+        lim := problems.count;
+        if lim > 20 { lim = 20; }
+        for i in 0..<lim {
+            print("%: %\n", path, problems[i]);
+        }
+        if problems.count > 0 { failed += 1; }
+        print("check_unwind: %: % procedures, % problems\n", path, n, problems.count);
+    }
+    if failed > 0 { return 1; }
+    return 0;
+}
+
+u16_at :: (data: string, off: s64) -> s64 {
+    return cast(s64) data[off] + cast(s64) data[off + 1] * 256;
+}
+
+u32_at :: (data: string, off: s64) -> s64 {
+    return cast(s64) data[off] + cast(s64) data[off + 1] * 256 + cast(s64) data[off + 2] * 65536 +
+           cast(s64) data[off + 3] * 16777216;
+}
+
+u64_at :: (data: string, off: s64) -> s64 {
+    v: s64 = 0;
+    mul: s64 = 1;
+    for i in 0..<8 {
+        v += cast(s64) data[off + i] * mul;
+        mul *= 256;
+    }
+    return v;
+}
+
+sections :: (data: string) -> s64, [..]Sec {
+    pe := u32_at(data, 0x3C);
+    count := u16_at(data, pe + 6);
+    opt := u16_at(data, pe + 20);
+    base := u64_at(data, pe + 24 + 24);
+    out: [..]Sec;
+    s := pe + 24 + opt;
+    for i in 0..<count {
+        off := s + 40 * i + 8;
+        vsize := u32_at(data, off);
+        rva := u32_at(data, off + 4);
+        raw := u32_at(data, off + 12);
+        sec: Sec;
+        sec.rva = rva;
+        sec.size = vsize;
+        sec.raw = raw;
+        array_add(*out, sec);
+    }
+    return base, out;
+}
+
+file_offset :: (secs: []Sec, rva: s64) -> s64 {
+    for sec in secs {
+        if sec.rva <= rva && rva < sec.rva + sec.size {
+            return sec.raw + rva - sec.rva;
+        }
+    }
+    return -1;
+}
+
+hex_int :: (s: string) -> s64 {
+    start := 0;
+    if s.count >= 2 && s[0] == #char "0" && (s[1] == #char "x" || s[1] == #char "X") {
+        start = 2;
+    }
+    v, ok := str.to_int(s[start..<s.count], 16);
+    if !ok { return 0; }
+    return v;
+}
+
+parse_readobj :: (text: string) -> [..]Func {
+    start_re := kit.regex("^StartAddress: .*\\((0x[0-9A-Fa-f]+)\\)");
+    end_re := kit.regex("^EndAddress: .*\\((0x[0-9A-Fa-f]+)\\)");
+    prolog_re := kit.regex("^PrologSize: (\\d+)");
+    code_re := kit.regex("^0x([0-9A-Fa-f]+): (\\w+)(?: (?:size|reg)=(\\w+))?");
+    funcs: [..]Func;
+    cur := -1;
+    for raw_line in kit.lines(text) {
+        line := str.trim(raw_line);
+        m := kit.match(start_re, line);
+        if m.ok {
+            f: Func;
+            f.start = hex_int(kit.group(m, line, 1));
+            array_add(*funcs, f);
+            cur = funcs.count - 1;
+            continue;
+        }
+        m = kit.match(end_re, line);
+        if m.ok {
+            if cur >= 0 { funcs[cur].end = hex_int(kit.group(m, line, 1)); }
+            continue;
+        }
+        m = kit.match(prolog_re, line);
+        if m.ok {
+            if cur >= 0 {
+                v, ok := str.to_int(kit.group(m, line, 1));
+                if ok { funcs[cur].prolog = v; }
+            }
+            continue;
+        }
+        m = kit.match(code_re, line);
+        if m.ok && cur >= 0 {
+            c: Code;
+            c.off = hex_int(kit.group(m, line, 1));
+            c.op = kit.group(m, line, 2);
+            if kit.has_group(m, 3) {
+                c.value = kit.group(m, line, 3);
+            }
+            array_add(*funcs[cur].codes, c);
+        }
+    }
+    return funcs;
+}
+
+reg_name :: (n: s64) -> string {
+    switch n {
+    case 0: return "RAX";
+    case 1: return "RCX";
+    case 2: return "RDX";
+    case 3: return "RBX";
+    case 4: return "RSP";
+    case 5: return "RBP";
+    case 6: return "RSI";
+    case 7: return "RDI";
+    case 8: return "R8";
+    case 9: return "R9";
+    case 10: return "R10";
+    case 11: return "R11";
+    case 12: return "R12";
+    case 13: return "R13";
+    case 14: return "R14";
+    case 15: return "R15";
+    case: return "";
+    }
+    return "";
+}
+
+byte_at :: (code: string, i: s64) -> s64 {
+    if i < 0 || i >= code.count { return -1; }
+    return cast(s64) code[i];
+}
+
+match3 :: (code: string, i: s64, a: s64, b: s64, c: s64) -> bool {
+    return byte_at(code, i) == a && byte_at(code, i + 1) == b && byte_at(code, i + 2) == c;
+}
+
+decode_prologue :: (code: string) -> [..]Code, s64 {
+    steps: [..]Code;
+    i := 0;
+    while true {
+        b := byte_at(code, i);
+        if b >= 0x50 && b <= 0x57 {
+            i += 1;
+            c: Code;
+            c.off = i;
+            c.op = "PUSH_NONVOL";
+            c.value = reg_name(b - 0x50);
+            array_add(*steps, c);
+        } else if b == 0x41 && byte_at(code, i + 1) >= 0x50 && byte_at(code, i + 1) <= 0x57 {
+            b1 := byte_at(code, i + 1);
+            i += 2;
+            c: Code;
+            c.off = i;
+            c.op = "PUSH_NONVOL";
+            c.value = reg_name(8 + b1 - 0x50);
+            array_add(*steps, c);
+        } else {
+            break;
+        }
+    }
+    if match3(code, i, 0x48, 0x83, 0xEC) {
+        size := byte_at(code, i + 3);
+        i += 4;
+        c: Code;
+        c.off = i;
+        c.op = "ALLOC_SMALL";
+        if size > 128 { c.op = "ALLOC_LARGE"; }
+        c.value = str.from_int(size);
+        array_add(*steps, c);
+    } else if match3(code, i, 0x48, 0x81, 0xEC) {
+        size := u32_at(code, i + 3);
+        i += 7;
+        c: Code;
+        c.off = i;
+        c.op = "ALLOC_SMALL";
+        if size > 128 { c.op = "ALLOC_LARGE"; }
+        c.value = str.from_int(size);
+        array_add(*steps, c);
+    } else if byte_at(code, i) == 0xB8 && byte_at(code, i + 5) == 0xE8 && match3(code, i + 10, 0x48, 0x29, 0xC4) {
+        size := u32_at(code, i + 1);
+        i += 13;
+        c: Code;
+        c.off = i;
+        c.op = "ALLOC_LARGE";
+        c.value = str.from_int(size);
+        array_add(*steps, c);
+    }
+    out: [..]Code;
+    for < k in 0..<steps.count {
+        array_add(*out, steps[k]);
+    }
+    return out, i;
+}
+
+codes_equal :: (a: []Code, b: []Code) -> bool {
+    if a.count != b.count { return false; }
+    for i in 0..<a.count {
+        if a[i].off != b[i].off || !str.equal(a[i].op, b[i].op) || !str.equal(a[i].value, b[i].value) {
+            return false;
+        }
+    }
+    return true;
+}
+
+repr_codes :: (codes: []Code) -> string {
+    if codes.count == 0 { return "[]"; }
+    b: str.Builder;
+    str.append(*b, "[");
+    for c, i in codes {
+        if i > 0 { str.append(*b, ", "); }
+        str.append(*b, "(");
+        str.append_int(*b, c.off);
+        str.append(*b, ", '");
+        str.append(*b, c.op);
+        str.append(*b, "', ");
+        if c.value.count == 0 {
+            str.append(*b, "None");
+        } else {
+            str.append(*b, "'");
+            str.append(*b, c.value);
+            str.append(*b, "'");
+        }
+        str.append(*b, ")");
+    }
+    str.append(*b, "]");
+    return str.to_string(*b);
+}
+
+hex_prefixed :: (n: s64) -> string {
+    return fmt.sprint("0x%", str.from_int(n, 16));
+}
+
+check :: (path: string, readobj: string) -> [..]string, s64 {
+    data := kit.read(path);
+    base, secs := sections(data);
+    r := kit.run(kit.words(readobj, "--unwind", path));
+    if r.exit_code != 0 {
+        out: [..]string;
+        array_add(*out, fmt.sprint("llvm-readobj failed: %", str.trim(r.errors)));
+        return out, 0;
+    }
+    funcs := parse_readobj(r.output);
+    problems: [..]string;
+    if funcs.count == 0 {
+        array_add(*problems, "llvm-readobj lists no unwind data");
+    }
+    last_end := 0;
+    for f in funcs {
+        where := hex_prefixed(f.start);
+        if f.start < last_end {
+            array_add(*problems, fmt.sprint("%: starts before the previous procedure ends", where));
+        }
+        if f.end <= f.start + f.prolog {
+            array_add(*problems, fmt.sprint("%: ends before its prologue does", where));
+        }
+        last_end = f.end;
+        rva := f.start - base;
+        off := file_offset(secs, rva);
+        if off < 0 {
+            fmt.eprint("rva % is in no section\n", hex_prefixed(rva));
+            os.exit(1);
+        }
+        end := off + 64;
+        if end > data.count { end = data.count; }
+        code := data[off..<end];
+        steps, size := decode_prologue(code);
+        if size != f.prolog {
+            array_add(*problems, fmt.sprint("%: prologue is % bytes, unwind info says %", where, size, f.prolog));
+        }
+        if !codes_equal(steps, f.codes) {
+            array_add(*problems, fmt.sprint("%: prologue gives %, unwind info says %", where, repr_codes(steps), repr_codes(f.codes)));
+        }
+    }
+    return problems, funcs.count;
+}

@@ -1,0 +1,243 @@
+// Files and directories, on WASI. A handle is a file number in a *u8. A
+// program reaches a file only through a folder that the host opened for it
+// before the start (find_folder).
+
+// The bytes of the file at path, in new memory from allocator (with a
+// zero byte after them), and true; or an empty string with no memory, so
+// that a free of its data does nothing, and false.
+read_file :: (path: string, allocator: Allocator = context.allocator) -> string, bool {
+    empty: string;
+    h, ok := open_file(path);
+    if !ok { return empty, false; }
+    defer close_file(h);
+    stat: wasi.Filestat;
+    if wasi.fd_filestat_get(wasi.fd(h), *stat) != 0 { return empty, false; }
+    // Reads up to the end, not up to the size: a device has size 0.
+    room := stat.size + 2;
+    p := str.allocate(allocator, room);
+    got := 0;
+    while true {
+        if got + 1 == room {
+            p = allocator.proc(.RESIZE, room * 2 + 4096, room, p, allocator.data);
+            if p == null { context.assert_handler("out of memory", "", 0); }
+            room = room * 2 + 4096;
+        }
+        n := wasi.read(wasi.fd(h), *p[got], room - 1 - got);
+        if n == wasi.EINTR { continue; }
+        if n < 0 {
+            allocator.proc(.FREE, 0, 0, p, allocator.data);
+            return empty, false;
+        }
+        if n == 0 { break; }
+        got += n;
+    }
+    p[got] = 0;
+    return string{p, got}, true;
+}
+
+// Writes all of data to the file or pipe h; gives whether that worked.
+write_handle :: (h: *u8, data: string) -> bool {
+    done := 0;
+    while done < data.count {
+        n := wasi.write(wasi.fd(h), *data[done], data.count - done);
+        if n == wasi.EINTR { continue; }
+        if n < 0 { return false; }
+        done += n;
+    }
+    return true;
+}
+
+// Opens the file at path for reading: its handle and true, or false.
+open_file :: (path: string) -> *u8, bool {
+    return open_with(path, 0, wasi.RIGHT_FD_READ | wasi.RIGHT_FD_FILESTAT_GET);
+}
+
+// Makes a new file at path, or empties the file there, and opens it for
+// writing: its handle and true, or false.
+create_file :: (path: string) -> *u8, bool {
+    return open_with(path, wasi.O_CREAT | wasi.O_TRUNC, wasi.RIGHT_FD_WRITE | wasi.RIGHT_FD_FILESTAT_GET);
+}
+
+// A host may refuse rights that the folder does not have, so rights holds
+// only those that the handle needs.
+open_with :: (path: string, flags: u16, rights: u64) -> *u8, bool {
+    folder, name := find_folder(path);
+    f: s32;
+    error := wasi.path_open(folder, wasi.LOOKUP_SYMLINK_FOLLOW, name.data, cast(u32) name.count, flags, rights, 0, 0, *f);
+    return cast(*u8) cast(s64) f, error == 0;
+}
+
+// Closes a handle that open_file or create_file gave.
+close_file :: (h: *u8) {
+    wasi.fd_close(wasi.fd(h));
+}
+
+// Is there a file or a directory at path?
+exists :: (path: string) -> bool {
+    stat, ok := stat_of(path, wasi.LOOKUP_SYMLINK_FOLLOW);
+    return ok;
+}
+
+// Is there a directory at path?
+is_directory :: (path: string) -> bool {
+    stat, ok := stat_of(path, wasi.LOOKUP_SYMLINK_FOLLOW);
+    return ok && stat.filetype == wasi.FILETYPE_DIRECTORY;
+}
+
+// The attributes of the file or directory at path, as the bits that
+// Windows gives: 0x10 for a directory, 0x400 for a symbolic link and 0x80
+// for none of these; or 0xFFFFFFFF when there is none. WASI does not tell
+// whether a file is read-only.
+attributes :: (path: string) -> u32 {
+    stat, ok := stat_of(path, 0);
+    if !ok { return 0xFFFFFFFF; }
+    if stat.filetype == wasi.FILETYPE_DIRECTORY { return 0x10; }
+    if stat.filetype == wasi.FILETYPE_SYMBOLIC_LINK { return 0x400; }
+    return 0x80;
+}
+
+// What the host tells about the file at path, and true; or false.
+stat_of :: (path: string, lookup: u32) -> wasi.Filestat, bool {
+    stat: wasi.Filestat;
+    folder, name := find_folder(path);
+    error := wasi.path_filestat_get(folder, lookup, name.data, cast(u32) name.count, *stat);
+    return stat, error == 0;
+}
+
+// The size and change time of the file or folder at path, and true; or
+// false when there is none. read_only is always false: WASI does not tell.
+file_info :: (path: string) -> FileInfo, bool {
+    info: FileInfo;
+    stat, ok := stat_of(path, wasi.LOOKUP_SYMLINK_FOLLOW);
+    if !ok { return info, false; }
+    info.is_directory = stat.filetype == wasi.FILETYPE_DIRECTORY;
+    if !info.is_directory { info.size = stat.size; }
+    info.modified_ns = stat.mtim;
+    return info, true;
+}
+
+// WASI has no file permissions, so these two always give false.
+make_writable :: (path: string) -> bool { return false; }
+make_read_only :: (path: string) -> bool { return false; }
+
+// Deletes the file at path; gives whether that worked.
+delete_file :: (path: string) -> bool {
+    folder, name := find_folder(path);
+    return wasi.path_unlink_file(folder, name.data, cast(u32) name.count) == 0;
+}
+
+// Makes a directory at path (its parent must exist); gives whether that
+// worked.
+make_directory :: (path: string) -> bool {
+    folder, name := find_folder(path);
+    return wasi.path_create_directory(folder, name.data, cast(u32) name.count) == 0;
+}
+
+// Deletes the empty directory at path; gives whether that worked.
+remove_directory :: (path: string) -> bool {
+    folder, name := find_folder(path);
+    return wasi.path_remove_directory(folder, name.data, cast(u32) name.count) == 0;
+}
+
+// The names of the files and directories in the directory at path, not
+// "." and "..", in the order the system gives them, and true; or false.
+// The names and their slice are new memory from allocator.
+list_directory :: (path: string, allocator: Allocator = context.allocator) -> []string, bool {
+    names: [..]string;
+    names.allocator = allocator;
+    h, ok := open_with(path, wasi.O_DIRECTORY, wasi.RIGHT_FD_READDIR);
+    if !ok { return names, false; }
+    buffer := alloc(DIRECTORY_BUFFER);
+    cookie: u64 = 0;
+    while ok {
+        used: u32;
+        if wasi.fd_readdir(wasi.fd(h), buffer, DIRECTORY_BUFFER, cookie, *used) != 0 {
+            ok = false;
+            break;
+        }
+        // The last entry may be cut off: it is read again, from cookie.
+        i := 0;
+        while i + size_of(wasi.Dirent) <= cast(s64) used {
+            entry := (cast(*wasi.Dirent) *buffer[i]).*;
+            start := i + size_of(wasi.Dirent);
+            end := start + cast(s64) entry.name_count;
+            if end > cast(s64) used { break; }
+            add_name(*names, string{*buffer[start], end - start});
+            cookie = entry.next;
+            i = end;
+        }
+        if used < DIRECTORY_BUFFER { break; }
+        if i == 0 { ok = false; }       // a name longer than the buffer
+    }
+    free(buffer);
+    close_file(h);
+    return names, ok;
+}
+
+DIRECTORY_BUFFER :: 32768;
+
+// Adds a copy of name, from the memory of names' allocator, to names,
+// unless it is "." or "..".
+add_name :: (names: *[..]string, name: string) {
+    if str.equal(name, ".") || str.equal(name, "..") { return; }
+    p := str.allocate(names.allocator, name.count + 1);
+    for c, k in name { p[k] = c; }
+    array_add(names, string{p, name.count});
+}
+
+// WASI has no current directory: always an empty string, in new memory from
+// allocator, as when it is not known. A relative path starts at the folder
+// "." of the host.
+current_directory :: (allocator: Allocator = context.allocator) -> string {
+    return string{str.allocate(allocator, 1), 0};
+}
+
+// The folder that the file at path is reached through, and its path from
+// there. The host gives the folders it opened the numbers from 3 up, each
+// with a name: the longest name that path starts with is taken, and "."
+// for any relative path. With no such name it is the first folder, with
+// path as it is, which the host then refuses or not.
+find_folder :: (path: string) -> s32, string {
+    folder: s32 = 3;
+    longest := -1;
+    f: s32 = 3;
+    while true {
+        stat: wasi.Prestat;
+        if wasi.fd_prestat_get(f, *stat) != 0 { break; }
+        if stat.tag == wasi.PREOPENTYPE_DIR {
+            p := alloc(cast(s64) stat.name_count + 1);
+            n := -1;
+            if wasi.fd_prestat_dir_name(f, p, stat.name_count) == 0 {
+                n = folder_length(string{p, cast(s64) stat.name_count}, path);
+            }
+            free(p);
+            if n > longest {
+                longest = n;
+                folder = f;
+            }
+        }
+        f += 1;
+    }
+    if longest < 0 || path.count == 0 { return folder, path; }
+    i := longest;
+    while i < path.count && path[i] == #char "/" { i += 1; }
+    if i == path.count { return folder, "."; }
+    return folder, path[i..<path.count];
+}
+
+// How many bytes of path the folder called name takes from its start, or -1
+// when path is not in that folder.
+folder_length :: (name: string, path: string) -> s64 {
+    absolute := str.starts_with(path, "/");
+    if str.equal(name, ".") {
+        if absolute { return -1; }
+        return 0;
+    }
+    if name.count == 0 { return -1; }
+    n := name.count;
+    while n > 0 && name[n - 1] == #char "/" { n -= 1; }
+    if !str.starts_with(path, name[0..<n]) { return -1; }
+    if n < path.count && path[n] != #char "/" { return -1; }
+    if n == 0 && !absolute { return -1; }       // the folder "/"
+    return n;
+}

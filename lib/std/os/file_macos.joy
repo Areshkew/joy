@@ -1,0 +1,196 @@
+// Files and directories, on macOS. A handle is a file number in a *u8.
+
+// The bytes of the file at path, in new memory from allocator (with a
+// zero byte after them), and true; or an empty string with no memory, so
+// that a free of its data does nothing, and false.
+read_file :: (path: string, allocator: Allocator = context.allocator) -> string, bool {
+    empty: string;
+    h, ok := open_file(path);
+    if !ok { return empty, false; }
+    defer close_file(h);
+    stat: macos.Stat;
+    if macos.fstat(macos.fd(h), *stat) < 0 { return empty, false; }
+    // Reads up to the end, not up to the size: a pipe or a device has size 0.
+    room := stat.size + 2;
+    p := str.allocate(allocator, room);
+    got := 0;
+    while true {
+        if got + 1 == room {
+            p = allocator.proc(.RESIZE, room * 2 + 4096, room, p, allocator.data);
+            if p == null { context.assert_handler("out of memory", "", 0); }
+            room = room * 2 + 4096;
+        }
+        n := macos.read(macos.fd(h), *p[got], room - 1 - got);
+        if n == macos.EINTR { continue; }
+        if n < 0 {
+            allocator.proc(.FREE, 0, 0, p, allocator.data);
+            return empty, false;
+        }
+        if n == 0 { break; }
+        got += n;
+    }
+    p[got] = 0;
+    return string{p, got}, true;
+}
+
+// Writes all of data to the file or pipe h; gives whether that worked.
+write_handle :: (h: *u8, data: string) -> bool {
+    done := 0;
+    while done < data.count {
+        n := macos.write(macos.fd(h), *data[done], data.count - done);
+        if n == macos.EINTR { continue; }
+        if n < 0 { return false; }
+        done += n;
+    }
+    return true;
+}
+
+// Opens the file at path for reading: its handle and true, or false.
+open_file :: (path: string) -> *u8, bool {
+    return open_with(path, macos.O_RDONLY);
+}
+
+// Makes a new file at path, or empties the file there, and opens it for
+// writing: its handle and true, or false.
+create_file :: (path: string) -> *u8, bool {
+    return open_with(path, macos.O_WRONLY | macos.O_CREAT | macos.O_TRUNC);
+}
+
+open_with :: (path: string, flags: s32) -> *u8, bool {
+    p := to_zero_ended(path);
+    n := macos.open(p, flags | macos.O_CLOEXEC, 0x1B6);     // rw-rw-rw-
+    free(p);
+    return cast(*u8) cast(s64) n, n >= 0;
+}
+
+// Closes a handle that open_file or create_file gave.
+close_file :: (h: *u8) {
+    macos.close(macos.fd(h));
+}
+
+// Is there a file or a directory at path?
+exists :: (path: string) -> bool {
+    stat, ok := stat_of(path);
+    return ok;
+}
+
+// Is there a directory at path?
+is_directory :: (path: string) -> bool {
+    stat, ok := stat_of(path);
+    return ok && (stat.mode & macos.S_IFMT) == macos.S_IFDIR;
+}
+
+// The attributes of the file or directory at path, as the bits that
+// Windows gives: 0x10 for a directory, 0x400 for a symbolic link, 1 when
+// its owner may not write it and 0x80 for none of these; or 0xFFFFFFFF
+// when there is none.
+attributes :: (path: string) -> u32 {
+    stat: macos.Stat;
+    p := to_zero_ended(path);
+    r := macos.lstat(p, *stat);
+    free(p);
+    if r < 0 { return 0xFFFFFFFF; }
+    a: u32 = 0;
+    kind := stat.mode & macos.S_IFMT;
+    if kind == macos.S_IFDIR { a = a | 0x10; }
+    if kind == macos.S_IFLNK { a = a | 0x400; }
+    if (stat.mode & macos.S_IWUSR) == 0 { a = a | 1; }
+    if a == 0 { a = 0x80; }
+    return a;
+}
+
+// What the system tells about the file at path, and true; or false.
+stat_of :: (path: string) -> macos.Stat, bool {
+    stat: macos.Stat;
+    p := to_zero_ended(path);
+    r := macos.stat(p, *stat);
+    free(p);
+    return stat, r >= 0;
+}
+
+// The size and change time of the file or folder at path, and true; or
+// false when there is none.
+file_info :: (path: string) -> FileInfo, bool {
+    info: FileInfo;
+    stat, ok := stat_of(path);
+    if !ok { return info, false; }
+    info.is_directory = (stat.mode & macos.S_IFMT) == macos.S_IFDIR;
+    info.read_only = (stat.mode & macos.S_IWUSR) == 0;
+    if !info.is_directory { info.size = stat.size; }
+    info.modified_ns = stat.mtime.seconds * 1000000000 + stat.mtime.ns;
+    return info, true;
+}
+
+// Lets the owner of a file write it; gives whether it could.
+make_writable :: (path: string) -> bool {
+    stat, ok := stat_of(path);
+    return ok && set_mode(path, stat.mode | macos.S_IWUSR);
+}
+
+// Lets nobody write a file; gives whether it could.
+make_read_only :: (path: string) -> bool {
+    stat, ok := stat_of(path);
+    return ok && set_mode(path, stat.mode & ~cast(u16) macos.S_IWRITE_ALL);
+}
+
+set_mode :: (path: string, mode: u16) -> bool {
+    p := to_zero_ended(path);
+    r := macos.chmod(p, mode & 0xFFF);
+    free(p);
+    return r >= 0;
+}
+
+// Deletes the file at path, a read-only one too; gives whether that worked.
+delete_file :: (path: string) -> bool {
+    p := to_zero_ended(path);
+    r := macos.unlink(p);
+    free(p);
+    return r >= 0;
+}
+
+// Makes a directory at path (its parent must exist); gives whether that
+// worked.
+make_directory :: (path: string) -> bool {
+    p := to_zero_ended(path);
+    r := macos.mkdir(p, 0x1FF);
+    free(p);
+    return r >= 0;
+}
+
+// Deletes the empty directory at path; gives whether that worked.
+remove_directory :: (path: string) -> bool {
+    p := to_zero_ended(path);
+    r := macos.rmdir(p);
+    free(p);
+    return r >= 0;
+}
+
+// The names of the files and directories in the directory at path, not
+// "." and "..", in the order the system gives them, and true; or false.
+// The names and their slice are new memory from allocator.
+list_directory :: (path: string, allocator: Allocator = context.allocator) -> []string, bool {
+    names: [..]string;
+    names.allocator = allocator;
+    where := to_zero_ended(path);
+    folder := macos.opendir(where);
+    free(where);
+    if folder == null { return names, false; }
+    while true {
+        entry := macos.readdir(folder);
+        if entry == null { break; }
+        name := zero_ended(*entry[macos.DIRENT_NAME]);
+        if str.equal(name, ".") || str.equal(name, "..") { continue; }
+        p := str.allocate(allocator, name.count + 1);
+        for c, k in name { p[k] = c; }
+        array_add(*names, string{p, name.count});
+    }
+    macos.closedir(folder);
+    return names, true;
+}
+
+// The current directory, in new memory from allocator.
+current_directory :: (allocator: Allocator = context.allocator) -> string {
+    p := str.allocate(allocator, 4096);
+    if macos.getcwd(p, 4096) == null { return string{p, 0}; }
+    return zero_ended(p);
+}

@@ -1,0 +1,98 @@
+// ct_notes.joy: the host calls of the notes module (lib/notes; ct.joy,
+// ir_ct_foreign): compile-time code finds the procedures that have a note
+// "@name" (docs/language/spec.md, section 28).
+//
+//     count :: (note: *u8) -> s64 #foreign joyc_host "notes_count";
+//     name :: (note: *u8, i: s64, buf: *u8, size: s64) -> s64 #foreign joyc_host "notes_name";
+//
+// The names are sorted by their bytes, each once, so the order of the
+// declarations and of the files does not matter. A procedure counts if
+// it is declared: one in an #if branch not taken does not. A program
+// that calls one at run time calls runtime_host_only instead (cg_prog.joy).
+
+CT_NOTES :: 19;         // host-call kind of both; the argument count tells them apart
+
+nt_arena: Arena;
+nt_list: *u32;          // the names found by nt_collect, sorted
+nt_found: s64;
+
+// The host-call kind of the joyc procedure fname with nparams
+// parameters: CT_NOTES for notes_count (1) or notes_name (4), else
+// CT_DENY_PARAMS or CT_DENY_OTHER.
+nt_kind :: (fname: *u8, nparams: s64) -> s64 {
+    want := 0;
+    if same_cstr(fname, "notes_count") { want = 1; }
+    if same_cstr(fname, "notes_name") { want = 4; }
+    if want == 0 { return CT_DENY_OTHER; }
+    if nparams != want { return CT_DENY_PARAMS; }
+    return CT_NOTES;
+}
+
+// Is the name of token t the 0-terminated note?
+nt_same :: (t: u32, note: *u8) -> bool {
+    nm := *names[tokens[t].val];
+    len := cast(s64) nm.len;
+    for i in 0..<len {
+        if note[i] != nm.text[i] { return false; }
+    }
+    return note[len] == 0;
+}
+
+// Does name a come before name b, by bytes?
+nt_before :: (a: u32, b: u32) -> bool {
+    na := *names[a];
+    nb := *names[b];
+    i := 0;
+    while i < cast(s64) na.len && i < cast(s64) nb.len {
+        if na.text[i] != nb.text[i] { return na.text[i] < nb.text[i]; }
+        i += 1;
+    }
+    return na.len < nb.len;
+}
+
+// The names of the declared procedures with the note, into nt_list.
+nt_collect :: (note: *u8) {
+    if nt_arena.base == null { arena_init(*nt_arena); }
+    arena_commit(*nt_arena, (proc_note_count + 1) * 4);
+    nt_list = cast(*u32) nt_arena.base;
+    nt_found = 0;
+    for i in 0..<proc_note_count {
+        pn := *proc_notes[i];
+        d := node_ref[pn.proc];
+        if nt_same(pn.tok, note) && d != 0 && ck_is_proc_kind(ck_decls[d].kind) && ck_decls[d].node == pn.proc {
+            nm := ck_decls[d].name;
+            j := 0;
+            while j < nt_found && nt_before(nt_list[j], nm) { j += 1; }
+            if j == nt_found || nt_list[j] != nm {
+                k := nt_found;
+                while k > j {
+                    nt_list[k] = nt_list[k - 1];
+                    k -= 1;
+                }
+                nt_list[j] = nm;
+                nt_found += 1;
+            }
+        }
+    }
+}
+
+// notes_count(note) and notes_name(note, i, buf, size) of host call d.
+nt_call :: (d: u32, v: *u64, n: s64) -> u64 {
+    ir_ct_host_cstr(d, v[0]);
+    note := cast(*u8) cast(s64) v[0];
+    if note[0] == #char "@" { note = *note[1]; }
+    nt_collect(note);
+    if n == 1 { return cast(u64) nt_found; }
+    i := cast(s64) v[1];
+    if i < 0 || i >= nt_found { return ~cast(u64) 0; }
+    nm := *names[nt_list[i]];
+    len := cast(s64) nm.len;
+    m := cast(s64) v[3];
+    if m > len { m = len; }
+    if m > 0 {
+        ir_ct_host_access(d, v[2], m, true);
+        buf := cast(*u8) cast(s64) v[2];
+        for j in 0..<m { buf[j] = nm.text[j]; }
+    }
+    return cast(u64) len;
+}
