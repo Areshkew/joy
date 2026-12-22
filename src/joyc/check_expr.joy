@@ -424,9 +424,10 @@ ck_enum_const :: (e: u32, ty: u32, name: u32) -> u32 {
     v := ck_find_enum_value(ty_table[ty].fields, name);
     if v == 0 {
         ck_begin(t, 510);
-        err_text("enum '");
+        tagged := nodes[ck_decls[ty_table[ty].decl].node].kind == .D_STRUCT;
+        if tagged { err_text("enum union '"); } else { err_text("enum '"); }
         ck_name(ty_table[ty].name);
-        err_text("' has no value '");
+        if tagged { err_text("' has no member '"); } else { err_text("' has no value '"); }
         ck_name(name);
         err_text("'");
         err_finish();
@@ -434,6 +435,70 @@ ck_enum_const :: (e: u32, ty: u32, name: u32) -> u32 {
     }
     ck_mark_const(e, ty_values[v].neg, ty_values[v].mag);
     return ty;
+}
+
+// e is enum union ty (Joy-2) that holds the member called name, which has
+// no value.
+ck_tagged_value :: (e: u32, ty: u32, name: u32) -> u32 {
+    t := ck_tok(e);
+    if !ck_complete(ty, t) { return ty_err; }
+    v := ck_find_enum_value(ty_table[ck_tag_type(ty)].fields, name);
+    if v == 0 {
+        ck_begin(t, 510);
+        err_text("enum union '");
+        ck_type(ty);
+        err_text("' has no member '");
+        ck_name(name);
+        err_text("'");
+        err_finish();
+        return ty_err;
+    }
+    if ck_find_field(ty_table[ty].fields, name) != 0 {
+        ck_begin(t, 555);
+        err_text("'");
+        ck_name(name);
+        err_text("' needs a value: ");
+        ck_literal_type(ty);
+        err_text("{");
+        ck_name(name);
+        err_text(" = ...}");
+        err_finish();
+        return ty_err;
+    }
+    ck_set_flag(e, F_CK_MEMBER);
+    node_ref[e] = v;
+    return ty;
+}
+
+// What stands before the '{' of a literal of enum union ty, in a message: an
+// instance of a polymorphic one takes its type from the context.
+ck_literal_type :: (ty: u32) {
+    if ck_inst_of(ty_table[ty].decl) != 0 { err_text("."); } else { ck_type(ty); }
+}
+
+// The tag of enum union expression e (Joy-2): a FIELD node made here.
+ck_tag_node :: (e: u32) -> u32 {
+    x := new_node(.FIELD, ck_tok(e));
+    ck_nodes_room();
+    ty := node_type[e];
+    nodes[x].a = e;
+    node_ref[x] = ty_table[ty].fields;
+    node_type[x] = ck_tag_type(ty);
+    return x;
+}
+
+// "'<name>' of <ty> has no value", at token t, when enum union ty has such
+// a member. Returns false if it has none.
+ck_fail_no_value :: (t: s64, ty: u32, name: u32) -> bool {
+    if !ty_table[ty].is_tagged || ck_find_enum_value(ty_table[ck_tag_type(ty)].fields, name) == 0 { return false; }
+    ck_begin(t, 556);
+    err_text("'");
+    ck_name(name);
+    err_text("' of ");
+    ck_type(ty);
+    err_text(" has no value");
+    err_finish();
+    return true;
 }
 
 // a.name: a module member, an enum value, a struct member, or the data
@@ -452,6 +517,7 @@ ck_field :: (e: u32) -> u32 {
     named := ck_type_named_by(base);
     if named != 0 {
         if ty_table[named].kind == .ENUM { return ck_enum_const(e, named, name); }
+        if ty_table[named].is_tagged && ck_inst_field_decl(e) == 0 { return ck_tagged_value(e, named, name); }
         // A bool or enum parameter of a struct instance (an integer or a
         // type is a constant found earlier).
         bd := ck_inst_field_decl(e);
@@ -508,6 +574,7 @@ ck_struct_field :: (e: u32, st_in: u32) -> u32 {
         u := ck_using_way(st, name, 0, t);
         if ck_silent { return ty_err; }
         if u == 0 {
+            if ck_fail_no_value(t, st, name) { return ty_err; }
             ck_begin(t, 512);
             err_text("struct '");
             ck_name(ty_table[st].name);
@@ -537,9 +604,11 @@ ck_struct_field :: (e: u32, st_in: u32) -> u32 {
     return ty_fields[f].ty;
 }
 
-// The type of .name expression e: the enum value of enum type expected.
-// Reports E0515 and returns ty_err if expected is not an enum.
+// The type of .name expression e: the enum value of enum type expected, or
+// an enum union (Joy-2). Reports E0515 and returns ty_err if expected is
+// neither.
 ck_enum_dot :: (e: u32, expected: u32) -> u32 {
+    if ty_table[expected].is_tagged { return ck_tagged_value(e, expected, ck_nm(e)); }
     if !is_enum(expected) {
         ck_fail_name(ck_tok(e), 515, "'.", ck_nm(e), "' needs an enum type from the context");
         return ty_err;
@@ -634,6 +703,7 @@ ck_unary :: (e: u32, expected: u32) -> u32 {
 ck_is_place :: (e: u32) -> bool {
     if ck_is_marked_const(e) { return false; }
     k := nodes[e].kind;
+    if k == .FIELD && !ck_flag(e, F_CK_MODULE) && ck_flag(e, F_CK_MEMBER) { return false; }
     if k == .NAME || (k == .FIELD && ck_flag(e, F_CK_MODULE)) {
         dk := ck_decls[node_ref[e]].kind;
         return dk == .LOCAL || dk == .PARAM || dk == .GLOBAL;
@@ -665,6 +735,7 @@ ck_binary :: (e: u32, expected: u32) -> u32 {
     if ck_is_comparison(op) {
         ty := ck_pair(a, b, 0);
         if ty == ty_err { return ty_err; }
+        if ck_tag_operand(e, ty) { return ty_bool; }
         k := ty_table[ty].kind;
         ok := k == .INT || k == .FLOAT || k == .ENUM;
         if op == .EQ || op == .NE {
@@ -706,6 +777,31 @@ ck_binary :: (e: u32, expected: u32) -> u32 {
     return ty;
 }
 
+// Comparison e, whose operands have type ty: is it "u == .NAME" or "u !=
+// .NAME" for an enum union u (Joy-2)? Then it compares the tag.
+ck_tag_operand :: (e: u32, ty: u32) -> bool {
+    a := nodes[e].a;
+    b := nodes[e].b;
+    if nodes[e].op != .EQ && nodes[e].op != .NE { return false; }
+    if ty_table[node_type[a]].is_tagged && node_type[b] == ck_tag_type(node_type[a]) {
+        nodes[e].a = ck_tag_node(a);
+        return true;
+    }
+    if ty_table[node_type[b]].is_tagged && node_type[a] == ck_tag_type(node_type[b]) {
+        nodes[e].b = ck_tag_node(b);
+        return true;
+    }
+    return false;
+}
+
+// Checks operand e, whose other side has type ty. ".NAME" next to an enum
+// union (Joy-2) is a value of its tag.
+ck_other_side :: (e: u32, ty: u32) -> bool {
+    want := ty;
+    if ty_table[ty].is_tagged && nodes[e].kind == .ENUM_DOT { want = ck_tag_type(ty); }
+    return ck_expect(e, want);
+}
+
 // e: a | b, a & b or a ^ b on values of an enum_flags (Joy-2). Two
 // constants give a constant.
 ck_flags_fold :: (e: u32) {
@@ -732,10 +828,10 @@ ck_pair :: (left: u32, right: u32, expected: u32) -> u32 {
     ty := ty_err;
     if left_flexible && !ck_is_flexible(right) {
         ty = ck_value(right, 0);
-        if ty == ty_err || !ck_expect(left, ty) { return ty_err; }
+        if ty == ty_err || !ck_other_side(left, ty) { return ty_err; }
     } else if !left_flexible {
         ty = ck_value(left, 0);
-        if ty == ty_err || !ck_expect(right, ty) { return ty_err; }
+        if ty == ty_err || !ck_other_side(right, ty) { return ty_err; }
     } else {
         ty = ty_s64;
         if ck_is_float_literal(left) || ck_is_float_literal(right) { ty = ty_f64; }
@@ -992,6 +1088,7 @@ ck_literal :: (e: u32, expected: u32) -> u32 {
         return ty_err;
     }
     first := nodes[e].a;
+    if ty_table[ty].is_tagged && !ck_tagged_literal(e, ty) { return ty_err; }
     if ty_table[ty].is_union && first != 0 && nodes[first].next != 0 {
         ck_fail_type(ck_tok(nodes[first].next), 547, "a literal of union ", ty, " takes at most one value");
         return ty_err;
@@ -1020,6 +1117,25 @@ ck_literal :: (e: u32, expected: u32) -> u32 {
         v = nodes[v].next;
     }
     return ty;
+}
+
+// Literal e of enum union ty (Joy-2) gives one value by name; node_ref[e]
+// becomes the enum value of that member. False after an error.
+ck_tagged_literal :: (e: u32, ty: u32) -> bool {
+    first := nodes[e].a;
+    if first == 0 || nodes[first].kind != .NAMED || nodes[first].next != 0 {
+        ck_begin(ck_tok(e), 557);
+        err_text("a literal of ");
+        ck_type(ty);
+        err_text(" gives one value by name: ");
+        ck_literal_type(ty);
+        err_text("{NAME = value}");
+        err_finish();
+        return false;
+    }
+    if ck_find_field(ty_table[ty].fields, ck_nm(first)) == 0 && ck_fail_no_value(ck_tok(first), ty, ck_nm(first)) { return false; }
+    node_ref[e] = ck_find_enum_value(ty_table[ck_tag_type(ty)].fields, ck_nm(first));
+    return true;
 }
 
 // Value v given by name in a literal of type ty, whose members start at

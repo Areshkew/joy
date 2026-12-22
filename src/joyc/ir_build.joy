@@ -694,6 +694,8 @@ ir_cast :: (e: u32) -> u32 {
 // ir_bounds_fail; cg_prog.joy, cg_fail_stub).
 IR_CAST_FAIL :: 0x40000000;
 IR_FRAME_FAIL :: 0x20000000;    // a returned pointer into the frame (ir_frame_check)
+IR_MEMBER_FAIL :: 0x10000000;   // an enum union holds another member (ir_member_check)
+IR_FAIL_TOKEN :: 0x0FFFFFFF;    // the token
 
 // cast_checked(T) x (Joy-2): goes to the fail block unless value x of
 // type s fits in integer type t. An integer or enum fits when it comes back
@@ -788,6 +790,7 @@ ir_addr :: (e: u32) -> u32 {
         } else {
             base = ir_agg(nd.a);
         }
+        if ty_table[bt].is_tagged && ir_bounds_on() { ir_member_check(base, bt, node_ref[e], ck_tok(e)); }
         offset: s64 = 0;
         if ty_table[bt].kind == .SLICE {
             if ck_nm(e) == ck_name_count { offset = 8; }
@@ -799,6 +802,24 @@ ir_addr :: (e: u32) -> u32 {
     if k == .INDEX { return ir_index_addr(e); }
     if k == .DEREF { return ir_expr(nd.a); }
     return ir_agg(e);
+}
+
+// Goes to the fail block, at token t, unless the enum union (Joy-2) of
+// type u at address p holds its member f. Its tag itself is always there.
+ir_member_check :: (p: u32, u: u32, f: u32, t: s64) {
+    if f == ty_table[u].fields { return; }
+    v := ck_find_enum_value(ty_table[ck_tag_type(u)].fields, ty_fields[f].name);
+    tag := ir_ty_of(ck_tag_type(u));
+    ir_bounds(ir_emit2(.EQ, .I8, ir_load(tag, p), ir_const(tag, ty_values[v].mag)), t | IR_MEMBER_FAIL);
+}
+
+// Memory with an enum union (Joy-2) of type u that holds the member of enum
+// value v. Its value, if it has one, is zero.
+ir_tagged :: (u: u32, v: u32) -> u32 {
+    r := ir_temp(u);
+    ir_emit(.ZERO, .NONE, r, 0, cast(u32) ty_table[u].size);
+    ir_store(r, ir_const(ir_ty_of(ck_tag_type(u)), ty_values[v].mag));
+    return r;
 }
 
 // The address of element a[i] for index expression e, of a pointer,
@@ -834,6 +855,7 @@ ir_agg :: (e: u32) -> u32 {
     if ck_flag(e, F_CK_BLOB) { return ir_blob(e); }
     nd := *nodes[e];
     k := nd.kind;
+    if k == .ENUM_DOT || (k == .FIELD && !ck_flag(e, F_CK_MODULE) && ck_flag(e, F_CK_MEMBER)) { return ir_tagged(node_type[e], node_ref[e]); }
     if k == .NAME || k == .FIELD || k == .INDEX || k == .DEREF { return ir_addr(e); }
     if k == .CALL { return ir_call(e); }
     if k == .LITERAL { return ir_literal(e); }
@@ -1018,8 +1040,13 @@ ir_init_mem :: (p: u32, t: u32) {
 // values, then the values.
 ir_literal :: (e: u32) -> u32 {
     t := node_type[e];
-    r := ir_temp(t);
-    ir_init_mem(r, t);
+    r: u32 = 0;
+    if ty_table[t].is_tagged {
+        r = ir_tagged(t, node_ref[e]);
+    } else {
+        r = ir_temp(t);
+        ir_init_mem(r, t);
+    }
     is_slice := ty_table[t].kind == .SLICE;
     f := ty_table[t].fields;
     if is_slice { f = 0; }

@@ -127,6 +127,40 @@ green
 
 `*p` is the address of `p`, and `q.*` is the value that pointer `q` points at. A `case` never runs on into the next one.
 
+An `enum union` holds one of several kinds of value, and knows which one:
+
+```joy
+Shape :: enum union {
+    EMPTY;                         // has no value
+    CIRCLE: f64;                   // the radius
+    SQUARE: f64;                   // the side
+}
+
+area :: (s: Shape) -> f64 {
+    switch s {
+    case .EMPTY: return 0.0;
+    case .CIRCLE: return 3.14 * s.CIRCLE * s.CIRCLE;
+    case .SQUARE: return s.SQUARE * s.SQUARE;
+    } #all_cases                   // a missing case is an error
+    return 0.0;
+}
+
+main :: () -> s64 {
+    a := Shape{SQUARE = 3.0};
+    print("% has the area %\n", a, area(a));
+    a = .EMPTY;
+    if a == .EMPTY { print("now it is empty\n"); }
+    return 0;
+}
+```
+
+```text
+SQUARE(3.0) has the area 9.0
+now it is empty
+```
+
+When you read `a.CIRCLE` and `a` is a square, the program stops and shows the place.
+
 ## Arrays and slices
 
 ```joy

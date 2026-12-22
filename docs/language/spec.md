@@ -549,7 +549,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **28.14** The notes module, `lib/notes/` (`#import "notes"`), gives compile-time code the procedures with a note: `count(note)` and `name(note, i, buf, size)`, and `procedures_with(note)`, a `[]string` of the names, sorted by their bytes, each once (an overloaded name once). The note is written without or with its `@`. A procedure in an `#if` branch not taken is not there. `count` and `name` are host calls of the library `"joyc"`, like the build module's (27.3): a program that calls one at run time stops with exit code 125. Tests: `tests/joy2/lang/008_notes.joy`, `tests/joy2/lang/009_host_call_at_run_time.joy`
 
-## 29. Data: member defaults, using, union, enum_flags, [..]T, ---
+## 29. Data: member defaults, using, union, enum_flags, [..]T, ---, enum union
 
 **29.1** A struct member may have a default value, `name: T = value`, after its type and before its notes. The value is checked with the struct's layout, in the struct's module, and must have type `T` (E0501). It must be a constant: a number, `true` or `false`, an enum value, a `Type`, or `null` (E0424); so a member of a struct, array, slice or string type has no default value of its own (E0424). `= ---` says the member has none. Tests: `tests/joy2/lang/010_member_defaults.joy`, `tests/joy2/reject/data_001_default_not_const.joy`, `tests/joy2/reject/data_002_default_aggregate.joy`
 
@@ -572,6 +572,20 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 **29.10** In a polymorphic procedure's parameter type, `[..]P` is a pattern that matches a `[..]T` (24.2), and `[]P` matches a `[..]T` too. Tests: `tests/joy2/lang/014_resizable.joy`
 
 **29.11** A `[..]T` has the type info kind `RESIZABLE`, with its element type, and a union the kind `UNION`, with its members; `print` writes a `[..]T` as a slice and a union by its name. Tests: `tests/joy2/lang/012_union.joy`, `tests/joy2/lang/014_resizable.joy`
+
+```ebnf
+enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" { NAME [ ":" type ] ";" } "}" ;
+```
+
+**29.12** `Name :: enum union { members }` declares a tagged union: a value of it holds one of the members, and knows which one. A member with a type has a value of that type; a member with only a name has none. A member has no default value (E0425) and no `using` (E0426), and two members have different names (E0410). With parameters it is polymorphic, as a struct is (section 25). In memory the number of the member comes first, from 0 in the order of the declaration, in a `u8`, or in a `u16` or `u32` when there are too many members. All values are at the same place after it. Tests: `tests/joy2/lang/050_enum_union.joy`, `tests/joy2/lang/051_enum_union_types.joy`, `tests/joy2/reject/data_020_enum_union_default.joy`, `tests/joy2/reject/data_021_enum_union_using.joy`
+
+**29.13** `Name{MEMBER = value}` is one that holds this member (E0557 when the literal does not give one value by name). `Name.MEMBER`, or `.MEMBER` where the type is known, is one that holds a member with no value (E0555 for a member that has one). A new one with no initial value holds the first member, with the starting value of its type (29.2). Tests: `tests/joy2/lang/050_enum_union.joy`, `tests/joy2/reject/data_015_member_needs_value.joy`, `tests/joy2/reject/data_017_enum_union_literal.joy`
+
+**29.14** `u.MEMBER` is the value of the member, a place like a struct member: it can be read, assigned, and have its address taken. When `u` holds another member, the program writes `<file>:<line>:<column>: the enum union holds another member` to standard error and ends with exit code 124, in every kind of build; in a `#run` it is E0805. `#no_bounds_check` turns this check off. Only an assignment to all of `u` makes it hold another member. A pointer to a value is not checked again when it is used. A member with no value cannot be used so (E0556). Tests: `tests/joy2/lang/050_enum_union.joy`, `tests/joy2/lang/052_enum_union_fail.joy`, `tests/joy2/reject/data_016_member_no_value.joy`
+
+**29.15** `u == .MEMBER` and `u != .MEMBER` tell whether `u` holds the member. Two enum unions cannot be compared (E0516). `switch u` has cases of the form `.MEMBER`, and with `#all_cases` every member must have a case (E0621). Tests: `tests/joy2/lang/050_enum_union.joy`, `tests/joy2/reject/data_018_enum_union_compare.joy`, `tests/joy2/reject/data_019_enum_union_case.joy`
+
+**29.16** An enum union has the type info kind `ENUM_UNION`. Its `values` are the names of all members with their numbers, its `fields` are the members that have a value, and its `elem` is an enum of the names. `print` writes the name of the member it holds, with the value in parentheses after it if there is one. Tests: `tests/joy2/lang/051_enum_union_types.joy`
 
 ## 30. Statements and text: for *, reverse loops, labels, #no_bounds_check, #string, #private, int and float, cast_checked, UTF-8, FLOAT-1
 

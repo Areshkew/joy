@@ -71,6 +71,9 @@
 //     550 #export misuse                  551 two exports of one name
 //     552 C varargs argument rules        553 C varargs procedure as a value
 //     554 returned pointer into the frame
+//     555 a member of an enum union that needs a value has none
+//     556 a member of an enum union that has no value is used as one
+//     557 a literal of an enum union that does not give one value by name
 //   E06xx statements
 //     601 missing return                  602 expression statement
 //     603 break/continue outside a loop   604 break/continue/return in defer
@@ -117,6 +120,8 @@ F_CK_MODULE :: 0x4000;
 F_CK_DEREF :: 0x2000;
 F_CK_CONTEXT :: 0x1000;     // NAME: the built-in context
 F_CK_CENTRY :: 0x0800;      // NAME of a Joy procedure used as #c_abi: its C entry
+F_CK_MEMBER :: 0x0800;      // ENUM_DOT, FIELD with no F_CK_MODULE: an enum union that holds a
+                            // member with no value, enum value node_ref (ck_tagged_value)
 F_CK_ANY :: 0x0080;         // a value where an Any is expected: it becomes one (ir_make_any)
 F_CK_CVARARGS :: 0x0040;    // VARARGS: the C varargs of a #foreign procedure (ck_c_varargs_args)
 F_CK_BLOB :: 0x0200;        // RUN or NAME of a #run constant of aggregate type: node_ref is
@@ -673,6 +678,7 @@ ck_decl_type :: (d: u32) -> u32 {
         ty_table[t].name = ck_decls[d].name;
         ty_table[t].decl = d;
         ty_table[t].is_union = kind == .STRUCT && ck_flag(ck_decls[d].node, F_UNION);
+        ty_table[t].is_tagged = ty_table[t].is_union && ck_flag(ck_decls[d].node, F_TAGGED);
         ty_table[t].is_flags = kind == .ENUM && ck_flag(ck_decls[d].node, F_FLAGS);
         ck_decls[d].ty = t;
     }
@@ -849,7 +855,9 @@ ck_complete :: (ty: u32, t: s64) -> bool {
     poly_types := ck_poly_types;
     ck_poly_types = false;
     dd.state = 1;
-    if k == .STRUCT { ck_complete_struct(ty); } else { ck_complete_enum(ty); }
+    if ty_table[ty].is_tagged { ck_complete_tagged(ty); }
+    else if k == .STRUCT { ck_complete_struct(ty); }
+    else { ck_complete_enum(ty); }
     if dd.state == 1 { dd.state = 2; }
     ck_poly_types = poly_types;
     ck_depth -= 3;
@@ -934,6 +942,111 @@ ck_complete_struct :: (ty: u32) {
     if ty_table[ty].size > CK_MAX_SIZE { ck_fail_too_big(ck_tok(n)); }
 }
 
+// An enum union (Joy-2; spec.md, 29.12): the tag, then all values at one
+// place after it. The tag is an enum of its own, with the union's name and
+// declaration and a value for each member.
+ck_complete_tagged :: (ty: u32) {
+    n := ck_decls[ty_table[ty].decl].node;
+    name := ty_table[ty].name;
+    if nodes[n].a == 0 {
+        ck_fail_name(ck_tok(n), 416, "enum union '", name, "' needs at least one member");
+        return;
+    }
+    tag := ty_new(.ENUM, 1, 1);
+    ty_table[tag].name = name;
+    ty_table[tag].decl = ty_table[ty].decl;
+    last := ty_new_field(0, tag, ck_tok(n));
+    ty_table[ty].fields = last;
+    last_value: u32 = 0;
+    count := 0;
+    size := 0;
+    align := 1;
+    m := nodes[n].a;
+    while m != 0 {
+        if !ck_tagged_name(ty, tag, m) { return; }
+        v := ty_new_value();
+        ty_values[v].name = ck_nm(m);
+        ty_values[v].tok = cast(u32) ck_tok(m);
+        ty_values[v].mag = cast(u64) count;
+        if last_value == 0 { ty_table[tag].fields = v; } else { ty_values[last_value].next = v; }
+        last_value = v;
+        count += 1;
+        if nodes[m].b != 0 {
+            ck_chain_push(ty, ck_tok(m));
+            mt := ck_resolve_type(nodes[m].b);
+            ok := ck_complete(mt, ck_tok(m));
+            ck_chain_n -= 1;
+            if !ok { return; }
+            f := ty_new_field(ck_nm(m), mt, ck_tok(m));
+            ty_fields[last].next = f;
+            last = f;
+            if ty_table[mt].size > size { size = ty_table[mt].size; }
+            if ty_table[mt].align > align { align = ty_table[mt].align; }
+        }
+        m = nodes[m].next;
+    }
+    ck_tagged_sizes(ty, tag, count, size, align);
+}
+
+// Member node m of enum union ty, whose tag type is tag: can it have its
+// name, and has it no "using" and no default value? False after an error.
+ck_tagged_name :: (ty: u32, tag: u32, m: u32) -> bool {
+    if !ck_not_reserved(ck_nm(m), ck_tok(m)) { return false; }
+    if ck_find_enum_value(ty_table[tag].fields, ck_nm(m)) != 0 {
+        ck_begin(ck_tok(m), 410);
+        err_text("enum union '");
+        ck_name(ty_table[ty].name);
+        err_text("' already has a member '");
+        ck_name(ck_nm(m));
+        err_text("'");
+        err_finish();
+        return false;
+    }
+    if ck_flag(m, F_USING) {
+        ck_fail(ck_tok(m), 426, "a member of an enum union cannot be a 'using' member");
+        return false;
+    }
+    if nodes[m].a != 0 {
+        ck_fail(ck_tok(nodes[m].a), 425, "a member of an enum union cannot have a default value");
+        return false;
+    }
+    return true;
+}
+
+// The end of ck_complete_tagged: the sizes of enum union ty with count
+// members, whose largest value has size bytes and whose largest alignment
+// is align.
+ck_tagged_sizes :: (ty: u32, tag: u32, count: s64, size: s64, align: s64) {
+    base := ty_u8;
+    if count > 256 { base = ty_u16; }
+    if count > 65536 { base = ty_u32; }
+    tag_size := ty_table[base].size;
+    ty_table[tag].elem = base;
+    ty_table[tag].size = tag_size;
+    ty_table[tag].align = tag_size;
+    all := align;
+    if tag_size > all { all = tag_size; }
+    start := round_up(tag_size, align);
+    f := ty_fields[ty_table[ty].fields].next;
+    while f != 0 {
+        ty_fields[f].offset = start;
+        f = ty_fields[f].next;
+    }
+    ty_table[ty].size = round_up(start + size, all);
+    ty_table[ty].align = all;
+    if ty_table[ty].size > CK_MAX_SIZE { ck_fail_too_big(ck_tok(ck_decls[ty_table[ty].decl].node)); }
+}
+
+// The type of the tag of enum union ty, whose layout is done.
+ck_tag_type :: (ty: u32) -> u32 { return ty_fields[ty_table[ty].fields].ty; }
+
+// The value that a new enum union ty holds, or 0: its first member's.
+ck_first_member :: (ty: u32) -> u32 {
+    f := ty_fields[ty_table[ty].fields].next;
+    if f == 0 || ty_fields[f].name != ty_values[ty_table[ck_tag_type(ty)].fields].name { return 0; }
+    return f;
+}
+
 // Member node m, field f of type mt, declared with "using": mt is a
 // struct or a pointer to one. False after an error.
 ck_using_member :: (m: u32, f: u32, mt: u32) -> bool {
@@ -1000,7 +1113,8 @@ ck_resizable_of :: (elem: u32, t: s64) -> u32 {
 
 // The bytes a new value of type ty starts with (spec.md, 29.2): the
 // default values of struct members, also in members and array elements
-// of such structs, and zero elsewhere. A union starts as zero bytes.
+// of such structs, and zero elsewhere. A union starts as zero bytes, an
+// enum union as its first member.
 // Returns the index + 2 of a string with the bytes, or 1 when they are
 // all zero. Worked out once per type, by the checker, so the string is
 // there before code is made.
@@ -1016,6 +1130,8 @@ ck_default_image :: (ty: u32) -> u32 {
         }
     } else if k == .ARRAY {
         some = ck_default_image(ty_table[ty].elem) > 1;
+    } else if ty_table[ty].is_tagged && ck_first_member(ty) != 0 {
+        some = ck_default_image(ty_fields[ck_first_member(ty)].ty) > 1;
     }
     image: u32 = 1;
     if some {
@@ -1051,6 +1167,9 @@ ck_image_fill :: (ty: u32, p: *u8) {
     } else if k == .ARRAY {
         size := ty_table[ty_table[ty].elem].size;
         for i in 0..<cast(s64) ty_table[ty].count { ck_image_copy(ty_table[ty].elem, *p[i * size]); }
+    } else if ty_table[ty].is_tagged {
+        first := ck_first_member(ty);
+        ck_image_copy(ty_fields[first].ty, *p[ty_fields[first].offset]);
     }
 }
 
