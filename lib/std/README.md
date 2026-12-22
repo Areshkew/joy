@@ -37,7 +37,7 @@ Makes bytes smaller, and gives them back, in the formats DEFLATE, zlib and gzip.
 | --- | --- | --- |
 | `pack` | Gives bytes in a format, at a level from 0 (not smaller) over 1 (fastest) to 9 (smallest); 6 if left out. | `compress.pack("abc", .GZIP, 9)` |
 | `unpack` | Gives the bytes back, and an error. It stops at a number of bytes, 1 GB if left out: a small file can hold a very long result. | `text, error := compress.unpack(data, .GZIP, 1000000)` |
-| `Format` | `DEFLATE`, `ZLIB` or `GZIP`. | `compress.Format.GZIP` |
+| `Format` | `DEFLATE`, `ZLIB`, `GZIP`, or `MESSAGE` as in WebSockets. | `compress.Format.GZIP` |
 | `Error` | Why `unpack` failed: `BROKEN` or `TOO_LONG`. | `if error == .BROKEN { }` |
 
 ## fmt
@@ -505,6 +505,45 @@ A monotonic clock, the wall clock, and UTC dates.
 | `date_text` | Writes a date as RFC 3339 text. | `time.date_text(d)` |
 | `parse_date` | Reads a date from RFC 3339 text; gives the date and a bool. | `time.parse_date("2026-12-22T09:30:00Z")` |
 | `floor_div` | Divides rounding down, with a positive divisor. | `time.floor_div(-7, 2)` |
+
+## websocket
+
+Messages both ways over a connection that starts as HTTP: WebSockets (RFC 6455). Pings are sent and answered in `receive`. Messages go packed when both ends can do that. A URL with `wss` gives the error `NOT_SUPPORTED` for now, and so does every URL on WASI.
+
+```
+ws, error := websocket.connect("ws://example.com/chat");
+if error == .NONE {
+    websocket.send(ws, "Hello!");
+    text, problem := websocket.receive(ws);
+    websocket.close(ws);
+}
+```
+
+In a server the handler of `http` takes the connection, and has it until it returns:
+
+```
+echo :: (q: *http.Request, r: *http.Response, data: *u8) {
+    ws, ok := websocket.accept(q, r);
+    if !ok { return; }
+    while true {
+        text, error := websocket.receive(ws);
+        if error != .NONE { break; }
+        websocket.send(ws, text, ws.binary);
+    }
+    websocket.close(ws);
+}
+```
+
+Each open WebSocket of a server has a thread, so `connections` of `http.Server` is the limit for them.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `connect` | Connects to a URL, with more headers and a time limit if given; gives a WebSocket and an error. | `ws, error := websocket.connect("ws://example.com/", *headers, 5000)` |
+| `accept` | Takes the connection of a request, and gives a WebSocket and a bool. A page of another site gets the status 403, unless the last argument is true. | `ws, ok := websocket.accept(q, r)` |
+| `receive` | Waits for a message, which is of use until the next call; gives an error too. `RESET` is the end. | `text, error := websocket.receive(ws)` |
+| `send` | Sends a text, or bytes when the last argument is true. Several threads can send. | `error := websocket.send(ws, "hello")` |
+| `close` | Ends a WebSocket, with a code and a reason if given, and frees it. | `websocket.close(ws, 4000, "too slow")` |
+| `Socket` | One end of a WebSocket. It has the limits `timeout_ms`, `message_most` and `pack_from`. After a message it has `binary`, and at the end `close_code` and `close_reason`. | `ws.message_most = 1000;` |
 
 ## Runtime
 

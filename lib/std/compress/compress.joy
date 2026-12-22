@@ -15,6 +15,7 @@ Format :: enum u8 {
     DEFLATE;        // only the content (RFC 1951), with no check of the bytes
     ZLIB;           // RFC 1950: with an Adler-32, as in PNG and in "deflate" of HTTP
     GZIP;           // RFC 1952: with a CRC-32, as in .gz files and in "gzip" of HTTP
+    MESSAGE;        // RFC 7692: the content with no end, as in messages of WebSockets
 }
 
 // Why unpack failed.
@@ -37,7 +38,7 @@ pack :: (data: string, format: Format, level: s64 = 6, allocator: Allocator = co
         before = 10;
         after = 8;
     }
-    out := deflate(data, level, before, after, allocator);
+    out := deflate(data, level, before, after, format != .MESSAGE, allocator);
     end := out.count - after;
     if format == .ZLIB {
         // How it was made: 0x78, and a number that makes both a multiple of 31.
@@ -69,6 +70,7 @@ pack :: (data: string, format: Format, level: s64 = 6, allocator: Allocator = co
 // allocator; at most most bytes. Data from others needs a small limit: 1 MB can
 // become 1 GB. A .gz file may have several parts, one after the other.
 unpack :: (data: string, format: Format, most: s64 = 0x40000000, allocator: Allocator = context.allocator) -> string, Error {
+    if format == .MESSAGE { return unpack_message(data, most, allocator); }
     s := inflater(data, most, allocator);
     error := Error.NONE;
     if format == .DEFLATE { error = inflate(s); }
@@ -94,6 +96,26 @@ get_u32 :: (s: string, at: s64) -> u32 {
     n: u32;
     for k in 0..<4 { n = n | cast(u32) s[at + k] << cast(u32) (8 * k); }
     return n;
+}
+
+// A message is without its last four bytes, which are always the same, and has no last
+// block. Some senders make a last block even so, and more can follow after it.
+unpack_message :: (data: string, most: s64, allocator: Allocator) -> string, Error {
+    end := "\x00\x00\xff\xff\x01\x00\x00\xff\xff";
+    whole := str.allocate(allocator, data.count + end.count);
+    copy_bytes(whole, data.data, data.count);
+    copy_bytes(*whole[data.count], end.data, end.count);
+    s := inflater(string{whole, data.count + end.count}, most, allocator);
+    error := Error.NONE;
+    while error == .NONE && s.at < s.data.count { error = inflate(s); }
+    out := string{s.out, s.count};
+    allocator.proc(.FREE, 0, 0, cast(*u8) s, allocator.data);
+    allocator.proc(.FREE, 0, 0, whole, allocator.data);
+    if error != .NONE {
+        allocator.proc(.FREE, 0, 0, out.data, allocator.data);
+        out = "";
+    }
+    return out, error;
 }
 
 unpack_zlib :: (s: *Inflater) -> Error {

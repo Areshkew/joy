@@ -1,0 +1,532 @@
+// Tests of std/websocket: both ends are in this program. A client that sends frames
+// byte by byte, right and wrong ones, talks to the server of the module; a server that
+// says what a test wants talks to the client of the module; and both talk to each other.
+// tests/std/autobahn.joy is for the Autobahn Testsuite, which this does not need.
+
+#load "common/common.joy";
+base64 :: #import "std/base64";
+hash :: #import "std/hash";
+http :: #import "std/http";
+net :: #import "std/net";
+thread :: #import "std/thread";
+time :: #import "std/time";
+websocket :: #import "std/websocket";
+
+CR :: "\r\n";
+PACKED :: "permessage-deflate; server_no_context_takeover; client_no_context_takeover";
+
+// The bytes for hex digits, with spaces between them.
+bytes :: (text: string) -> string {
+    b: str.Builder;
+    high := -1;
+    for c in text {
+        if c == 32 { continue; }
+        if high < 0 {
+            high = http.hex_digit(c);
+        } else {
+            str.append_byte(*b, cast(u8) (16 * high + http.hex_digit(c)));
+            high = -1;
+        }
+    }
+    return str.to_string(*b);
+}
+
+joined :: (a: string, b: string, c: string) -> string {
+    all: str.Builder;
+    str.append(*all, a);
+    str.append(*all, b);
+    str.append(*all, c);
+    return str.to_string(*all);
+}
+
+// --- The server of the module ---
+
+// Sends every message back. The path says how.
+echo :: (q: *http.Request, r: *http.Response, data: *u8) {
+    if str.equal(q.path, "/protocol") { http.set_header(*r.headers, "Sec-WebSocket-Protocol", "chat"); }
+    ws, ok := websocket.accept(q, r, str.equal(q.path, "/any"));
+    if !ok { return; }
+    if str.equal(q.path, "/small") { ws.message_most = 10; }
+    if str.equal(q.path, "/pack") { ws.pack_from = 0; }
+    if str.equal(q.path, "/quick") { ws.timeout_ms = 400; }
+    while !str.equal(q.path, "/bye") {
+        text, error := websocket.receive(ws);
+        if error != .NONE { break; }
+        websocket.send(ws, text, ws.binary);
+    }
+    websocket.close(ws, 4001, "bye");
+}
+
+server: http.Server;
+
+url_of :: (path: string) -> string {
+    return joined("ws://127.0.0.1:", str.from_int(cast(s64) server.address.port, 10, context.temp_allocator), path);
+}
+
+// Connects to path and asks for a WebSocket, with more headers. Gives the first line and
+// the headers of the answer; the connection stays open when that is 101.
+ask :: (path: string, more: string) -> net.Socket, string {
+    s, error := net.connect_address(server.address, 20000);
+    assert(error == .NONE, net.error_text(error));
+    s.timeout_ms = 20000;
+    b: str.Builder;
+    str.append(*b, "GET ");
+    str.append(*b, path);
+    str.append(*b, " HTTP/1.1\r\nHost: example.com\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n");
+    str.append(*b, more);
+    str.append(*b, CR);
+    text := str.to_string(*b);
+    error = net.send(s, text);
+    str.reset(*b);
+    byte: [1]u8;
+    while !str.ends_with(str.to_string(*b), "\r\n\r\n") {
+        n, problem := net.receive(s, byte);
+        assert(problem == .NONE && n == 1, "the head of an answer");
+        str.append_byte(*b, byte[0]);
+    }
+    return s, str.to_string(*b);
+}
+
+// The key and the answer to it are the example of RFC 6455, 1.3.
+USUAL :: "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+asks_for :: (path: string, more: string, status: string, has: string) {
+    s, head := ask(path, more);
+    if !str.starts_with(head, status) || !str.contains(head, has) {
+        print("% %\n%\n", path, more, head);
+        assert(false, "another answer");
+    }
+    free(head.data);
+    net.close(s);
+}
+
+test_accept :: () {
+    asks_for("/", USUAL, "HTTP/1.1 101 Switching Protocols\r\n", "\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n");
+    asks_for("/protocol", USUAL, "HTTP/1.1 101", "\r\nSec-WebSocket-Protocol: chat\r\n");
+    bad := "HTTP/1.1 400";
+    asks_for("/", "", bad, "\r\nSec-WebSocket-Version: 13\r\n");
+    asks_for("/", "Sec-WebSocket-Version: 13\r\n", bad, "");
+    asks_for("/", "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25j\r\n", bad, "");
+    asks_for("/", "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ?\r\n", bad, "");
+    asks_for("/", "Sec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", bad, "\r\nSec-WebSocket-Version: 13\r\n");
+    site := "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: https://EXAMPLE.com\r\n";
+    asks_for("/", site, "HTTP/1.1 101", "");
+    other := "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: https://example.com.evil.org\r\n";
+    asks_for("/", other, "HTTP/1.1 403", "");
+    asks_for("/any", other, "HTTP/1.1 101", "");
+    asks_for("/", "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: null\r\n", "HTTP/1.1 403", "");
+}
+
+// Does the server take the offer to pack messages?
+packs :: (offer: string, want: bool) {
+    b: str.Builder;
+    str.append(*b, USUAL);
+    str.append(*b, "Sec-WebSocket-Extensions: ");
+    str.append(*b, offer);
+    str.append(*b, CR);
+    s, head := ask("/", str.to_string(*b));
+    if str.contains(head, PACKED) != want || !str.starts_with(head, "HTTP/1.1 101") {
+        print("%\n%\n", offer, head);
+        assert(false, "another answer to an offer");
+    }
+    str.free_builder(*b);
+    free(head.data);
+    net.close(s);
+}
+
+test_offers :: () {
+    packs("permessage-deflate", true);
+    packs("permessage-deflate; client_max_window_bits", true);
+    packs("x-other, permessage-deflate;client_max_window_bits = \"10\" ; server_no_context_takeover", true);
+    packs("permessage-deflate; server_max_window_bits=10, permessage-deflate; server_max_window_bits=15", true);
+    packs("permessage-deflate; server_max_window_bits=10", false);
+    packs("permessage-deflate; server_max_window_bits", false);
+    packs("permessage-deflate; client_max_window_bits=16", false);
+    packs("permessage-deflate; client_max_window_bits=08", false);
+    packs("permessage-deflate; server_no_context_takeover=1", false);
+    packs("permessage-deflate; server_no_context_takeover; server_no_context_takeover", false);
+    packs("permessage-deflate; other", false);
+    packs("x-webkit-deflate-frame", false);
+}
+
+// Sends frames to path, and compares all that comes back with want. A frame is
+// "81 05|48 65 6c 6c 6f": the bytes before and after the mask, which is put on here; "!"
+// before it is for a frame with no mask. Frames have ";" between them.
+talk :: (path: string, packed: bool, frames: string, want: string) {
+    for slow in 0..1 {
+        more := USUAL;
+        if packed { more = "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Extensions: permessage-deflate\r\n"; }
+        s, head := ask(path, more);
+        free(head.data);
+        list := str.split(frames, ";");
+        out: str.Builder;
+        for frame in list {
+            bar := str.find(frame, "|");
+            assert(bar > 0, frame);
+            masked := frame[0] != #char "!";
+            first := 0;
+            if !masked { first = 1; }
+            before := bytes(frame[first..<bar]);
+            after := bytes(frame[bar + 1..<frame.count]);
+            mask := "\x37\xfa\x21\x3d";
+            if masked { before.data[1] += 128; }
+            str.append(*out, before);
+            if masked { str.append(*out, mask); }
+            for c, k in after {
+                if masked { str.append_byte(*out, c ^ mask[k & 3]); } else { str.append_byte(*out, c); }
+            }
+            free(before.data);
+            free(after.data);
+        }
+        free(cast(*u8) list.data);
+        // In one piece, or byte by byte. The server can close before it has all.
+        all := str.to_string(*out);
+        step := all.count;
+        if slow == 1 { step = 1; }
+        at := 0;
+        while at < all.count {
+            if net.send(s, all[at..<at + step]) != .NONE { break; }
+            at += step;
+        }
+        str.free_builder(*out);
+        came: str.Builder;
+        piece: [1000]u8;
+        while true {
+            n, error := net.receive(s, piece);
+            if n == 0 { break; }
+            str.append(*came, piece[0..<n]);
+        }
+        net.close(s);
+        wanted := bytes(want);
+        got := str.to_string(*came);
+        if !str.equal(got, wanted) {
+            print("frames %, slow %: want %, got %\n", frames, slow, want, hex(got));
+            assert(false, "another answer to frames");
+        }
+        free(wanted.data);
+        str.free_builder(*came);
+    }
+}
+
+OK_CLOSE :: "88 02 03e8";
+BAD :: "88 02 03ea";            // 1002: against the rules
+BAD_TEXT :: "88 02 03ef";       // 1007
+
+// The same for right frames: a close with 1000 follows them.
+talk_and_close :: (frames: string, want: string) {
+    all := joined(frames, ";88 02|03e8", "");
+    wanted := joined(want, OK_CLOSE, "");
+    talk("/", false, all, wanted);
+    free(all.data);
+    free(wanted.data);
+}
+
+test_frames :: () {
+    talk_and_close("81 05|48 65 6c 6c 6f", "81 05 48 65 6c 6c 6f");
+    talk_and_close("81 00|;82 00|", "81 00 82 00");
+    talk_and_close("82 03|ff 00 80", "82 03 ff 00 80");
+    talk_and_close("01 03|48 65 6c;80 02|6c 6f", "81 05 48 65 6c 6c 6f");
+    talk_and_close("02 01|01;00 00|;00 01|02;80 00|", "82 02 01 02");
+    talk_and_close("89 02|01 02", "8a 02 01 02");
+    talk_and_close("01 01|61;89 00|;8a 01|00;80 01|62", "8a 00 81 02 61 62");
+    talk_and_close("8a 03|01 02 03", "");
+    talk_and_close("81 03|e2 82 ac;01 01|e2;00 01|82;80 01|ac", "81 03 e2 82 ac 81 03 e2 82 ac");
+
+    talk("/", false, "!81 01|61", BAD);                 // no mask
+    talk("/", false, "91 01|61", BAD);                  // bits that are for nothing
+    talk("/", false, "a1 01|61", BAD);
+    talk("/", false, "c1 01|61", BAD);                  // packed, which was not agreed
+    talk("/", false, "83 00|", BAD);                    // kinds that do not exist
+    talk("/", false, "8b 00|", BAD);
+    talk("/", false, "80 00|", BAD);                    // goes on with nothing
+    talk("/", false, "01 01|61;81 01|62", BAD);         // a message in a message
+    talk("/", false, "09 00|", BAD);                    // a ping in parts
+    talk("/", false, "89 7e 00 7e|", BAD);              // a ping that is too long
+    talk("/", false, "81 7e 00 05|48 65 6c 6c 6f", BAD);        // a size that is too long
+    talk("/", false, "81 7f 00 00 00 00 00 00 ff ff|", BAD);
+    talk("/", false, "82 7f 80 00 00 00 00 00 00 00|", BAD);    // and one below 0
+    talk("/", false, "82 7f 00 00 00 7f ff ff ff ff|", "88 02 03f1");
+    talk("/small", false, "81 0a|30 31 32 33 34 35 36 37 38 39;81 0b|30 31 32 33 34 35 36 37 38 39 30", "81 0a 30 31 32 33 34 35 36 37 38 39 88 02 03f1");
+    talk("/small", false, "01 06|30 31 32 33 34 35;80 06|30 31 32 33 34 35", "88 02 03f1");
+
+    talk("/", false, "81 01|80", BAD_TEXT);
+    talk("/", false, "81 02|61 e2", BAD_TEXT);          // a character that is cut off
+    talk("/", false, "01 02|c0 af", BAD_TEXT);          // seen before the message ends
+    talk("/", false, "01 01|ed;00 01|a0", BAD_TEXT);    // half of a surrogate pair
+    talk("/", false, "01 04|f4 90 80 80", BAD_TEXT);
+    talk("/", false, "81 0a|61 62 63 64 65 66 67 68 69 ff", BAD_TEXT);
+
+    talk("/", false, "88 00|", "88 00");
+    talk("/", false, "88 02|0fa0;81 01|61", "88 02 0fa0");      // 4000, and nothing after it
+    talk("/", false, "88 05|03e9 62 79 65", "88 02 03e9");
+    talk("/", false, "88 01|03", BAD);
+    talk("/", false, "88 02|03e7", BAD);
+    talk("/", false, "88 02|03ec", BAD);
+    talk("/", false, "88 02|03ed", BAD);
+    talk("/", false, "88 02|03ee", BAD);
+    talk("/", false, "88 02|1388", BAD);
+    talk("/", false, "88 04|03e8 c3 28", BAD_TEXT);
+    talk("/bye", false, "88 00|", "88 05 0fa1 62 79 65");
+}
+
+// The examples of RFC 7692, 7.2.3, and wrong ones.
+test_packed_frames :: () {
+    hello := "81 05 48 65 6c 6c 6f 88 02 03e8";
+    talk("/", true, "c1 07|f2 48 cd c9 c9 07 00;88 02|03e8", hello);
+    talk("/", true, "41 03|f2 48 cd;80 04|c9 c9 07 00;88 02|03e8", hello);
+    talk("/", true, "c1 0b|00 05 00 fa ff 48 65 6c 6c 6f 00;88 02|03e8", hello);
+    talk("/", true, "c1 08|f3 48 cd c9 c9 07 00 00;88 02|03e8", hello);
+    talk("/", true, "c1 0d|f2 48 05 00 00 00 ff ff ca c9 c9 07 00;88 02|03e8", hello);
+    talk("/", true, "81 05|48 65 6c 6c 6f;88 02|03e8", hello);
+    talk("/", true, "c1 01|00;88 02|03e8", "81 00 88 02 03e8");
+    talk("/", true, "c1 02|ff ff", BAD_TEXT);
+    talk("/", true, "c1 00|", BAD_TEXT);               // an empty message has one byte
+    talk("/", true, "41 03|f2 48 cd;c0 04|c9 c9 07 00", BAD);
+    talk("/", true, "c9 00|", BAD);
+    // 1,000 times "a", where 10 bytes are the most.
+    talk("/small", true, "c2 06|4a 4c 1c 05 a3 00", "88 02 03f1");
+}
+
+// --- Both ends of the module ---
+
+// Sends sizes bytes both ways, from the client to the server and back.
+check_echo :: (path: string, pack_from: s64) {
+    url := url_of(path);
+    ws, error := websocket.connect(url);
+    free(url.data);
+    assert(error == .NONE, http.error_text(error));
+    assert(ws.packs, "the server can take packed messages");
+    ws.pack_from = pack_from;
+    p := alloc(200001);
+    for k in 0..<200000 { p[k] = cast(u8) (97 + (k * k + k / 100) % 26); }
+    for n in str.split("0 1 7 125 126 127 1023 1024 65535 65536 65537 131072 200000", " ", context.temp_allocator) {
+        size, ok := str.to_int(n);
+        for binary in 0..1 {
+            if binary == 1 && size > 0 { p[size - 1] = 0xFF; }
+            assert(websocket.send(ws, string{p, size}, binary == 1) == .NONE, "send");
+            text, problem := websocket.receive(ws);
+            assert(problem == .NONE && ws.binary == (binary == 1) && str.equal(text, string{p, size}), n);
+            if size > 0 { p[size - 1] = 97; }
+        }
+    }
+    assert(websocket.send(ws, "\xff") == .BAD_REQUEST, "text that is not UTF-8");
+    assert(websocket.send(ws, "\xe2\x82") == .BAD_REQUEST, "text that is cut off");
+    free(p);
+    websocket.close(ws);
+}
+
+test_echo :: () {
+    check_echo("/", 1024);
+    check_echo("/pack", 0);
+    check_echo("/", 1 << 40);
+    reset_temp();
+}
+
+test_end :: () {
+    url := url_of("/bye");
+    ws, error := websocket.connect(url);
+    free(url.data);
+    text: string;
+    text, error = websocket.receive(ws);
+    assert(error == .RESET && ws.close_code == 4001 && str.equal(ws.close_reason, "bye"), "a close with a reason");
+    text, error = websocket.receive(ws);
+    assert(error == .RESET && websocket.send(ws, "a") == .RESET, "nothing after the end");
+    websocket.close(ws);
+}
+
+Sender :: struct {
+    ws: *websocket.Socket;
+    index: s64;
+}
+
+send_numbers :: (x: *Sender) {
+    for k in 0..<100 {
+        n := str.from_int(1000 * x.index + k);
+        assert(websocket.send(x.ws, n) == .NONE, "send");
+        free(n.data);
+    }
+}
+
+// Four threads send while this one receives: each message stays whole, and those of a
+// thread stay in order.
+test_threads :: () {
+    url := url_of("/");
+    ws, error := websocket.connect(url);
+    free(url.data);
+    senders: [4]Sender;
+    threads: [4]*thread.Thread;
+    for k in 0..<4 {
+        senders[k].ws = ws;
+        senders[k].index = k;
+        ok := false;
+        threads[k], ok = thread.start(send_numbers, *senders[k]);
+        assert(ok, "a thread");
+    }
+    next: [4]s64;
+    for k in 0..<400 {
+        text, problem := websocket.receive(ws);
+        n, ok := str.to_int(text);
+        assert(problem == .NONE && ok && n / 1000 < 4 && next[n / 1000] == n % 1000, "the next number");
+        next[n / 1000] += 1;
+    }
+    for k in 0..<4 { thread.join(threads[k]); }
+    websocket.close(ws);
+}
+
+// A client that says nothing gets a ping; it stays as long as it answers.
+test_silence :: () {
+    s, head := ask("/quick", USUAL);
+    free(head.data);
+    piece: [100]u8;
+    for k in 0..<4 {
+        n, error := net.receive(s, piece);
+        assert(n == 2 && piece[0] == 0x89 && piece[1] == 0, "a ping");
+        if k < 3 { error = net.send(s, "\x8a\x80\x00\x00\x00\x00"); }
+    }
+    n, error := net.receive(s, piece);
+    assert(n == 4 && piece[0] == 0x88, "a close after no answer");
+    net.close(s);
+}
+
+// --- A server that says what a test wants ---
+
+Script :: struct {
+    listener: net.Socket;
+    head: string;           // "@" is for the key that belongs to the request
+    frames: string;         // in hex
+}
+
+play :: (x: *Script) {
+    s, from, error := net.accept(x.listener);
+    assert(error == .NONE, "accept");
+    s.timeout_ms = 20000;
+    b: str.Builder;
+    byte: [1]u8;
+    while !str.ends_with(str.to_string(*b), "\r\n\r\n") {
+        n, problem := net.receive(s, byte);
+        assert(n == 1, "the head of a request");
+        str.append_byte(*b, byte[0]);
+    }
+    request := str.to_string(*b);
+    at := str.find(request, "Sec-WebSocket-Key: ") + 19;
+    all: str.Builder;
+    str.append(*all, request[at..<at + 24]);
+    str.append(*all, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    d := hash.sha1(str.to_string(*all));
+    accept := base64.encode(string{*d.bytes[0], 20});
+    str.reset(*all);
+    for c in x.head {
+        if c == #char "@" { str.append(*all, accept); } else { str.append_byte(*all, c); }
+    }
+    str.append(*all, CR);
+    frames := bytes(x.frames);
+    str.append(*all, frames);
+    error = net.send(s, str.to_string(*all));
+    while true {
+        n, problem := net.receive(s, byte);
+        if n == 0 { break; }
+    }
+    net.close(s);
+    free(frames.data);
+    free(accept.data);
+    str.free_builder(*b);
+    str.free_builder(*all);
+}
+
+GOOD :: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: @\r\n";
+
+// Connects to a server that answers with head and more headers, and then sends frames.
+// error is what connect must give, or receive when connect gives NONE.
+client_gets :: (head: string, more: string, frames: string, want: http.Error, code: s64, text: string) {
+    x: Script;
+    error: net.Error;
+    a, ok := net.parse_ip("127.0.0.1");
+    x.listener, error = net.listen(a);
+    x.listener.timeout_ms = 20000;
+    all: str.Builder;
+    str.append(*all, head);
+    str.append(*all, more);
+    x.head = str.to_string(*all);
+    x.frames = frames;
+    t, started := thread.start(play, *x);
+    port := str.from_int(cast(s64) net.local_address(x.listener).port);
+    url := joined("ws://127.0.0.1:", port, "/a?b");
+    headers: [..]http.Header;
+    http.add_header(*headers, "Sec-WebSocket-Protocol", "chat, other");
+    ws, problem := websocket.connect(url, *headers, 20000);
+    if problem == .NONE {
+        got: string;
+        got, problem = websocket.receive(ws);
+        assert(str.equal(got, text), "the message");
+        assert(ws.close_code == code, "the code");
+        if str.contains(more, "Protocol") { assert(str.equal(ws.protocol, "chat"), "the protocol"); }
+        websocket.close(ws);
+    } else {
+        assert(code == 0, "connect");
+    }
+    if problem != want {
+        print("% % %: want %, got %\n", head, more, frames, http.error_text(want), http.error_text(problem));
+        assert(false, "another error");
+    }
+    thread.join(t);
+    net.close(x.listener);
+    array_free(*headers);
+    free(port.data);
+    free(url.data);
+    str.free_builder(*all);
+}
+
+test_client :: () {
+    client_gets(GOOD, "", "81 02 68 69", .NONE, 0, "hi");
+    client_gets(GOOD, "Sec-WebSocket-Protocol: chat\r\n", "89 00 01 01 68 80 01 69", .NONE, 0, "hi");
+    client_gets(GOOD, "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n", "c1 07 f2 48 cd c9 c9 07 00", .NONE, 0, "Hello");
+    client_gets(GOOD, "", "88 02 03e9", .RESET, 1001, "");
+    client_gets(GOOD, "", "88 00", .RESET, 1005, "");
+    client_gets(GOOD, "", "81 82 00 00 00 00 68 69", .BAD_ANSWER, 1002, "");      // a mask
+    client_gets(GOOD, "", "c1 07 f2 48 cd c9 c9 07 00", .BAD_ANSWER, 1002, "");    // packed, but not agreed
+    client_gets(GOOD, "", "81 01 ff", .BAD_ANSWER, 1007, "");
+    // Answers that are no WebSocket.
+    client_gets(GOOD, "Sec-WebSocket-Protocol: more\r\n", "", .BAD_ANSWER, 0, "");
+    client_gets(GOOD, "Sec-WebSocket-Extensions: x-other\r\n", "", .BAD_ANSWER, 0, "");
+    client_gets(GOOD, "Sec-WebSocket-Extensions: permessage-deflate\r\n", "", .BAD_ANSWER, 0, "");
+    client_gets("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n", "", "", .BAD_ANSWER, 0, "");
+    client_gets("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: @\r\n", "", "", .BAD_ANSWER, 0, "");
+    client_gets("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: @\r\n", "", "", .BAD_ANSWER, 0, "");
+    client_gets("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", "", "", .NOT_A_WEBSOCKET, 0, "");
+    client_gets("Hello\r\n", "", "", .BAD_ANSWER, 0, "");
+    ws, error := websocket.connect("http://127.0.0.1/");
+    assert(ws == null && error == .BAD_URL, "a URL that is not for WebSockets");
+}
+
+// The server stops while a WebSocket is open: the client gets to know, and soon.
+test_stop :: () {
+    s, head := ask("/", USUAL);
+    free(head.data);
+    before := time.monotonic_ns();
+    http.stop_server(*server);
+    assert(time.monotonic_ns() - before < 5000000000, "stop_server takes too long");
+    piece: [100]u8;
+    n, error := net.receive(s, piece);
+    assert(n == 4 && str.equal(piece[0..<4], "\x88\x02\x03\xe9"), "a close with 1001");
+    net.close(s);
+}
+
+main :: () -> s64 {
+    server.handler = echo;
+    a, ok := net.parse_ip("127.0.0.1");
+    error := http.start_server(*server, a);
+    if error == .NOT_SUPPORTED { return 0; }        // no network here
+    assert(error == .NONE, http.error_text(error));
+    test_accept();
+    test_offers();
+    test_frames();
+    test_packed_frames();
+    test_echo();
+    test_end();
+    test_threads();
+    test_silence();
+    test_client();
+    test_stop();
+    reset_temp();
+    return 0;
+}

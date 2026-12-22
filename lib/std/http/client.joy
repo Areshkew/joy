@@ -87,8 +87,7 @@ close_client :: (c: *Client) {
     array_free(*c.idle);
 }
 
-#private
-
+// An open connection to a server.
 Connection :: struct {
     stream: Stream;
     server: string;     // "http://example.com:80"
@@ -101,6 +100,44 @@ close_connection :: (x: *Connection) {
     a.proc(.FREE, 0, 0, x.server.data, a.data);
     a.proc(.FREE, 0, 0, cast(*u8) x, a.data);
 }
+
+// Sends q, which asks for another protocol than HTTP on its connection, as std/websocket
+// does. Gives the connection, which close_connection closes, and the answer.
+upgrade :: (q: *Request, timeout_ms: s64) -> *Connection, Response, Error {
+    r: Response;
+    url, ok := parse_url(q.url);
+    defer free_url(*url);
+    if !ok || !str.starts_with(url.scheme, "ws") { return null, r, .BAD_URL; }
+    if str.equal(url.scheme, "wss") { return null, r, .NOT_SUPPORTED; }
+    q.method = "GET";
+    message: Bytes;
+    message.allocator = context.allocator;
+    defer bytes_free(*message);
+    if !write_request(*message, q, *url, true) { return null, r, .BAD_REQUEST; }
+    time_end := net.end_of(timeout_ms);
+    x, error := new_connection(*url, time_end);
+    if error != .NONE { return null, r, error; }
+    x.stream.socket.time_end = time_end;
+    error = stream_send(*x.stream, string{message.data, message.count});
+    head := "";
+    if error == .NONE { head, error = read_head(*x.stream); }
+    if error == .NONE {
+        old := false;
+        r.status, old = read_status(head);
+        r.head = str.copy(head);
+        error = read_headers(r.head, *r.headers, true);
+        if r.status == 0 { error = .BAD_ANSWER; }
+        if error == .NONE && (r.status != 101 || old) { error = .NOT_A_WEBSOCKET; }
+    }
+    if error != .NONE {
+        close_connection(x);
+        free_response(*r);
+        return null, r, error;
+    }
+    return x, r, .NONE;
+}
+
+#private
 
 // Is url for the same scheme, name and port as the URL first?
 same_server :: (first: string, url: *Url) -> bool {

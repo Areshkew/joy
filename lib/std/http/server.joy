@@ -25,7 +25,6 @@ Server :: struct {
 SPARE_THREADS :: 8;         // that wait for a connection, at most
 STOP_MS :: 200;             // how soon a thread that waits sees that the server stops
 NO_LIMIT_MS :: 1 << 60;     // for ever
-LINGER_MS :: 1000;          // how long a client has to take the answer before a close
 
 // Answers requests to address a until ask_stop is called, or gives why it cannot.
 serve :: (s: *Server, a: net.Address) -> Error {
@@ -142,6 +141,7 @@ work :: (s: *Server) {
         }
         if atomic.add(*s.waiting, -1) == 1 { add_thread(s); }
         open_stream(*w.stream, socket);
+        w.stream.stops = *s.stops;
         while answer_one(*w, from) { }
         close_stream(*w.stream);
         reset_temp();
@@ -184,8 +184,13 @@ answer_one :: (w: *Worker, from: net.Address) -> bool {
         return false;
     }
     q.body = string{body.data, body.count};
+    if !old { q.stream = s; }
 
     w.server.handler(*q, *r, w.server.data);
+    if s.taken {
+        reset_temp();
+        return false;
+    }
     connection := header(q.headers, "Connection");
     more := !has_value(connection, "close") && (!old || has_value(connection, "keep-alive"));
     if is_full(w.server) || atomic.load(*w.server.stops) { more = false; }
@@ -196,22 +201,16 @@ answer_one :: (w: *Worker, from: net.Address) -> bool {
     set_date(w, now);
     sent := send_answer(w, *r, str.equal(q.method, "HEAD"), more, old);
     reset_temp();
-    if sent && !more { linger(s); }
+    if sent && !more { stream_linger(s); }
     return sent && more;
 }
 
 // Waits until the first byte of a request is there. False when none comes.
 wait_for_request :: (w: *Worker) -> bool {
-    s := *w.stream;
-    if s.start < s.end { return true; }
     left := w.server.timeout_ms;
     if left == 0 { left = NO_LIMIT_MS; }
     while left > 0 && !atomic.load(*w.server.stops) {
-        handles: [1]s64;
-        handles[0] = s.socket.handle;
-        k := net.system_wait(handles, false, math.min(left, STOP_MS));
-        if k == 0 { return true; }
-        if k == net.CANNOT_WAIT { return false; }
+        if stream_wait(*w.stream, math.min(left, STOP_MS)) { return true; }
         left -= STOP_MS;
         if is_full(w.server) { return false; }
     }
@@ -295,7 +294,7 @@ refuse :: (w: *Worker, status: s64) {
     set_header(*r.headers, "Content-Type", "text/plain");
     w.stream.socket.time_end = net.end_of(math.min(w.server.timeout_ms, 5000));
     set_date(w, time.monotonic_ns());
-    if send_answer(w, *r, false, false, false) { linger(*w.stream); }
+    if send_answer(w, *r, false, false, false) { stream_linger(*w.stream); }
     reset_temp();
 }
 
@@ -371,15 +370,4 @@ copy_text :: (p: *u8, s: string) {
 put_digits :: (p: *u8, n: s64) {
     p[0] = cast(u8) (48 + n / 10);
     p[1] = cast(u8) (48 + n % 10);
-}
-
-// Says that nothing more comes, and takes what the client still sends for a moment:
-// with a close right away, the system could throw away the answer.
-linger :: (s: *Stream) {
-    if net.end_send(s.socket) != .NONE { return; }
-    s.socket.time_end = net.end_of(LINGER_MS);
-    while true {
-        n, error := stream_receive(s, string{s.buffer, s.room});
-        if error != .NONE || n == 0 { return; }
-    }
 }

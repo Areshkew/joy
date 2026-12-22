@@ -1005,9 +1005,10 @@ MODELS = {
     "set": model_set,
     "sort": model_sort,
     "str": model_str,
-    "names": lambda out, s: None,       # these three do their own checks
+    "names": lambda out, s: None,       # these four do their own checks
     "tcp": lambda out, s: None,
     "udp": lambda out, s: None,
+    "websocket": lambda out, s: None,
     "thread": model_thread,
     "time": model_time,
 }

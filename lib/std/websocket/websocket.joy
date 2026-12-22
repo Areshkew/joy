@@ -1,0 +1,614 @@
+// std/websocket: messages both ways over a connection that starts as HTTP (RFC 6455).
+//
+//     ws, error := websocket.connect("ws://example.com/chat");
+//     if error == .NONE {
+//         websocket.send(ws, "Hello!");
+//         text, error = websocket.receive(ws);
+//         websocket.close(ws);
+//     }
+//
+// In a server the handler of std/http takes the connection, and has it until it returns:
+//
+//     echo :: (q: *http.Request, r: *http.Response, data: *u8) {
+//         ws, ok := websocket.accept(q, r);
+//         if !ok { return; }
+//         while true {
+//             text, error := websocket.receive(ws);
+//             if error != .NONE { break; }
+//             websocket.send(ws, text, ws.binary);
+//         }
+//         websocket.close(ws);
+//     }
+//
+// Pings are sent and answered in receive. Messages can go packed (RFC 7692), each on its
+// own, when the other end can do that.
+
+atomic :: #import "std/atomic";
+base64 :: #import "std/base64";
+compress :: #import "std/compress";
+hash :: #import "std/hash";
+http :: #import "std/http";
+math :: #import "std/math";
+net :: #import "std/net";
+random :: #import "std/random";
+str :: #import "std/str";
+thread :: #import "std/thread";
+
+// One end of a WebSocket. One thread at a time may receive, while others send.
+Socket :: struct {
+    // To change before the first message:
+    timeout_ms: s64 = 60000;        // with no word from the other end, also not on a ping; 0 for no limit
+    message_most: s64 = 0x1000000;  // bytes of a message that comes
+    pack_from: s64 = 1024;          // a message with fewer bytes is not packed
+
+    binary: bool;                   // is the message that came last bytes, and not text?
+    protocol: string;               // that the server took, of the header Sec-WebSocket-Protocol
+    close_code: s64;                // why the WebSocket ended (1000: all is well), or 0 before that
+    close_reason: string;           // and what the other end said about it
+
+    stream: *http.Stream;
+    connection: *http.Connection;   // null in a server
+    packs: bool;                    // the other end can take packed messages
+    message: http.Bytes;            // the one that came last
+    reason: [125]u8;
+
+    m: thread.Mutex;                // for what follows
+    out: http.Bytes;
+    said_close: bool;               // nothing can be sent after that
+    keys: [256]u8;                  // random bytes for the next frames of a client
+    keys_used: s64 = 256;
+}
+
+// Connects to a URL with ws. headers can have more headers for the request, such as
+// Cookie, Origin or Sec-WebSocket-Protocol. close ends it and frees it.
+connect :: (url: string, headers: *[..]http.Header = null, timeout_ms: s64 = 30000) -> *Socket, http.Error {
+    bytes: [16]u8;
+    random.secure_bytes(bytes);
+    key := base64.encode(string{*bytes[0], 16});
+    defer free(key.data);
+    q: http.Request;
+    defer array_free(*q.headers);
+    q.url = url;
+    http.add_header(*q.headers, "Upgrade", "websocket");
+    http.add_header(*q.headers, "Connection", "Upgrade");
+    http.add_header(*q.headers, "Sec-WebSocket-Version", "13");
+    http.add_header(*q.headers, "Sec-WebSocket-Key", key);
+    http.add_header(*q.headers, "Sec-WebSocket-Extensions", PACKED);
+    if headers != null {
+        for h in headers.* { array_add(*q.headers, h); }
+    }
+    x, r, error := http.upgrade(*q, timeout_ms);
+    if error != .NONE { return null, error; }
+    defer http.free_response(*r);
+
+    protocol := http.header(r.headers, "Sec-WebSocket-Protocol");
+    extension := http.header(r.headers, "Sec-WebSocket-Extensions");
+    good := http.has_value(http.header(r.headers, "Upgrade"), "websocket")
+        && http.has_value(http.header(r.headers, "Connection"), "upgrade")
+        && str.equal(http.header(r.headers, "Sec-WebSocket-Accept"), accept_key(key));
+    if protocol.count > 0 && !http.has_value(http.header(q.headers, "Sec-WebSocket-Protocol"), protocol) { good = false; }
+    if extension.count > 0 && !can_pack(extension, true) { good = false; }
+    if !good {
+        http.close_connection(x);
+        return null, .BAD_ANSWER;
+    }
+    s := new_socket(*x.stream);
+    s.connection = x;
+    s.packs = extension.count > 0;
+    s.protocol = str.copy(protocol, runtime_context.allocator);
+    return s, .NONE;
+}
+
+// Takes the connection of request q, in the handler of a server. False when q asks for
+// no WebSocket, or comes from a page of another site: r is the answer then. With
+// any_site, pages of all sites may connect, with the cookies that a browser has for this
+// one. The headers of r go to the client: set Sec-WebSocket-Protocol there, if at all.
+// close ends the WebSocket, and frees it; the handler must do that before it returns.
+accept :: (q: *http.Request, r: *http.Response, any_site: bool = false) -> *Socket, bool {
+    key := http.header(q.headers, "Sec-WebSocket-Key");
+    bytes, ok := base64.decode(key, context.temp_allocator);
+    ok = ok && bytes.count == 16 && q.stream != null && str.equal(q.method, "GET")
+        && http.has_value(http.header(q.headers, "Upgrade"), "websocket")
+        && http.has_value(http.header(q.headers, "Connection"), "upgrade")
+        && str.equal(http.header(q.headers, "Sec-WebSocket-Version"), "13");
+    r.body = "";
+    if !ok {
+        r.status = 400;
+        http.set_header(*r.headers, "Sec-WebSocket-Version", "13");
+        return null, false;
+    }
+    if !any_site && !same_site(q) {
+        r.status = 403;
+        return null, false;
+    }
+    packs := false;
+    for h in q.headers {
+        if http.same_name(h.name, "Sec-WebSocket-Extensions") { packs = packs || any_can_pack(h.value); }
+    }
+    s := new_socket(q.stream);
+    s.packs = packs;
+    b := *s.out;
+    http.bytes_add(b, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n");
+    http.put_header(b, "Sec-WebSocket-Accept", accept_key(key));
+    if packs { http.put_header(b, "Sec-WebSocket-Extensions", PACKED); }
+    for h in r.headers {
+        if http.is_name(h.name) && http.is_value(h.value) { http.put_header(b, h.name, h.value); }
+    }
+    http.bytes_add(b, "\r\n");
+    s.protocol = str.copy(http.header(r.headers, "Sec-WebSocket-Protocol"), runtime_context.allocator);
+    s.stream.taken = true;
+    if http.stream_send(s.stream, string{b.data, b.count}) != .NONE { s.said_close = true; }
+    return s, true;
+}
+
+// Waits for the next message, which is of use until the next call. The error is RESET
+// when the WebSocket ended: close_code and close_reason tell why. It is TIMED_OUT when
+// the other end is gone, TOO_LONG for more than message_most bytes, and BAD_ANSWER when
+// it broke the rules.
+receive :: (s: *Socket) -> string, http.Error {
+    if s.close_code != 0 { return "", .RESET; }
+    set_timeout(s);
+    s.message.count = 0;
+    f: Frame;
+    kind := 0;                  // of the message, or 0 before its first frame
+    packed := false;
+    checked := 0;               // so many bytes of a text are right
+    while true {
+        error := wait_for_frame(s);
+        if error == .NONE { error = read_frame_head(s, *f, kind != 0); }
+        if error != .NONE { return "", error; }
+        if f.kind >= CLOSE {
+            error = answer_control(s, *f);
+            if error != .NONE { return "", error; }
+            continue;
+        }
+        if f.kind != MORE {
+            kind = f.kind;
+            packed = f.packed;
+        }
+        if f.size > s.message_most - s.message.count { return "", fail(s, 1009, .TOO_LONG); }
+        check := kind == TEXT && !packed;
+        error, checked = read_data(s, *f, check, checked);
+        if error != .NONE { return "", error; }
+        if !f.last { continue; }
+        if packed {
+            error = unpack_message(s);
+            if error != .NONE { return "", error; }
+            if kind == TEXT { checked = right_to(string{s.message.data, s.message.count}, 0); }
+        }
+        if kind == TEXT && checked != s.message.count { return "", fail(s, 1007, .BAD_ANSWER); }
+        s.binary = kind == BINARY;
+        return string{s.message.data, s.message.count}, .NONE;
+    }
+    return "", .OTHER;
+}
+
+// Sends data as a message, as text when binary is false. The error is RESET when the
+// WebSocket ended, and BAD_REQUEST for a text that is not UTF-8.
+send :: (s: *Socket, data: string, binary: bool = false) -> http.Error {
+    kind := TEXT;
+    if binary { kind = BINARY; }
+    if !binary && right_to(data, 0) != data.count { return .BAD_REQUEST; }
+    if !s.packs || data.count < s.pack_from { return send_frame(s, LAST | kind, data); }
+    a := runtime_context.allocator;
+    small := compress.pack(data, .MESSAGE, 1, a);
+    defer a.proc(.FREE, 0, 0, small.data, a.data);
+    if small.count >= data.count { return send_frame(s, LAST | kind, data); }
+    return send_frame(s, LAST | IS_PACKED | kind, small);
+}
+
+// Ends the WebSocket and frees it. Tells the other end the code, which is 1000 for a
+// usual end and 4000 to 4999 for own ones, and a reason of at most 123 bytes, if it has
+// not ended yet. No other thread may use s any more.
+close :: (s: *Socket, code: s64 = 1000, reason: string = "") {
+    say_close(s, code, reason);
+    http.stream_linger(s.stream);
+    if s.connection != null { http.close_connection(s.connection); }
+    http.bytes_free(*s.message);
+    http.bytes_free(*s.out);
+    a := runtime_context.allocator;
+    a.proc(.FREE, 0, 0, s.protocol.data, a.data);
+    a.proc(.FREE, 0, 0, cast(*u8) s, a.data);
+}
+
+#private
+
+// The first byte of a frame: what it is, and two bits.
+MORE :: 0;              // goes on with a message
+TEXT :: 1;
+BINARY :: 2;
+CLOSE :: 8;
+PING :: 9;
+PONG :: 10;
+IS_PACKED :: 0x40;
+LAST :: 0x80;           // the message ends with this frame
+
+PIECE :: 65536;         // bytes that are put together before they are sent
+FOR_EVER_MS :: 1000000000;
+
+// What each end does: no message needs the ones before it to be unpacked, so nothing has
+// to be kept for them.
+PACKED :: "permessage-deflate; server_no_context_takeover; client_no_context_takeover";
+
+Frame :: struct {
+    kind: s64;
+    last: bool;
+    packed: bool;
+    size: s64;
+    key: u32;           // 0 in a client: servers do not mask
+}
+
+new_socket :: (stream: *http.Stream) -> *Socket {
+    a := runtime_context.allocator;
+    s := cast(*Socket) str.allocate(a, size_of(Socket));
+    fresh: Socket;
+    s.* = fresh;
+    s.message.allocator = a;
+    s.out.allocator = a;
+    s.stream = stream;
+    stream.socket.time_end = 0;
+    stream.socket.timeout_ms = s.timeout_ms;
+    return s;
+}
+
+// The limit for one wait, when the program changed it.
+set_timeout :: (s: *Socket) {
+    if s.stream.socket.timeout_ms != s.timeout_ms { s.stream.socket.timeout_ms = s.timeout_ms; }
+}
+
+// What a server answers to key, to show that it knows WebSockets.
+accept_key :: (key: string) -> string {
+    b: str.Builder;
+    b.bytes.allocator = context.temp_allocator;
+    str.append(*b, key);
+    str.append(*b, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    d := hash.sha1(str.to_string(*b));
+    return base64.encode(string{*d.bytes[0], 20}, context.temp_allocator);
+}
+
+// Is q from a page of this server, or from no page at all? A browser says which page asks.
+same_site :: (q: *http.Request) -> bool {
+    origin := http.header(q.headers, "Origin");
+    if origin.count == 0 { return true; }
+    slashes := str.find(origin, "://");
+    return slashes > 0 && http.same_name(origin[slashes + 3..<origin.count], http.header(q.headers, "Host"));
+}
+
+// Is there something in list, a header of a client, that can_pack takes?
+any_can_pack :: (list: string) -> bool {
+    at := 0;
+    while at <= list.count {
+        end := str.find_from(list, ",", at);
+        if end < 0 { end = list.count; }
+        if can_pack(list[at..<end], false) { return true; }
+        at = end + 1;
+    }
+    return false;
+}
+
+// Is offer a way to pack messages that this end can do? It is what a client offers, or,
+// with answer, what a server says it does.
+can_pack :: (offer: string, answer: bool) -> bool {
+    seen: [4]bool;              // each name can be there once
+    names := "server_no_context_takeover,client_no_context_takeover,server_max_window_bits,client_max_window_bits,";
+    at := 0;
+    first := true;
+    while at <= offer.count {
+        end := str.find_from(offer, ";", at);
+        if end < 0 { end = offer.count; }
+        word := http.trim_value(offer[at..<end]);
+        at = end + 1;
+        if first {
+            if !http.same_name(word, "permessage-deflate") { return false; }
+            first = false;
+            continue;
+        }
+        value := "";
+        equals := str.find_byte(word, #char "=");
+        if equals >= 0 {
+            value = http.trim_value(word[equals + 1..<word.count]);
+            word = http.trim_value(word[0..<equals]);
+            if value.count >= 2 && value[0] == #char "\"" && value[value.count - 1] == #char "\"" { value = value[1..<value.count - 1]; }
+        }
+        k := 0;
+        name := 0;
+        while k < 4 {
+            comma := str.find_from(names, ",", name);
+            if http.same_name(word, names[name..<comma]) { break; }
+            name = comma + 1;
+            k += 1;
+        }
+        if k == 4 || seen[k] { return false; }
+        seen[k] = true;
+        bits, ok := str.to_int(value);
+        ok = ok && bits >= 8 && bits <= 15 && value[0] != #char "0";
+        if k < 2 && equals >= 0 { return false; }
+        // A match can go back 32,768 bytes here: that is 15 bits.
+        if k == 2 && (!ok || (!answer && bits != 15)) { return false; }
+        if k == 3 && (answer || (equals >= 0 && !ok)) { return false; }
+    }
+    return seen[0] || !answer;
+}
+
+// --- Receive ---
+
+// Waits until a frame starts. Sends a ping when nothing came for half of the time.
+wait_for_frame :: (s: *Socket) -> http.Error {
+    x := s.stream;
+    waited := 0;
+    pinged := false;
+    while true {
+        if x.stops != null && atomic.load(x.stops) { return fail(s, 1001, .RESET); }
+        ms := FOR_EVER_MS;
+        if s.timeout_ms > 0 { ms = s.timeout_ms / 2 + 1; }
+        if x.stops != null { ms = math.min(ms, http.STOP_MS); }
+        if http.stream_wait(x, ms) { return .NONE; }
+        waited += ms;
+        if s.timeout_ms == 0 { continue; }
+        if waited >= s.timeout_ms { return fail(s, 1006, .TIMED_OUT); }
+        if !pinged && 2 * waited >= s.timeout_ms {
+            pinged = true;
+            send_frame(s, LAST | PING, "");
+        }
+    }
+    return .OTHER;
+}
+
+// Waits until n bytes of the stream are there, which must fit in its buffer.
+need :: (s: *Socket, n: s64) -> http.Error {
+    x := s.stream;
+    while x.end - x.start < n {
+        error := http.stream_more(x);
+        if error != .NONE { return fail(s, 1006, error); }
+    }
+    return .NONE;
+}
+
+// Reads the bytes before the data of a frame. inside says that a message is not at its
+// end yet.
+read_frame_head :: (s: *Socket, f: *Frame, inside: bool) -> http.Error {
+    x := s.stream;
+    error := need(s, 2);
+    if error != .NONE { return error; }
+    first := cast(s64) x.buffer[x.start];
+    second := cast(s64) x.buffer[x.start + 1];
+    f.kind = first & 15;
+    f.last = (first & LAST) != 0;
+    f.packed = (first & IS_PACKED) != 0;
+    f.size = second & 127;
+    masked := (second & 128) != 0;
+    good := (first & 0x30) == 0 && masked == (s.connection == null);
+    if f.kind >= CLOSE {
+        good = good && f.kind <= PONG && f.last && f.size < 126;
+    } else {
+        good = good && f.kind <= BINARY && inside == (f.kind == MORE);
+    }
+    if f.packed && (!s.packs || f.kind == MORE || f.kind >= CLOSE) { good = false; }
+    if !good { return fail(s, 1002, .BAD_ANSWER); }
+
+    more := 0;
+    if f.size == 126 { more = 2; }
+    if f.size == 127 { more = 8; }
+    head := 2 + more;
+    if masked { head += 4; }
+    error = need(s, head);
+    if error != .NONE { return error; }
+    p := *x.buffer[x.start + 2];
+    if more > 0 {
+        f.size = 0;
+        for k in 0..<more { f.size = f.size << 8 | cast(s64) p[k]; }
+        // The shortest way to write a size is the only one.
+        if f.size < 126 || (more == 8 && f.size < 65536) { return fail(s, 1002, .BAD_ANSWER); }
+    }
+    f.key = 0;
+    if masked {
+        for k in 0..<4 { f.key = f.key | cast(u32) p[more + k] << cast(u32) (8 * k); }
+    }
+    x.start += head;
+    return .NONE;
+}
+
+// Adds the data of frame f to the message. With check it is text, of which so many bytes
+// as checked says are known to be right: gives how many are now.
+read_data :: (s: *Socket, f: *Frame, check: bool, checked: s64) -> http.Error, s64 {
+    x := s.stream;
+    m := *s.message;
+    done := 0;
+    right := checked;
+    while done < f.size {
+        http.bytes_room(m, math.min(f.size - done, PIECE));
+        n := math.min(f.size - done, m.room - m.count);
+        if x.start < x.end {
+            n = math.min(n, x.end - x.start);
+            http.move_down(*m.data[m.count], *x.buffer[x.start], n);
+            x.start += n;
+        } else {
+            error := http.Error.NONE;
+            n, error = http.stream_receive(x, string{*m.data[m.count], n});
+            if error == .NONE && n == 0 { error = .RESET; }
+            if error != .NONE { return fail(s, 1006, error), 0; }
+        }
+        if f.key != 0 { mask(*m.data[m.count], n, f.key, done); }
+        m.count += n;
+        done += n;
+        if check {
+            right = right_to(string{m.data, m.count}, right);
+            if right < 0 { return fail(s, 1007, .BAD_ANSWER), 0; }
+        }
+    }
+    return .NONE, right;
+}
+
+unpack_message :: (s: *Socket) -> http.Error {
+    m := *s.message;
+    text, error := compress.unpack(string{m.data, m.count}, .MESSAGE, s.message_most, m.allocator);
+    if error == .TOO_LONG { return fail(s, 1009, .TOO_LONG); }
+    if error != .NONE { return fail(s, 1007, .BAD_ANSWER); }
+    http.bytes_free(m);
+    m.data = text.data;
+    m.count = text.count;
+    m.room = text.count;
+    return .NONE;
+}
+
+// Does what the frame f asks for, which is no part of a message.
+answer_control :: (s: *Socket, f: *Frame) -> http.Error {
+    x := s.stream;
+    error := need(s, f.size);
+    if error != .NONE { return error; }
+    data := string{*x.buffer[x.start], f.size};
+    x.start += f.size;
+    if f.key != 0 { mask(data.data, data.count, f.key, 0); }
+    if f.kind == PING { send_frame(s, LAST | PONG, data); }
+    if f.kind != CLOSE { return .NONE; }
+
+    if data.count == 0 {
+        s.close_code = 1005;            // it said nothing
+        say_close(s, 0, "");
+        return .RESET;
+    }
+    if data.count == 1 { return fail(s, 1002, .BAD_ANSWER); }
+    code := 256 * cast(s64) data[0] + cast(s64) data[1];
+    known := (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999);
+    if !known { return fail(s, 1002, .BAD_ANSWER); }
+    reason := data[2..<data.count];
+    if right_to(reason, 0) != reason.count { return fail(s, 1007, .BAD_ANSWER); }
+    http.move_down(*s.reason[0], reason.data, reason.count);
+    s.close_code = code;
+    s.close_reason = string{*s.reason[0], reason.count};
+    say_close(s, code, "");
+    return .RESET;
+}
+
+// Ends the WebSocket because of error, and tells the other end the code. 1006 is for a
+// connection that is broken: nobody can be told.
+fail :: (s: *Socket, code: s64, error: http.Error) -> http.Error {
+    s.close_code = code;
+    if code == 1006 { code = 1011; }
+    say_close(s, code, "");
+    return error;
+}
+
+// The place in text up to which it is right UTF-8, or -1 when it is wrong. From at on it
+// was not looked at. A character that is not all there yet is not wrong.
+right_to :: (text: string, at: s64) -> s64 {
+    k := at;
+    p := text.data;
+    while k < text.count {
+        if k + 8 <= text.count && ((cast(*u64) *p[k]).* & 0x8080808080808080) == 0 {
+            k += 8;
+            continue;
+        }
+        if p[k] < 0x80 {
+            k += 1;
+            continue;
+        }
+        r, n, ok := str.decode_checked(text, k);
+        if !ok {
+            if k + n == text.count && p[k] >= 0xC2 && p[k] <= 0xF4 { return k; }
+            return -1;
+        }
+        k += n;
+    }
+    return k;
+}
+
+// --- Send ---
+
+// Sends a frame: first is its first byte.
+send_frame :: (s: *Socket, first: s64, data: string) -> http.Error {
+    thread.lock(*s.m);
+    defer thread.unlock(*s.m);
+    if s.said_close { return .RESET; }
+    if first == LAST | CLOSE { s.said_close = true; }
+    b := *s.out;
+    b.count = 0;
+    http.bytes_room(b, math.min(data.count, PIECE) + 14);
+    p := b.data;
+    p[0] = cast(u8) first;
+    size := data.count;
+    more := 0;
+    if size > 125 { more = 2; }
+    if size > 0xFFFF { more = 8; }
+    p[1] = cast(u8) size;
+    if more == 2 { p[1] = 126; }
+    if more == 8 { p[1] = 127; }
+    for k in 0..<more { p[2 + k] = cast(u8) (size >> cast(u64) (8 * (more - 1 - k)) & 0xFF); }
+    b.count = 2 + more;
+    key: u32 = 0;
+    if s.connection != null {
+        key = next_key(s);
+        p[1] += 128;
+        for k in 0..<4 { p[b.count + k] = cast(u8) (key >> cast(u32) (8 * k) & 0xFF); }
+        b.count += 4;
+    }
+    done := 0;
+    while true {
+        // A server sends much at once as it is, after the first bytes.
+        n := math.min(size - done, PIECE);
+        if key == 0 && size > PIECE { n = 0; }
+        start := b.count;
+        http.bytes_add(b, data[done..<done + n]);
+        if key != 0 { mask(*b.data[start], n, key, done); }
+        error := http.stream_send(s.stream, string{b.data, b.count});
+        b.count = 0;
+        done += n;
+        if error == .NONE && n == 0 && size > 0 {
+            error = http.stream_send(s.stream, data);
+            done = size;
+        }
+        if error != .NONE {
+            s.said_close = true;        // the other end cannot know where a frame starts now
+            return error;
+        }
+        if done == size { return .NONE; }
+    }
+    return .OTHER;
+}
+
+// Tells the other end that this one is done, if it was not told yet; code 0 is for none.
+say_close :: (s: *Socket, code: s64, reason: string) {
+    data: [125]u8;
+    data[0] = cast(u8) (code >> 8 & 0xFF);
+    data[1] = cast(u8) (code & 0xFF);
+    n := math.min(reason.count, 123);
+    http.move_down(*data[2], reason.data, n);
+    n += 2;
+    if code == 0 { n = 0; }
+    send_frame(s, LAST | CLOSE, string{*data[0], n});
+}
+
+// Four random bytes, not all 0. Nobody may guess them, so that a page cannot choose what
+// a proxy on the way sees.
+next_key :: (s: *Socket) -> u32 {
+    key: u32 = 0;
+    while key == 0 {
+        if s.keys_used == 256 {
+            random.secure_bytes(s.keys);
+            s.keys_used = 0;
+        }
+        key = (cast(*u32) *s.keys[s.keys_used]).*;
+        s.keys_used += 4;
+    }
+    return key;
+}
+
+// Puts the mask key on n bytes at p, or takes it off. p[0] is byte number at of its frame.
+mask :: (p: *u8, n: s64, key: u32, at: s64) {
+    turned := cast(u64) key << 32 | cast(u64) key;
+    turned = turned >> cast(u64) (8 * (at & 3));
+    turned = (turned & 0xFFFFFFFF) << 32 | turned & 0xFFFFFFFF;
+    k := 0;
+    while k + 32 <= n {
+        w := cast(*u64) *p[k];
+        w[0] = w[0] ^ turned;
+        w[1] = w[1] ^ turned;
+        w[2] = w[2] ^ turned;
+        w[3] = w[3] ^ turned;
+        k += 32;
+    }
+    while k < n {
+        p[k] = p[k] ^ cast(u8) (turned >> cast(u64) (8 * (k & 3)) & 0xFF);
+        k += 1;
+    }
+}
