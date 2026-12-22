@@ -14,7 +14,7 @@
 //     joyc parse <input.joy>          lex and parse one file; errors only
 //     joyc tree <input.joy>           print its syntax tree (tree.joy)
 //     joyc bench <input.joy> [lex]    time the steps (below)
-//     joyc build [-o <out.exe>] [--ir] [--verify] [--map <file>] [--no-debug | --guard] [--no-trace] [--dll | --obj]
+//     joyc build [-o <out.exe>] [--ir] [--verify] [--map <file>] [--no-debug | --guard | --race] [--no-trace] [--dll | --obj]
 //                [--run-steps <n> --run-memory <bytes>] [--window] [--icon <file.ico>]
 //                [--version-info <name>=<value>] <input.joy> ...
 //         check the program, build the IR of every procedure (ir*.joy)
@@ -29,7 +29,8 @@
 //         --no-debug leaves out the memory checks, the leak report and the
 //         PDB. --no-trace leaves out the trace table (dbg.joy), so a failure
 //         prints no stack trace. --guard puts each
-//         block on pages of its own (spec 31.8). --run-steps and
+//         block on pages of its own (spec 31.8). --race finds data races
+//         (race.joy). --run-steps and
 //         --run-memory set the limits of each #run. --window, --icon and
 //         --version-info are for a Windows program (pe_rsrc.joy).
 //     joyc build [options]
@@ -54,7 +55,7 @@
 // Ticks are QueryPerformanceCounter units; freq is ticks per second.
 // tokens does not count the EOF token; nodes does not count node 0.
 
-usage_text: *u8 = "usage: joy build [-o <out.exe>] [--ir] [--verify] [--time] [--map <file>] [--no-debug | --guard] [--no-trace] [--no-check <group>] [--dll | --obj] [--target <target>] [--run-steps <n> --run-memory <bytes>] [--window] [--icon <file.ico>] [--version-info <name>=<value>] [<input.joy> ...]\n       joy run <input.joy> ... [-- <argument> ...]\n       joy test <input.joy> ...\n       joy check [--json] [--dll | --obj] [--target <target>] <input.joy> [<input.joy> ...]\n       joy get | update [--accept] [--min-age <days>] [<package> ...] | vendor\n       joy help\n       joy parse|tree|bench <input.joy> [lex]\n";
+usage_text: *u8 = "usage: joy build [-o <out.exe>] [--ir] [--verify] [--time] [--map <file>] [--no-debug | [--guard] [--race]] [--no-trace] [--no-check <group>] [--dll | --obj] [--target <target>] [--run-steps <n> --run-memory <bytes>] [--window] [--icon <file.ico>] [--version-info <name>=<value>] [<input.joy> ...]\n       joy run <input.joy> ... [-- <argument> ...]\n       joy test <input.joy> ...\n       joy check [--json] [--dll | --obj] [--target <target>] <input.joy> [<input.joy> ...]\n       joy get | update [--accept] [--min-age <days>] [<package> ...] | vendor\n       joy help\n       joy parse|tree|bench <input.joy> [lex]\n";
 
 // The parser, the checker and the tree printer recurse once per nesting
 // level; their limits (MAX_NESTING, CK_MAX_DEPTH, MAX_TREE_DEPTH) are set
@@ -239,26 +240,29 @@ main_load_check :: (first: s64, stop: s64) -> s64 {
     return 0;
 }
 
-// Do --guard and the target, if given, go with the other options? Else
-// writes why not.
+// Do --guard, --race and the target, if given, go with the other options?
+// Else writes why not.
 options_fit :: () -> bool {
-    if cg_guard && !dbg_on {
-        write_error("joy build: error: --guard needs a debug build; it cannot go with --no-debug\n");
-        return false;
-    }
-    if cg_guard && (ir_checks_off & IR_CHECK_MEMORY) != 0 {
-        write_error("joy build: error: --guard needs the memory checks; it cannot go with --no-check memory\n");
-        return false;
-    }
-    if cg_guard && out_kind != OUT_EXE {
-        write_error("joy build: error: --guard needs an .exe; it cannot go with --dll or --obj\n");
-        return false;
-    }
-    if target_arch == TARGET_WASM32 && (cg_guard || out_kind != OUT_EXE) {
-        write_error("joy build: error: --dll, --obj and --guard cannot go with --target wasm32-wasi\n");
+    if cg_guard && !debug_option_fits("--guard") { return false; }
+    if race_on && !debug_option_fits("--race") { return false; }
+    if target_arch == TARGET_WASM32 && (cg_guard || race_on || out_kind != OUT_EXE) {
+        write_error("joy build: error: --dll, --obj, --guard and --race cannot go with --target wasm32-wasi\n");
         return false;
     }
     return true;
+}
+
+// Does option, --guard or --race, go with the other options? Else writes why not.
+debug_option_fits :: (option: *u8) -> bool {
+    why: *u8 = null;
+    if out_kind != OUT_EXE { why = " needs an .exe; it cannot go with --dll or --obj\n"; }
+    if (ir_checks_off & IR_CHECK_MEMORY) != 0 { why = " needs the memory checks; it cannot go with --no-check memory\n"; }
+    if !dbg_on { why = " needs a debug build; it cannot go with --no-debug\n"; }
+    if why == null { return true; }
+    write_error("joy build: error: ");
+    write_error(option);
+    write_error(why);
+    return false;
 }
 
 // The bit of IR_CHECK_ for the name of a group of run-time checks, or 0.
@@ -270,7 +274,7 @@ check_bit :: (name: *u8) -> s64 {
     return 0;
 }
 
-// Takes the option at word first when it is --no-trace, --run-steps <n>,
+// Takes the option at word first when it is --no-trace, --race, --run-steps <n>,
 // --run-memory <bytes>, or one for a Windows program: --window, --icon
 // <file.ico> or --version-info <name>=<value>. Returns the number of its words,
 // or 0 when it is another option or a wrong one. An icon that cannot be used
@@ -278,6 +282,10 @@ check_bit :: (name: *u8) -> s64 {
 main_build_option :: (first: s64) -> s64 {
     if same_cstr(arg_words[first], "--no-trace") {
         dbg_no_trace = true;
+        return 1;
+    }
+    if same_cstr(arg_words[first], "--race") {
+        race_on = true;
         return 1;
     }
     if same_cstr(arg_words[first], "--window") {

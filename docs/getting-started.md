@@ -298,6 +298,52 @@ echo "one two three" | joy run words.joy
 3 words
 ```
 
+## Threads
+
+A thread runs a procedure at the same time as the rest of the program. Two threads that use the same value need a lock.
+
+```joy
+thread :: #import "std/thread";
+
+Total :: struct { sum: s64; m: thread.Mutex; }
+
+add_up :: (t: *Total) {
+    for i in 0..<1000 {
+        thread.lock(*t.m);
+        t.sum += i;
+        thread.unlock(*t.m);
+    }
+}
+
+main :: () -> s64 {
+    total: Total;
+    a, a_ok := thread.start(add_up, *total);
+    b, b_ok := thread.start(add_up, *total);
+    if !a_ok || !b_ok { return 1; }
+    thread.join(a);                // waits for its end
+    thread.join(b);
+    print("%\n", total.sum);
+    return 0;
+}
+```
+
+```text
+999000
+```
+
+Without the lock the sum is wrong now and then. `joy build --race` finds that. It makes a slower program that stops at the first such place and names both lines:
+
+```text
+data race: read of 8 bytes by thread 2 at
+  sum.joy:7: add_up
+  lib/std/thread/thread.joy:58: run_thread
+  lib/std/thread/thread_linux.joy:67: enter
+and write of 8 bytes by thread 1 at
+  sum.joy:7: add_up
+```
+
+For many small jobs, `std/thread` has a pool of threads. For one number or flag, `std/atomic` needs no lock.
+
 ## Tests
 
 A procedure with the note `@test` is a test. Save this as `area.joy`:

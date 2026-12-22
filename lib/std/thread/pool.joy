@@ -1,0 +1,113 @@
+// A pool: threads that do many small jobs, one after the other.
+//
+//     p: thread.Pool;
+//     thread.pool_start(*p);
+//     for *image in images { thread.pool_add(*p, shrink, image); }
+//     thread.pool_wait(*p);       // all images are ready
+//     thread.pool_stop(*p);
+//
+// Where no thread starts, on WASI and at compile time, pool_wait does the
+// jobs itself.
+
+Pool :: struct {
+    m: Mutex;
+    more: Condition;        // a job came, or the threads must end
+    idle: Condition;        // all jobs are done
+    jobs: [..]PoolJob;      // those from number first on wait for a thread
+    first: s64;
+    open: s64;              // the jobs that are not done
+    ends: bool;
+    threads: [..]*Thread;
+}
+
+PoolJob :: struct {
+    work: (*u8);
+    data: *u8;
+}
+
+// Starts the threads of pool p, which is new: as many as there are processors,
+// or workers of them when that is above 0.
+pool_start :: (p: *Pool, workers: s64 = 0) {
+    // The default allocator, because several threads may use it at once.
+    p.jobs.allocator = runtime_context.allocator;
+    p.threads.allocator = runtime_context.allocator;
+    if #is_compile_time { return; }
+    n := workers;
+    if n < 1 { n = processors(); }
+    for i in 0..<n {
+        t, ok := start(pool_work, p);
+        if !ok { break; }
+        array_add(*p.threads, t);
+    }
+}
+
+// Adds the job work(data) to pool p, from any thread, also from a job. The data
+// stays in use until the job is done. The threads begin the jobs in the order in
+// which they came. They reset their temporary memory after each job.
+pool_add :: (p: *Pool, work: (*T), data: *$T) {
+    w := work;
+    lock(*p.m);
+    // The room of the jobs that began is used again.
+    if p.first > 64 && p.first * 2 > p.jobs.count {
+        for i in p.first..<p.jobs.count { p.jobs[i - p.first] = p.jobs[i]; }
+        p.jobs.count -= p.first;
+        p.first = 0;
+    }
+    array_add(*p.jobs, PoolJob{(cast(*(*u8)) *w).*, cast(*u8) data});
+    p.open += 1;
+    signal(*p.more);
+    unlock(*p.m);
+}
+
+// Waits until all jobs of pool p are done. Not for use in a job, which would
+// wait for itself.
+pool_wait :: (p: *Pool) {
+    lock(*p.m);
+    while p.open > 0 {
+        if p.threads.count > 0 { wait(*p.idle, *p.m); } else { pool_job(p); }
+    }
+    unlock(*p.m);
+}
+
+// Waits until all jobs are done, ends the threads of pool p and frees its memory.
+// The pool is new again.
+pool_stop :: (p: *Pool) {
+    pool_wait(p);
+    lock(*p.m);
+    p.ends = true;
+    broadcast(*p.more);
+    unlock(*p.m);
+    for t in p.threads { join(t); }
+    array_free(*p.threads);
+    array_free(*p.jobs);
+    p.ends = false;
+}
+
+#private
+
+// What each thread of pool p does.
+pool_work :: (p: *Pool) {
+    lock(*p.m);
+    while true {
+        while p.first == p.jobs.count && !p.ends { wait(*p.more, *p.m); }
+        if p.first == p.jobs.count { break; }
+        pool_job(p);
+        reset_temp();
+    }
+    unlock(*p.m);
+}
+
+// Does the first job that waits. The lock of p is free during the job.
+pool_job :: (p: *Pool) {
+    job := p.jobs[p.first];
+    p.first += 1;
+    if p.first == p.jobs.count {
+        p.first = 0;
+        p.jobs.count = 0;
+    }
+    unlock(*p.m);
+    job.work(job.data);
+    lock(*p.m);
+    p.open -= 1;
+    if p.open == 0 { broadcast(*p.idle); }
+}

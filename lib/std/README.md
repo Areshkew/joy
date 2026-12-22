@@ -372,6 +372,11 @@ Constants: `THREAD_STACK`.
 | `wait_for` | As `wait`, with a limit in milliseconds. | `thread.wait_for(*more, *m, 100)` |
 | `signal` | Wakes one thread that waits. | `thread.signal(*more)` |
 | `broadcast` | Wakes all threads that wait. | `thread.broadcast(*more)` |
+| `Pool` | Threads that do many small jobs. | `p: thread.Pool;` |
+| `pool_start` | Starts the threads of a pool, one for each processor. | `thread.pool_start(*p)` |
+| `pool_add` | Adds a job: a procedure and its data. | `thread.pool_add(*p, shrink, *image)` |
+| `pool_wait` | Waits until all jobs are done. | `thread.pool_wait(*p)` |
+| `pool_stop` | Waits for the jobs, ends the threads and frees the pool. | `thread.pool_stop(*p)` |
 
 ## time
 

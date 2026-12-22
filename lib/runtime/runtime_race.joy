@@ -1,0 +1,253 @@
+// runtime_race.joy: finds data races, for joy build --race: two threads that
+// use the same memory, one of them to change it, with nothing that says which
+// comes first.
+//
+// joyc puts a call of rt_race before each read and write of the program, but not
+// in the runtime, std/thread and std/atomic. Those three say what comes first with
+// rt_race_give and rt_race_take: what a thread did before it gives at an address
+// comes before what another does after it takes there.
+//
+// Each thread has a clock, a number for every thread: how much of that thread's
+// work comes before its own next step. For each 8 bytes of memory there are the
+// last 4 uses, each with its thread and that thread's number. A use races with
+// an older one when its clock has a smaller number for the older one's thread.
+// (C. Flanagan and S. Freund, "FastTrack", 2009; the 4 uses are as in
+// ThreadSanitizer.) Memory that falls on the place of other memory in the table
+// takes it over, so a race can be missed, but none is reported that is not there.
+
+// 1 in a build with --race (joyc sets it).
+RACE_CHECKS :: 0;
+
+RT_RACE_THREADS :: 256;         // of two threads this far apart only the later one is checked
+RT_RACE_USES :: 4;
+RT_RACE_WORDS :: 0x100000;      // entries of rt_race_words: 88 MB, of which a program touches a part
+RT_RACE_POINTS :: 4096;         // clocks of addresses; those with one clock only get more order
+
+RtRaceUse :: struct {
+    place: *u8;                 // "  <file>:<line>: <procedure>\n"
+    clock: u32;                 // 0: no use
+    thread: u8;
+    bytes: u8;                  // bit k for byte k of the 8
+    write: bool;
+}
+
+RtRaceWord :: struct {
+    at: u64;                    // the address divided by 8
+    lock: *u8;
+    next: s64;                  // the use to replace when all count
+    uses: [4]RtRaceUse;
+}
+
+rt_race_words: *RtRaceWord;     // null until the first use
+rt_race_clocks: *u32;           // RT_RACE_THREADS numbers for each thread
+rt_race_points: *u32;           // the same for each point
+rt_race_lock: *u8;              // for the points
+rt_race_stacks: [256]s64;       // per thread: where its stack starts, 0 when it has ended
+rt_race_lows: [256]s64;         // and the lowest address that it had in use
+
+// The start of the detector, by runtime_track_setup before main.
+rt_race_setup :: () {
+    row := RT_RACE_THREADS * 4;
+    rt_race_clocks = cast(*u32) rt_pages_get(RT_RACE_THREADS * row);
+    rt_race_points = cast(*u32) rt_pages_get(RT_RACE_POINTS * row);
+    rt_race_words = cast(*RtRaceWord) rt_pages_get(RT_RACE_WORDS * size_of(RtRaceWord));
+    if rt_race_clocks == null || rt_race_points == null || rt_race_words == null {
+        runtime_write_text("out of memory for the tables of --race\n");
+        rt_exit(125);
+    }
+    for t in 0..<RT_RACE_THREADS { rt_race_clocks[t * RT_RACE_THREADS + t] = 1; }
+    rt_race_stack(0);
+}
+
+// The stack of thread me starts at the caller.
+rt_race_stack :: (me: s64) {
+    here: u8;
+    rt_race_stacks[me] = cast(s64) *here;
+    rt_race_lows[me] = cast(s64) *here;
+}
+
+// The number of this thread, below RT_RACE_THREADS, or -1 for one that is not
+// of std/thread. Its stack tells, as the program may set thread_index, and a
+// procedure that C code calls has main's context in every thread.
+rt_race_me :: () -> s64 {
+    here: u8;
+    me := context.thread_index & (RT_RACE_THREADS - 1);
+    if rt_race_on_stack(me, *here) { return me; }
+    for t in 0..<RT_RACE_THREADS {
+        if rt_race_on_stack(t, *here) { return t; }
+    }
+    return -1;
+}
+
+// Is p on the stack of thread t?
+rt_race_on_stack :: (t: s64, p: *u8) -> bool {
+    size := 0x800000;           // THREAD_STACK of std/thread, and main's stack
+    #if TARGET_OS == .WINDOWS { if t == 0 { size = 0x100000; } }
+    used := rt_race_stacks[t] - cast(s64) p;
+    return used > -RT_PAGE && used < size;
+}
+
+// This thread starts, after what was given at p.
+rt_race_start :: (p: *u8) {
+    rt_race_stack(context.thread_index & (RT_RACE_THREADS - 1));
+    rt_race_take(p);
+}
+
+// This thread ends, before what is after a take at p. Its stack can be other
+// memory soon.
+rt_race_end :: (p: *u8) {
+    me := rt_race_me();
+    rt_race_give(p);
+    if me < 0 { return; }
+    low := rt_race_lows[me];
+    rt_race_new(cast(*u8) low, rt_race_stacks[me] - low);
+    rt_race_stacks[me] = 0;
+}
+
+// The entry for the 8 bytes at address at * 8, which may have other memory.
+rt_race_word :: (at: u64) -> *RtRaceWord { return *rt_race_words[cast(s64) at & (RT_RACE_WORDS - 1)]; }
+
+// This thread is about to use memory at p, in the line place: what is the size
+// in bytes times 2, and 1 more for a write.
+rt_race :: (p: *u8, what: s64, place: *u8) {
+    if rt_race_words == null { return; }
+    me := rt_race_me();
+    if me < 0 { return; }
+    here: u8;
+    if cast(s64) *here < rt_race_lows[me] { rt_race_lows[me] = cast(s64) *here; }
+    at := cast(u64) cast(s64) p;
+    end := at + cast(u64) (what >> 1);
+    while at < end {
+        first := at & 7;
+        n := 8 - first;
+        if n > end - at { n = end - at; }
+        bytes := ((cast(u64) 1 << n) - 1) << first;
+        rt_race_use(me, at >> 3, bytes, (what & 1) != 0, place);
+        at += n;
+    }
+}
+
+// rt_race of thread me for the bytes of one word.
+rt_race_use :: (me: s64, at: u64, bytes: u64, write: bool, place: *u8) {
+    clocks := *rt_race_clocks[me * RT_RACE_THREADS];
+    w := rt_race_word(at);
+    rt_lock(*w.lock);
+    if w.at != at { rt_race_empty(w, at); }
+    uses := cast(*RtRaceUse) *w.uses;
+    slot := -1;
+    for k in 0..<RT_RACE_USES {
+        u := *uses[k];
+        if u.clock == 0 {
+            slot = k;
+            continue;
+        }
+        before := cast(s64) u.thread == me || clocks[u.thread] >= u.clock;
+        old := cast(u64) u.bytes;
+        // The same use once more, with nothing given since.
+        if cast(s64) u.thread == me && u.clock == clocks[me] && (bytes & ~old) == 0 && (u.write || !write) {
+            rt_unlock(*w.lock);
+            return;
+        }
+        if !before && (old & bytes) != 0 && (write || u.write) { rt_race_found(me, u, bytes, write); }
+        // The new use can stand for the old one: who races with the old one
+        // races with the new one too.
+        if before && (old & ~bytes) == 0 && (write || !u.write) { slot = k; }
+    }
+    if slot < 0 {
+        slot = w.next;
+        w.next = (slot + 1) & (RT_RACE_USES - 1);
+    }
+    u := *uses[slot];
+    u.place = place;
+    u.clock = clocks[me];
+    u.thread = cast(u8) me;
+    u.bytes = cast(u8) bytes;
+    u.write = write;
+    rt_unlock(*w.lock);
+}
+
+// Entry w has no uses, and is for the word at.
+rt_race_empty :: (w: *RtRaceWord, at: u64) {
+    w.at = at;
+    uses := cast(*RtRaceUse) *w.uses;
+    for k in 0..<RT_RACE_USES { uses[k].clock = 0; }
+}
+
+// The memory of a new block: what earlier blocks there had does not count.
+rt_race_new :: (p: *u8, size: s64) {
+    if rt_race_words == null || size <= 0 { return; }
+    first := cast(u64) cast(s64) p >> 3;
+    last := (cast(u64) cast(s64) p + cast(u64) size - 1) >> 3;
+    n := cast(s64) (last - first) + 1;
+    if n > RT_RACE_WORDS { n = RT_RACE_WORDS; }
+    for k in 0..<n {
+        w := rt_race_word(first + cast(u64) k);
+        rt_lock(*w.lock);
+        if w.at >= first && w.at <= last { rt_race_empty(w, w.at); }
+        rt_unlock(*w.lock);
+    }
+}
+
+// The clock of the point of address p.
+rt_race_point :: (p: *u8) -> *u32 {
+    hash := cast(u64) cast(s64) p * 0x9E3779B97F4A7C15 >> 40;
+    return *rt_race_points[(cast(s64) hash & (RT_RACE_POINTS - 1)) * RT_RACE_THREADS];
+}
+
+// What this thread did comes before what a thread does after it takes at p.
+// What a thread of C code took is not known, so its give stands for all threads.
+rt_race_give :: (p: *u8) {
+    if #is_compile_time || rt_race_words == null { return; }
+    me := rt_race_me();
+    rt_lock(*rt_race_lock);
+    point := rt_race_point(p);
+    for t in 0..<RT_RACE_THREADS {
+        row := me;
+        if me < 0 { row = t; }
+        clock := rt_race_clocks[row * RT_RACE_THREADS + t];
+        if point[t] < clock { point[t] = clock; }
+    }
+    if me >= 0 { rt_race_clocks[me * RT_RACE_THREADS + me] += 1; }
+    rt_unlock(*rt_race_lock);
+}
+
+// What this thread does now comes after what others did before they gave at p.
+rt_race_take :: (p: *u8) {
+    if #is_compile_time || rt_race_words == null { return; }
+    me := rt_race_me();
+    if me < 0 { return; }
+    clocks := *rt_race_clocks[me * RT_RACE_THREADS];
+    rt_lock(*rt_race_lock);
+    point := rt_race_point(p);
+    for t in 0..<RT_RACE_THREADS {
+        if clocks[t] < point[t] { clocks[t] = point[t]; }
+    }
+    rt_unlock(*rt_race_lock);
+}
+
+// Writes the race of thread me's use with the older use u, and ends the
+// program. Other threads that find one wait for the lock until then.
+rt_race_found :: (me: s64, u: *RtRaceUse, bytes: u64, write: bool) {
+    rt_lock(*rt_race_lock);
+    runtime_write_text("data race: ");
+    rt_race_say(write, bytes, me);
+    runtime_trace_print();
+    runtime_write_text("and ");
+    rt_race_say(u.write, cast(u64) u.bytes, cast(s64) u.thread);
+    n := 0;
+    while u.place[n] != 0 { n += 1; }
+    runtime_write(u.place, n);
+    rt_exit(125);
+}
+
+// "<write or read> of <n> bytes by thread <t> at" for a use.
+rt_race_say :: (write: bool, bytes: u64, thread: s64) {
+    if write { runtime_write_text("write of "); } else { runtime_write_text("read of "); }
+    n: u64 = 0;
+    for k in 0..<8 { n += (bytes >> cast(u64) k) & 1; }
+    runtime_write_number(n, 10);
+    if n == 1 { runtime_write_text(" byte"); } else { runtime_write_text(" bytes"); }
+    runtime_write_text(" by thread ");
+    runtime_write_number(cast(u64) thread, 10);
+    runtime_write_text(" at\n");
+}

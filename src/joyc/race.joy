@@ -1,0 +1,89 @@
+// race.joy: joy build --race. ir_emit asks here for each read and write of
+// memory, and a call of the runtime's rt_race comes before it, which finds
+// data races (lib/runtime/runtime_race.joy).
+
+race_on: bool;          // --race
+race_here: bool;        // the procedure that is built gets the calls
+race_tok: u32;          // the token of its statement
+race_text: u32;         // the string with the place of race_text_tok, in it
+race_text_tok: u32;
+
+// Starts procedure d, with token t. Code of the runtime has no calls, but
+// instances of its polymorphs do: they work on the program's values. Nor
+// have std/thread and std/atomic, which say what comes first.
+race_begin :: (d: u32, t: s64) {
+    if !race_on || ir_ct_mode { return; }
+    m := cast(s64) ck_decls[d].module;
+    race_here = m != rt_module || ck_decls[d].offset > 0;
+    if m > 0 && (race_in(m, "std?thread") || race_in(m, "std?atomic")) { race_here = false; }
+    race_tok = cast(u32) t;
+    race_text_tok = 0;
+}
+
+// Does the folder of module m end with the path end, where '?' is '/' or '\'?
+race_in :: (m: s64, end: *u8) -> bool {
+    dir := module_dirs[m];
+    if dir == null { return false; }
+    from := cstr_len(dir) - cstr_len(end);
+    if from < 0 { return false; }
+    i := 0;
+    while end[i] != 0 {
+        c := dir[from + i];
+        if c == #char "\\" || c == #char "/" { c = #char "?"; }
+        if c != end[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// The calls for instruction op, which comes next (see ir.joy for t, a, b, c).
+race_before :: (op: IrOp, t: IrTy, a: u32, b: u32, c: u32) {
+    if op == .LINE { race_tok = a; }
+    if op == .LOAD { race_call(a, ir_size_of_ty(t), false); }
+    if op == .COPY { race_call(b, cast(s64) c, false); }
+    if op == .STORE { race_call(a, ir_size_of_ty(ir_ins[b].ty), true); }
+    if op == .COPY || op == .ZERO { race_call(a, cast(s64) c, true); }
+}
+
+// A call of rt_race for size bytes at p. None for memory that is only of this
+// thread: the context, an argument on the stack and the text of a string.
+race_call :: (p: u32, size: s64, write: bool) {
+    root := p;
+    while ir_ins[root].op == .ADD { root = ir_ins[root].a; }
+    if root == ir_ctx || ir_ins[root].op == .STR { return; }
+    if ir_ins[root].op == .ALLOC && ir_ins[root].aux == IR_AUX_STACK { return; }
+    what := cast(u64) size * 2;
+    if write { what += 1; }
+    first := ir_nargs;
+    ir_room(*ir_arg_arena, first + 4, 4);
+    ir_args[first] = ir_ctx;
+    ir_args[first + 1] = p;
+    ir_args[first + 2] = ir_const(.I64, what);
+    ir_args[first + 3] = ir_emit_in(ir_cur, .STR, .PTR, race_place(), 0, 0);
+    ir_nargs += 4;
+    ir_emit_in(ir_cur, .CALL, .NONE, ck_rt_race, cast(u32) first, 4);
+}
+
+// The string "  <file>:<line>: <procedure>\n" of the statement.
+race_place :: () -> u32 {
+    if race_text_tok == race_tok { return race_text; }
+    file, line := dbg_line_of(cast(s64) race_tok);
+    cg_msg_len = 0;
+    cg_msg_cstr("  ");
+    cg_msg_cstr(dbg_path(file));
+    cg_msg_cstr(":");
+    cg_msg_dec(line);
+    cg_msg_cstr(": ");
+    nm := names[ck_decls[ir_proc].name];
+    n := cg_msg_len + cast(s64) nm.len + 1;
+    bytes := arena_alloc(*str_bytes, n + 1);
+    for i in 0..<cg_msg_len { bytes[i] = cg_msg[i]; }
+    for i in 0..<cast(s64) nm.len { bytes[cg_msg_len + i] = nm.text[i]; }
+    bytes[n - 1] = #char "\n";
+    if str_count * size_of(Str) >= str_arena.committed { arena_commit(*str_arena, (str_count + 1) * size_of(Str)); }
+    strings[str_count] = Str{bytes, n};
+    race_text = cast(u32) str_count;
+    race_text_tok = race_tok;
+    str_count += 1;
+    return race_text;
+}

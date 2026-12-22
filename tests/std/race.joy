@@ -1,0 +1,176 @@
+// The program of run_std's test_race, built with --race. Its word names one of
+// the procedures below: those before "lock" have a data race, the others have
+// none.
+
+thread :: #import "std/thread";
+atomic :: #import "std/atomic";
+os :: #import "std/os";
+str :: #import "std/str";
+
+Shared :: struct {
+    n: s64;
+    small: [8]u8;
+    list: [..]s64;
+    block: *s64;
+    ready: bool;
+    m: thread.Mutex;
+    more: thread.Condition;
+}
+
+total: s64;
+
+// Runs both at the same time.
+pair :: (a: (*Shared), b: (*Shared), s: *Shared) {
+    first, ok := thread.start(a, s);
+    second, ok2 := thread.start(b, s);
+    thread.join(first);
+    thread.join(second);
+}
+
+count :: (s: *Shared) { s.n += 1; }
+global :: (s: *Shared) { total = total + 1; }
+fill :: (s: *Shared) {
+    bytes: [8]u8;
+    s.small = bytes;
+}
+look :: (s: *Shared) { if s.small[3] == 9 { atomic.add(*s.n, 1); } }
+append :: (s: *Shared) { array_add(*s.list, 1); }
+give_plain :: (s: *Shared) {
+    s.n = 7;
+    s.ready = true;
+}
+take_plain :: (s: *Shared) { while !s.ready { } }
+drop :: (s: *Shared) { free(cast(*u8) s.block); }
+use :: (s: *Shared) { s.block.* = 1; }
+
+byte0 :: (s: *Shared) { for i in 0..<100 { s.small[0] = cast(u8) i; } }
+byte1 :: (s: *Shared) { for i in 0..<100 { s.small[1] = cast(u8) i; } }
+
+locked :: (s: *Shared) {
+    for i in 0..<100 {
+        thread.lock(*s.m);
+        s.n += 1;
+        array_add(*s.list, i);
+        thread.unlock(*s.m);
+    }
+}
+
+give :: (s: *Shared) {
+    s.n = 7;
+    atomic.store(*s.ready, true);
+}
+take :: (s: *Shared) {
+    while !atomic.load(*s.ready) { }
+    s.n += 1;
+}
+
+give_signal :: (s: *Shared) {
+    s.n = 7;
+    thread.lock(*s.m);
+    s.ready = true;
+    thread.signal(*s.more);
+    thread.unlock(*s.m);
+}
+take_signal :: (s: *Shared) {
+    thread.lock(*s.m);
+    while !s.ready { thread.wait(*s.more, *s.m); }
+    thread.unlock(*s.m);
+    s.n += 1;
+}
+
+// Blocks and temporary memory that one thread after another gets.
+memory :: (s: *Shared) {
+    for i in 0..<200 {
+        p := cast(*s64) alloc(8 * (i % 7 + 1));
+        p.* = i;
+        q := cast(*s64) temp_alloc(100000);
+        q.* = i;
+        free(cast(*u8) p);
+        if i % 10 == 0 { reset_temp(); }
+    }
+}
+
+// As code of C that calls back: the context is that of main.
+called :: (s: *Shared) #c_abi {
+    thread.lock(*s.m);
+    s.n += 1;
+    thread.unlock(*s.m);
+}
+callback :: (s: *Shared) {
+    for i in 0..<100 { called(s); }
+    thread.lock(*s.m);
+    s.n += 1;
+    thread.unlock(*s.m);
+}
+called_bad :: (s: *Shared) #c_abi { s.n += 1; }
+callback_bad :: (s: *Shared) { called_bad(s); }
+
+square :: (n: *s64) { n.* = n.* * n.*; }
+
+// Locals of main that one thread after another uses, and stacks that do.
+joined :: () {
+    n := 3;
+    for i in 0..<20 {
+        n = i;
+        t, ok := thread.start(square, *n);
+        thread.join(t);
+        if n != i * i { print("wrong\n"); }
+    }
+}
+
+// More threads than the detector has numbers for.
+many :: () {
+    n: [..]s64;
+    t: [..]*thread.Thread;
+    array_reserve(*n, 300);
+    for i in 0..<300 {
+        array_add(*n, i);
+        one, ok := thread.start(square, *n[i]);
+        array_add(*t, one);
+    }
+    for i in 0..<300 {
+        thread.join(t[i]);
+        total += n[i];
+    }
+    array_free(*n);
+    array_free(*t);
+}
+
+pooled :: () {
+    p: thread.Pool;
+    thread.pool_start(*p);
+    n: [100]s64;
+    for i in 0..<100 {
+        n[i] = i;
+        thread.pool_add(*p, square, *n[i]);
+    }
+    thread.pool_wait(*p);
+    for i in 0..<100 { total += n[i]; }
+    thread.pool_stop(*p);
+}
+
+main :: () -> s64 {
+    word := os.args(context.temp_allocator)[1];
+    s: Shared;
+    s.block = cast(*s64) alloc(8);
+    if str.equal(word, "count") { pair(count, count, *s); }
+    if str.equal(word, "global") { pair(global, global, *s); }
+    if str.equal(word, "fill") { pair(fill, look, *s); }
+    if str.equal(word, "append") { pair(append, append, *s); }
+    if str.equal(word, "flag") { pair(give_plain, take_plain, *s); }
+    if str.equal(word, "freed") { pair(drop, use, *s); }
+    if str.equal(word, "called_bad") { pair(callback_bad, callback_bad, *s); }
+    if str.equal(word, "lock") { pair(locked, locked, *s); }
+    if str.equal(word, "atomic") { pair(give, take, *s); }
+    if str.equal(word, "signal") { pair(give_signal, take_signal, *s); }
+    if str.equal(word, "bytes") { pair(byte0, byte1, *s); }
+    if str.equal(word, "memory") { pair(memory, memory, *s); }
+    if str.equal(word, "called") { pair(callback, callback, *s); }
+    if str.equal(word, "join") { joined(); }
+    if str.equal(word, "many") { many(); }
+    if str.equal(word, "pool") { pooled(); }
+    free(cast(*u8) s.block);
+    array_free(*s.list);
+    print("done\n");
+    return 0;
+}
