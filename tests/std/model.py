@@ -8,6 +8,7 @@ Usage: py tests/std/model.py <name> [run|exe|linux|wasm]
 The mode wasm is for tests/wasm/run_wasm.joy: paths and line ends as for
 linux, files only in the program's folder, and no child processes.
 """
+import base64
 import bisect
 import datetime
 import hashlib
@@ -826,6 +827,47 @@ def model_compress(out, s):
         out.append("BROKEN 0 0" if back is None else "NONE %d %d" % (len(back), zlib.crc32(back)))
 
 
+def model_base64(out, s=None):
+    r = Rand(23)
+    for _ in range(300):
+        out.append(base64.b64encode(bytes(r.below(256) for _ in range(r.below(100)))).decode())
+
+
+# Names with letters outside ASCII: std/http does not take them, as it has no tables
+# for IDNA. A browser changes them to a name with "xn--" or to ASCII.
+URL_NAMES_REFUSED = {
+    "http://\xe9@\xe9", "http://GOO\u200b\u2060\ufeffgoo.com", "http://www.foo\u3002bar.com",
+    "http://\uff27\uff4f.com", "http://\u4f60\u597d\u4f60\u597d", "https://fa\xdf.ExAmPlE/",
+    "http://%E4%BD%A0%E5%A5%BD\u4f60\u597d", "http://\u0442(", "ws://Unicode\u0046\xeate/",
+    "http://\uff10\uff38\uff43\uff10\uff0e\uff10\uff12\uff15\uff10\uff0e\uff10\uff11",
+    "https://%e2%98%83", "https://a%C2%ADb/",
+}
+
+
+def url_cases():
+    """The cases of urltestdata.json; those that are strings are comments."""
+    with open(os.path.join(pinned_assets(), "web-platform-tests", "urltestdata.json"), encoding="utf-8") as f:
+        return [c for c in json.load(f) if isinstance(c, dict)]
+
+
+def setup_http(mode):
+    def in_hex(text):       # half of a surrogate pair is U+FFFD, as in a browser
+        return (text or "").encode("utf-16", "surrogatepass").decode("utf-16", "replace").encode().hex()
+    return {"files": {"urls.txt": "".join(
+        "%s %s\n" % (in_hex(c.get("base")), in_hex(c["input"])) for c in url_cases()).encode()}}
+
+
+def model_http(out, s=None):
+    ports = {"http:": "80", "ws:": "80", "https:": "443", "wss:": "443"}
+    for c in url_cases():
+        if c.get("failure") or c["protocol"] not in ports or c["input"] in URL_NAMES_REFUSED:
+            out.append("no")
+            continue
+        out.append(" ".join([
+            c["href"], c["protocol"][:-1], c["username"], c["password"], c["hostname"],
+            c["port"] or ports[c["protocol"]], c["pathname"], c["search"][1:], c["hash"][1:]]))
+
+
 def setup_jsonsuite(mode):
     if mode == "wasm":
         return {"args": ["JSONTestSuite"],
@@ -945,9 +987,11 @@ def model_net(out, s=None):
 
 MODELS = {
     "atomic": model_atomic,
+    "base64": model_base64,
     "compress": model_compress,
     "fmt": model_fmt,
     "hash": model_hash,
+    "http": model_http,
     "json": model_json,
     "jsonsuite": model_jsonsuite,
     "utf8suite": model_utf8suite,
@@ -971,6 +1015,7 @@ MODELS = {
 SETUPS = {
     "compress": setup_compress,
     "fmt": setup_fmt,
+    "http": setup_http,
     "json": setup_json,
     "jsonsuite": setup_jsonsuite,
     "utf8suite": setup_utf8suite,

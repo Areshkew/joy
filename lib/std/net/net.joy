@@ -49,6 +49,7 @@ Socket :: struct {
     handle: s64;        // the system's
     open: bool;         // false for the socket of a call that failed
     timeout_ms: s64;    // the longest time of one accept, receive or send; 0 for no limit
+    time_end: s64;      // or when all of them must be done, as end_of gives it; 0 for no such time
     v6: bool;           // of open_udp for an IPv6 address
 }
 
@@ -111,7 +112,7 @@ accept :: (l: Socket) -> Socket, Address, Error {
     s: Socket;
     from: Address;
     if !l.open { return s, from, .OTHER; }
-    end := end_of(l.timeout_ms);
+    end := NOT_YET;
     while true {
         place: [ADDRESS_SIZE]u8;
         size: s32 = ADDRESS_SIZE;
@@ -125,7 +126,7 @@ accept :: (l: Socket) -> Socket, Address, Error {
         }
         // A connection that broke before it was taken is not the caller's.
         if error_of(code) == .RESET { continue; }
-        error := after(l.handle, code, false, end);
+        error := after(l, code, false, *end);
         if error != .NONE { return s, from, error; }
     }
     return s, from, .OTHER;
@@ -145,7 +146,7 @@ receive :: (s: Socket, buffer: []u8) -> s64, Error {
 // no room for more. After an error it is not known how much has arrived.
 send :: (s: Socket, data: string) -> Error {
     if !s.open { return .OTHER; }
-    end := end_of(s.timeout_ms);
+    end := NOT_YET;
     done := 0;
     while done < data.count {
         code := system_send(s.handle, *data.data[done], at_most(data.count - done), null, 0);
@@ -153,7 +154,7 @@ send :: (s: Socket, data: string) -> Error {
             done += code;
             continue;
         }
-        error := after(s.handle, code, true, end);
+        error := after(s, code, true, *end);
         if error != .NONE { return error; }
     }
     return .NONE;
@@ -206,11 +207,11 @@ send_to :: (s: Socket, data: string, to: Address) -> Error {
     }
     place: [ADDRESS_SIZE]u8;
     size := pack_address(*place[0], a);
-    end := end_of(s.timeout_ms);
+    end := NOT_YET;
     while true {
         code := system_send(s.handle, data.data, at_most(data.count), *place[0], size);
         if code >= 0 { return .NONE; }
-        error := after(s.handle, code, true, end);
+        error := after(s, code, true, *end);
         if error != .NONE { return error; }
     }
     return .OTHER;
@@ -319,11 +320,11 @@ ms_left :: (end: s64) -> s64 {
 // bytes, when that is not null.
 receive_at :: (s: Socket, buffer: []u8, place: *u8, size: *s32) -> s64, Error {
     if !s.open { return 0, .OTHER; }
-    end := end_of(s.timeout_ms);
+    end := NOT_YET;
     while true {
         code := system_receive(s.handle, buffer.data, at_most(buffer.count), place, size);
         if code >= 0 { return code, .NONE; }
-        error := after(s.handle, code, false, end);
+        error := after(s, code, false, *end);
         if error != .NONE { return 0, error; }
     }
     return 0, .OTHER;
@@ -352,15 +353,23 @@ is_loopback :: (a: Address) -> bool {
     return a.bytes[15] == 1;
 }
 
-// A call on the socket handle gave the error code. Waits until it is worth
-// another try, at most until the time end, and gives NONE; or gives the error.
-after :: (handle: s64, code: s64, write: bool, end: s64) -> Error {
+// The time at which a call ends, before it has to wait: most calls do not, and to
+// ask for the time costs as much as a small call.
+NOT_YET :: -1;
+
+// A call on the socket s gave the error code. Waits until it is worth another try, at
+// most until the time end, and gives NONE; or gives the error.
+after :: (s: Socket, code: s64, write: bool, end: *s64) -> Error {
     if code == INTERRUPTED { return .NONE; }
     if code != WOULD_BLOCK { return error_of(code); }
+    if end.* == NOT_YET {
+        end.* = s.time_end;
+        if s.time_end == 0 { end.* = end_of(s.timeout_ms); }
+    }
     handles: [1]s64;
-    handles[0] = handle;
+    handles[0] = s.handle;
     while true {
-        ms := ms_left(end);
+        ms := ms_left(end.*);
         if ms == 0 { return .TIMED_OUT; }
         k := system_wait(handles, write, ms);
         if k == CANNOT_WAIT { return .OTHER; }

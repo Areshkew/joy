@@ -1,0 +1,163 @@
+// std/http: the web, as a client and as a server (HTTP/1.1, RFC 9110 and 9112).
+//
+//     r, error := http.get("http://example.com/");
+//     defer http.free_response(*r);
+//     if error == .NONE && r.status == 200 { print("%\n", r.body); }
+//
+// and a server, which calls hello for each request:
+//
+//     hello :: (q: *http.Request, r: *http.Response, data: *u8) {
+//         http.set_header(*r.headers, "Content-Type", "text/plain");
+//         r.body = "Hello!";
+//     }
+//     s: http.Server;
+//     s.handler = hello;
+//     error := http.serve(*s, net.Address{port = 8080});
+//
+// The body of a request or an answer is in memory at once. A message that two
+// programs can read in two ways is an error here, as that lets a request hide in
+// another one: a line that ends without "\r", two sizes, a space before a ":".
+// The files: url.joy (URLs), stream.joy (bytes that come), message.joy (what a
+// message looks like), client.joy and server.joy.
+
+atomic :: #import "std/atomic";
+base64 :: #import "std/base64";
+compress :: #import "std/compress";
+math :: #import "std/math";
+net :: #import "std/net";
+str :: #import "std/str";
+thread :: #import "std/thread";
+time :: #import "std/time";
+
+// Why a call failed. The first ones are those of std/net, in its order.
+Error :: enum u8 {
+    NONE;               // it did not
+    REFUSED;            // nothing listens at the address
+    NO_NAME;            // no computer has this name
+    NO_ANSWER;          // the name servers cannot tell: a later try may work
+    TIMED_OUT;          // the time limit is over
+    UNREACHABLE;        // there is no way to the address
+    RESET;              // the connection broke, or the other end closed it
+    IN_USE;             // something else listens at the address
+    NOT_ALLOWED;        // this program may not do it, or a firewall says no
+    NOT_SUPPORTED;      // the system has no network, or the URL has https
+    NO_ROOM;            // too many open sockets, or no memory
+    TOO_LONG;           // larger than the limit
+    OTHER;
+    BAD_URL;            // the URL cannot be read, or is not for http
+    BAD_REQUEST;        // the method or a header has characters that it cannot have
+    BAD_ANSWER;         // what came is not HTTP, or is damaged
+    TOO_MANY_REDIRECTS;
+}
+
+// What e says, for people.
+error_text :: (e: Error) -> string {
+    if e == .TOO_LONG { return "larger than the limit"; }
+    if e == .BAD_URL { return "not a URL for http"; }
+    if e == .BAD_REQUEST { return "bad method or header"; }
+    if e == .BAD_ANSWER { return "the answer is not HTTP, or is damaged"; }
+    if e == .TOO_MANY_REDIRECTS { return "too many redirects"; }
+    return net.error_text(cast(net.Error) cast(s64) e);
+}
+
+// The error of std/net as one of this module.
+net_error :: (e: net.Error) -> Error { return cast(Error) cast(s64) e; }
+
+Header :: struct {
+    name: string;
+    value: string;
+}
+
+// What a client asks for.
+Request :: struct {
+    method: string;         // "" is "GET"
+    url: string;            // all of it in a client; as it came in a server
+    headers: [..]Header;
+    body: string;
+
+    // Of a request that came to a server:
+    path: string;           // the part of url before the "?", with its %XX
+    query: string;          // and the part after it
+    from: net.Address;      // where it comes from
+}
+
+// What a server answers.
+Response :: struct {
+    status: s64 = 200;
+    headers: [..]Header;
+    body: string;
+
+    // Of an answer that came to a client:
+    url: string;            // where it is from, after all redirects
+    head: string;           // the text that the headers are in
+}
+
+// The value of the first header with this name, or "". Names are the same in small
+// and large letters.
+header :: (list: []Header, name: string) -> string {
+    for h in list {
+        if same_name(h.name, name) { return h.value; }
+    }
+    return "";
+}
+
+// Puts the header name with value in list, in place of all it has with this name.
+set_header :: (list: *[..]Header, name: string, value: string) {
+    k := 0;
+    while k < list.count {
+        if same_name(list.data[k].name, name) {
+            for i in k..<list.count - 1 { list.data[i] = list.data[i + 1]; }
+            list.count -= 1;
+        } else {
+            k += 1;
+        }
+    }
+    add_header(list, name, value);
+}
+
+// Adds one more header to list, next to others with the same name (as for Set-Cookie).
+add_header :: (list: *[..]Header, name: string, value: string) {
+    h: Header;
+    h.name = name;
+    h.value = value;
+    array_add(list, h);
+}
+
+// The value of name in a query, or in a form that a page sent ("a=1&b=x+y"), in new
+// memory from allocator; and whether it is there.
+form_value :: (form: string, name: string, allocator: Allocator = context.temp_allocator) -> string, bool {
+    at := 0;
+    while at <= form.count {
+        end := str.find_from(form, "&", at);
+        if end < 0 { end = form.count; }
+        part := form[at..<end];
+        middle := str.find_byte(part, #char "=");
+        if middle < 0 { middle = part.count; }
+        if str.equal(form_text(part[0..<middle], context.temp_allocator), name) {
+            return form_text(part[math.min(middle + 1, part.count)..<part.count], allocator), true;
+        }
+        at = end + 1;
+    }
+    return "", false;
+}
+
+// The usual text for a status: "Not Found" for 404.
+status_text :: (status: s64) -> string {
+    at := str.find(STATUS_TEXTS, str.from_int(status, 10, context.temp_allocator));
+    if status < 100 || status > 999 || at < 0 { return ""; }
+    end := str.find_from(STATUS_TEXTS, ";", at);
+    return STATUS_TEXTS[at + 4..<end];
+}
+
+STATUS_TEXTS :: "100 Continue;101 Switching Protocols;200 OK;201 Created;202 Accepted;203 Non-Authoritative Information;204 No Content;205 Reset Content;206 Partial Content;300 Multiple Choices;301 Moved Permanently;302 Found;303 See Other;304 Not Modified;307 Temporary Redirect;308 Permanent Redirect;400 Bad Request;401 Unauthorized;402 Payment Required;403 Forbidden;404 Not Found;405 Method Not Allowed;406 Not Acceptable;407 Proxy Authentication Required;408 Request Timeout;409 Conflict;410 Gone;411 Length Required;412 Precondition Failed;413 Content Too Large;414 URI Too Long;415 Unsupported Media Type;416 Range Not Satisfiable;417 Expectation Failed;421 Misdirected Request;422 Unprocessable Content;425 Too Early;426 Upgrade Required;428 Precondition Required;429 Too Many Requests;431 Request Header Fields Too Large;500 Internal Server Error;501 Not Implemented;502 Bad Gateway;503 Service Unavailable;504 Gateway Timeout;505 HTTP Version Not Supported;";
+
+#private
+
+// s of a form as it was before: "+" is a space, and %XX a byte.
+form_text :: (s: string, allocator: Allocator) -> string {
+    text := str.copy(s, context.temp_allocator);
+    for k in 0..<text.count {
+        if text[k] == #char "+" { text[k] = 32; }
+    }
+    return unescape(text, allocator);
+}

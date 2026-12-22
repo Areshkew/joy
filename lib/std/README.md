@@ -20,6 +20,15 @@ Values that several threads use with no lock. Each operation is one step for eve
 | `add` | Adds to an integer and gives the old value. | `atomic.add(*n, 1)` |
 | `compare_swap` | Puts a value at an address if another is there. | `atomic.compare_swap(*n, 0, 1)` |
 
+## base64
+
+Bytes as text of 64 characters, 4 for each 3 bytes (RFC 4648).
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `encode` | Gives bytes as text. | `base64.encode("hello")` |
+| `decode` | Gives the bytes of such a text, and whether the text is right. | `data, ok := base64.decode("aGVsbG8=")` |
+
 ## compress
 
 Makes bytes smaller, and gives them back, in the formats DEFLATE, zlib and gzip. All of the data is in memory at once.
@@ -87,6 +96,61 @@ Constants: `FNV64_OFFSET`, `FNV64_PRIME`, `FNV32_OFFSET`, `FNV32_PRIME`, `CRC32_
 | `digest_hex` | Gives a SHA-256 digest as 64 hex digits. | `hash.digest_hex(hash.sha256("abc"))` |
 | `sha1_hex` | Gives a SHA-1 digest as 40 hex digits. | `hash.sha1_hex(hash.sha1("abc"))` |
 | `hex_of` | Gives bytes as lowercase hex digits. | `hash.hex_of("ab", context.allocator)` |
+
+## http
+
+The web, as a client and as a server, with HTTP/1.1. The body of a request or an answer is in memory at once. A URL with `https` gives the error `NOT_SUPPORTED` for now. WASI has no network, so there only the procedures for URLs, forms and headers are of use.
+
+```
+r, error := http.get("http://example.com/");
+defer http.free_response(*r);
+if error == .NONE && r.status == 200 { print("%\n", r.body); }
+```
+
+A server calls its handler for each request, in several threads at once:
+
+```
+hello :: (q: *http.Request, r: *http.Response, data: *u8) {
+    http.set_header(*r.headers, "Content-Type", "text/plain");
+    r.body = "Hello!";
+}
+
+main :: () -> s64 {
+    s: http.Server;
+    s.handler = hello;
+    error := http.serve(*s, net.Address{port = 8080});
+    print("%\n", http.error_text(error));
+    return 1;
+}
+```
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `get` | Gives the answer to a GET and an error. The time limit is 30 seconds if left out. | `r, error := http.get("http://example.com/", 5000)` |
+| `send` | Sends a request with a client; gives the answer and an error. | `r, error := http.send(*c, q)` |
+| `free_response` | Frees an answer that came to a client. | `http.free_response(*r)` |
+| `Client` | Keeps connections open for more requests, and has the limits: `timeout_ms`, `body_most`, `redirects`. | `c: http.Client;` |
+| `close_client` | Closes the connections of a client. | `http.close_client(*c)` |
+| `Request` | The method, URL, headers and body of a request; in a server also `path`, `query` and `from`. | `q.method = "POST";` |
+| `Response` | The status, headers and body of an answer. | `r.status = 404;` |
+| `Header` | A name and a value. | `h: http.Header;` |
+| `header` | Gives the value of the first header with a name, or `""`. | `http.header(r.headers, "Content-Type")` |
+| `set_header` | Gives a header a value, in place of all with its name. | `http.set_header(*q.headers, "Accept", "text/plain")` |
+| `add_header` | Adds one more header with a name. | `http.add_header(*r.headers, "Set-Cookie", "a=1")` |
+| `Server` | Has the handler, the pointer `data` for it, and the limits: `timeout_ms`, `body_most`, `connections`. | `s.connections = 200;` |
+| `serve` | Answers requests to an address until `ask_stop` is called; gives an error. | `error := http.serve(*s, net.Address{port = 8080})` |
+| `ask_stop` | Ends `serve`. A handler can call it. | `http.ask_stop(*s)` |
+| `start_server` | Answers requests in other threads, and returns; gives an error. | `error := http.start_server(*s, a)` |
+| `stop_server` | Ends a server that `start_server` started, after the requests it works on. | `http.stop_server(*s)` |
+| `form_value` | Gives a value of a query or a form, and whether it is there. | `name, ok := http.form_value(q.query, "name")` |
+| `status_text` | Gives the usual text for a status. | `http.status_text(404)` |
+| `Error` | Why a call failed: the errors of `net`, and some more. | `if error == .TIMED_OUT { }` |
+| `error_text` | Gives an error as text for people. | `http.error_text(error)` |
+| `Url` | A URL in its parts: `scheme`, `user`, `password`, `host`, `port`, `path`, `query`, `fragment`. | `u.host` |
+| `parse_url` | Reads a URL as browsers do; with a page, also a part of a URL as in a link. Gives a bool too. | `u, ok := http.parse_url("../a", *page)` |
+| `free_url` | Frees a URL. | `http.free_url(*u)` |
+| `escape` | Gives text as it can be a value in a URL. | `http.escape("a b")` |
+| `unescape` | Gives the text back. | `http.unescape("a%20b")` |
 
 ## io
 

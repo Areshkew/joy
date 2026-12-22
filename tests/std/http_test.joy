@@ -1,0 +1,170 @@
+// Tests of std/http that need no network: fixed cases (@test), and the cases of the URL
+// Standard (web-platform-tests, BSD-3-Clause; pinned in tests/std/assets/SHA256SUMS),
+// which tests/std/model.py writes to urls.txt. tests/std/web.joy has the rest.
+
+#load "common/common.joy";
+http :: #import "std/http";
+os :: #import "std/os";
+
+// Is text, on the page base when that is not "", the URL want? For "" it must be wrong.
+url_is :: (text: string, base: string, want: string) -> bool {
+    page: http.Url;
+    at: *http.Url;
+    ok := true;
+    if base.count > 0 {
+        page, ok = http.parse_url(base);
+        at = *page;
+    }
+    u: http.Url;
+    if ok { u, ok = http.parse_url(text, at); }
+    good := ok == (want.count > 0) && str.equal(u.text, want);
+    http.free_url(*u);
+    http.free_url(*page);
+    return good;
+}
+
+// Is got want? Frees got.
+is :: (got: string, want: string) -> bool {
+    good := str.equal(got, want);
+    free(got.data);
+    return good;
+}
+
+test_url_parts :: () @test {
+    u, ok := http.parse_url(" HTTP://me:a%20b@Example.com:8080/a/./b/../c d?q=1&r=\"#top ");
+    assert(ok && str.equal(u.text, "http://me:a%20b@example.com:8080/a/c%20d?q=1&r=%22#top"), "text");
+    assert(str.equal(u.scheme, "http") && str.equal(u.user, "me") && str.equal(u.password, "a%20b"), "scheme and user");
+    assert(str.equal(u.host, "example.com") && u.port == 8080, "host and port");
+    assert(str.equal(u.path, "/a/c%20d") && str.equal(u.query, "q=1&r=%22") && str.equal(u.fragment, "top"), "path and more");
+    http.free_url(*u);
+    assert(u.text.count == 0, "freed");
+    u, ok = http.parse_url("https://[2001:DB8:0::7]");
+    assert(ok && u.port == 443 && str.equal(u.host, "[2001:db8::7]") && str.equal(u.path, "/"), "IPv6");
+    http.free_url(*u);
+}
+
+test_urls :: () @test {
+    assert(url_is("../c?d", "http://a.b/x/y/z", "http://a.b/x/c?d"), "from a page");
+    assert(url_is("//c/d", "https://a.b/x", "https://c/d"), "with the scheme of the page");
+    assert(url_is("#e", "http://a.b/x?q#f", "http://a.b/x?q#e"), "with a new fragment");
+    assert(url_is("http://0x7f.1/", "", "http://127.0.0.1/"), "an address in two parts");
+    assert(url_is("http://a:80/", "", "http://a/"), "the usual port");
+    assert(url_is("a/b", "", "") && url_is("ftp://a/", "", "") && url_is("http://", "", ""), "no URL for here");
+    assert(url_is("http://a:65536/", "", "") && url_is("http://a b/", "", "") && url_is("http://1.2.3.256/", "", ""), "wrong");
+}
+
+test_escape :: () @test {
+    assert(is(http.escape("a b&c=\xc3\xa9~"), "a%20b%26c%3D%C3%A9~"), "escape");
+    assert(is(http.unescape("a%20b%26c%c3%A9"), "a b&c\xc3\xa9"), "unescape");
+    assert(is(http.unescape("100%"), "100%") && is(http.unescape("%4"), "%4") && is(http.unescape("%zz%41"), "%zzA"), "no hex digits");
+}
+
+form_is :: (form: string, name: string, want: string) -> bool {
+    value, ok := http.form_value(form, name);
+    return ok && str.equal(value, want);
+}
+
+test_form :: () @test {
+    form := "a=1&b=x+y%26z&&c&d=&e=1=2&a=3&f%20g=h";
+    assert(form_is(form, "a", "1") && form_is(form, "b", "x y&z"), "values");
+    assert(form_is(form, "c", "") && form_is(form, "d", "") && form_is(form, "e", "1=2"), "with nothing, and with two =");
+    assert(form_is(form, "f g", "h"), "a name with a space");
+    value, ok := http.form_value(form, "g");
+    assert(!ok && value.count == 0, "not there");
+    value, ok = http.form_value("", "g");
+    assert(!ok, "an empty form");
+    reset_temp();
+}
+
+test_headers :: () @test {
+    list: [..]http.Header;
+    http.add_header(*list, "Set-Cookie", "a=1");
+    http.set_header(*list, "X", "1");
+    http.add_header(*list, "set-cookie", "b=2");
+    assert(list.count == 3 && str.equal(http.header(list, "SET-COOKIE"), "a=1"), "the first");
+    http.set_header(*list, "Set-Cookie", "c=3");
+    assert(list.count == 2 && str.equal(http.header(list, "set-cookie"), "c=3"), "in place of both");
+    assert(str.equal(http.header(list, "x"), "1") && http.header(list, "Y").count == 0, "others");
+    array_free(*list);
+}
+
+test_texts :: () @test {
+    assert(str.equal(http.status_text(200), "OK") && str.equal(http.status_text(404), "Not Found"), "status");
+    assert(http.status_text(299).count == 0 && http.status_text(0).count == 0 && http.status_text(50).count == 0, "no such status");
+    assert(str.equal(http.error_text(.REFUSED), net_text()), "an error of std/net");
+    assert(str.equal(http.error_text(.BAD_URL), "not a URL for http"), "an error of std/http");
+    reset_temp();
+}
+
+net :: #import "std/net";
+
+net_text :: () -> string { return net.error_text(.REFUSED); }
+
+// These fail before anything is sent.
+test_bad_requests :: () @test {
+    r, error := http.get("ftp://example.com/");
+    assert(error == .BAD_URL && r.status == 0, "a scheme that is not for here");
+    c: http.Client;
+    q: http.Request;
+    q.url = "http://example.com/";
+    q.method = "GET /";
+    r, error = http.send(*c, q);
+    assert(error == .BAD_REQUEST, "a space in the method");
+    q.method = "";
+    http.add_header(*q.headers, "X", "a\r\nY: b");
+    r, error = http.send(*c, q);
+    assert(error == .BAD_REQUEST, "a line end in a header");
+    array_free(*q.headers);
+    http.close_client(*c);
+}
+
+// The bytes that the hex digits h are for.
+bytes :: (h: string) -> string {
+    b: str.Builder;
+    for k in 0..<h.count / 2 { str.append_byte(*b, cast(u8) (16 * http.hex_digit(h[2 * k]) + http.hex_digit(h[2 * k + 1]))); }
+    return str.to_string(*b);
+}
+
+// The cases of urls.txt: on each line "url" or "page url", in hex. The parts of each go
+// out, and the text of a URL must be the same URL again.
+main :: () -> s64 {
+    test_url_parts();
+    test_urls();
+    test_escape();
+    test_form();
+    test_headers();
+    test_texts();
+    test_bad_requests();
+    file, ok := os.read_file("urls.txt");
+    lines := str.split(file, "\n");
+    for line in lines {
+        if line.count == 0 { continue; }
+        space := str.find(line, " ");
+        base: http.Url;
+        at: *http.Url;
+        good := true;
+        page := bytes(line[0..<math.max(space, 0)]);
+        if page.count > 0 {
+            base, good = http.parse_url(page);
+            at = *base;
+        }
+        text := bytes(line[space + 1..<line.count]);
+        u: http.Url;
+        if good { u, good = http.parse_url(text, at); }
+        if good {
+            print("% % % % % % % % %\n", u.text, u.scheme, u.user, u.password, u.host, u.port, u.path, u.query, u.fragment);
+            assert(url_is(u.text, "", u.text), "the same again");
+        } else {
+            print("no\n");
+        }
+        http.free_url(*u);
+        http.free_url(*base);
+        free(text.data);
+        free(page.data);
+    }
+    free(cast(*u8) lines.data);
+    free(file.data);
+    return 0;
+}
+
+math :: #import "std/math";

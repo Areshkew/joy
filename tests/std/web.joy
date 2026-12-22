@@ -1,0 +1,112 @@
+// The program of run_std's test_peer for std/http, with web.py at the other end.
+//
+//     web serve <ms>      prints its port, and answers each request with what it read,
+//                         until one for /stop comes; ms is the time limit
+//     web fetch <ms>      sends the requests of its input with one client. A line has a
+//                         method, a URL, headers as "name: value" and a body, with tabs
+//                         between them. The line "wait" waits a moment.
+
+atomic :: #import "std/atomic";
+fmt :: #import "std/fmt";
+hash :: #import "std/hash";
+http :: #import "std/http";
+io :: #import "std/io";
+net :: #import "std/net";
+os :: #import "std/os";
+str :: #import "std/str";
+time :: #import "std/time";
+
+answer :: (q: *http.Request, r: *http.Response, data: *u8) {
+    if str.equal(q.path, "/stop") { http.ask_stop(cast(*http.Server) data); }
+    if str.starts_with(q.path, "/status/") {
+        n, ok := str.to_int(q.path[8..<q.path.count]);
+        r.status = n;
+        r.body = "a body";
+        return;
+    }
+    if str.equal(q.path, "/bad") {
+        http.set_header(*r.headers, "X", q.body);
+        return;
+    }
+    if str.equal(q.path, "/cookies") {
+        http.add_header(*r.headers, "Set-Cookie", "a=1");
+        http.add_header(*r.headers, "Set-Cookie", "b=2");
+        http.set_header(*r.headers, "X", "1");
+        http.set_header(*r.headers, "x", "2");
+        a, ok := http.form_value(q.query, "a b");
+        r.body = a;
+        return;
+    }
+    if str.starts_with(q.path, "/big/") {
+        n, ok := str.to_int(q.path[5..<q.path.count]);
+        p := temp_alloc(n);
+        for k in 0..<n { p[k] = cast(u8) (k % 251); }
+        r.body = string{p, n};
+        return;
+    }
+    b: str.Builder;
+    b.bytes.allocator = context.temp_allocator;
+    fmt.bprint(*b, "%|%|%|%|%|%\n", q.method, q.url, q.path, q.query, q.body.count, hash.crc32(q.body));
+    for h in q.headers { fmt.bprint(*b, "%=%\n", h.name, h.value); }
+    http.set_header(*r.headers, "Content-Type", "text/plain");
+    r.body = str.to_string(*b);
+}
+
+serve :: (ms: s64) -> s64 {
+    s: http.Server;
+    s.handler = answer;
+    s.data = cast(*u8) *s;
+    s.timeout_ms = ms;
+    s.body_most = 1000000;
+    a, ok := net.parse_ip("127.0.0.1");
+    error := http.start_server(*s, a);
+    print("%\n", s.address.port);
+    while !atomic.load(*s.stops) { time.sleep_ms(50); }
+    http.stop_server(*s);
+    print("%\n", http.error_text(error));
+    return 0;
+}
+
+fetch :: (ms: s64) -> s64 {
+    c: http.Client;
+    c.timeout_ms = ms;
+    c.body_most = 1000000;
+    input := io.reader(io.standard_input());
+    while true {
+        line, ok := io.read_line(*input);
+        if !ok { break; }
+        if str.equal(line, "wait") {
+            time.sleep_ms(200);
+            continue;
+        }
+        q: http.Request;
+        words := str.split(line, "\t");
+        q.method = words[0];
+        q.url = words[1];
+        for w in words[2..<words.count - 1] {
+            h: http.Header;
+            colon := str.find(w, ": ");
+            h.name = w[0..<colon];
+            h.value = w[colon + 2..<w.count];
+            array_add(*q.headers, h);
+        }
+        q.body = words[words.count - 1];
+        r, error := http.send(*c, q);
+        print("%|%|%|%|%", error, r.status, r.url, r.body.count, hash.crc32(r.body));
+        for h in r.headers { print("|%=%", h.name, h.value); }
+        print("\n");
+        http.free_response(*r);
+        array_free(*q.headers);
+        free(cast(*u8) words.data);
+    }
+    http.close_client(*c);
+    io.free_reader(*input);
+    return 0;
+}
+
+main :: () -> s64 {
+    args := os.args(context.temp_allocator);
+    ms, ok := str.to_int(args[2]);
+    if str.equal(args[1], "serve") { return serve(ms); }
+    return fetch(ms);
+}

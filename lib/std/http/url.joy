@@ -1,0 +1,490 @@
+// URLs: the addresses of the web, as the URL Standard (https://url.spec.whatwg.org)
+// reads and writes them, for the schemes http, https, ws and wss. What browsers mend
+// is mended here too: "HTTP://EXAMPLE.com:80/a/../b c" is "http://example.com/b%20c".
+// A name with letters outside ASCII must be in its form with "xn--".
+
+// A URL in its parts, each a piece of text. free_url gives text back.
+Url :: struct {
+    text: string;       // all of it
+    scheme: string;     // "http"
+    user: string;       // as in the text, with %XX; "" for none
+    password: string;
+    host: string;       // "example.com", "192.0.2.7" or "[2001:db8::7]"
+    port: u16;          // 80 or 443 when the text has none
+    path: string;       // "/" or longer
+    query: string;      // what is after "?"
+    fragment: string;   // what is after "#"
+}
+
+// The URL in text, in new memory from allocator, and whether it is one. With base,
+// text can also be a part of a URL, as in a link on the page base: "/a", "b?c", "#d".
+parse_url :: (text: string, base: *Url = null, allocator: Allocator = context.allocator) -> Url, bool {
+    r: UrlReader;
+    r.out.bytes.allocator = allocator;
+    clean: str.Builder;
+    defer str.free_builder(*clean);
+    start := 0;
+    end := text.count;
+    while start < end && text[start] <= 0x20 { start += 1; }
+    while end > start && text[end - 1] <= 0x20 { end -= 1; }
+    for c in text[start..<end] {
+        if c != 9 && c != 10 && c != 13 { str.append_byte(*clean, c); }
+    }
+    r.text = str.to_string(*clean);
+    if !read_url(*r, base) {
+        str.free_builder(*r.out);
+        none: Url;
+        return none, false;
+    }
+    return url_parts(*r), true;
+}
+
+free_url :: (u: *Url, allocator: Allocator = context.allocator) {
+    if u.text.data != null { allocator.proc(.FREE, 0, 0, u.text.data, allocator.data); }
+    none: Url;
+    u.* = none;
+}
+
+// s with each byte that a value in a query or a path cannot have as %XX, in new
+// memory from allocator: "a b&c" is "a%20b%26c". Only letters, digits and "-._~"
+// stay as they are.
+escape :: (s: string, allocator: Allocator = context.allocator) -> string {
+    b: str.Builder;
+    b.bytes.allocator = allocator;
+    for c in s {
+        if is_letter(c) || is_digit(c) || str.find_byte("-._~", c) >= 0 { str.append_byte(*b, c); } else { append_percent(*b, c); }
+    }
+    return str.to_string(*b);
+}
+
+// s with each %XX as the byte that it is for, in new memory from allocator. A "%"
+// with no two hex digits after it stays.
+unescape :: (s: string, allocator: Allocator = context.allocator) -> string {
+    b: str.Builder;
+    b.bytes.allocator = allocator;
+    k := 0;
+    while k < s.count {
+        c := s[k];
+        if c == #char "%" && k + 2 < s.count && hex_digit(s[k + 1]) >= 0 && hex_digit(s[k + 2]) >= 0 {
+            c = cast(u8) (16 * hex_digit(s[k + 1]) + hex_digit(s[k + 2]));
+            k += 2;
+        }
+        str.append_byte(*b, c);
+        k += 1;
+    }
+    return str.to_string(*b);
+}
+
+// The value of the hex digit c, or -1.
+hex_digit :: (c: u8) -> s64 {
+    if c >= #char "0" && c <= #char "9" { return cast(s64) c - 48; }
+    if c >= #char "a" && c <= #char "f" { return cast(s64) c - 87; }
+    if c >= #char "A" && c <= #char "F" { return cast(s64) c - 55; }
+    return -1;
+}
+
+is_letter :: (c: u8) -> bool {
+    return (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z");
+}
+
+is_digit :: (c: u8) -> bool {
+    return c >= #char "0" && c <= #char "9";
+}
+
+// The port of a scheme when a URL has none, or 0 for a scheme that is not for here.
+usual_port :: (scheme: string) -> s64 {
+    if str.equal(scheme, "http") || str.equal(scheme, "ws") { return 80; }
+    if str.equal(scheme, "https") || str.equal(scheme, "wss") { return 443; }
+    return 0;
+}
+
+lower :: (c: u8) -> u8 {
+    if c >= #char "A" && c <= #char "Z" { return c + 32; }
+    return c;
+}
+
+#private
+
+// A URL while it is read: out is its text so far, and the numbers say where its
+// parts are in out. A part that is not there has the size 0.
+UrlReader :: struct {
+    text: string;
+    at: s64;
+    out: str.Builder;
+    scheme_end: s64;
+    user_end: s64;
+    password_start: s64;
+    password_end: s64;
+    host_start: s64;
+    host_end: s64;
+    port: u16;
+    path_start: s64;
+    path_end: s64;
+    query_start: s64;   // after the "?"
+    query_end: s64;
+}
+
+url_parts :: (r: *UrlReader) -> Url {
+    u: Url;
+    t := str.to_string(*r.out);
+    u.text = t;
+    u.scheme = t[0..<r.scheme_end];
+    if r.user_end > 0 { u.user = t[r.scheme_end + 3..<r.user_end]; }
+    u.password = t[r.password_start..<r.password_end];
+    u.host = t[r.host_start..<r.host_end];
+    u.port = r.port;
+    u.path = t[r.path_start..<r.path_end];
+    u.query = t[r.query_start..<r.query_end];
+    if r.query_end < t.count { u.fragment = t[r.query_end + 1..<t.count]; }
+    return u;
+}
+
+// Is c "/", or "\", which means the same?
+is_slash :: (c: u8) -> bool {
+    return c == #char "/" || c == #char "\\";
+}
+
+slash_at :: (r: *UrlReader, at: s64) -> bool {
+    return at < r.text.count && is_slash(r.text[at]);
+}
+
+// Reads all of r.text. False when it is no URL.
+read_url :: (r: *UrlReader, base: *Url) -> bool {
+    t := r.text;
+    scheme := scheme_of(t);
+    if scheme.count > 0 {
+        r.at = scheme.count + 1;
+        for c in scheme { str.append_byte(*r.out, lower(c)); }
+        own := str.to_string(*r.out);
+        if usual_port(own) == 0 { return false; }
+        two := r.at + 1 < t.count && t[r.at] == #char "/" && t[r.at + 1] == #char "/";
+        if base == null || !str.equal(own, base.scheme) || two {
+            while slash_at(r, r.at) { r.at += 1; }
+            return read_authority(r) && read_path(r, "") && read_rest(r);
+        }
+        str.reset(*r.out);      // "http:a" is "a" on a page with http
+    } else if base == null {
+        return false;
+    }
+    if slash_at(r, r.at) && slash_at(r, r.at + 1) {
+        str.append(*r.out, base.scheme);
+        while slash_at(r, r.at) { r.at += 1; }
+        return read_authority(r) && read_path(r, "") && read_rest(r);
+    }
+    copy_authority(r, base);
+    if slash_at(r, r.at) { return read_path(r, "") && read_rest(r); }
+    if r.at < t.count && t[r.at] != #char "?" && t[r.at] != #char "#" {
+        return read_path(r, base.path) && read_rest(r);
+    }
+    r.path_start = r.out.bytes.count;
+    str.append(*r.out, base.path);
+    r.path_end = r.out.bytes.count;
+    if r.at < t.count && t[r.at] == #char "?" { return read_rest(r); }
+    // Only a fragment, or nothing: the query stays too.
+    before := base.text.count - base.query.count;
+    if base.fragment.data != null { before -= base.fragment.count + 1; }
+    has_query := base.query.count > 0 || (before > 0 && base.text[before - 1] == #char "?");
+    if has_query {
+        str.append_byte(*r.out, #char "?");
+    }
+    r.query_start = r.out.bytes.count;
+    str.append(*r.out, base.query);
+    r.query_end = r.out.bytes.count;
+    return read_fragment(r);
+}
+
+// The letters before the first ":", when they are a scheme.
+scheme_of :: (t: string) -> string {
+    for c, k in t {
+        if c == #char ":" && k > 0 { return t[0..<k]; }
+        if !is_letter(c) && (k == 0 || (!is_digit(c) && str.find_byte("+-.", c) < 0)) { break; }
+    }
+    return "";
+}
+
+// The user, host and port of base.
+copy_authority :: (r: *UrlReader, base: *Url) {
+    end := base.scheme.count + 3;
+    while base.text[end] != #char "/" { end += 1; }
+    str.append(*r.out, base.text[0..<end]);
+    r.scheme_end = base.scheme.count;
+    colon := r.scheme_end + 3 + base.user.count;
+    if base.user.count > 0 || base.password.count > 0 { r.user_end = colon; }
+    if base.password.count > 0 {
+        r.password_start = colon + 1;
+        r.password_end = colon + 1 + base.password.count;
+    }
+    r.host_start = colon;
+    if r.password_end > 0 { r.host_start = r.password_end; }
+    if r.user_end > 0 { r.host_start += 1; }
+    r.host_end = r.host_start + base.host.count;
+    r.port = base.port;
+}
+
+// Reads "user:password@host:port", which is all up to a slash, "?" or "#".
+read_authority :: (r: *UrlReader) -> bool {
+    r.scheme_end = r.out.bytes.count;
+    str.append(*r.out, "://");
+    start := r.at;
+    end := start;
+    while end < r.text.count && !is_slash(r.text[end]) && r.text[end] != #char "?" && r.text[end] != #char "#" { end += 1; }
+    r.at = end;
+    all := r.text[start..<end];
+    at_sign := str.find_last(all, "@");
+    if at_sign >= 0 {
+        who := all[0..<at_sign];
+        colon := str.find_byte(who, #char ":");
+        user := who;
+        if colon >= 0 { user = who[0..<colon]; }
+        append_escaped(*r.out, user, USER_STOPS);
+        if user.count > 0 { r.user_end = r.out.bytes.count; }
+        if colon >= 0 && colon + 1 < who.count {
+            r.user_end = r.out.bytes.count;
+            str.append_byte(*r.out, #char ":");
+            r.password_start = r.out.bytes.count;
+            append_escaped(*r.out, who[colon + 1..<who.count], USER_STOPS);
+            r.password_end = r.out.bytes.count;
+        }
+        if r.user_end > 0 { str.append_byte(*r.out, #char "@"); }
+        all = all[at_sign + 1..<all.count];
+    }
+    // The first ":" that is not in [] is before the port.
+    boxed := false;
+    host := all;
+    port := "";
+    for c, k in all {
+        if c == #char "[" { boxed = true; }
+        if c == #char "]" { boxed = false; }
+        if c == #char ":" && !boxed {
+            host = all[0..<k];
+            port = all[k + 1..<all.count];
+            break;
+        }
+    }
+    r.host_start = r.out.bytes.count;
+    if !read_host(r, host) { return false; }
+    r.host_end = r.out.bytes.count;
+    usual := cast(u16) usual_port(str.to_string(*r.out)[0..<r.scheme_end]);
+    n := 0;
+    for c in port {
+        if !is_digit(c) { return false; }
+        n = 10 * n + cast(s64) c - 48;
+        if n > 65535 { return false; }
+    }
+    r.port = cast(u16) n;
+    if port.count == 0 || r.port == usual {
+        r.port = usual;
+    } else {
+        str.append_byte(*r.out, #char ":");
+        str.append_int(*r.out, n);
+    }
+    return true;
+}
+
+// Reads the name or address of a computer.
+read_host :: (r: *UrlReader, text: string) -> bool {
+    if text.count == 0 { return false; }
+    if text[0] == #char "[" {
+        if text[text.count - 1] != #char "]" { return false; }
+        a, ok := net.parse_ip(text[1..<text.count - 1]);
+        if !ok || !a.v6 || a.scope != 0 { return false; }
+        append_v6(*r.out, *a);
+        return true;
+    }
+    name := unescape(text);
+    defer free(name.data);
+    for c in name {
+        if c <= 0x20 || c >= 0x7F || str.find_byte("#/:<>?@[\\]^|%", c) >= 0 { return false; }
+        str.append_byte(*r.out, lower(c));
+    }
+    host := str.to_string(*r.out)[r.host_start..<r.out.bytes.count];
+    if !ends_in_number(host) { return true; }
+    ip, ok := read_v4(host);
+    if !ok { return false; }
+    r.out.bytes.count = r.host_start;
+    for k in 0..<4 {
+        if k > 0 { str.append_byte(*r.out, #char "."); }
+        str.append_int(*r.out, ip >> cast(u64) (24 - 8 * k) & 255);
+    }
+    return true;
+}
+
+// Is the last part of host, but for a "." after it, a number? Then all of it must be
+// an IPv4 address.
+ends_in_number :: (host: string) -> bool {
+    h := host;
+    if h[h.count - 1] == #char "." { h = h[0..<h.count - 1]; }
+    last := h[str.find_last(h, ".") + 1..<h.count];
+    if last.count == 0 { return false; }
+    digits := true;
+    for c in last { digits = digits && is_digit(c); }
+    n, ok := read_number(last);
+    return digits || ok;
+}
+
+// The IPv4 address in host, which can have fewer than four numbers: the last one has
+// all bytes that are left ("127.1", "0x7F000001").
+read_v4 :: (host: string) -> s64, bool {
+    h := host;
+    if h[h.count - 1] == #char "." { h = h[0..<h.count - 1]; }
+    ip := 0;
+    parts := 0;
+    at := 0;
+    while true {
+        dot := str.find_from(h, ".", at);
+        end := dot;
+        if dot < 0 { end = h.count; }
+        n, ok := read_number(h[at..<end]);
+        parts += 1;
+        if !ok || parts > 4 { return 0, false; }
+        if dot < 0 {
+            left := 8 * (5 - parts);
+            if n >= 1 << cast(u64) left { return 0, false; }
+            return ip | n, true;
+        }
+        if n > 255 { return 0, false; }
+        ip = ip | n << cast(u64) (32 - 8 * parts);
+        at = end + 1;
+    }
+    return 0, false;
+}
+
+// A number as in C: "0x" for base 16 and "0" for base 8. Large ones are 2^40.
+read_number :: (text: string) -> s64, bool {
+    if text.count == 0 { return 0, false; }
+    digits := text;
+    base := 10;
+    if text.count >= 2 && text[0] == #char "0" {
+        if lower(text[1]) == #char "x" {
+            base = 16;
+            digits = text[2..<text.count];
+        } else {
+            base = 8;
+            digits = text[1..<text.count];
+        }
+    }
+    n := 0;
+    for c in digits {
+        d := hex_digit(c);
+        if d < 0 || d >= base { return 0, false; }
+        n = math.min(n * base + d, 1 << 40);
+    }
+    return n, true;
+}
+
+// An IPv6 address as URLs have it: eight numbers in hex, with "::" for the first of
+// the longest runs of two or more zeros.
+append_v6 :: (b: *str.Builder, a: *net.Address) {
+    best := 0;
+    best_count := 1;
+    run := 0;
+    for k in 0..<8 {
+        if a.bytes[2 * k] == 0 && a.bytes[2 * k + 1] == 0 { run += 1; } else { run = 0; }
+        if run > best_count {
+            best_count = run;
+            best = k + 1 - run;
+        }
+    }
+    str.append_byte(b, #char "[");
+    k := 0;
+    while k < 8 {
+        if best_count > 1 && k == best {
+            str.append(b, "::");
+            k += best_count;
+            continue;
+        }
+        if k > 0 && !(best_count > 1 && k == best + best_count) { str.append_byte(b, #char ":"); }
+        str.append_int(b, 256 * cast(s64) a.bytes[2 * k] + cast(s64) a.bytes[2 * k + 1], 16);
+        k += 1;
+    }
+    str.append_byte(b, #char "]");
+}
+
+// Reads the path, which goes on from the folder of the path base when that is not "".
+read_path :: (r: *UrlReader, base: string) -> bool {
+    r.path_start = r.out.bytes.count;
+    str.append(*r.out, base);
+    if base.count > 0 { up_one(r); }
+    if slash_at(r, r.at) && base.count == 0 { r.at += 1; }
+    while true {
+        start := r.at;
+        while r.at < r.text.count && !is_slash(r.text[r.at]) && r.text[r.at] != #char "?" && r.text[r.at] != #char "#" { r.at += 1; }
+        part := r.text[start..<r.at];
+        more := slash_at(r, r.at);
+        dots := dots_of(part);
+        if dots == 2 { up_one(r); }
+        if dots == 0 || !more { str.append_byte(*r.out, #char "/"); }
+        if dots == 0 { append_escaped(*r.out, part, PATH_STOPS); }
+        if !more { break; }
+        r.at += 1;
+    }
+    r.path_end = r.out.bytes.count;
+    return true;
+}
+
+// 1 when part is ".", 2 when it is "..", which can also have "%2e" for each ".".
+dots_of :: (part: string) -> s64 {
+    n := 0;
+    k := 0;
+    while k < part.count {
+        if part[k] == #char "." {
+            k += 1;
+        } else if k + 2 < part.count && part[k] == #char "%" && part[k + 1] == #char "2" && lower(part[k + 2]) == #char "e" {
+            k += 3;
+        } else {
+            return 0;
+        }
+        n += 1;
+    }
+    if n > 2 { return 0; }
+    return n;
+}
+
+// Takes the last part off the path.
+up_one :: (r: *UrlReader) {
+    n := r.out.bytes.count;
+    while n > r.path_start && r.out.bytes.data[n - 1] != #char "/" { n -= 1; }
+    if n > r.path_start { n -= 1; }
+    r.out.bytes.count = n;
+}
+
+// Reads the query and the fragment.
+read_rest :: (r: *UrlReader) -> bool {
+    r.query_start = r.out.bytes.count;
+    if r.at < r.text.count && r.text[r.at] == #char "?" {
+        str.append_byte(*r.out, #char "?");
+        r.query_start += 1;
+        start := r.at + 1;
+        while r.at < r.text.count && r.text[r.at] != #char "#" { r.at += 1; }
+        append_escaped(*r.out, r.text[start..<r.at], QUERY_STOPS);
+    }
+    r.query_end = r.out.bytes.count;
+    return read_fragment(r);
+}
+
+read_fragment :: (r: *UrlReader) -> bool {
+    if r.at < r.text.count {
+        str.append_byte(*r.out, #char "#");
+        append_escaped(*r.out, r.text[r.at + 1..<r.text.count], FRAGMENT_STOPS);
+    }
+    return true;
+}
+
+// The characters, next to those that are never in a URL, that are %XX in a part.
+FRAGMENT_STOPS :: " \"<>`";
+QUERY_STOPS :: " \"<>#'";
+PATH_STOPS :: " \"<>#?^`{}";
+USER_STOPS :: " \"<>#?^`{}/:;=@[\\]|";
+
+append_escaped :: (b: *str.Builder, s: string, stops: string) {
+    for c in s {
+        if c < 0x20 || c > 0x7E || str.find_byte(stops, c) >= 0 { append_percent(b, c); } else { str.append_byte(b, c); }
+    }
+}
+
+append_percent :: (b: *str.Builder, c: u8) {
+    digits := "0123456789ABCDEF";
+    str.append_byte(b, #char "%");
+    str.append_byte(b, digits[c >> 4]);
+    str.append_byte(b, digits[c & 15]);
+}

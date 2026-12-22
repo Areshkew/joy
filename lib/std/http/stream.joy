@@ -1,0 +1,148 @@
+// The bytes that come from the other end of a connection.
+
+// Bytes that came wait in buffer until they are used. The first keep bytes of buffer
+// are the head of the message that is worked on, and stay where they are.
+Stream :: struct {
+    socket: net.Socket;
+    buffer: *u8;
+    room: s64;
+    keep: s64;
+    start: s64;         // the bytes from start to end are not used yet
+    end: s64;
+}
+
+STREAM_ROOM :: 8192;    // at first, and always free after a head: more than any line then
+
+open_stream :: (s: *Stream, socket: net.Socket) {
+    s.socket = socket;
+    s.buffer = str.allocate(runtime_context.allocator, STREAM_ROOM);
+    s.room = STREAM_ROOM;
+}
+
+close_stream :: (s: *Stream) {
+    net.close(s.socket);
+    a := runtime_context.allocator;
+    if s.buffer != null { a.proc(.FREE, 0, 0, s.buffer, a.data); }
+    none: Stream;
+    s.* = none;
+}
+
+// Waits for more bytes, and puts them after those that are there. RESET when the
+// other end sends no more.
+stream_more :: (s: *Stream) -> Error {
+    if s.end == s.room {
+        if s.start > s.keep {
+            move_down(*s.buffer[s.keep], *s.buffer[s.start], s.end - s.start);
+            s.end -= s.start - s.keep;
+            s.start = s.keep;
+        } else {
+            stream_room(s, 2 * s.room);
+        }
+    }
+    n, error := stream_receive(s, string{*s.buffer[s.end], s.room - s.end});
+    if error == .NONE && n == 0 { return .RESET; }
+    s.end += n;
+    return error;
+}
+
+// Gives the buffer room for n bytes. What is in it moves.
+stream_room :: (s: *Stream, n: s64) {
+    if n <= s.room { return; }
+    a := runtime_context.allocator;
+    buffer := str.allocate(a, n);
+    move_down(buffer, s.buffer, s.end);
+    a.proc(.FREE, 0, 0, s.buffer, a.data);
+    s.buffer = buffer;
+    s.room = n;
+}
+
+// Receives into place. 0 is the end.
+stream_receive :: (s: *Stream, place: string) -> s64, Error {
+    n, error := net.receive(s.socket, place);
+    return n, net_error(error);
+}
+
+stream_send :: (s: *Stream, data: string) -> Error {
+    return net_error(net.send(s.socket, data));
+}
+
+// The next line, without its "\r\n", which is of use until the next call. It is
+// BAD_ANSWER when "\r" is missing, and TOO_LONG when it has more than most bytes.
+stream_line :: (s: *Stream, most: s64) -> string, Error {
+    at := s.start;
+    while true {
+        while at < s.end && s.buffer[at] != 10 { at += 1; }
+        if at < s.end { break; }
+        if at - s.start > most { return "", .TOO_LONG; }
+        done := at - s.start;
+        error := stream_more(s);
+        if error != .NONE { return "", error; }
+        at = s.start + done;
+    }
+    line := string{*s.buffer[s.start], at - s.start};
+    s.start = at + 1;
+    if line.count > most { return "", .TOO_LONG; }
+    if line.count == 0 || line[line.count - 1] != 13 { return "", .BAD_ANSWER; }
+    return line[0..<line.count - 1], .NONE;
+}
+
+// Bytes that are put together: a body that comes in, or a message that goes out.
+Bytes :: struct {
+    data: *u8;
+    count: s64;
+    room: s64;
+    allocator: Allocator;
+}
+
+// Makes room for n more bytes.
+bytes_room :: (b: *Bytes, n: s64) {
+    if b.count + n <= b.room { return; }
+    room := math.max(2 * b.room, b.count + n);
+    data := str.allocate(b.allocator, room);
+    move_down(data, b.data, b.count);
+    bytes_free(b);
+    b.data = data;
+    b.room = room;
+}
+
+bytes_free :: (b: *Bytes) {
+    if b.data != null { b.allocator.proc(.FREE, 0, 0, b.data, b.allocator.data); }
+    b.data = null;
+    b.room = 0;
+}
+
+bytes_add :: (b: *Bytes, s: string) {
+    bytes_room(b, s.count);
+    move_down(*b.data[b.count], s.data, s.count);
+    b.count += s.count;
+}
+
+// Adds the next n bytes that come to b. What has not come yet takes no memory.
+stream_take :: (s: *Stream, b: *Bytes, n: s64) -> Error {
+    have := math.min(n, s.end - s.start);
+    bytes_add(b, string{*s.buffer[s.start], have});
+    s.start += have;
+    left := n - have;
+    while left > 0 {
+        bytes_room(b, math.min(left, 65536));
+        got, error := stream_receive(s, string{*b.data[b.count], math.min(left, b.room - b.count)});
+        if error != .NONE { return error; }
+        if got == 0 { return .RESET; }
+        b.count += got;
+        left -= got;
+    }
+    return .NONE;
+}
+
+// Copies n bytes from from to to, which is lower or apart.
+move_down :: (to: *u8, from: *u8, n: s64) {
+    k := 0;
+    while k + 8 <= n {
+        (cast(*u64) *to[k]).* = (cast(*u64) *from[k]).*;
+        k += 8;
+    }
+    while k < n {
+        to[k] = from[k];
+        k += 1;
+    }
+}

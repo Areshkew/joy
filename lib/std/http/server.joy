@@ -1,0 +1,385 @@
+// The server: each connection has a thread, which reads a request, calls the handler
+// and sends the answer, one after the other until the connection ends.
+
+// Set handler, and change the limits if they do not fit; then call serve or start_server.
+Server :: struct {
+    // Makes the answer r to the request q. It runs in several threads at once. q is of
+    // use until it returns. What it makes for r it can take from the temporary
+    // allocator, which is emptied after the answer is sent.
+    handler: (*Request, *Response, *u8);
+    data: *u8;                      // what the handler gets as its last argument
+
+    timeout_ms: s64 = 30000;        // for a request to come, for all of it, and for its answer to go; 0 for no limit
+    body_most: s64 = 0x1000000;     // bytes of the body of a request
+    connections: s64 = 1000;        // at the same time; more of them wait
+
+    address: net.Address;           // where it listens, set by start_server
+    listener: net.Socket;
+    m: thread.Mutex;                // for threads
+    threads: [..]*thread.Thread;
+    running: s64;                   // how many threads there are
+    waiting: s64;                   // and how many of them wait for a connection
+    stops: bool;
+}
+
+SPARE_THREADS :: 8;         // that wait for a connection, at most
+STOP_MS :: 200;             // how soon a thread that waits sees that the server stops
+NO_LIMIT_MS :: 1 << 60;     // for ever
+LINGER_MS :: 1000;          // how long a client has to take the answer before a close
+
+// Answers requests to address a until ask_stop is called, or gives why it cannot.
+serve :: (s: *Server, a: net.Address) -> Error {
+    error := start_server(s, a);
+    if error != .NONE { return error; }
+    while !atomic.load(*s.stops) { time.sleep_ms(STOP_MS); }
+    wait_for_threads(s);
+    return .NONE;
+}
+
+// Starts to answer requests to address a, in threads. With port 0 the system picks
+// a free one, which is then in s.address.
+start_server :: (s: *Server, a: net.Address) -> Error {
+    error: net.Error;
+    s.listener, error = net.listen(a, 1024);
+    if error != .NONE { return net_error(error); }
+    s.listener.timeout_ms = STOP_MS;
+    s.address = net.local_address(s.listener);
+    s.threads.allocator = runtime_context.allocator;
+    if !add_thread(s) {
+        net.close(s.listener);
+        return .NO_ROOM;
+    }
+    return .NONE;
+}
+
+// Stops the server s that start_server started: waits until the requests that it works on are
+// answered. A handler must not call this.
+stop_server :: (s: *Server) {
+    atomic.store(*s.stops, true);
+    wait_for_threads(s);
+}
+
+// Tells the server s that runs in serve to stop, and does not wait for it. A handler
+// can call this.
+ask_stop :: (s: *Server) { atomic.store(*s.stops, true); }
+
+#private
+
+// What a thread has for its connections.
+Worker :: struct {
+    server: *Server;
+    stream: Stream;
+    out: Bytes;
+    date_end: s64;          // until when date_text is right, in the time of time.monotonic_ns
+    date_text: [29]u8;
+}
+
+// Starts one more thread, when there are not too many.
+add_thread :: (s: *Server) -> bool {
+    thread.lock(*s.m);
+    defer thread.unlock(*s.m);
+    k := 0;
+    while k < s.threads.count {
+        if thread.finished(s.threads[k]) {
+            thread.join(s.threads[k]);
+            s.threads[k] = s.threads[s.threads.count - 1];
+            s.threads.count -= 1;
+        } else {
+            k += 1;
+        }
+    }
+    if atomic.load(*s.running) >= s.connections { return false; }
+    atomic.add(*s.running, 1);
+    atomic.add(*s.waiting, 1);
+    t, ok := thread.start(work, s);
+    if ok {
+        array_add(*s.threads, t);
+    } else {
+        atomic.add(*s.running, -1);
+        atomic.add(*s.waiting, -1);
+    }
+    return ok;
+}
+
+// Are all threads there can be at work, so that new connections must wait?
+is_full :: (s: *Server) -> bool {
+    return atomic.load(*s.waiting) == 0 && atomic.load(*s.running) >= s.connections;
+}
+
+wait_for_threads :: (s: *Server) {
+    while true {
+        thread.lock(*s.m);
+        t: *thread.Thread;
+        if s.threads.count > 0 {
+            t = s.threads[s.threads.count - 1];
+            s.threads.count -= 1;
+        }
+        thread.unlock(*s.m);
+        if t == null { break; }
+        thread.join(t);
+    }
+    array_free(*s.threads);
+    net.close(s.listener);
+    s.listener.open = false;
+}
+
+// A thread: takes connections until enough others wait for one.
+work :: (s: *Server) {
+    w: Worker;
+    w.server = s;
+    w.out.allocator = runtime_context.allocator;
+    while true {
+        socket, from, error := net.accept(s.listener);
+        if atomic.load(*s.stops) {
+            net.close(socket);
+            break;
+        }
+        if error == .TIMED_OUT { continue; }
+        if error != .NONE {
+            // Too many open files, for one: that ends when others are done.
+            time.sleep_ms(10);
+            continue;
+        }
+        if atomic.add(*s.waiting, -1) == 1 { add_thread(s); }
+        open_stream(*w.stream, socket);
+        while answer_one(*w, from) { }
+        close_stream(*w.stream);
+        reset_temp();
+        if atomic.add(*s.waiting, 1) >= SPARE_THREADS { break; }
+    }
+    atomic.add(*s.waiting, -1);
+    atomic.add(*s.running, -1);
+    bytes_free(*w.out);
+}
+
+// Reads a request, if one comes, and answers it. True when another can follow.
+answer_one :: (w: *Worker, from: net.Address) -> bool {
+    s := *w.stream;
+    if !wait_for_request(w) { return false; }
+    s.socket.time_end = net.end_of(w.server.timeout_ms);
+    q: Request;
+    r: Response;
+    q.from = from;
+    q.headers.allocator = context.temp_allocator;
+    r.headers.allocator = context.temp_allocator;
+    body: Bytes;
+    body.allocator = runtime_context.allocator;
+    defer bytes_free(*body);
+
+    head, error := read_head(s);
+    if error == .RESET || error == .OTHER { return false; }
+    old := false;
+    status := 0;
+    if error != .NONE {
+        status = 400;
+        if error == .TOO_LONG { status = 431; }
+        if error == .TIMED_OUT { status = 408; }
+    } else {
+        status, old = read_request(head, *q);
+        if status == 0 { status = read_request_body(w, *q, *body, old); }
+    }
+    if status < 0 { return false; }
+    if status > 0 {
+        refuse(w, status);
+        return false;
+    }
+    q.body = string{body.data, body.count};
+
+    w.server.handler(*q, *r, w.server.data);
+    connection := header(q.headers, "Connection");
+    more := !has_value(connection, "close") && (!old || has_value(connection, "keep-alive"));
+    if is_full(w.server) || atomic.load(*w.server.stops) { more = false; }
+    if has_value(header(r.headers, "Connection"), "close") { more = false; }
+    now := time.monotonic_ns();
+    s.socket.time_end = 0;
+    if w.server.timeout_ms > 0 { s.socket.time_end = now + w.server.timeout_ms * 1000000; }
+    set_date(w, now);
+    sent := send_answer(w, *r, str.equal(q.method, "HEAD"), more, old);
+    reset_temp();
+    if sent && !more { linger(s); }
+    return sent && more;
+}
+
+// Waits until the first byte of a request is there. False when none comes.
+wait_for_request :: (w: *Worker) -> bool {
+    s := *w.stream;
+    if s.start < s.end { return true; }
+    left := w.server.timeout_ms;
+    if left == 0 { left = NO_LIMIT_MS; }
+    while left > 0 && !atomic.load(*w.server.stops) {
+        handles: [1]s64;
+        handles[0] = s.socket.handle;
+        k := net.system_wait(handles, false, math.min(left, STOP_MS));
+        if k == 0 { return true; }
+        if k == net.CANNOT_WAIT { return false; }
+        left -= STOP_MS;
+        if is_full(w.server) { return false; }
+    }
+    return false;
+}
+
+// Reads the head of a request into q: 0, or the status that says what is wrong with
+// it; and whether it is of HTTP/1.0.
+read_request :: (head: string, q: *Request) -> s64, bool {
+    line := head[0..<str.find_byte(head, 13)];
+    a := str.find_byte(line, 32);
+    b := str.find_last(line, " ");
+    if a < 1 || b == a { return 400, false; }
+    q.method = line[0..<a];
+    q.url = line[a + 1..<b];
+    version := line[b + 1..<line.count];
+    if !is_name(q.method) || q.url.count == 0 { return 400, false; }
+    for c in q.url {
+        if c <= 0x20 || c >= 0x7F || c == #char "#" { return 400, false; }
+    }
+    if version.count != 8 || !str.starts_with(version, "HTTP/") || !is_digit(version[5]) || version[6] != #char "." || !is_digit(version[7]) { return 400, false; }
+    old := version[7] == #char "0";
+    if version[5] != #char "1" || version[7] > #char "1" { return 505, false; }
+
+    error := read_headers(head, *q.headers, false);
+    if error == .TOO_LONG { return 431, old; }
+    if error != .NONE { return 400, old; }
+    hosts := 0;
+    for h in q.headers {
+        if same_name(h.name, "Host") { hosts += 1; }
+    }
+    if hosts > 1 || (hosts == 0 && !old) { return 400, old; }
+
+    // "/a?b", or a whole URL, or "*" for the server itself.
+    target := q.url;
+    if str.equal(q.method, "CONNECT") { return 501, old; }
+    if target[0] != #char "/" && !(str.equal(target, "*") && str.equal(q.method, "OPTIONS")) {
+        slashes := str.find(target, "://");
+        if slashes < 1 || !(same_name(target[0..<slashes], "http") || same_name(target[0..<slashes], "https")) { return 400, old; }
+        path := slashes + 3;
+        while path < target.count && target[path] != #char "/" && target[path] != #char "?" { path += 1; }
+        if path == slashes + 3 { return 400, old; }
+        target = target[path..<target.count];
+    }
+    question := str.find_byte(target, #char "?");
+    q.path = target;
+    if question >= 0 {
+        q.path = target[0..<question];
+        q.query = target[question + 1..<target.count];
+    }
+    if q.path.count == 0 { q.path = "/"; }
+    return 0, old;
+}
+
+// Reads the body of request q: 0, or the status that says what is wrong with it, or
+// -1 when the connection broke.
+read_request_body :: (w: *Worker, q: *Request, body: *Bytes, old: bool) -> s64 {
+    kind, size := body_kind(q.headers);
+    if kind == .BAD || (kind == .CHUNKS && old) { return 400; }
+    if kind == .UNKNOWN { return 501; }
+    if kind == .NONE { return 0; }
+    if kind == .SIZE && size > w.server.body_most { return 413; }
+    if !old && same_name(header(q.headers, "Expect"), "100-continue") && w.stream.start == w.stream.end {
+        if stream_send(*w.stream, "HTTP/1.1 100 Continue\r\n\r\n") != .NONE { return -1; }
+    }
+    error := read_body(*w.stream, kind, size, w.server.body_most, body);
+    if error == .NONE { return 0; }
+    if error == .TOO_LONG { return 413; }
+    if error == .TIMED_OUT { return 408; }
+    if error == .BAD_ANSWER { return 400; }
+    return -1;
+}
+
+// Answers what is no good request, and ends the connection: where the next request
+// starts is not known.
+refuse :: (w: *Worker, status: s64) {
+    r: Response;
+    r.headers.allocator = context.temp_allocator;
+    r.status = status;
+    r.body = status_text(status);
+    set_header(*r.headers, "Content-Type", "text/plain");
+    w.stream.socket.time_end = net.end_of(math.min(w.server.timeout_ms, 5000));
+    set_date(w, time.monotonic_ns());
+    if send_answer(w, *r, false, false, false) { linger(*w.stream); }
+    reset_temp();
+}
+
+// Sends the answer r. True when that worked.
+send_answer :: (w: *Worker, r: *Response, only_head: bool, more: bool, old: bool) -> bool {
+    good := r.status >= 200 && r.status <= 999;
+    for h in r.headers { good = good && is_name(h.name) && is_value(h.value); }
+    if !good {
+        // The handler made something that is no answer.
+        r.status = 500;
+        r.headers.count = 0;
+        r.body = "";
+    }
+    b := *w.out;
+    b.count = 0;
+    bytes_add(b, "HTTP/1.1 ");
+    put_number(b, r.status);
+    bytes_add(b, " ");
+    bytes_add(b, status_text(r.status));
+    bytes_add(b, "\r\nDate: ");
+    bytes_add(b, string{*w.date_text[0], 29});
+    bytes_add(b, "\r\n");
+    for h in r.headers {
+        if same_name(h.name, "Content-Length") || same_name(h.name, "Transfer-Encoding") || same_name(h.name, "Connection") || same_name(h.name, "Date") { continue; }
+        put_header(b, h.name, h.value);
+    }
+    if !more { put_header(b, "Connection", "close"); }
+    if more && old { put_header(b, "Connection", "keep-alive"); }
+    has_body := r.status != 204 && r.status != 304;
+    if has_body {
+        bytes_add(b, "Content-Length: ");
+        put_number(b, r.body.count);
+        bytes_add(b, "\r\n");
+    }
+    bytes_add(b, "\r\n");
+    if only_head { has_body = false; }
+    // A small body goes with the head, in one packet.
+    if has_body && r.body.count <= 32768 {
+        bytes_add(b, r.body);
+        has_body = false;
+    }
+    if stream_send(*w.stream, string{b.data, b.count}) != .NONE { return false; }
+    return !has_body || stream_send(*w.stream, r.body) == .NONE;
+}
+
+// Makes the text of the date, as in "Sun, 06 Nov 1994 08:49:37 GMT", once a second. now
+// is the time of time.monotonic_ns.
+set_date :: (w: *Worker, now: s64) {
+    if now < w.date_end { return; }
+    ns := time.now_ns();
+    second := ns / 1000000000;
+    w.date_end = now + 1000000000 - ns % 1000000000;
+    d := time.date_at(second);
+    p := *w.date_text[0];
+    day := 3 * ((second / 86400 + 4) % 7);
+    copy_text(p, "SunMonTueWedThuFriSat"[day..<day + 3]);
+    copy_text(*p[3], ", 00 ");
+    month := 3 * (d.month - 1);
+    copy_text(*p[8], "JanFebMarAprMayJunJulAugSepOctNovDec"[month..<month + 3]);
+    copy_text(*p[11], " 0000 00:00:00 GMT");
+    put_digits(*p[5], d.day);
+    put_digits(*p[12], d.year / 100);
+    put_digits(*p[14], d.year % 100);
+    put_digits(*p[17], d.hour);
+    put_digits(*p[20], d.minute);
+    put_digits(*p[23], d.second);
+}
+
+copy_text :: (p: *u8, s: string) {
+    for c, k in s { p[k] = c; }
+}
+
+put_digits :: (p: *u8, n: s64) {
+    p[0] = cast(u8) (48 + n / 10);
+    p[1] = cast(u8) (48 + n % 10);
+}
+
+// Says that nothing more comes, and takes what the client still sends for a moment:
+// with a close right away, the system could throw away the answer.
+linger :: (s: *Stream) {
+    if net.end_send(s.socket) != .NONE { return; }
+    s.socket.time_end = net.end_of(LINGER_MS);
+    while true {
+        n, error := stream_receive(s, string{s.buffer, s.room});
+        if error != .NONE || n == 0 { return; }
+    }
+}

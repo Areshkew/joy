@@ -1,0 +1,336 @@
+// The client: sends a request and gives the answer.
+
+// Keeps connections open for the next request to the same server, which makes that a lot
+// faster. One thread at a time may use a client. close_client ends it.
+Client :: struct {
+    timeout_ms: s64 = 30000;        // for a request with all of its answer; 0 for no limit
+    body_most: s64 = 0x10000000;    // bytes of the body of an answer
+    redirects: s64 = 10;            // how many times an answer may say to go somewhere else
+    idle: [..]*Connection;          // the connections that wait for a request
+}
+
+IDLE_MOST :: 8;                 // connections that a client keeps
+IDLE_NS :: 60000000000;         // and how long
+
+// The answer to a GET for url: free_response frees it. error is .NONE for every answer
+// that came, also for one with the status 404.
+get :: (url: string, timeout_ms: s64 = 30000) -> Response, Error {
+    c: Client;
+    c.timeout_ms = timeout_ms;
+    q: Request;
+    q.url = url;
+    r, error := send(*c, q);
+    close_client(*c);
+    return r, error;
+}
+
+// Sends request q and gives the answer, which free_response frees. It goes to where the
+// answer says that the page is now (a redirect). A body that came as gzip or deflate is
+// unpacked, unless q has the header Accept-Encoding. The size and the coding of the
+// body, and Host, are not for q to say. A POST or PATCH fails with RESET when the server
+// closes a connection that c kept at the same moment; all else is sent again then.
+send :: (c: *Client, q: Request) -> Response, Error {
+    none: Response;
+    none.status = 0;
+    url, ok := parse_url(q.url);
+    if !ok { return none, .BAD_URL; }
+    first := str.copy(url.text);
+    defer free(first.data);
+    now := q;
+    if now.method.count == 0 { now.method = "GET"; }
+    time_end := net.end_of(c.timeout_ms);
+    left := c.redirects;
+    while true {
+        r, error := exchange(c, *now, *url, same_server(first, *url), time_end);
+        if error != .NONE {
+            free_url(*url);
+            return none, error;
+        }
+        place := header(r.headers, "Location");
+        moved := r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308;
+        if !moved || place.count == 0 || c.redirects == 0 {
+            r.url = url.text;
+            return r, .NONE;
+        }
+        next: Url;
+        next, ok = parse_url(place, *url);
+        // After these a page that got a form is asked for as any other.
+        if (r.status == 303 && !str.equal(now.method, "HEAD")) || (r.status <= 302 && str.equal(now.method, "POST")) {
+            now.method = "GET";
+            now.body = "";
+        }
+        free_response(*r);
+        free_url(*url);
+        if !ok { return none, .BAD_ANSWER; }
+        url = next;
+        if left == 0 {
+            free_url(*url);
+            return none, .TOO_MANY_REDIRECTS;
+        }
+        left -= 1;
+    }
+    return none, .OTHER;
+}
+
+free_response :: (r: *Response) {
+    if r.head.data != null { free(r.head.data); }
+    if r.body.data != null { free(r.body.data); }
+    if r.url.data != null { free(r.url.data); }
+    array_free(*r.headers);
+    none: Response;
+    r.* = none;
+}
+
+// Closes all connections of c.
+close_client :: (c: *Client) {
+    for x in c.idle { close_connection(x); }
+    array_free(*c.idle);
+}
+
+#private
+
+Connection :: struct {
+    stream: Stream;
+    server: string;     // "http://example.com:80"
+    since: s64;         // when its last answer came
+}
+
+close_connection :: (x: *Connection) {
+    close_stream(*x.stream);
+    a := runtime_context.allocator;
+    a.proc(.FREE, 0, 0, x.server.data, a.data);
+    a.proc(.FREE, 0, 0, cast(*u8) x, a.data);
+}
+
+// Is url for the same scheme, name and port as the URL first?
+same_server :: (first: string, url: *Url) -> bool {
+    a, ok := parse_url(first);
+    defer free_url(*a);
+    return str.equal(a.scheme, url.scheme) && str.equal(a.host, url.host) && a.port == url.port;
+}
+
+// Sends q to url, and gives what comes back. known says that q was meant for this server,
+// and not for one that sent us here: only then it gets passwords.
+exchange :: (c: *Client, q: *Request, url: *Url, known: bool, time_end: s64) -> Response, Error {
+    r: Response;
+    if str.starts_with(url.scheme, "ws") { return r, .BAD_URL; }
+    if str.equal(url.scheme, "https") { return r, .NOT_SUPPORTED; }
+    message: Bytes;
+    message.allocator = context.allocator;
+    defer bytes_free(*message);
+    if !write_request(*message, q, url, known) { return r, .BAD_REQUEST; }
+
+    x := idle_connection(c, url);
+    while true {
+        used := x != null;
+        error := Error.NONE;
+        if !used {
+            x, error = new_connection(url, time_end);
+            if error != .NONE { return r, error; }
+        }
+        x.stream.socket.time_end = time_end;
+        sent := stream_send(*x.stream, string{message.data, message.count});
+        // Also when that failed: a server can answer before it has all.
+        came := false;
+        more := false;
+        came, more, error = read_answer(c, q, *x.stream, *r);
+        if error == .NONE {
+            keep_connection(c, x, more && sent == .NONE);
+            return r, .NONE;
+        }
+        close_connection(x);
+        free_response(*r);
+        x = null;
+        // A connection that was kept can be closed by the server at any time. What asks
+        // for the same thing twice does no harm then.
+        again := used && !came && error != .TIMED_OUT && !str.equal(q.method, "POST") && !str.equal(q.method, "PATCH");
+        if again { continue; }
+        if sent != .NONE && error == .RESET { error = sent; }
+        return r, error;
+    }
+    return r, .OTHER;
+}
+
+// An open connection to the server of url that c has, or null.
+idle_connection :: (c: *Client, url: *Url) -> *Connection {
+    server := server_of(url);
+    k := c.idle.count;
+    while k > 0 {
+        k -= 1;
+        x := c.idle[k];
+        handles: [1]s64;
+        handles[0] = x.stream.socket.handle;
+        old := time.monotonic_ns() - x.since > IDLE_NS;
+        if !old && !str.equal(x.server, server) { continue; }
+        for i in k..<c.idle.count - 1 { c.idle[i] = c.idle[i + 1]; }
+        c.idle.count -= 1;
+        // Something to receive before a request is sent is the end of the connection.
+        if !old && net.system_wait(handles, false, 0) == -1 { return x; }
+        close_connection(x);
+    }
+    return null;
+}
+
+server_of :: (url: *Url) -> string {
+    b: str.Builder;
+    b.bytes.allocator = context.temp_allocator;
+    str.append(*b, url.scheme);
+    str.append(*b, "://");
+    str.append(*b, url.host);
+    str.append(*b, ":");
+    str.append_int(*b, cast(s64) url.port);
+    return str.to_string(*b);
+}
+
+new_connection :: (url: *Url, time_end: s64) -> *Connection, Error {
+    left := net.ms_left(time_end);
+    if left == 0 { return null, .TIMED_OUT; }
+    host := url.host;
+    if host[0] == #char "[" { host = host[1..<host.count - 1]; }
+    socket, error := net.connect(host, url.port, math.max(left, 0));
+    if error != .NONE { return null, net_error(error); }
+    a := runtime_context.allocator;
+    x := cast(*Connection) str.allocate(a, size_of(Connection));
+    x.server = str.copy(server_of(url), a);
+    open_stream(*x.stream, socket);
+    return x, .NONE;
+}
+
+// Keeps x for the next request, or closes it when more is false.
+keep_connection :: (c: *Client, x: *Connection, more: bool) {
+    // Bytes that nobody asked for are no answer to the next request.
+    if !more || x.stream.start < x.stream.end {
+        close_connection(x);
+        return;
+    }
+    x.since = time.monotonic_ns();
+    x.stream.keep = 0;
+    if c.idle.count == IDLE_MOST {
+        close_connection(c.idle[0]);
+        for k in 0..<IDLE_MOST - 1 { c.idle[k] = c.idle[k + 1]; }
+        c.idle.count -= 1;
+    }
+    array_add(*c.idle, x);
+}
+
+// Writes q for url to b. False when it has bytes that it cannot have.
+write_request :: (b: *Bytes, q: *Request, url: *Url, known: bool) -> bool {
+    if !is_name(q.method) || str.equal(q.method, "CONNECT") { return false; }
+    bytes_add(b, q.method);
+    bytes_add(b, " ");
+    bytes_add(b, url.path);
+    if url.query.count > 0 {
+        bytes_add(b, "?");
+        bytes_add(b, url.query);
+    }
+    bytes_add(b, " HTTP/1.1\r\nHost: ");
+    bytes_add(b, url.host);
+    if cast(s64) url.port != usual_port(url.scheme) {
+        bytes_add(b, ":");
+        put_number(b, cast(s64) url.port);
+    }
+    bytes_add(b, "\r\n");
+    for h in q.headers {
+        if !is_name(h.name) || !is_value(h.value) { return false; }
+        if same_name(h.name, "Host") || same_name(h.name, "Content-Length") || same_name(h.name, "Transfer-Encoding") { continue; }
+        if !known && (same_name(h.name, "Authorization") || same_name(h.name, "Cookie") || same_name(h.name, "Proxy-Authorization")) { continue; }
+        put_header(b, h.name, h.value);
+    }
+    if header(q.headers, "User-Agent").count == 0 { put_header(b, "User-Agent", "joy"); }
+    if header(q.headers, "Accept-Encoding").count == 0 { put_header(b, "Accept-Encoding", "gzip, deflate"); }
+    if (url.user.count > 0 || url.password.count > 0) && header(q.headers, "Authorization").count == 0 {
+        t := context.temp_allocator;
+        who: Bytes;
+        who.allocator = t;
+        bytes_add(*who, unescape(url.user, t));
+        bytes_add(*who, ":");
+        bytes_add(*who, unescape(url.password, t));
+        bytes_add(b, "Authorization: Basic ");
+        bytes_add(b, base64.encode(string{who.data, who.count}, t));
+        bytes_add(b, "\r\n");
+    }
+    if q.body.count > 0 || str.equal(q.method, "POST") || str.equal(q.method, "PUT") || str.equal(q.method, "PATCH") {
+        bytes_add(b, "Content-Length: ");
+        put_number(b, q.body.count);
+        bytes_add(b, "\r\n");
+    }
+    bytes_add(b, "\r\n");
+    bytes_add(b, q.body);
+    return true;
+}
+
+// Reads the answer to q into r. Also gives whether anything of it came, and whether the
+// connection can take another request.
+read_answer :: (c: *Client, q: *Request, s: *Stream, r: *Response) -> bool, bool, Error {
+    head := "";
+    error := Error.NONE;
+    old := false;
+    came := false;
+    times := 0;
+    while true {
+        head, error = read_head(s);
+        if error != .NONE { return came || s.start < s.end, false, error; }
+        came = true;
+        r.status, old = read_status(head);
+        if r.status == 0 { return true, false, .BAD_ANSWER; }
+        // 100 to 199 is only news: the answer follows.
+        if r.status >= 200 { break; }
+        times += 1;
+        if r.status == 101 || times > 100 { return true, false, .BAD_ANSWER; }
+    }
+    r.head = str.copy(head);
+    error = read_headers(r.head, *r.headers, true);
+    if error != .NONE { return true, false, error; }
+
+    kind, size := body_kind(r.headers);
+    if kind == .BAD || kind == .UNKNOWN || (kind == .CHUNKS && old) { return true, false, .BAD_ANSWER; }
+    if kind == .NONE { kind = .END; }
+    if r.status == 204 || r.status == 304 || str.equal(q.method, "HEAD") { kind = .NONE; }
+    body: Bytes;
+    body.allocator = context.allocator;
+    error = read_body(s, kind, size, c.body_most, *body);
+    r.body = string{body.data, body.count};
+    if error != .NONE { return true, false, error; }
+    coding := header(r.headers, "Content-Encoding");
+    if r.body.count > 0 && header(q.headers, "Accept-Encoding").count == 0 {
+        error = unpack_body(r, coding, c.body_most);
+        if error != .NONE { return true, false, error; }
+    }
+    connection := header(r.headers, "Connection");
+    more := kind != .END && !has_value(connection, "close") && (!old || has_value(connection, "keep-alive"));
+    if has_value(header(q.headers, "Connection"), "close") { more = false; }
+    return true, more, .NONE;
+}
+
+// The status in the first line of head, "HTTP/1.1 200 OK", or 0 when it is another line;
+// and whether it is of HTTP/1.0.
+read_status :: (head: string) -> s64, bool {
+    line := head[0..<str.find_byte(head, 13)];
+    if line.count < 12 || !str.starts_with(line, "HTTP/1.") || !is_digit(line[7]) || line[8] != 32 { return 0, false; }
+    if line.count > 12 && line[12] != 32 { return 0, false; }
+    status := 0;
+    for c in line[9..<12] {
+        if !is_digit(c) { return 0, false; }
+        status = 10 * status + cast(s64) c - 48;
+    }
+    if status < 100 || !is_value(line) { return 0, false; }
+    return status, line[7] == #char "0";
+}
+
+// Unpacks the body of r, which has the given coding.
+unpack_body :: (r: *Response, coding: string, most: s64) -> Error {
+    format := compress.Format.GZIP;
+    if same_name(coding, "deflate") {
+        format = .ZLIB;
+    } else if !same_name(coding, "gzip") && !same_name(coding, "x-gzip") {
+        return .NONE;
+    }
+    body, error := compress.unpack(r.body, format, most);
+    // Some servers leave out what zlib puts around the data.
+    if error == .BROKEN && format == .ZLIB { body, error = compress.unpack(r.body, .DEFLATE, most); }
+    if error == .TOO_LONG { return .TOO_LONG; }
+    if error != .NONE { return .BAD_ANSWER; }
+    free(r.body.data);
+    r.body = body;
+    return .NONE;
+}

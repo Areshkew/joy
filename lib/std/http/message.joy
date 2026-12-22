@@ -1,0 +1,252 @@
+// What a message looks like: a head, which is a first line and headers, and a body
+// (RFC 9112).
+
+HEAD_MOST :: 65536;         // bytes of a head
+HEADERS_MOST :: 200;
+LINE_MOST :: 4096;          // bytes of a line with the size of a chunk
+EXTRA_MOST :: 65536;        // bytes around the chunks of a body, more than the body has
+
+// Which bytes a name has (RFC 9110, 5.6.2): 1 for those, and 0 for others.
+NAME_BYTES :: #run make_name_bytes();
+
+make_name_bytes :: () -> []u8 {
+    list: [..]u8;
+    for c in 0..<256 {
+        b := cast(u8) c;
+        good := is_letter(b) || is_digit(b) || str.find_byte("!#$%&'*+-.^_`|~", b) >= 0;
+        if good { array_add(*list, 1); } else { array_add(*list, 0); }
+    }
+    return list;
+}
+
+is_name :: (s: string) -> bool {
+    good := NAME_BYTES.data;
+    for c in s {
+        if good[c] == 0 { return false; }
+    }
+    return s.count > 0;
+}
+
+// Can a header have the value s?
+is_value :: (s: string) -> bool {
+    for c in s {
+        if (c < 0x20 && c != 9) || c == 0x7F { return false; }
+    }
+    return true;
+}
+
+// Are a and b the same but for small and large letters?
+same_name :: (a: string, b: string) -> bool {
+    if a.count != b.count { return false; }
+    for k in 0..<a.count {
+        if a[k] != b[k] && lower(a[k]) != lower(b[k]) { return false; }
+    }
+    return true;
+}
+
+// The end of the values that s has, with "," between them: is value one of them?
+has_value :: (s: string, value: string) -> bool {
+    at := 0;
+    while at <= s.count {
+        end := str.find_from(s, ",", at);
+        if end < 0 { end = s.count; }
+        if same_name(trim_value(s[at..<end]), value) { return true; }
+        at = end + 1;
+    }
+    return false;
+}
+
+trim_value :: (s: string) -> string {
+    start := 0;
+    end := s.count;
+    while start < end && (s[start] == 32 || s[start] == 9) { start += 1; }
+    while end > start && (s[end - 1] == 32 || s[end - 1] == 9) { end -= 1; }
+    return s[start..<end];
+}
+
+// Waits for a whole head, and gives its text: all lines with their ends, but for the
+// empty one after them. It stays in the buffer of s while a body is read.
+read_head :: (s: *Stream) -> string, Error {
+    s.keep = 0;
+    if s.start == s.end {
+        s.start = 0;
+        s.end = 0;
+    }
+    at := s.start;
+    line := at;                 // where the line that at is in starts
+    while true {
+        while at < s.end && s.buffer[at] != 10 { at += 1; }
+        if at < s.end {
+            if at == line || s.buffer[at - 1] != 13 { return "", .BAD_ANSWER; }
+            at += 1;
+            if at - line == 2 && line > s.start { break; }
+            if at - line == 2 { s.start = at; }     // empty lines before a message have no meaning
+            line = at;
+            continue;
+        }
+        if at - s.start > HEAD_MOST { return "", .TOO_LONG; }
+        before := s.start;
+        error := stream_more(s);
+        if error != .NONE { return "", error; }
+        at -= before - s.start;
+        line -= before - s.start;
+    }
+    if at - s.start > HEAD_MOST { return "", .TOO_LONG; }
+    start := s.start;
+    stream_room(s, at + STREAM_ROOM);
+    s.keep = at;
+    s.start = at;
+    return string{*s.buffer[start], line - start}, .NONE;
+}
+
+// Puts the headers of head, from its second line on, in list. With mend, a value
+// that goes on in the next line is one value, as a client has to take it.
+read_headers :: (head: string, list: *[..]Header, mend: bool) -> Error {
+    good := NAME_BYTES.data;
+    d := head.data;
+    at := str.find_byte(head, 10) + 1;
+    if mend {
+        for k in at + 2..<head.count {
+            if d[k - 1] == 10 && (d[k] == 32 || d[k] == 9) {
+                d[k - 1] = 32;
+                d[k - 2] = 32;
+            }
+        }
+    }
+    while at < head.count {
+        start := at;
+        while good[d[at]] != 0 { at += 1; }
+        if at == start || d[at] != #char ":" { return .BAD_ANSWER; }
+        if list.count == HEADERS_MOST { return .TOO_LONG; }
+        h: Header;
+        h.name = string{*d[start], at - start};
+        at += 1;
+        start = at;
+        while d[at] >= 0x20 && d[at] != 0x7F || d[at] == 9 { at += 1; }
+        if d[at] != 13 || d[at + 1] != 10 { return .BAD_ANSWER; }
+        h.value = trim_value(string{*d[start], at - start});
+        array_add(list, h);
+        at += 2;
+    }
+    return .NONE;
+}
+
+// How a body ends.
+BodyKind :: enum u8 {
+    NONE;           // there is no body
+    SIZE;           // after a number of bytes
+    CHUNKS;         // after a chunk of size 0
+    END;            // when the connection ends: only of an answer
+    BAD;            // two programs could read this in two ways
+    UNKNOWN;        // a way that nobody knows
+}
+
+// How the body of a message with these headers ends, and its size for SIZE. With no
+// word on it, it is NONE.
+body_kind :: (list: []Header) -> BodyKind, s64 {
+    kind := BodyKind.NONE;
+    size := 0;
+    for h in list {
+        if same_name(h.name, "Content-Length") {
+            if kind != .NONE || h.value.count == 0 || h.value.count > 18 { return .BAD, 0; }
+            for c in h.value {
+                if !is_digit(c) { return .BAD, 0; }
+                size = 10 * size + cast(s64) c - 48;
+            }
+            kind = .SIZE;
+        }
+        if same_name(h.name, "Transfer-Encoding") {
+            if kind != .NONE { return .BAD, 0; }
+            kind = .CHUNKS;
+            if !same_name(h.value, "chunked") { kind = .UNKNOWN; }
+        }
+    }
+    return kind, size;
+}
+
+// Adds a body of the given kind, at most most bytes, to b.
+read_body :: (s: *Stream, kind: BodyKind, size: s64, most: s64, b: *Bytes) -> Error {
+    if kind == .SIZE {
+        if size > most { return .TOO_LONG; }
+        return stream_take(s, b, size);
+    }
+    if kind == .CHUNKS { return read_chunks(s, most, b); }
+    if kind == .END {
+        while true {
+            if b.count + s.end - s.start > most { return .TOO_LONG; }
+            error := stream_take(s, b, s.end - s.start);
+            if error == .NONE { error = stream_more(s); }
+            if error == .RESET { return .NONE; }
+            if error != .NONE { return error; }
+        }
+    }
+    return .NONE;
+}
+
+// A body in chunks: for each its size in hex on a line, its bytes, and the end of a
+// line. After the last, of size 0, there can be headers, which nobody asked for.
+read_chunks :: (s: *Stream, most: s64, b: *Bytes) -> Error {
+    extra := 0;
+    while true {
+        line, error := stream_line(s, LINE_MOST);
+        if error != .NONE { return error; }
+        extra += line.count;
+        if extra > EXTRA_MOST + b.count { return .TOO_LONG; }
+        size, ok := chunk_size(line);
+        if !ok { return .BAD_ANSWER; }
+        if size == 0 { break; }
+        if size > most - b.count { return .TOO_LONG; }
+        error = stream_take(s, b, size);
+        if error != .NONE { return error; }
+        line, error = stream_line(s, 1);
+        if error == .TOO_LONG || line.count > 0 { return .BAD_ANSWER; }
+        if error != .NONE { return error; }
+    }
+    lines := 0;
+    while true {
+        line, error := stream_line(s, LINE_MOST);
+        if error != .NONE { return error; }
+        if line.count == 0 { return .NONE; }
+        extra += line.count;
+        lines += 1;
+        if lines > HEADERS_MOST || extra > EXTRA_MOST + b.count { return .TOO_LONG; }
+        colon := str.find_byte(line, #char ":");
+        if colon < 0 || !is_name(line[0..<colon]) || !is_value(line) { return .BAD_ANSWER; }
+    }
+    return .NONE;
+}
+
+// The size in the line before a chunk. What is after a ";" has no meaning here.
+chunk_size :: (line: string) -> s64, bool {
+    n := 0;
+    k := 0;
+    while k < line.count && hex_digit(line[k]) >= 0 {
+        n = 16 * n + hex_digit(line[k]);
+        k += 1;
+    }
+    if k == 0 || k > 15 { return 0, false; }
+    rest := trim_value(line[k..<line.count]);
+    if k < line.count && (rest.count == 0 || rest[0] != #char ";") { return 0, false; }
+    return n, is_value(rest);
+}
+
+// Adds a header to a message that goes out.
+put_header :: (b: *Bytes, name: string, value: string) {
+    bytes_add(b, name);
+    bytes_add(b, ": ");
+    bytes_add(b, value);
+    bytes_add(b, "\r\n");
+}
+
+put_number :: (b: *Bytes, n: s64) {
+    digits: [20]u8;
+    k := 20;
+    left := n;
+    while true {
+        k -= 1;
+        digits[k] = cast(u8) (48 + left % 10);
+        left = left / 10;
+        if left == 0 { break; }
+    }
+    bytes_add(b, string{*digits[k], 20 - k});
+}
