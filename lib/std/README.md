@@ -527,7 +527,7 @@ The system does the work: SChannel on Windows, Network.framework on macOS, and O
 | `receive` | Receives bytes; gives how many and an error. 0 and no error is the end. An end that the server did not announce is `RESET`. | `n, error := tls.receive(c, buffer)` |
 | `send` | Sends all of a string. | `error := tls.send(c, "hello")` |
 | `wait` | Waits until there is something to receive, at most some milliseconds; gives a bool. | `if tls.wait(c, 100) { }` |
-| `finish` | Tells the server that nothing more is sent, and waits until it ends too, at most some milliseconds; gives an error. The server has all bytes then. | `error := tls.finish(c, 1000)` |
+| `finish` | Tells the server that nothing more is sent, and waits until it has all bytes, at most some milliseconds; gives an error. | `error := tls.finish(c, 1000)` |
 | `close` | Closes a connection and frees it. The server can miss the last bytes without a `finish` before. | `tls.close(c)` |
 | `Connection` | A connection. `socket` has its time limits, as in `net`. | `c.socket.timeout_ms = 5000;` |
 | `Error` | Why a call failed: the errors of `net`, and `UNTRUSTED`, `EXPIRED`, `WRONG_NAME` and `BAD_TLS`. | `if error == .EXPIRED { }` |

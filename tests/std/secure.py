@@ -217,8 +217,10 @@ def main():
     if sys.platform == "win32" and sys.getwindowsversion().build < 20348:
         newest = "TLSv1.2"
 
-    # Network.framework does not tell an end that the server did not announce from another.
-    cut = "NONE" if sys.platform == "darwin" else "RESET"
+    # Network.framework does not tell an end that the server did not announce from another,
+    # and gives no end at all after that of the client.
+    mac = sys.platform == "darwin"
+    cut = "NONE" if mac else "RESET"
 
     def refused(*chain):
         return Server(context(chain), nothing)
@@ -230,7 +232,7 @@ def main():
         # what, name, server, what the program says, what the server saw (None: anything)
         ("echo", "localhost", first, "NONE %d NONE" % BYTES, [newest, "end"]),
         ("finish", "localhost", Server(x, late), "NONE NONE", [newest, 3000000]),
-        ("stay", "localhost", Server(x, stay), "NONE TIMED_OUT", None),
+        ("stay", "localhost", Server(x, stay), "NONE NONE" if mac else "NONE TIMED_OUT", None),
         ("both", "localhost", Server(x, echo_now), "NONE 3000000 NONE", [newest, "end"]),
         ("wait", "localhost", Server(x, wait), "NONE false true 1 true 0 NONE", None),
         ("open", "LOCALHOST.", Server(x, nothing), "NONE", [newest, "end"]),
@@ -260,7 +262,7 @@ def main():
         ("read", "localhost", by_hand(x, lambda a, b: [a, flip(b, 9)]), "NONE first BAD_TLS", None),
         ("read", "localhost", by_hand(x, lambda a, b: [b, a]), "NONE BAD_TLS", None),
         ("read", "localhost", by_hand(x, lambda a, b: [a, a]), "NONE first BAD_TLS", None),
-        ("web", "localhost", pages, " NONE size NONE size NONE end NONE end RESET  %s NONE size NONE size NONE size" % ("NONE cut" if cut == "NONE" else "RESET "), None),
+        ("web", "localhost", pages, " NONE size NONE size NONE end NONE end RESET  %s NONE size NONE size NONE size" % ("NONE cut" if mac else "RESET "), None),
         ("talk", "localhost", Server(x, talk), " NONE HELLO NONE RESET 1000", [newest, b"hello"]),
         ("web", "localhost", refused(lonely), " UNTRUSTED " * 9, None),
         # Last, as SChannel tries only TLS 1.2 with a name that had nothing better.
@@ -273,6 +275,7 @@ def main():
             cases.append(("open", "::1", Server(x, nothing, socket.AF_INET6), "NONE", [newest, "end"]))
         except OSError:
             pass        # this computer has no IPv6
+    cases.append(("quit", "localhost", Server(older, late), "NONE NONE", ["TLSv1.2", 3000000]))
 
     roots = os.path.join(FOLDER.name, "roots.pem")
     with open(roots, "w") as f:
@@ -281,7 +284,7 @@ def main():
     for what, name, server, _, _ in cases:
         args += [what, name, str(server.port)]
     r = subprocess.run(words + args, capture_output=True, timeout=100)
-    time.sleep(0.2)
+    time.sleep(1)           # the last server may still read
     problems = []
     if r.returncode or r.stderr:
         problems.append("exit code %d: %s" % (r.returncode, r.stderr.decode()[-1500:]))
