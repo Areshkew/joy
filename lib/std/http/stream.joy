@@ -3,27 +3,42 @@
 // Bytes that came wait in buffer until they are used. The first keep bytes of buffer
 // are the head of the message that is worked on, and stay where they are.
 Stream :: struct {
-    socket: net.Socket;
+    socket: *net.Socket;    // own, or that of secure: it has the time limits
+    own: net.Socket;
+    secure: Secure;
     buffer: *u8;
     room: s64;
     keep: s64;
     start: s64;         // the bytes from start to end are not used yet
     end: s64;
     stops: *bool;       // of a server: true when it has to end
+    ended: bool;        // the other end said that nothing more comes
     taken: bool;        // no more HTTP comes here: std/websocket has it
+}
+
+// A connection with TLS, or null, and what std/tls does with it. The procedures are values
+// that only a client sets, so a program that is only a server has no TLS in it.
+Secure :: struct {
+    connection: *tls.Connection;
+    receive: (*tls.Connection, []u8, *Error) -> s64;
+    send: (*tls.Connection, string) -> tls.Error;
+    wait: (*tls.Connection, s64) -> bool;
+    end_send: (*tls.Connection) -> tls.Error;
+    close: (*tls.Connection);
 }
 
 LINGER_MS :: 1000;      // how long the other end has to take the last bytes before a close
 STREAM_ROOM :: 8192;    // at first, and always free after a head: more than any line then
 
 open_stream :: (s: *Stream, socket: net.Socket) {
-    s.socket = socket;
+    s.own = socket;
+    s.socket = *s.own;
     s.buffer = str.allocate(runtime_context.allocator, STREAM_ROOM);
     s.room = STREAM_ROOM;
 }
 
 close_stream :: (s: *Stream) {
-    net.close(s.socket);
+    if s.secure.connection != null { s.secure.close(s.secure.connection); } else { net.close(s.own); }
     a := runtime_context.allocator;
     if s.buffer != null { a.proc(.FREE, 0, 0, s.buffer, a.data); }
     none: Stream;
@@ -43,7 +58,10 @@ stream_more :: (s: *Stream) -> Error {
         }
     }
     n, error := stream_receive(s, string{*s.buffer[s.end], s.room - s.end});
-    if error == .NONE && n == 0 { return .RESET; }
+    if error == .NONE && n == 0 {
+        s.ended = true;
+        return .RESET;
+    }
     s.end += n;
     return error;
 }
@@ -63,16 +81,21 @@ stream_room :: (s: *Stream, n: s64) {
 // an error or the end. False when nothing came.
 stream_wait :: (s: *Stream, ms: s64) -> bool {
     if s.start < s.end { return true; }
+    if s.secure.connection != null { return s.secure.wait(s.secure.connection, ms); }
     handles: [1]s64;
-    handles[0] = s.socket.handle;
+    handles[0] = s.own.handle;
     return net.system_wait(handles, false, ms) != -1;
 }
 
 // Says that nothing more comes, and takes what the other end still sends for a moment:
 // with a close right away, the system could throw away the last bytes that were sent.
 stream_linger :: (s: *Stream) {
-    if net.end_send(s.socket) != .NONE { return; }
     s.socket.time_end = net.end_of(LINGER_MS);
+    if s.secure.connection != null {
+        if s.secure.end_send(s.secure.connection) != .NONE { return; }
+    } else if net.end_send(s.own) != .NONE {
+        return;
+    }
     while true {
         n, error := stream_receive(s, string{s.buffer, s.room});
         if error != .NONE || n == 0 { return; }
@@ -81,12 +104,18 @@ stream_linger :: (s: *Stream) {
 
 // Receives into place. 0 is the end.
 stream_receive :: (s: *Stream, place: string) -> s64, Error {
-    n, error := net.receive(s.socket, place);
+    if s.secure.connection != null {
+        problem: Error;
+        k := s.secure.receive(s.secure.connection, place, *problem);
+        return k, problem;
+    }
+    n, error := net.receive(s.own, place);
     return n, net_error(error);
 }
 
 stream_send :: (s: *Stream, data: string) -> Error {
-    return net_error(net.send(s.socket, data));
+    if s.secure.connection != null { return tls_error(s.secure.send(s.secure.connection, data)); }
+    return net_error(net.send(s.own, data));
 }
 
 // The next line, without its "\r\n", which is of use until the next call. It is

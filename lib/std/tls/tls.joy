@@ -1,0 +1,167 @@
+// std/tls: connections that nobody on the way can read or change (TLS 1.2 and 1.3). The
+// server must show a certificate for its name that this system trusts.
+//
+//     c, error := tls.connect("example.com", 443, 5000);
+//     if error == .NONE {
+//         tls.send(c, "GET / HTTP/1.0\r\n\r\n");
+//         n: s64;
+//         n, error = tls.receive(c, buffer);
+//         tls.close(c);
+//     }
+//
+// The system does the work: SChannel on Windows, Network.framework on macOS, and OpenSSL
+// on Linux. A Linux program that can call connect needs the C library, and looks for
+// OpenSSL (libssl.so.3) at the first connect.
+
+base64 :: #import "std/base64";
+math :: #import "std/math";
+net :: #import "std/net";
+str :: #import "std/str";
+thread :: #import "std/thread";
+
+// Why a call failed. The first ones are those of std/net, in its order.
+Error :: enum u8 {
+    NONE;               // it did not
+    REFUSED;            // nothing listens at the address
+    NO_NAME;            // no computer has this name
+    NO_ANSWER;          // the name servers cannot tell: a later try may work
+    TIMED_OUT;          // the time limit is over
+    UNREACHABLE;        // there is no way to the address
+    RESET;              // the connection broke
+    IN_USE;             // something else listens at the address
+    NOT_ALLOWED;        // this program may not do it, or a firewall says no
+    NOT_SUPPORTED;      // the system has no network, or no OpenSSL
+    NO_ROOM;            // too many open sockets, or no memory
+    TOO_LONG;           // larger than the limit
+    OTHER;
+    UNTRUSTED;          // the certificate of the server is from nobody that is trusted
+    EXPIRED;            // it is not valid any more, or not yet
+    WRONG_NAME;         // it is for another name
+    BAD_TLS;            // the server does not speak TLS, or not in a way that is safe
+}
+
+// What e says, for people.
+error_text :: (e: Error) -> string {
+    if e == .NOT_SUPPORTED { return "no network, or no TLS library"; }
+    if e == .UNTRUSTED { return "certificate from nobody that is trusted"; }
+    if e == .EXPIRED { return "certificate not valid at this time"; }
+    if e == .WRONG_NAME { return "certificate for another name"; }
+    if e == .BAD_TLS { return "no safe TLS with this server"; }
+    return net.error_text(cast(net.Error) cast(s64) e);
+}
+
+// A connection. One thread at a time may receive, while others send.
+Connection :: struct {
+    socket: net.Socket;     // timeout_ms and time_end count for all calls (on macOS it is not open)
+    said_end: bool;
+    system: SystemConnection;
+}
+
+// Connects to the server name, or to an IP address, in at most timeout_ms milliseconds;
+// 0 is for as long as the system tries. roots can have certificates as text (PEM), one
+// after the other, that are trusted in place of those of the system. close frees it.
+connect :: (name: string, port: u16, timeout_ms: s64 = 0, roots: string = "") -> *Connection, Error {
+    if name.count == 0 || name.count > NAME_MOST { return null, .NO_NAME; }
+    list: [..]string;
+    list.allocator = context.temp_allocator;
+    if roots.count > 0 && !read_pem(roots, *list) { return null, .UNTRUSTED; }
+    a := runtime_context.allocator;
+    c := cast(*Connection) str.allocate(a, size_of(Connection));
+    fresh: Connection;
+    c.* = fresh;
+    error := system_connect(c, name, port, timeout_ms, list);
+    if error != .NONE {
+        close(c);
+        return null, error;
+    }
+    return c, .NONE;
+}
+
+// Waits for bytes from the server, and puts what is there in buffer: gives how many bytes
+// it is. 0 with no error means that the server said that no more comes; a connection
+// that ends without that is RESET, as somebody on the way could have cut it.
+receive :: (c: *Connection, buffer: []u8) -> s64, Error {
+    if buffer.count == 0 { return 0, .NONE; }
+    n, error := system_receive(c, buffer);
+    return n, error;
+}
+
+// Sends all of data to the server.
+send :: (c: *Connection, data: string) -> Error {
+    if data.count == 0 { return .NONE; }
+    return system_send(c, data);
+}
+
+// Waits for at most ms milliseconds until receive has something to give, which can also
+// be an error or the end. False when nothing came.
+wait :: (c: *Connection, ms: s64) -> bool { return system_wait(c, ms); }
+
+// Tells the server that nothing more is sent. c can still receive.
+end_send :: (c: *Connection) -> Error {
+    if c.said_end { return .NONE; }
+    c.said_end = true;
+    return system_end_send(c);
+}
+
+// Tells the server that nothing more is sent, if it does not know yet, and frees the
+// connection. No other thread may use c any more.
+close :: (c: *Connection) {
+    c.socket.time_end = net.end_of(CLOSE_MS);
+    end_send(c);
+    system_close(c);
+    a := runtime_context.allocator;
+    a.proc(.FREE, 0, 0, cast(*u8) c, a.data);
+}
+
+NAME_MOST :: 253;
+CLOSE_MS :: 1000;           // how long close waits for a server that takes no bytes
+
+net_error :: (e: net.Error) -> Error { return cast(Error) cast(s64) e; }
+
+// The name that a certificate has for name, which can end with a dot.
+certified_name :: (name: string) -> string {
+    if name[name.count - 1] == #char "." { return name[0..<name.count - 1]; }
+    return name;
+}
+
+// Puts the addresses of names, which have a space between them, at places: gives how many,
+// or 0 when one is not in library. find is the system's dlsym.
+find_all :: (find: (*u8, *u8) -> *u8 #c_abi, library: *u8, names: string, places: **u8) -> s64 {
+    n := 0;
+    at := 0;
+    while at < names.count {
+        end := str.find_from(names, " ", at);
+        if end < 0 { end = names.count; }
+        name: [64]u8;
+        for c, k in names[at..<end] { name[k] = c; }
+        places[n] = find(library, *name[0]);
+        if places[n] == null { return 0; }
+        n += 1;
+        at = end + 1;
+    }
+    return n;
+}
+
+// Puts the bytes of each certificate in text in list, from the temporary allocator. False
+// when there is none, or one that is no base64.
+read_pem :: (text: string, list: *[..]string) -> bool {
+    start := "-----BEGIN CERTIFICATE-----";
+    at := 0;
+    while true {
+        begin := str.find_from(text, start, at);
+        if begin < 0 { return list.count > 0; }
+        begin += start.count;
+        end := str.find_from(text, "-----END CERTIFICATE-----", begin);
+        if end < 0 { return false; }
+        lines: str.Builder;
+        lines.bytes.allocator = context.temp_allocator;
+        for c in text[begin..<end] {
+            if c > 32 { str.append_byte(*lines, c); }
+        }
+        bytes, ok := base64.decode(str.to_string(*lines), context.temp_allocator);
+        if !ok || bytes.count == 0 { return false; }
+        array_add(list, bytes);
+        at = end;
+    }
+    return false;
+}

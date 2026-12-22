@@ -377,7 +377,7 @@ def test_client(words):
     move = lambda status, place: (b"HTTP/1.1 %d Moved\r\nLocation: %s\r\n" % (status, place.encode()) + one(3) + b"\r\nold", False)
     s, url = raw_server([
         (OK + one(2) + b"\r\nhi", False), move(302, "/0"), move(301, "1"), move(303, "0?x#y"), move(307, "./0"), move(308, "//127.0.0.1/../0"),
-        move(302, other_url + "/0"), move(302, "7"), move(302, "http://[/"), move(302, "https://127.0.0.1/"), move(302, "ftp://a/"),
+        move(302, other_url + "/0"), move(302, "7"), move(302, "http://[/"), move(302, "wss://127.0.0.1/"), move(302, "ftp://a/"),
         (b"HTTP/1.1 302 Moved\r\n" + one(0) + b"\r\n", False), (b"HTTP/1.1 303 X\r\nLocation: 0\r\n\r\n", True)])
     port = url.rsplit(":", 1)[1]
     s.answers[5] = move(308, "//127.0.0.1:%s/../0" % port)
@@ -391,7 +391,7 @@ def test_client(words):
     out = fetch(words, 10000, lines)
     ok = ["NONE", "200", url + "/0", "2"]
     want = [ok, ok, ["NONE", "200", url + "/0?x#y", "2"], ok, ok, ["NONE", "200", other_url + "/0", "2"], ok, ["TOO_MANY_REDIRECTS", "0", "", "0"],
-            ["BAD_ANSWER", "0", "", "0"], ["NOT_SUPPORTED", "0", "", "0"], ["BAD_ANSWER", "0", "", "0"], ["NONE", "302", url + "/11", "0"],
+            ["BAD_ANSWER", "0", "", "0"], ["BAD_URL", "0", "", "0"], ["BAD_ANSWER", "0", "", "0"], ["NONE", "302", url + "/11", "0"],
             ["NONE", "200", url + "/0", "0"], ["NONE", "200", url.replace("//", "//me:p%40ss@") + "/0", "2"], ok, ["BAD_REQUEST", "0", "", "0"],
             ["BAD_REQUEST", "0", "", "0"], ["BAD_REQUEST", "0", "", "0"], ["BAD_URL", "0", "", "0"], ["BAD_URL", "0", "", "0"],
             ["NONE", "200", url + "/0?a%20b#c", "2"]]

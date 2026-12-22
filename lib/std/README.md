@@ -99,7 +99,7 @@ Constants: `FNV64_OFFSET`, `FNV64_PRIME`, `FNV32_OFFSET`, `FNV32_PRIME`, `CRC32_
 
 ## http
 
-The web, as a client and as a server, with HTTP/1.1. The body of a request or an answer is in memory at once. A URL with `https` gives the error `NOT_SUPPORTED` for now. WASI has no network, so there only the procedures for URLs, forms and headers are of use.
+The web, as a client and as a server, with HTTP/1.1. The body of a request or an answer is in memory at once. A client can also use `https`, with the certificates that the system trusts (see `tls`). A server speaks only `http`: put one that knows TLS, such as nginx or Caddy, in front of it. WASI has no network, so there only the procedures for URLs, forms and headers are of use.
 
 ```
 r, error := http.get("http://example.com/");
@@ -129,7 +129,7 @@ main :: () -> s64 {
 | `get` | Gives the answer to a GET and an error. The time limit is 30 seconds if left out. | `r, error := http.get("http://example.com/", 5000)` |
 | `send` | Sends a request with a client; gives the answer and an error. | `r, error := http.send(*c, q)` |
 | `free_response` | Frees an answer that came to a client. | `http.free_response(*r)` |
-| `Client` | Keeps connections open for more requests, and has the limits: `timeout_ms`, `body_most`, `redirects`. | `c: http.Client;` |
+| `Client` | Keeps connections open for more requests, and has the limits: `timeout_ms`, `body_most`, `redirects`. `roots` can have own certificates for `https`. | `c: http.Client;` |
 | `close_client` | Closes the connections of a client. | `http.close_client(*c)` |
 | `Request` | The method, URL, headers and body of a request; in a server also `path`, `query` and `from`. | `q.method = "POST";` |
 | `Response` | The status, headers and body of an answer. | `r.status = 404;` |
@@ -144,7 +144,7 @@ main :: () -> s64 {
 | `stop_server` | Ends a server that `start_server` started, after the requests it works on. | `http.stop_server(*s)` |
 | `form_value` | Gives a value of a query or a form, and whether it is there. | `name, ok := http.form_value(q.query, "name")` |
 | `status_text` | Gives the usual text for a status. | `http.status_text(404)` |
-| `Error` | Why a call failed: the errors of `net`, and some more. | `if error == .TIMED_OUT { }` |
+| `Error` | Why a call failed: the errors of `tls`, and some more. | `if error == .TIMED_OUT { }` |
 | `error_text` | Gives an error as text for people. | `http.error_text(error)` |
 | `Url` | A URL in its parts: `scheme`, `user`, `password`, `host`, `port`, `path`, `query`, `fragment`. | `u.host` |
 | `parse_url` | Reads a URL as browsers do; with a page, also a part of a URL as in a link. Gives a bool too. | `u, ok := http.parse_url("../a", *page)` |
@@ -506,9 +506,36 @@ A monotonic clock, the wall clock, and UTC dates.
 | `parse_date` | Reads a date from RFC 3339 text; gives the date and a bool. | `time.parse_date("2026-12-22T09:30:00Z")` |
 | `floor_div` | Divides rounding down, with a positive divisor. | `time.floor_div(-7, 2)` |
 
+## tls
+
+Connections that nobody on the way can read or change, with TLS 1.2 or 1.3, as a client. `http` and `websocket` use this module for `https` and `wss`. The server must have a certificate for its name from somebody that the system trusts.
+
+```
+c, error := tls.connect("example.com", 443, 5000);
+if error == .NONE {
+    tls.send(c, "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n");
+    n, problem := tls.receive(c, buffer);
+    tls.close(c);
+}
+```
+
+The system does the work: SChannel on Windows, Network.framework on macOS, and OpenSSL 3 on Linux. On Linux, a program with a client of `tls`, `http` or `websocket` uses the C library. It looks for `libssl.so.3` at the first connect, and gives the error `NOT_SUPPORTED` when it is not there. On WASI every connect gives this error. A certificate that was revoked before its end is not found out.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `connect` | Connects to a server by its name, with a time limit in milliseconds; gives a connection and an error. The last argument can have own certificates to trust, as PEM text, in place of those of the system. | `c, error := tls.connect("localhost", 8443, 5000, roots)` |
+| `receive` | Receives bytes; gives how many and an error. 0 and no error is the end. An end that the server did not announce is `RESET`. | `n, error := tls.receive(c, buffer)` |
+| `send` | Sends all of a string. | `error := tls.send(c, "hello")` |
+| `wait` | Waits until there is something to receive, at most some milliseconds; gives a bool. | `if tls.wait(c, 100) { }` |
+| `end_send` | Tells the server that nothing more is sent. | `tls.end_send(c)` |
+| `close` | Closes a connection and frees it. | `tls.close(c)` |
+| `Connection` | A connection. `socket` has its time limits, as in `net`. | `c.socket.timeout_ms = 5000;` |
+| `Error` | Why a call failed: the errors of `net`, and `UNTRUSTED`, `EXPIRED`, `WRONG_NAME` and `BAD_TLS`. | `if error == .EXPIRED { }` |
+| `error_text` | Gives an error as text for people. | `tls.error_text(error)` |
+
 ## websocket
 
-Messages both ways over a connection that starts as HTTP: WebSockets (RFC 6455). Pings are sent and answered in `receive`. Messages go packed when both ends can do that. A URL with `wss` gives the error `NOT_SUPPORTED` for now, and so does every URL on WASI.
+Messages both ways over a connection that starts as HTTP: WebSockets (RFC 6455). Pings are sent and answered in `receive`. Messages go packed when both ends can do that. A URL with `wss` goes over TLS, as `https` does. On WASI every URL gives the error `NOT_SUPPORTED`.
 
 ```
 ws, error := websocket.connect("ws://example.com/chat");
@@ -538,7 +565,7 @@ Each open WebSocket of a server has a thread, so `connections` of `http.Server` 
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
-| `connect` | Connects to a URL, with more headers and a time limit if given; gives a WebSocket and an error. | `ws, error := websocket.connect("ws://example.com/", *headers, 5000)` |
+| `connect` | Connects to a URL, with more headers, a time limit and own certificates to trust if given; gives a WebSocket and an error. | `ws, error := websocket.connect("ws://example.com/", *headers, 5000)` |
 | `accept` | Takes the connection of a request, and gives a WebSocket and a bool. A page of another site gets the status 403, unless the last argument is true. | `ws, ok := websocket.accept(q, r)` |
 | `receive` | Waits for a message, which is of use until the next call; gives an error too. `RESET` is the end. | `text, error := websocket.receive(ws)` |
 | `send` | Sends a text, or bytes when the last argument is true. Several threads can send. | `error := websocket.send(ws, "hello")` |

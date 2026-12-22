@@ -1,0 +1,312 @@
+// TLS with OpenSSL 3, over a socket of std/net. The program finds it when it runs, at the
+// first connect, so it starts on a system without it too. OpenSSL reads and writes only
+// memory here: the bytes go through std/net, which has the time limits.
+
+atomic :: #import "std/atomic";
+
+libc :: #library "libc.so.6";
+
+SystemConnection :: struct {
+    ssl: *u8;
+    input: *u8;             // a BIO: bytes that came, for OpenSSL
+    output: *u8;            // a BIO: bytes of OpenSSL that must go out
+    raw: *u8;               // ROOM bytes: they come here first,
+    out: *u8;               // and go out from here
+    shaken: bool;
+    ended: bool;            // the server said that nothing more comes
+    failed: Error;
+    m: thread.Mutex;        // for ssl and the BIOs
+    sending: thread.Mutex;  // for out and the order of what is sent; before m
+}
+
+system_connect :: (c: *Connection, name: string, port: u16, timeout_ms: s64, roots: []string) -> Error {
+    s := *c.system;
+    if !open_library() { return .NOT_SUPPORTED; }
+    time_end := net.end_of(timeout_ms);
+    error: net.Error;
+    c.socket, error = net.connect(name, port, timeout_ms);
+    if error != .NONE { return net_error(error); }
+    c.socket.time_end = time_end;
+    a := runtime_context.allocator;
+    s.raw = str.allocate(a, ROOM);
+    s.out = str.allocate(a, ROOM);
+    problem := make_ssl(s, certified_name(name), roots);
+    if problem == .NONE { problem = shake(c); }
+    c.socket.time_end = 0;
+    return problem;
+}
+
+system_receive :: (c: *Connection, buffer: []u8) -> s64, Error {
+    s := *c.system;
+    while true {
+        n := read_now(c, buffer.data, buffer.count, false);
+        if n >= 0 { return n, s.failed; }
+        error := more(c);
+        if error != .NONE { return 0, error; }
+    }
+    return 0, .OTHER;
+}
+
+system_send :: (c: *Connection, data: string) -> Error {
+    s := *c.system;
+    at := 0;
+    while at < data.count {
+        n := math.min(data.count - at, ROOM / 2);
+        thread.lock(*s.m);
+        lib.ERR_clear_error();
+        wrote := lib.SSL_write(s.ssl, *data.data[at], cast(s32) n);
+        thread.unlock(*s.m);
+        if cast(s64) wrote != n { return .RESET; }
+        error := flush(c);
+        if error != .NONE { return error; }
+        at += n;
+    }
+    return .NONE;
+}
+
+system_wait :: (c: *Connection, ms: s64) -> bool {
+    s := *c.system;
+    handles: [1]s64;
+    handles[0] = c.socket.handle;
+    byte: [1]u8;
+    end := net.end_of(ms);
+    left := ms;
+    while read_now(c, *byte[0], 1, true) < 0 {
+        if net.system_wait(handles, false, left) == -1 { return false; }
+        error := more(c);
+        if error != .NONE { s.failed = error; }
+        if ms != 0 { left = net.ms_left(end); }
+    }
+    return true;
+}
+
+system_end_send :: (c: *Connection) -> Error {
+    s := *c.system;
+    if !s.shaken { return .OTHER; }
+    thread.lock(*s.m);
+    lib.ERR_clear_error();
+    lib.SSL_shutdown(s.ssl);
+    thread.unlock(*s.m);
+    error := flush(c);
+    if error != .NONE { return error; }
+    return net_error(net.end_send(c.socket));
+}
+
+system_close :: (c: *Connection) {
+    s := *c.system;
+    if s.ssl != null { lib.SSL_free(s.ssl); }
+    net.close(c.socket);
+    a := runtime_context.allocator;
+    if s.raw != null { a.proc(.FREE, 0, 0, s.raw, a.data); }
+    if s.out != null { a.proc(.FREE, 0, 0, s.out, a.data); }
+}
+
+#private
+
+ROOM :: 65536;
+
+RTLD_NOW :: 2;
+TLS_1_2 :: 0x303;
+SSL_CTRL_SET_TLSEXT_HOSTNAME :: 55;
+SSL_CTRL_SET_MIN_PROTO_VERSION :: 123;
+SSL_VERIFY_PEER :: 1;
+SSL_OP_NO_RENEGOTIATION :: 0x40000000;
+SSL_ERROR_WANT_READ :: 2;
+SSL_ERROR_ZERO_RETURN :: 6;
+X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS :: 4;
+X509_CHECK_FLAG_NEVER_CHECK_SUBJECT :: 32;
+X509_V_FLAG_PARTIAL_CHAIN :: 0x80000;
+X509_V_ERR_CERT_NOT_YET_VALID :: 9;
+X509_V_ERR_CERT_HAS_EXPIRED :: 10;
+X509_V_ERR_HOSTNAME_MISMATCH :: 62;
+X509_V_ERR_IP_ADDRESS_MISMATCH :: 64;
+
+dlopen :: (name: *u8, flags: s32) -> *u8 #foreign libc;
+dlsym :: (library: *u8, name: *u8) -> *u8 #foreign libc;
+
+// What this file uses of libssl.so.3 and libcrypto.so.3, in the order of the names below.
+Library :: struct {
+    TLS_client_method: () -> *u8 #c_abi;
+    SSL_CTX_new: (*u8) -> *u8 #c_abi;
+    SSL_CTX_free: (*u8) #c_abi;
+    SSL_CTX_ctrl: (*u8, s32, s64, *u8) -> s64 #c_abi;
+    SSL_CTX_set_options: (*u8, u64) -> u64 #c_abi;
+    SSL_CTX_set_verify: (*u8, s32, *u8) #c_abi;
+    SSL_CTX_set_default_verify_paths: (*u8) -> s32 #c_abi;
+    SSL_CTX_get_cert_store: (*u8) -> *u8 #c_abi;
+    SSL_new: (*u8) -> *u8 #c_abi;
+    SSL_free: (*u8) #c_abi;
+    SSL_ctrl: (*u8, s32, s64, *u8) -> s64 #c_abi;
+    SSL_get0_param: (*u8) -> *u8 #c_abi;
+    SSL_set1_host: (*u8, *u8) -> s32 #c_abi;
+    SSL_set_hostflags: (*u8, u32) #c_abi;
+    SSL_set_bio: (*u8, *u8, *u8) #c_abi;
+    SSL_connect: (*u8) -> s32 #c_abi;
+    SSL_read: (*u8, *u8, s32) -> s32 #c_abi;
+    SSL_peek: (*u8, *u8, s32) -> s32 #c_abi;
+    SSL_write: (*u8, *u8, s32) -> s32 #c_abi;
+    SSL_shutdown: (*u8) -> s32 #c_abi;
+    SSL_get_error: (*u8, s32) -> s32 #c_abi;
+    SSL_get_verify_result: (*u8) -> s64 #c_abi;
+    BIO_new: (*u8) -> *u8 #c_abi;
+    BIO_s_mem: () -> *u8 #c_abi;
+    BIO_read: (*u8, *u8, s32) -> s32 #c_abi;
+    BIO_write: (*u8, *u8, s32) -> s32 #c_abi;
+    BIO_ctrl_pending: (*u8) -> s64 #c_abi;
+    ERR_clear_error: () #c_abi;
+    X509_STORE_add_cert: (*u8, *u8) -> s32 #c_abi;
+    X509_VERIFY_PARAM_set1_ip_asc: (*u8, *u8) -> s32 #c_abi;
+    X509_VERIFY_PARAM_set_flags: (*u8, u64) -> s32 #c_abi;
+    d2i_X509: (**u8, **u8, s64) -> *u8 #c_abi;
+    X509_free: (*u8) #c_abi;
+}
+
+SSL_NAMES :: "TLS_client_method SSL_CTX_new SSL_CTX_free SSL_CTX_ctrl SSL_CTX_set_options SSL_CTX_set_verify SSL_CTX_set_default_verify_paths SSL_CTX_get_cert_store SSL_new SSL_free SSL_ctrl SSL_get0_param SSL_set1_host SSL_set_hostflags SSL_set_bio SSL_connect SSL_read SSL_peek SSL_write SSL_shutdown SSL_get_error SSL_get_verify_result";
+CRYPTO_NAMES :: "BIO_new BIO_s_mem BIO_read BIO_write BIO_ctrl_pending ERR_clear_error X509_STORE_add_cert X509_VERIFY_PARAM_set1_ip_asc X509_VERIFY_PARAM_set_flags d2i_X509 X509_free";
+
+lib: Library;               // written once, by the first connect
+system_roots: *u8;          // the SSL_CTX that trusts what the system trusts, never freed
+library_state: s32;         // 1 when both are there
+library_lock: thread.Mutex;
+
+open_library :: () -> bool {
+    if atomic.load(*library_state) == 1 { return true; }
+    thread.lock(*library_lock);
+    defer thread.unlock(*library_lock);
+    if atomic.load(*library_state) == 1 { return true; }
+    crypto_name := "libcrypto.so.3\0";
+    ssl_name := "libssl.so.3\0";
+    crypto := dlopen(crypto_name.data, RTLD_NOW);
+    ssl := dlopen(ssl_name.data, RTLD_NOW);
+    if crypto == null || ssl == null { return false; }
+    places := cast(**u8) *lib;
+    n := find_all(dlsym, ssl, SSL_NAMES, places);
+    if n == 0 || find_all(dlsym, crypto, CRYPTO_NAMES, *places[n]) == 0 { return false; }
+    system_roots = make_context();
+    if system_roots == null { return false; }
+    lib.SSL_CTX_set_default_verify_paths(system_roots);
+    atomic.store(*library_state, 1);
+    return true;
+}
+
+make_context :: () -> *u8 {
+    x := lib.SSL_CTX_new(lib.TLS_client_method());
+    if x == null { return null; }
+    lib.SSL_CTX_ctrl(x, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS_1_2, null);
+    // Without it, a send could have to wait for bytes that a receive takes.
+    lib.SSL_CTX_set_options(x, SSL_OP_NO_RENEGOTIATION);
+    lib.SSL_CTX_set_verify(x, SSL_VERIFY_PEER, null);
+    return x;
+}
+
+make_ssl :: (s: *SystemConnection, name: string, roots: []string) -> Error {
+    x := system_roots;
+    if roots.count > 0 {
+        x = make_context();
+        if x == null { return .NO_ROOM; }
+        store := lib.SSL_CTX_get_cert_store(x);
+        for r in roots {
+            bytes := r.data;
+            certificate := lib.d2i_X509(null, *bytes, r.count);
+            if certificate == null { continue; }
+            lib.X509_STORE_add_cert(store, certificate);
+            lib.X509_free(certificate);
+        }
+    }
+    s.ssl = lib.SSL_new(x);
+    if roots.count > 0 { lib.SSL_CTX_free(x); }
+    if s.ssl == null { return .NO_ROOM; }
+    s.input = lib.BIO_new(lib.BIO_s_mem());
+    s.output = lib.BIO_new(lib.BIO_s_mem());
+    if s.input == null || s.output == null { return .NO_ROOM; }
+    lib.SSL_set_bio(s.ssl, s.input, s.output);
+    text: [NAME_MOST + 1]u8;
+    for b, k in name { text[k] = b; }
+    rules := lib.SSL_get0_param(s.ssl);
+    // A certificate in roots is trusted also when another one signed it.
+    lib.X509_VERIFY_PARAM_set_flags(rules, X509_V_FLAG_PARTIAL_CHAIN);
+    ip, is_ip := net.parse_ip(name);
+    ok: s32;
+    if is_ip {
+        ok = lib.X509_VERIFY_PARAM_set1_ip_asc(rules, *text[0]);
+    } else {
+        lib.SSL_ctrl(s.ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, *text[0]);
+        lib.SSL_set_hostflags(s.ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+        ok = lib.SSL_set1_host(s.ssl, *text[0]);
+    }
+    if ok != 1 { return .WRONG_NAME; }
+    return .NONE;
+}
+
+shake :: (c: *Connection) -> Error {
+    s := *c.system;
+    while true {
+        lib.ERR_clear_error();
+        code := lib.SSL_connect(s.ssl);
+        why: s32;
+        if code != 1 { why = lib.SSL_get_error(s.ssl, code); }
+        error := flush(c);
+        if code == 1 {
+            s.shaken = error == .NONE;
+            return error;
+        }
+        if why != SSL_ERROR_WANT_READ { break; }
+        if error == .NONE { error = more(c); }
+        if error != .NONE { return error; }
+    }
+    result := lib.SSL_get_verify_result(s.ssl);
+    if result == 0 { return .BAD_TLS; }
+    if result == X509_V_ERR_CERT_HAS_EXPIRED || result == X509_V_ERR_CERT_NOT_YET_VALID { return .EXPIRED; }
+    if result == X509_V_ERR_HOSTNAME_MISMATCH || result == X509_V_ERR_IP_ADDRESS_MISMATCH { return .WRONG_NAME; }
+    return .UNTRUSTED;
+}
+
+// Reads from what came, or only looks at it with peek. 0 is the end, or an error in failed,
+// and -1 says that more bytes must come first.
+read_now :: (c: *Connection, bytes: *u8, n: s64, peek: bool) -> s64 {
+    s := *c.system;
+    if s.ended || s.failed != .NONE { return 0; }
+    thread.lock(*s.m);
+    lib.ERR_clear_error();
+    got: s32;
+    most := cast(s32) math.min(n, ROOM);
+    if peek { got = lib.SSL_peek(s.ssl, bytes, most); } else { got = lib.SSL_read(s.ssl, bytes, most); }
+    why: s32;
+    if got <= 0 { why = lib.SSL_get_error(s.ssl, got); }
+    answers := lib.BIO_ctrl_pending(s.output) > 0;
+    thread.unlock(*s.m);
+    if answers { flush(c); }
+    if got > 0 { return cast(s64) got; }
+    if why == SSL_ERROR_WANT_READ { return -1; }
+    if why == SSL_ERROR_ZERO_RETURN { s.ended = true; } else { s.failed = .BAD_TLS; }
+    return 0;
+}
+
+// Receives bytes of the connection for OpenSSL.
+more :: (c: *Connection) -> Error {
+    s := *c.system;
+    n, error := net.receive(c.socket, string{s.raw, ROOM});
+    if error != .NONE { return net_error(error); }
+    if n == 0 { return .RESET; }
+    thread.lock(*s.m);
+    wrote := lib.BIO_write(s.input, s.raw, cast(s32) n);
+    thread.unlock(*s.m);
+    if cast(s64) wrote != n { return .NO_ROOM; }
+    return .NONE;
+}
+
+// Sends what OpenSSL has for the server.
+flush :: (c: *Connection) -> Error {
+    s := *c.system;
+    thread.lock(*s.sending);
+    defer thread.unlock(*s.sending);
+    while true {
+        thread.lock(*s.m);
+        n := lib.BIO_read(s.output, s.out, ROOM);
+        thread.unlock(*s.m);
+        if n <= 0 { return .NONE; }
+        error := net.send(c.socket, string{s.out, cast(s64) n});
+        if error != .NONE { return net_error(error); }
+    }
+    return .OTHER;
+}

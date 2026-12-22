@@ -6,6 +6,7 @@ Client :: struct {
     timeout_ms: s64 = 30000;        // for a request with all of its answer; 0 for no limit
     body_most: s64 = 0x10000000;    // bytes of the body of an answer
     redirects: s64 = 10;            // how many times an answer may say to go somewhere else
+    roots: string;                  // certificates (PEM) to trust in place of those of the system
     idle: [..]*Connection;          // the connections that wait for a request
 }
 
@@ -102,20 +103,20 @@ close_connection :: (x: *Connection) {
 }
 
 // Sends q, which asks for another protocol than HTTP on its connection, as std/websocket
-// does. Gives the connection, which close_connection closes, and the answer.
-upgrade :: (q: *Request, timeout_ms: s64) -> *Connection, Response, Error {
+// does. Gives the connection, which close_connection closes, and the answer. roots is as in
+// a Client.
+upgrade :: (q: *Request, timeout_ms: s64, roots: string) -> *Connection, Response, Error {
     r: Response;
     url, ok := parse_url(q.url);
     defer free_url(*url);
     if !ok || !str.starts_with(url.scheme, "ws") { return null, r, .BAD_URL; }
-    if str.equal(url.scheme, "wss") { return null, r, .NOT_SUPPORTED; }
     q.method = "GET";
     message: Bytes;
     message.allocator = context.allocator;
     defer bytes_free(*message);
     if !write_request(*message, q, *url, true) { return null, r, .BAD_REQUEST; }
     time_end := net.end_of(timeout_ms);
-    x, error := new_connection(*url, time_end);
+    x, error := new_connection(*url, time_end, roots);
     if error != .NONE { return null, r, error; }
     x.stream.socket.time_end = time_end;
     error = stream_send(*x.stream, string{message.data, message.count});
@@ -151,7 +152,6 @@ same_server :: (first: string, url: *Url) -> bool {
 exchange :: (c: *Client, q: *Request, url: *Url, known: bool, time_end: s64) -> Response, Error {
     r: Response;
     if str.starts_with(url.scheme, "ws") { return r, .BAD_URL; }
-    if str.equal(url.scheme, "https") { return r, .NOT_SUPPORTED; }
     message: Bytes;
     message.allocator = context.allocator;
     defer bytes_free(*message);
@@ -162,7 +162,7 @@ exchange :: (c: *Client, q: *Request, url: *Url, known: bool, time_end: s64) -> 
         used := x != null;
         error := Error.NONE;
         if !used {
-            x, error = new_connection(url, time_end);
+            x, error = new_connection(url, time_end, c.roots);
             if error != .NONE { return r, error; }
         }
         x.stream.socket.time_end = time_end;
@@ -195,14 +195,12 @@ idle_connection :: (c: *Client, url: *Url) -> *Connection {
     while k > 0 {
         k -= 1;
         x := c.idle[k];
-        handles: [1]s64;
-        handles[0] = x.stream.socket.handle;
         old := time.monotonic_ns() - x.since > IDLE_NS;
         if !old && !str.equal(x.server, server) { continue; }
         for i in k..<c.idle.count - 1 { c.idle[i] = c.idle[i + 1]; }
         c.idle.count -= 1;
         // Something to receive before a request is sent is the end of the connection.
-        if !old && net.system_wait(handles, false, 0) == -1 { return x; }
+        if !old && !stream_wait(*x.stream, 0) { return x; }
         close_connection(x);
     }
     return null;
@@ -219,18 +217,41 @@ server_of :: (url: *Url) -> string {
     return str.to_string(*b);
 }
 
-new_connection :: (url: *Url, time_end: s64) -> *Connection, Error {
+new_connection :: (url: *Url, time_end: s64, roots: string) -> *Connection, Error {
     left := net.ms_left(time_end);
     if left == 0 { return null, .TIMED_OUT; }
     host := url.host;
     if host[0] == #char "[" { host = host[1..<host.count - 1]; }
-    socket, error := net.connect(host, url.port, math.max(left, 0));
-    if error != .NONE { return null, net_error(error); }
+    left = math.max(left, 0);
+    socket: net.Socket;
+    c: *tls.Connection;
+    error: Error;
+    if str.equal(url.scheme, "https") || str.equal(url.scheme, "wss") {
+        problem: tls.Error;
+        c, problem = tls.connect(host, url.port, left, roots);
+        error = tls_error(problem);
+    } else {
+        problem: net.Error;
+        socket, problem = net.connect(host, url.port, left);
+        error = net_error(problem);
+    }
+    if error != .NONE { return null, error; }
     a := runtime_context.allocator;
     x := cast(*Connection) str.allocate(a, size_of(Connection));
     x.server = str.copy(server_of(url), a);
     open_stream(*x.stream, socket);
+    if c != null {
+        x.stream.secure = Secure{c, secure_receive, tls.send, tls.wait, tls.end_send, tls.close};
+        x.stream.socket = *c.socket;
+    }
     return x, .NONE;
+}
+
+// tls.receive for a value, which can have only one result.
+secure_receive :: (c: *tls.Connection, buffer: []u8, error: *Error) -> s64 {
+    n, problem := tls.receive(c, buffer);
+    error.* = tls_error(problem);
+    return n;
 }
 
 // Keeps x for the next request, or closes it when more is false.

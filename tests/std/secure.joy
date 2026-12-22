@@ -1,0 +1,152 @@
+// The program of run_std's test_peer for std/tls, with secure.py at the other end.
+//
+//     secure <roots> { <what> <name> <port> }
+//
+// Connects to each name and port, trusting only the certificates in the file roots, and
+// prints a line: the error of the connect, and what came of what, which is one of these.
+//     open    nothing more
+//     slow    the same, with a time limit of half a second
+//     echo    sends bytes, says that it is the end, and receives them back
+//     both    sends and receives at the same time, with two threads
+//     read    receives until the end
+//     wait    waits when nothing comes, when a byte does, and when it is the end
+//     web     requests of std/http
+//     talk    a message of std/websocket
+
+http :: #import "std/http";
+os :: #import "std/os";
+str :: #import "std/str";
+thread :: #import "std/thread";
+tls :: #import "std/tls";
+websocket :: #import "std/websocket";
+
+BYTES :: 300000;
+MANY :: 3000000;
+
+byte_at :: (k: s64) -> u8 { return cast(u8) (k * 7 % 251); }
+
+send_bytes :: (c: *tls.Connection, n: s64) {
+    data := temp_alloc(n);
+    for k in 0..<n { data[k] = byte_at(k); }
+    tls.send(c, string{data, n});
+}
+
+send_many :: (c: *tls.Connection) { send_bytes(c, MANY); }
+
+// Receives until n bytes came, or the end: how many are right, and the error.
+receive_bytes :: (c: *tls.Connection, n: s64) -> s64, tls.Error {
+    buffer := string{temp_alloc(70000), 70000};
+    at := 0;
+    while at < n {
+        got, error := tls.receive(c, buffer);
+        if error != .NONE || got == 0 { return at, error; }
+        for k in 0..<got {
+            if buffer[k] != byte_at(at + k) { return at + k, .OTHER; }
+        }
+        at += got;
+    }
+    return at, .NONE;
+}
+
+work :: (c: *tls.Connection, what: string) {
+    if str.equal(what, "echo") {
+        send_bytes(c, BYTES);
+        print(" %", tls.end_send(c));
+        n, error := receive_bytes(c, BYTES + 1);
+        print(" % %", n, error);
+    }
+    if str.equal(what, "both") {
+        t, ok := thread.start(send_many, c);
+        n, error := receive_bytes(c, MANY);
+        thread.join(t);
+        print(" % %", n, error);
+    }
+    buffer: [100]u8;
+    if str.equal(what, "read") {
+        n, error := tls.receive(c, buffer);
+        while n > 0 {
+            print(" %", buffer[0..<n]);
+            n, error = tls.receive(c, buffer);
+        }
+        print(" %", error);
+    }
+    if str.equal(what, "wait") {
+        print(" %", tls.wait(c, 300));
+        tls.send(c, "x");
+        print(" %", tls.wait(c, 10000));
+        n, error := tls.receive(c, buffer);
+        print(" % %", n, tls.wait(c, 10000));
+        n, error = tls.receive(c, buffer);
+        print(" % %", n, error);
+    }
+}
+
+// The requests go to paths that say what the server does.
+web :: (server: string, roots: string) {
+    c: http.Client;
+    c.timeout_ms = 10000;
+    c.roots = roots;
+    for path in str.split("/size /size /end /end /part /cut /size /leave /size", " ", context.temp_allocator) {
+        q: http.Request;
+        b: str.Builder;
+        b.bytes.allocator = context.temp_allocator;
+        str.append(*b, "https://");
+        str.append(*b, server);
+        str.append(*b, path);
+        q.url = str.to_string(*b);
+        r, error := http.send(*c, q);
+        print(" % %", error, r.body);
+        http.free_response(*r);
+    }
+    http.close_client(*c);
+}
+
+talk :: (server: string, roots: string) {
+    b: str.Builder;
+    b.bytes.allocator = context.temp_allocator;
+    str.append(*b, "wss://");
+    str.append(*b, server);
+    s, error := websocket.connect(str.to_string(*b), null, 10000, roots);
+    print(" %", error);
+    if error != .NONE { return; }
+    websocket.send(s, "hello");
+    text: string;
+    text, error = websocket.receive(s);
+    print(" % %", text, error);
+    text, error = websocket.receive(s);
+    print(" % %", error, s.close_code);
+    websocket.close(s);
+}
+
+main :: () -> s64 {
+    args := os.args(context.temp_allocator);
+    roots, ok := os.read_file(args[1]);
+    k := 2;
+    while k + 2 < args.count {
+        what := args[k];
+        port: s64;
+        port, ok = str.to_int(args[k + 2]);
+        if str.equal(what, "web") || str.equal(what, "talk") {
+            b: str.Builder;
+            b.bytes.allocator = context.temp_allocator;
+            str.append(*b, args[k + 1]);
+            str.append(*b, ":");
+            str.append(*b, args[k + 2]);
+            if str.equal(what, "web") { web(str.to_string(*b), roots); } else { talk(str.to_string(*b), roots); }
+        } else {
+            ms := 10000;
+            if str.equal(what, "slow") { ms = 500; }
+            c, error := tls.connect(args[k + 1], cast(u16) port, ms, roots);
+            print("%", error);
+            if error == .NONE {
+                c.socket.timeout_ms = 10000;
+                work(c, what);
+                tls.close(c);
+            }
+        }
+        print("\n");
+        k += 3;
+    }
+    free(roots.data);
+    return 0;
+}

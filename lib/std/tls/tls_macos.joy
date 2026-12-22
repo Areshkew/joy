@@ -1,0 +1,453 @@
+// TLS with Network.framework, which has its own connections, not those of std/net. The
+// program loads it at the first connect. It does its work in threads of its own, and tells
+// what came of it by calling blocks (procedures with data, of C on macOS); the calls here
+// wait for that.
+
+atomic :: #import "std/atomic";
+macos :: #import "std/macos";
+
+SystemConnection :: struct {
+    link: *Link;
+}
+
+system_connect :: (c: *Connection, name: string, port: u16, timeout_ms: s64, roots: []string) -> Error {
+    if !open_library() { return .NOT_SUPPORTED; }
+    l := cast(*Link) str.allocate(runtime_context.allocator, size_of(Link));
+    fresh: Link;
+    l.* = fresh;
+    c.system.link = l;
+    end := net.end_of(timeout_ms);
+    if roots.count > 0 { l.roots = make_roots(roots); }
+    if !start_connection(l, name, port) { return .NO_NAME; }
+    thread.lock(*l.m);
+    defer thread.unlock(*l.m);
+    while l.state != READY && l.failed == .NONE {
+        if !wait_for_news(l, end) { return .TIMED_OUT; }
+    }
+    if l.state != READY {
+        if l.refused != .NONE { return l.refused; }
+        return l.failed;
+    }
+    l.failed = .NONE;
+    ask(l);
+    return .NONE;
+}
+
+system_receive :: (c: *Connection, buffer: []u8) -> s64, Error {
+    l := c.system.link;
+    end := end_of_call(c);
+    thread.lock(*l.m);
+    defer thread.unlock(*l.m);
+    while !has_something(l) {
+        if !wait_for_news(l, end) { return 0, .TIMED_OUT; }
+    }
+    if l.plain.count == 0 { return 0, l.failed; }
+    n := math.min(buffer.count, l.plain.count);
+    for k in 0..<n { buffer[k] = l.plain[k]; }
+    l.plain = l.plain[n..<l.plain.count];
+    if l.plain.count == 0 {
+        lib.dispatch_release(l.content);
+        l.content = null;
+        ask(l);
+    }
+    return n, .NONE;
+}
+
+system_wait :: (c: *Connection, ms: s64) -> bool {
+    l := c.system.link;
+    end := net.end_of(ms);
+    thread.lock(*l.m);
+    defer thread.unlock(*l.m);
+    while !has_something(l) {
+        if ms == 0 || !wait_for_news(l, end) { return false; }
+    }
+    return true;
+}
+
+system_send :: (c: *Connection, data: string) -> Error {
+    end := end_of_call(c);
+    at := 0;
+    while at < data.count {
+        n := math.min(data.count - at, PIECE);
+        error := send_piece(c.system.link, data[at..<at + n], false, end);
+        if error != .NONE { return error; }
+        at += n;
+    }
+    return .NONE;
+}
+
+system_end_send :: (c: *Connection) -> Error {
+    l := c.system.link;
+    if l == null { return .OTHER; }
+    return send_piece(l, "", true, end_of_call(c));
+}
+
+system_close :: (c: *Connection) {
+    l := c.system.link;
+    if l == null { return; }
+    if l.connection == null {
+        end_link(l);
+        return;
+    }
+    lib.nw_connection_cancel(l.connection);
+    end := net.end_of(CLOSE_MS);
+    thread.lock(*l.m);
+    while !is_over(l) && wait_for_news(l, end) {}
+    // The last block that is called frees it, when that takes too long.
+    l.alone = !is_over(l);
+    alone := l.alone;
+    if alone { lib.nw_connection_force_cancel(l.connection); }
+    thread.unlock(*l.m);
+    if !alone { end_link(l); }
+}
+
+#private
+
+PIECE :: 65536;             // bytes of one send or receive
+
+WAITING :: 1;               // states of a connection: it has no way to the server now
+READY :: 3;
+CANCELLED :: 5;
+
+// The memory that a connection shares with the threads of Network.framework.
+Link :: struct {
+    m: thread.Mutex;        // for all that follows
+    news: thread.Condition;
+    connection: *u8;
+    queue: *u8;             // where the blocks run, one after the other
+    roots: *u8;             // a CFArray, or null for those of the system
+    name: [NAME_MOST + 1]u8;
+    is_ip: bool;
+    state: s32;
+    refused: Error;         // what is wrong with the certificate
+    failed: Error;
+    asked: bool;            // a receive has not ended yet
+    content: *u8;           // what came: a dispatch_data_t, whose bytes that were not given
+    plain: string;          // yet are in plain
+    ended: bool;            // the server said that nothing more comes
+    sends: s64;             // that have not ended yet
+    send_failed: Error;
+    alone: bool;            // nobody uses it any more
+}
+
+// A block as C makes it: what calls it later makes a copy for itself.
+Block :: struct {
+    kind: *u8;              // its class
+    flags: s64;
+    call: *u8;
+    info: *BlockInfo;
+    link: *Link;
+}
+
+BlockInfo :: struct {
+    reserved: s64;
+    size: s64;
+}
+
+// The block that on_verify gets, and has to call.
+Answer :: struct {
+    kind: *u8;
+    flags: s64;
+    call: (*Answer, s32) #c_abi;
+}
+
+// What this file uses, in the order of the names below. A bool is an s32 here, which has
+// the same place in a call.
+Library :: struct {
+    nw_endpoint_create_host: (*u8, *u8) -> *u8 #c_abi;
+    nw_parameters_create_secure_tcp: (*Block, *Block) -> *u8 #c_abi;
+    nw_connection_create: (*u8, *u8) -> *u8 #c_abi;
+    nw_connection_set_queue: (*u8, *u8) #c_abi;
+    nw_connection_set_state_changed_handler: (*u8, *Block) #c_abi;
+    nw_connection_start: (*u8) #c_abi;
+    nw_connection_cancel: (*u8) #c_abi;
+    nw_connection_force_cancel: (*u8) #c_abi;
+    nw_connection_receive: (*u8, u32, u32, *Block) #c_abi;
+    nw_connection_send: (*u8, *u8, *u8, s32, *Block) #c_abi;
+    nw_content_context_get_is_final: (*u8) -> u8 #c_abi;
+    nw_error_get_error_domain: (*u8) -> s32 #c_abi;
+    nw_error_get_error_code: (*u8) -> s32 #c_abi;
+    nw_tcp_options_set_no_delay: (*u8, s32) #c_abi;
+    nw_tls_copy_sec_protocol_options: (*u8) -> *u8 #c_abi;
+    nw_release: (*u8) #c_abi;
+    sec_protocol_options_set_min_tls_protocol_version: (*u8, s32) #c_abi;
+    sec_protocol_options_set_tls_server_name: (*u8, *u8) #c_abi;
+    sec_protocol_options_set_verify_block: (*u8, *Block, *u8) #c_abi;
+    sec_trust_copy_ref: (*u8) -> *u8 #c_abi;
+    sec_release: (*u8) #c_abi;
+    SecPolicyCreateSSL: (s32, *u8) -> *u8 #c_abi;
+    SecTrustSetPolicies: (*u8, *u8) -> s32 #c_abi;
+    SecTrustSetAnchorCertificates: (*u8, *u8) -> s32 #c_abi;
+    SecTrustSetAnchorCertificatesOnly: (*u8, s32) -> s32 #c_abi;
+    SecTrustEvaluateWithError: (*u8, **u8) -> u8 #c_abi;
+    SecCertificateCreateWithData: (*u8, *u8) -> *u8 #c_abi;
+    CFStringCreateWithCString: (*u8, *u8, u32) -> *u8 #c_abi;
+    CFDataCreate: (*u8, *u8, s64) -> *u8 #c_abi;
+    CFArrayCreateMutable: (*u8, s64, *u8) -> *u8 #c_abi;
+    CFArrayAppendValue: (*u8, *u8) #c_abi;
+    CFErrorGetCode: (*u8) -> s64 #c_abi;
+    CFRelease: (*u8) #c_abi;
+    dispatch_queue_create: (*u8, *u8) -> *u8 #c_abi;
+    dispatch_data_create: (*u8, s64, *u8, *u8) -> *u8 #c_abi;
+    dispatch_data_create_map: (*u8, **u8, *s64) -> *u8 #c_abi;
+    dispatch_release: (*u8) #c_abi;
+    // And three values:
+    stack_block: *u8;
+    array_callbacks: *u8;
+    stream_context: **u8;
+}
+
+NAMES :: "nw_endpoint_create_host nw_parameters_create_secure_tcp nw_connection_create nw_connection_set_queue nw_connection_set_state_changed_handler nw_connection_start nw_connection_cancel nw_connection_force_cancel nw_connection_receive nw_connection_send nw_content_context_get_is_final nw_error_get_error_domain nw_error_get_error_code nw_tcp_options_set_no_delay nw_tls_copy_sec_protocol_options nw_release sec_protocol_options_set_min_tls_protocol_version sec_protocol_options_set_tls_server_name sec_protocol_options_set_verify_block sec_trust_copy_ref sec_release SecPolicyCreateSSL SecTrustSetPolicies SecTrustSetAnchorCertificates SecTrustSetAnchorCertificatesOnly SecTrustEvaluateWithError SecCertificateCreateWithData CFStringCreateWithCString CFDataCreate CFArrayCreateMutable CFArrayAppendValue CFErrorGetCode CFRelease dispatch_queue_create dispatch_data_create dispatch_data_create_map dispatch_release _NSConcreteStackBlock kCFTypeArrayCallBacks _nw_content_context_default_stream";
+
+RTLD_NOW :: 2;
+RTLD_DEFAULT :: -2;
+TLS_1_2 :: 0x303;
+UTF8 :: 0x08000100;
+
+system :: #library "System";
+dlopen :: (path: *u8, flags: s32) -> *u8 #foreign system;
+dlsym :: (library: *u8, name: *u8) -> *u8 #foreign system;
+
+lib: Library;               // written once, by the first connect
+library_state: s32;         // 1 when it is there
+library_lock: thread.Mutex;
+block_info: BlockInfo;
+
+open_library :: () -> bool {
+    if atomic.load(*library_state) == 1 { return true; }
+    thread.lock(*library_lock);
+    defer thread.unlock(*library_lock);
+    if atomic.load(*library_state) == 1 { return true; }
+    path := "/System/Library/Frameworks/Network.framework/Network\0";
+    if dlopen(path.data, RTLD_NOW) == null { return false; }
+    if find_all(dlsym, cast(*u8) RTLD_DEFAULT, NAMES, cast(**u8) *lib) == 0 { return false; }
+    block_info.size = size_of(Block);
+    atomic.store(*library_state, 1);
+    return true;
+}
+
+make_block :: (l: *Link, call: *u8) -> Block { return Block{lib.stack_block, 0, call, *block_info, l}; }
+
+// The certificates of roots, for Security.framework.
+make_roots :: (roots: []string) -> *u8 {
+    list := lib.CFArrayCreateMutable(null, 0, lib.array_callbacks);
+    for r in roots {
+        data := lib.CFDataCreate(null, r.data, r.count);
+        certificate := lib.SecCertificateCreateWithData(null, data);
+        lib.CFRelease(data);
+        if certificate == null { continue; }
+        lib.CFArrayAppendValue(list, certificate);
+        lib.CFRelease(certificate);
+    }
+    return list;
+}
+
+// False when name cannot be one.
+start_connection :: (l: *Link, name: string, port: u16) -> bool {
+    for b, k in certified_name(name) { l.name[k] = b; }
+    ip, is_ip := net.parse_ip(name);
+    l.is_ip = is_ip;
+    host: [NAME_MOST + 1]u8;
+    for b, k in name { host[k] = b; }
+    service: [6]u8;
+    left := cast(s64) port;
+    k := 5;
+    while k == 5 || left > 0 {
+        k -= 1;
+        service[k] = cast(u8) (48 + left % 10);
+        left = left / 10;
+    }
+    endpoint := lib.nw_endpoint_create_host(*host[0], *service[k]);
+    if endpoint == null { return false; }
+    title := "joy tls\0";
+    l.queue = lib.dispatch_queue_create(title.data, null);
+    call: (*Block, *u8) #c_abi = on_tls;
+    tls_block := make_block(l, (cast(**u8) *call).*);
+    call = on_tcp;
+    tcp_block := make_block(l, (cast(**u8) *call).*);
+    parameters := lib.nw_parameters_create_secure_tcp(*tls_block, *tcp_block);
+    l.connection = lib.nw_connection_create(endpoint, parameters);
+    lib.nw_release(endpoint);
+    lib.nw_release(parameters);
+    lib.nw_connection_set_queue(l.connection, l.queue);
+    state_call: (*Block, s32, *u8) #c_abi = on_state;
+    state_block := make_block(l, (cast(**u8) *state_call).*);
+    lib.nw_connection_set_state_changed_handler(l.connection, *state_block);
+    lib.nw_connection_start(l.connection);
+    return true;
+}
+
+// When a call on c that starts now has to end: a time for wait_for_news.
+end_of_call :: (c: *Connection) -> s64 {
+    if c.socket.time_end != 0 { return c.socket.time_end; }
+    return net.end_of(c.socket.timeout_ms);
+}
+
+// Waits until a block was called, with l.m locked. False when the time end is there.
+wait_for_news :: (l: *Link, end: s64) -> bool {
+    ms := net.ms_left(end);
+    if ms == 0 { return false; }
+    if ms < 0 { thread.wait(*l.news, *l.m); } else { thread.wait_for(*l.news, *l.m, ms); }
+    return true;
+}
+
+has_something :: (l: *Link) -> bool { return l.plain.count > 0 || l.ended || l.failed != .NONE; }
+
+// No block will be called any more.
+is_over :: (l: *Link) -> bool { return l.state == CANCELLED && !l.asked && l.sends == 0; }
+
+end_link :: (l: *Link) {
+    if l.content != null { lib.dispatch_release(l.content); }
+    if l.roots != null { lib.CFRelease(l.roots); }
+    if l.connection != null { lib.nw_release(l.connection); }
+    if l.queue != null { lib.dispatch_release(l.queue); }
+    a := runtime_context.allocator;
+    a.proc(.FREE, 0, 0, cast(*u8) l, a.data);
+}
+
+// Asks for the next bytes, with l.m locked. That is done before anybody wants them, as only
+// a receive on its way tells that the connection has ended.
+ask :: (l: *Link) {
+    if l.asked || l.ended || l.failed != .NONE { return; }
+    l.asked = true;
+    call: (*Block, *u8, *u8, u8, *u8) #c_abi = on_receive;
+    b := make_block(l, (cast(**u8) *call).*);
+    lib.nw_connection_receive(l.connection, 1, PIECE, *b);
+}
+
+// Sends data, and with last says that nothing follows. Waits until the system has it.
+send_piece :: (l: *Link, data: string, last: bool, end: s64) -> Error {
+    content: *u8;
+    if data.count > 0 { content = lib.dispatch_data_create(data.data, data.count, null, null); }
+    defer if content != null { lib.dispatch_release(content); }
+    thread.lock(*l.m);
+    defer thread.unlock(*l.m);
+    while l.sends > 0 && l.send_failed == .NONE {
+        if !wait_for_news(l, end) { return .TIMED_OUT; }
+    }
+    if l.send_failed != .NONE { return l.send_failed; }
+    if last && l.state != READY { return .OTHER; }
+    l.sends += 1;
+    call: (*Block, *u8) #c_abi = on_sent;
+    b := make_block(l, (cast(**u8) *call).*);
+    lib.nw_connection_send(l.connection, content, lib.stream_context.*, cast(s32) last, *b);
+    while l.sends > 0 && l.send_failed == .NONE {
+        if !wait_for_news(l, end) { return .TIMED_OUT; }
+    }
+    return l.send_failed;
+}
+
+// --- The blocks ---
+
+// Ends the call of a block: tells those who wait, and unlocks l.m.
+tell :: (l: *Link) {
+    last := l.alone && is_over(l);
+    thread.broadcast(*l.news);
+    thread.unlock(*l.m);
+    if last { end_link(l); }
+}
+
+on_tls :: (b: *Block, options: *u8) {
+    l := b.link;
+    x := lib.nw_tls_copy_sec_protocol_options(options);
+    lib.sec_protocol_options_set_min_tls_protocol_version(x, TLS_1_2);
+    if !l.is_ip { lib.sec_protocol_options_set_tls_server_name(x, *l.name[0]); }
+    call: (*Block, *u8, *u8, *Answer) #c_abi = on_verify;
+    verify := make_block(l, (cast(**u8) *call).*);
+    lib.sec_protocol_options_set_verify_block(x, *verify, l.queue);
+    lib.sec_release(x);
+}
+
+on_tcp :: (b: *Block, options: *u8) { lib.nw_tcp_options_set_no_delay(options, 1); }
+
+on_verify :: (b: *Block, metadata: *u8, trust: *u8, answer: *Answer) {
+    l := b.link;
+    error := check_certificate(l, trust);
+    thread.lock(*l.m);
+    l.refused = error;
+    thread.unlock(*l.m);
+    answer.call(answer, cast(s32) (error == .NONE));
+}
+
+on_state :: (b: *Block, state: s32, error: *u8) {
+    l := b.link;
+    problem := Error.NONE;
+    if error != null { problem = problem_of(error); }
+    thread.lock(*l.m);
+    // One that waits for a way to the server would try again when the network changes.
+    before := l.state;
+    l.state = state;
+    if before != READY && problem != .NONE { l.failed = problem; }
+    tell(l);
+}
+
+on_receive :: (b: *Block, content: *u8, content_context: *u8, complete: u8, error: *u8) {
+    l := b.link;
+    thread.lock(*l.m);
+    l.asked = false;
+    if content != null {
+        bytes: *u8;
+        count: s64;
+        l.content = lib.dispatch_data_create_map(content, *bytes, *count);
+        l.plain = string{bytes, count};
+    }
+    if error != null {
+        l.failed = problem_of(error);
+    } else if complete != 0 && (content_context == null || lib.nw_content_context_get_is_final(content_context) != 0) {
+        l.ended = true;
+    }
+    tell(l);
+}
+
+on_sent :: (b: *Block, error: *u8) {
+    l := b.link;
+    thread.lock(*l.m);
+    l.sends -= 1;
+    if error != null { l.send_failed = problem_of(error); }
+    tell(l);
+}
+
+// What an nw_error_t means.
+problem_of :: (error: *u8) -> Error {
+    domain := lib.nw_error_get_error_domain(error);
+    code := cast(s64) lib.nw_error_get_error_code(error);
+    if domain == 1 {        // an errno
+        problem := net_error(net.error_of(-code));
+        if problem == .NONE { return .OTHER; }
+        return problem;
+    }
+    if domain == 2 {        // of the name servers: kDNSServiceErr_NoSuchName and _NoSuchRecord
+        if code == -65538 || code == -65554 { return .NO_NAME; }
+        return .NO_ANSWER;
+    }
+    // errSSLClosedGraceful, errSSLClosedAbort and errSSLClosedNoNotify.
+    if code == -9805 || code == -9806 || code == -9816 { return .RESET; }
+    return .BAD_TLS;
+}
+
+// Is the certificate of the server good for its name, and from somebody that is trusted?
+check_certificate :: (l: *Link, trust: *u8) -> Error {
+    t := lib.sec_trust_copy_ref(trust);
+    if t == null { return .UNTRUSTED; }
+    defer lib.CFRelease(t);
+    name := lib.CFStringCreateWithCString(null, *l.name[0], UTF8);
+    if name == null { return .WRONG_NAME; }
+    policy := lib.SecPolicyCreateSSL(1, name);
+    lib.CFRelease(name);
+    ok := lib.SecTrustSetPolicies(t, policy) == 0;
+    lib.CFRelease(policy);
+    if l.roots != null {
+        ok = ok && lib.SecTrustSetAnchorCertificates(t, l.roots) == 0;
+        ok = ok && lib.SecTrustSetAnchorCertificatesOnly(t, 1) == 0;
+    }
+    if !ok { return .UNTRUSTED; }
+    error: *u8;
+    if lib.SecTrustEvaluateWithError(t, *error) != 0 { return .NONE; }
+    if error == null { return .UNTRUSTED; }
+    code := lib.CFErrorGetCode(error);
+    lib.CFRelease(error);
+    // errSecHostNameMismatch, errSecCertificateExpired and errSecCertificateNotValidYet.
+    if code == -67602 { return .WRONG_NAME; }
+    if code == -67818 || code == -67819 { return .EXPIRED; }
+    return .UNTRUSTED;
+}
