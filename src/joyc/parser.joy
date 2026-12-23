@@ -224,7 +224,7 @@ is_decl_start :: (t: s64, local: bool) -> bool {
     if offset > 0 && ps_text[offset - 1] != 10 { return false; }
     k := tk_kinds[t];
     if k == .LOAD { return true; }
-    if k == .RUN || k == .STATIC_IF || k == .INSERT || k == .PRIVATE { return !local; }
+    if k == .RUN || k == .STATIC_IF || k == .INSERT || k == .PRIVATE || k == .MODULE_PARAM { return !local; }
     if k != .NAME { return false; }
     k1 := tk_kinds[t + 1];
     if at_operator(t) { return true; }
@@ -351,7 +351,7 @@ parse_top_level :: () -> u32 {
     return d;
 }
 
-// One top level declaration: #load, #run, #if, #insert, or a name
+// One top level declaration: #load, #run, #if, #insert, #param, or a name
 // followed by '::' (a constant, procedure, struct, enum or library),
 // ':' or ':=' (a global), or an operator. Gives 0 after an error.
 parse_top_level_one :: () -> u32 {
@@ -376,6 +376,7 @@ parse_top_level_one :: () -> u32 {
         expect(.SEMI);
         return n;
     }
+    if at(.MODULE_PARAM) { return parse_module_param(); }
     name := expect_kind(.NAME, "a declaration");
     if at(.COLON2) {
         advance();
@@ -402,6 +403,40 @@ parse_top_level_one :: () -> u32 {
     if is_operator_name(name) { return parse_operator(name); }
     fail_expected("'::', ':' or ':='");
     return 0;
+}
+
+// "#param NAME :: value;" (Joy-2): a constant whose value an import of the
+// module can replace.
+parse_module_param :: () -> u32 {
+    t := advance();
+    name := expect_kind(.NAME, "the name of a constant after #param");
+    expect(.COLON2);
+    n := parse_top_value(name);
+    if ps_failed { return 0; }
+    if nodes[n].kind != .D_CONST {
+        ps_error(t, 208, "#param needs a constant, as in '#param NAME :: 10;'");
+        return 0;
+    }
+    nodes[n].flags = nodes[n].flags | F_PARAM;
+    return n;
+}
+
+// "(NAME = value, ...)" after the folder of an #import (Joy-2): a NAMED
+// node for each parameter of the module that gets a value.
+parse_import_values :: () -> u32 {
+    first: u32 = 0;
+    last: u32 = 0;
+    advance();
+    while !ps_failed {
+        v := new_node(.NAMED, expect_kind(.NAME, "the name of a parameter of the module"));
+        expect(.ASSIGN);
+        nodes[v].a = parse_expression(1);
+        append(*first, *last, v);
+        if !at(.COMMA) { break; }
+        advance();
+    }
+    expect(.RPAREN);
+    return first;
 }
 
 // An operator for structs (Joy-2), after the name "operator" at token
@@ -619,12 +654,15 @@ parse_top_value :: (name: s64) -> u32 {
         }
         advance();
         expect_kind(.STRING, what);
+        n := new_node(kind, name);
+        if kind == .D_IMPORT && at(.LPAREN) { nodes[n].a = parse_import_values(); }
         expect(.SEMI);
-        return new_node(kind, name);
+        return n;
     }
     n := new_node(.D_CONST, name);
-    if at(.STRING) {
-        // A string constant, "NAME :: "text";", is "NAME :: #run "text";".
+    if at(.STRING) || at(.TRUE) || at(.FALSE) || at(.FLOAT) || (at(.MINUS) && tk_kinds[ps_i + 1] == .FLOAT) {
+        // A constant that is no integer, "NAME :: "text";", is
+        // "NAME :: #run "text";".
         r := new_node(.RUN, ps_i);
         nodes[r].a = parse_expression(1);
         nodes[n].a = r;

@@ -74,6 +74,8 @@
 //     555 a member of an enum union that needs a value has none
 //     556 a member of an enum union that has no value is used as one
 //     557 a literal of an enum union that does not give one value by name
+//     558 wrong operator declaration      559 'x => expr' without its types
+//     560 not a parameter of the module   561 module parameter set wrongly
 //   E06xx statements
 //     601 missing return                  602 expression statement
 //     603 break/continue outside a loop   604 break/continue/return in defer
@@ -1393,7 +1395,7 @@ ck_const_eval :: (d: u32, t: s64) -> bool {
         ty: u32 = 0;
         if nodes[a].kind != .RUN { ty = ck_type_expr(a); }
         if nodes[a].kind == .RUN {
-            ck_run_const(d, a);
+            ck_run_const(d, a, 0);
         } else if ty == ty_err {
             ck_failed();
         } else if ty != 0 {
@@ -1421,10 +1423,96 @@ ck_const_eval :: (d: u32, t: s64) -> bool {
             dd.mag = cv_mag;
             ck_target_value(d);
         }
+        if dd.state == 1 && ck_flag(dd.node, F_PARAM) { ck_param_value(d); }
         if dd.state == 1 { dd.state = 2; }
         if !ck_leave(saved) { return false; }
     }
     return true;
+}
+
+// --- Module parameters (Joy-2, spec.md 4.7) ---
+
+// The value that an import in the program's own files gives module
+// parameter d, a NAMED node, and the import; or 0, 0.
+ck_param_setting :: (d: u32) -> u32, u32 {
+    for i in 0..<src_count {
+        x := src_files[i].decls;
+        if src_files[i].module != 0 { x = 0; }
+        while x != 0 {
+            if nodes[x].kind == .D_IMPORT && nodes[x].c == ck_decls[d].module + 1 {
+                v := nodes[x].a;
+                while v != 0 {
+                    if ck_nm(v) == ck_decls[d].name { return v, x; }
+                    v = nodes[v].next;
+                }
+            }
+            x = nodes[x].next;
+        }
+    }
+    return 0, 0;
+}
+
+// Gives module parameter d, whose default value is worked out, the value
+// of the program's import, if there is one. The default decides the type.
+ck_param_value :: (d: u32) {
+    v, by := ck_param_setting(d);
+    if v == 0 { return; }
+    dd := *ck_decls[d];
+    e := nodes[v].a;
+    saved := ck_enter(node_ref[by]);
+    if dd.ty == ty_type {
+        ty := ck_type_expr(e);
+        if ty == 0 { ck_fail(ck_tok(e), 501, "this parameter of the module is a type, and the value is not"); }
+        else if ty != ty_err { dd.mag = cast(u64) ty; }
+    } else if dd.ty == 0 && ck_is_constant(e) {
+        if ck_fold(e) {
+            dd.neg = cv_neg;
+            dd.mag = cv_mag;
+        }
+    } else {
+        r := e;
+        if nodes[e].kind != .RUN {
+            r = new_node(.RUN, ck_tok(e));
+            nodes[r].a = e;
+            nodes[v].a = r;
+            ck_nodes_room();
+        }
+        want := dd.ty;
+        if want == 0 { want = ty_s64; }
+        ck_run_const(d, r, want);
+    }
+    ck_leave(saved);
+}
+
+// Checks the values that import n gives parameters of its module: only the
+// program's own files can do that, once for each parameter.
+ck_check_settings :: (n: u32) {
+    v := nodes[n].a;
+    if v == 0 || nodes[n].c == 0 { return; }
+    if ck_module != 0 {
+        ck_fail(ck_tok(v), 561, "only the program's own files can set the parameters of a module, not a module that it imports");
+        return;
+    }
+    while v != 0 && !ck_silent {
+        d := ck_qualified(cast(s64) nodes[n].c - 1, n, ck_nm(v), ck_tok(v));
+        if d == 0 { return; }
+        if ck_decls[d].kind != .CONST || !ck_flag(ck_decls[d].node, F_PARAM) {
+            ck_fail_name(ck_tok(v), 560, "'", ck_nm(v), "' is not a parameter of the module: its declaration has no #param");
+            return;
+        }
+        first, by := ck_param_setting(d);
+        if first != v {
+            ck_begin(ck_tok(v), 561);
+            err_text("the parameter '");
+            ck_name(ck_nm(v));
+            err_text("' already has a value from ");
+            ck_pos(ck_tok(first));
+            err_finish();
+            return;
+        }
+        ck_const_eval(d, ck_tok(v));
+        v = nodes[v].next;
+    }
 }
 
 // The runtime's TARGET_OS, TARGET_ARCH and POINTER_SIZE (spec.md, 23.7) take
@@ -1892,6 +1980,8 @@ ck_check_declaration :: (n: u32) {
         if ck_decls[d].state == 0 { ck_check_global(d); }
     } else if k == .PROC || k == .FOREIGN {
         ck_signature(d);
+    } else if k == .MODULE {
+        ck_check_settings(n);
     }
 }
 

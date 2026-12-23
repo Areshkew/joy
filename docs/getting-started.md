@@ -556,6 +556,24 @@ main :: () -> s64 {
 }
 ```
 
+A module can have parameters, constants that the program may change. This one is in `src/geometry/area.joy`:
+
+```joy
+// Prints each result.
+#param TRACE :: false;
+
+area :: (w: s64, h: s64) -> s64 {
+    #if TRACE { print("area of % and %\n", w, h); }
+    return w * h;
+}
+```
+
+The program gives the value when it imports the module:
+
+```joy
+geometry :: #import "geometry" (TRACE = true);
+```
+
 `build.joy` cannot start programs or write files, so you can build a project that you do not trust. When a build needs more steps, write them as a normal program. This `make.joy` builds the program if its source is newer, and puts it in a folder with its other files:
 
 ```joy

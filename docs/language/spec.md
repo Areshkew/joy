@@ -100,6 +100,10 @@ const_init  = const_expr | STRING | "null" | "true" | "false" ;
 
 **4.6** The program is the module of the files given to the compiler, and all modules they import. Tests: `tests/joy1/016_modules.joy`
 
+**4.7** `#param NAME :: value;` at top level declares a constant that is a parameter of its module: a program can give it another value (4.8). Without one it has the value written there. In the module and outside, it is used like every constant, also in an `#if`, an array size and other constants. Only a constant can have `#param` (E0208). Tests: `tests/joy2/lang/060_module_param.joy`, `tests/joy2/lang/061_module_param_default.joy`, `tests/joy2/reject/lang_077_param_no_constant.joy`
+
+**4.8** `m :: #import "name" (NAME = value, ...);` imports the module and gives its parameters values. A value is a constant expression, or an expression that runs at compile time as with `#run` (22). It is checked where the import is, and it must have the type of the parameter's own value. An integer goes to a float, and `.NAME` to an enum; a parameter that is a type takes a type. The module stays one module (4.3), with these values for every module that imports it. So only an import in the module of the program's files (4.6) can give values, and each parameter gets at most one (E0561). A name that is not a parameter is an error (E0560), and so is one that the module does not have (E0407). Tests: `tests/joy2/lang/060_module_param.joy`, `tests/joy2/reject/lang_070_param_not_one.joy`, `tests/joy2/reject/lang_071_param_unknown.joy`, `tests/joy2/reject/lang_072_param_type.joy`, `tests/joy2/reject/lang_073_param_twice.joy`, `tests/joy2/reject/lang_074_param_in_module.joy`, `tests/joy2/reject/lang_075_param_cycle.joy`, `tests/joy2/reject/lang_076_param_not_type.joy`
+
 ## 5. Types
 
 **5.1** The integer types and their sizes in bytes are `s8` and `u8` (1), `s16` and `u16` (2), `s32` and `u32` (4), `s64` and `u64` (8). Signed types hold -2^(n-1) to 2^(n-1)-1 and unsigned types 0 to 2^n-1, for n bits. The alignment of each is its size. Tests: `tests/joy0/041_size_of.joy`, `tests/joy1/002_int_widths.joy`
@@ -134,7 +138,7 @@ const_init  = const_expr | STRING | "null" | "true" | "false" ;
 
 **6.6** `#char "a"` is an integer constant with the value of that byte. Its string holds exactly one character or one escape. Tests: `tests/joy0/005_char_literals.joy`, `tests/joy0/049_char_int.joy`, `tests/joy0/134_err_char_two.joy`
 
-**6.7** `NAME :: "text";` declares a string constant: it is `NAME :: #run "text";` (22.1, 22.5), a value of type `string`. Tests: `tests/joy2/lang/036_string_const.joy`
+**6.7** `NAME :: "text";` declares a string constant: it is `NAME :: #run "text";` (22.1, 22.5), a value of type `string`. A value that starts with `true`, `false`, a float literal, or `-` and a float literal is a `#run` in the same way: `NAME :: true;` has type `bool`, and `NAME :: -1.5;` has type `f64`. Tests: `tests/joy2/lang/036_string_const.joy`, `tests/joy2/lang/060_module_param.joy`, `tests/joy2/lang/061_module_param_default.joy`
 
 ## 7. Typing rules
 
