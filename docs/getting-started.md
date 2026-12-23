@@ -345,6 +345,47 @@ main :: () -> s64 {
 9 1.5 yes
 ```
 
+## Procedures as values
+
+A procedure can be an argument. `x => ...` is a short way to write one: the types come from the procedure that takes it.
+
+```joy
+sort :: #import "std/sort";
+
+Person :: struct { name: string; age: s64; }
+
+// f is a procedure from a T to a bool.
+count_if :: (items: []$T, f: (T) -> bool) -> s64 {
+    n := 0;
+    for x in items { if f(x) { n += 1; } }
+    return n;
+}
+
+main :: () -> s64 {
+    people: [3]Person;
+    people[0] = .{"Ann", 40};
+    people[1] = .{"Bob", 7};
+    people[2] = .{"Cy", 21};
+
+    sort.sort(people, (a, b) => a.age < b.age);
+    for p in people { print("% ", p.name); }
+    print("\n% are 18 or older\n", count_if(people, p => p.age >= 18));
+
+    // The long form has types and a body.
+    double := (x: s64) -> s64 { return x * 2; };
+    print("%\n", double(21));
+    return 0;
+}
+```
+
+```text
+Bob Cy Ann 
+2 are 18 or older
+42
+```
+
+Such a procedure sees its own parameters and the names of the file, but not the variables of the procedure around it.
+
 ## The standard library
 
 `#import` gives a module a name in your file. `../lib/std/README.md` lists every module.
