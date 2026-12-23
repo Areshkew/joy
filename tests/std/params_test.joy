@@ -1,0 +1,115 @@
+// Tests of the parameters of std's modules: this program gives each another
+// value than the default, and each has its effect.
+
+http :: #import "std/http" (HEAD_MOST = 1000, HEADERS_MOST = 10, SPARE_THREADS = 1, IDLE_MOST = 2, IDLE_MS = 300);
+io :: #import "std/io" (BUFFER_SIZE = 8);
+json :: #import "std/json" (MAX_DEPTH = 5000);
+thread :: #import "std/thread" (THREAD_STACK = 0x4000001);
+net :: #import "std/net";
+os :: #import "std/os";
+str :: #import "std/str";
+time :: #import "std/time";
+
+// Is text with depth arrays inside each other right?
+nested :: (depth: s64) -> bool {
+    b: str.Builder;
+    defer str.free_builder(*b);
+    for k in 0..<depth { str.append_byte(*b, #char "["); }
+    for k in 0..<depth { str.append_byte(*b, #char "]"); }
+    v, ok := json.parse(str.to_string(*b));
+    json.free_value(*v);
+    return ok;
+}
+
+read_deep :: (good: *bool) { good.* = nested(5000) && !nested(5001); }
+
+// In a thread: main has too little stack for that on Windows.
+test_json :: () @test {
+    good := false;
+    t, ok := thread.start(read_deep, *good);
+    assert(ok, "a thread does not start");
+    thread.join(t);
+    assert(good, "5000 arrays, and not 5001");
+}
+
+// Goes n calls deep, with 4 KB in each.
+down :: (n: s64) -> s64 {
+    room: [500]s64;
+    room[n % 500] = n;
+    if n == 0 { return 0; }
+    return down(n - 1) + room[n % 500];
+}
+
+deep :: (n: *s64) { n.* = down(n.*); }
+
+// 40 MB of stack: more than the 8 MB of the default.
+test_thread :: () @test {
+    n := 10000;
+    t, ok := thread.start(deep, *n);
+    assert(ok, "a thread does not start");
+    thread.join(t);
+    assert(n == 10000 * 10001 / 2, "a deep call in a thread");
+}
+
+test_io :: () @test {
+    out, ok := os.create_file("params.tmp");
+    assert(ok, "a file");
+    w := io.writer(out);
+    io.write(*w, "abcde");
+    assert(w.buffer.bytes.count == 5, "5 bytes stay in the writer");
+    io.write(*w, "fghi");
+    assert(w.buffer.bytes.count == 4, "and go out before more than 8");
+    io.free_writer(*w);
+    os.close_file(out);
+    assert(os.delete_file("params.tmp"), "the file is gone");
+}
+
+answer :: (q: *http.Request, r: *http.Response, data: *u8) { r.body = "ok"; }
+
+// The status of the answer to a request with count headers of size bytes each.
+ask :: (c: *http.Client, a: net.Address, count: s64, size: s64) -> s64 {
+    value := cast(*u8) alloc(size);
+    defer free(value);
+    for k in 0..<size { value[k] = #char "x"; }
+    q: http.Request;
+    defer array_free(*q.headers);
+    url: str.Builder;
+    defer str.free_builder(*url);
+    str.append(*url, "http://127.0.0.1:");
+    str.append_int(*url, cast(s64) a.port);
+    str.append(*url, "/");
+    q.url = str.to_string(*url);
+    for k in 0..<count { http.add_header(*q.headers, "X", string{value, size}); }
+    r, error := http.send(c, q);
+    defer http.free_response(*r);
+    if error != .NONE { return -1; }
+    return cast(s64) r.status;
+}
+
+test_http :: () @test {
+    s: http.Server;
+    s.handler = answer;
+    a, ok := net.parse_ip("127.0.0.1");
+    assert(http.start_server(*s, a) == .NONE, "the server starts");
+    c: http.Client;
+    assert(ask(*c, s.address, 2, 10) == 200, "a small head");
+    assert(ask(*c, s.address, 2, 600) == 431, "a head of more than 1000 bytes");
+    assert(ask(*c, s.address, 11, 10) == 431, "more than 10 headers");
+    assert(ask(*c, s.address, 2, 10) == 200, "a small head again");
+    assert(c.idle.count == 1, "the connection stays");
+    time.sleep_ms(400);
+    old := c.idle[0].since;
+    assert(ask(*c, s.address, 2, 10) == 200, "after the time");
+    assert(c.idle.count == 1 && c.idle[0].since != old, "a new one");
+    http.close_client(*c);
+    http.stop_server(*s);
+}
+
+main :: () -> s64 {
+    test_json();
+    test_thread();
+    test_io();
+    test_http();
+    reset_temp();
+    return 0;
+}

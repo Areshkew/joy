@@ -8,6 +8,12 @@ str :: #import "std/str";
 
 `Maybe` and `some` are in the runtime and need no import. The `windows`, `linux`, `macos` and `wasi` modules hold internal bindings and are not listed here. The names below are the same on Windows, Linux, macOS and WASI, unless the table says otherwise. A file named `*_windows.joy`, `*_linux.joy`, `*_macos.joy` or `*_wasi.joy` has the part for that system. Examples assume the variables they use exist, as shown by the call itself.
 
+A few modules have parameters: constants that your program can give another value, at the import, for the whole program (`../../docs/language/spec.md`, 4.8):
+
+```
+json :: #import "std/json" (MAX_DEPTH = 500);
+```
+
 ## atomic
 
 Values that several threads use with no lock. Each operation is one step for every other thread. The value has 1, 2, 4 or 8 bytes.
@@ -124,6 +130,13 @@ main :: () -> s64 {
 }
 ```
 
+Parameters:
+
+- `HEAD_MOST` (65,536): the bytes of the first line and the headers of a message. More is an error; a server answers it with 431.
+- `HEADERS_MOST` (200): the number of headers, in the same way.
+- `SPARE_THREADS` (8): how many threads of a server wait for a connection.
+- `IDLE_MOST` (8) and `IDLE_MS` (60,000): how many connections a client keeps for the next request, and how long. With 0 it keeps none.
+
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
 | `get` | Gives the answer to a GET and an error. The time limit is 30 seconds if left out. | `r, error := http.get("http://example.com/", 5000)` |
@@ -156,7 +169,7 @@ main :: () -> s64 {
 
 Reads and writes on a handle with buffering, through a Writer or a Reader.
 
-Constants: `BUFFER_SIZE`.
+Parameter: `BUFFER_SIZE` (65,536), the bytes that a writer keeps and that a reader asks for at a time.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
@@ -183,7 +196,7 @@ Constants: `BUFFER_SIZE`.
 
 Reads JSON text into a tree of values and writes a tree as text.
 
-Constant: `MAX_DEPTH` (256).
+Parameter: `MAX_DEPTH` (256), how many arrays and objects can be inside each other. Reading takes about 1 KB of stack for each, and `main` has 1 MB on Windows. For more than 700, read in a thread with a larger `THREAD_STACK` (see `thread`).
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
@@ -465,7 +478,7 @@ Constants: `RUNE_ERROR`, `RUNE_MAX`.
 
 Work that runs at the same time as the rest of the program. WASI has no threads.
 
-Constants: `THREAD_STACK`.
+Parameter: `THREAD_STACK` (8 MB), the bytes of the stack of each thread, in whole pages. `joy run` has its own size.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
