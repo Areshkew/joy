@@ -1,0 +1,224 @@
+// check_oper.joy: operators for structs (Joy-2; docs/language/spec.md,
+// 28.15 to 28.19).
+//
+// "operator + :: (a: V, b: V) -> V { ... }" is a procedure whose name,
+// "operator +", no program can write (parse_operator). Its declarations in
+// one module are always an overload set, also when there is only one.
+//
+// An expression whose operand is a struct looks for the operator in the
+// module that declares the struct, the left operand's first. When the set
+// has a procedure for the operands, the checker turns the node into a call
+// of it, so the IR builder sees an ordinary call:
+//   a + b      operator +(a, b), the same for - * / == <
+//   -a         operator -(a)
+//   a != b     !operator ==(a, b)
+//   a > b      operator <(b, a); a <= b: !operator <(b, a); a >= b:
+//              !operator <(a, b). The operands are still computed in the
+//              order they are written (ir_call_args_written).
+//   a[i]       operator [](*a, i).*
+//   a += b     a = operator +(a, b), where the a in the call is a TARGET
+//              node: the place of the assignment, computed once.
+// The callee of such a call is a NAME whose token is the operator, which
+// has no name (ck_nm gives 0).
+
+// The operator whose declaration decides comparison op: '==' for '!=',
+// and '<' for '>', '<=' and '>='. Any other op is its own.
+ck_operator_base :: (op: Tk) -> Tk {
+    if op == .NE { return .EQ; }
+    if op == .GT || op == .LE || op == .GE { return .LT; }
+    return op;
+}
+
+// The operator that procedure node n declares, or EOF.
+ck_operator_of :: (n: u32) -> Tk {
+    op := tk_kinds[ck_tok(n) + 1];
+    if nodes[n].kind == .D_PROC && is_operator(op) { return op; }
+    return .EOF;
+}
+
+// The overload set of operator op in the module that declares struct type
+// ty, or 0.
+ck_operator_set :: (ty: u32, op: Tk) -> u32 {
+    name := oper_names[cast(s64) op];
+    if name == 0 || ty_table[ty].kind != .STRUCT { return 0; }
+    return ck_lookup_in(ck_decls[ty_table[ty].decl].module, name);
+}
+
+// Is e a call that an operator became? It is checked already.
+ck_is_operator_call :: (e: u32) -> bool {
+    callee := nodes[e].a;
+    return nodes[callee].kind == .NAME && ck_nm(callee) == 0;
+}
+
+// The operands of binary expression e, whose operator is or follows from
+// op, in a program that declares op: first is checked and has type ty,
+// other is not. If a struct among them has the operator, e becomes its
+// call. Returns the type of the operands, or of the call.
+ck_operator_pair :: (e: u32, op: Tk, first: u32, other: u32, ty: u32) -> u32 {
+    typed := ck_arg_kind(other) == CK_ARG_TYPED;
+    oty: u32 = 0;
+    if typed {
+        oty = ck_value(other, ty);
+        if oty == ty_err { return ty_err; }
+    }
+    s := ck_operator_set(ty, op);
+    s2 := ck_operator_set(oty, op);
+    // "u == .NAME" always compares the tag of an enum union.
+    tag := op == .EQ && ty_table[ty].is_tagged && nodes[other].kind == .ENUM_DOT;
+    if tag || (s == 0 && s2 == 0) {
+        ok := false;
+        if typed { ok = ck_expect_type(other, oty, ty); } else { ok = ck_other_side(other, ty); }
+        if !ok { return ty_err; }
+        return ty;
+    }
+    if first != nodes[e].a {
+        x := s;
+        s = s2;
+        s2 = x;
+    }
+    return ck_operator_binary(e, s, s2);
+}
+
+// Makes binary expression e a call of an operator of set s, or of s2 when
+// s takes other operands. One of them may be 0.
+ck_operator_binary :: (e: u32, s: u32, s2: u32) -> u32 {
+    a := nodes[e].a;
+    b := nodes[e].b;
+    op := nodes[e].op;
+    if op == .GT || op == .LE {
+        a = nodes[e].b;
+        b = nodes[e].a;
+    }
+    nodes[a].next = b;
+    call := e;
+    if op == .NE || op == .LE || op == .GE {
+        call = new_node(.CALL, ck_tok(e));
+        ck_nodes_room();
+        nodes[e].kind = .UNARY;
+        nodes[e].op = .BANG;
+        nodes[e].a = call;
+        nodes[e].b = 0;
+    }
+    return ck_operator_call(call, a, s, s2);
+}
+
+// Makes node e a call with the arguments args, whose types are known, of
+// an operator of set s, or of s2 as in ck_operator_binary. Returns the type
+// of its result.
+ck_operator_call :: (e: u32, args: u32, s: u32, s2: u32) -> u32 {
+    callee := new_node(.NAME, ck_tok(e));
+    ck_nodes_room();
+    nodes[e].kind = .CALL;
+    nodes[e].op = .EOF;
+    nodes[e].a = callee;
+    nodes[e].b = args;
+    set := s;
+    if s == 0 || (s2 != 0 && s2 != s && !ck_overload_takes(e, s)) { set = s2; }
+    ty := ck_call_overload_now(e, set, ck_list_count(args));
+    node_type[e] = ty;
+    return ty;
+}
+
+// Index expression e, whose value is a struct of type ty with the
+// "operator []"s of set s: the element its pointer points at.
+ck_operator_index :: (e: u32, ty: u32, s: u32) -> u32 {
+    a := nodes[e].a;
+    i := nodes[e].b;
+    if !ck_is_place(a) {
+        ck_fail(ck_tok(e), 518, "'[]' of a struct takes its address: it needs a variable, field, element or dereference");
+        return ty_err;
+    }
+    if ck_arg_kind(i) == CK_ARG_TYPED && ck_value(i, 0) == ty_err { return ty_err; }
+    p := new_node(.UNARY, ck_tok(a));
+    call := new_node(.CALL, ck_tok(e));
+    ck_nodes_room();
+    nodes[p].op = .STAR;
+    nodes[p].a = a;
+    nodes[p].next = i;
+    node_type[p] = pointer_to(ty);
+    nodes[e].kind = .DEREF;
+    nodes[e].a = call;
+    nodes[e].b = 0;
+    r := ck_operator_call(call, p, s, 0);
+    if r == ty_err || !ck_complete(ty_table[r].elem, ck_tok(e)) { return ty_err; }
+    return ty_table[r].elem;
+}
+
+// Assignment s, "a op= b" to a struct of type ty: it becomes "a = a op b",
+// with a TARGET node for the second a.
+ck_operator_assign :: (s: u32, ty: u32) {
+    again := new_node(.TARGET, ck_tok(nodes[s].a));
+    value := new_node(.BINARY, ck_tok(s));
+    ck_nodes_room();
+    node_type[again] = ty;
+    nodes[value].op = nodes[s].op;
+    nodes[value].a = again;
+    nodes[value].b = nodes[s].b;
+    nodes[s].op = .EOF;
+    nodes[s].b = value;
+    ck_expect(value, ty);
+}
+
+// Checks the signature of declaration d, which is just made and declares
+// operator op. False after error E0558.
+ck_operator_rules :: (d: u32, op: Tk) -> bool {
+    n := ck_decls[d].node;
+    p := nodes[n].a;
+    while p != 0 {
+        if nodes[p].a != 0 || ck_flag(p, F_VARARGS) { return ck_fail_rule(p, "an operator has no default values and no varargs"); }
+        p = nodes[p].next;
+    }
+    if ck_flag(n, F_FOREIGN) || ck_flag(n, F_EXPORT) { return ck_fail_rule(n, "an operator cannot be #foreign or #export"); }
+    pt := *ty_table[ck_decls[d].ty];
+    if op == .MINUS {
+        if pt.count != 1 && pt.count != 2 { return ck_fail_rule(n, "'operator -' has one or two parameters"); }
+    } else if pt.count != 2 {
+        return ck_fail_rule(n, "this operator has two parameters");
+    }
+    own := false;
+    f := pt.fields;
+    while f != 0 {
+        ty := ty_fields[f].ty;
+        if op == .LBRACKET {
+            f = 0;
+            if ty_table[ty].kind == .POINTER { ty = ty_table[ty].elem; } else { ty = 0; }
+        } else {
+            f = ty_fields[f].next;
+        }
+        if ty_table[ty].kind == .STRUCT && ck_decls[ty_table[ty].decl].module == ck_decls[d].module { own = true; }
+    }
+    if op == .LBRACKET {
+        if !own { return ck_fail_rule(n, "the first parameter of 'operator []' must be a pointer to a struct of this module"); }
+        if ty_table[pt.ret].kind != .POINTER { return ck_fail_rule(n, "'operator []' must return a pointer to the element"); }
+        return true;
+    }
+    if !own { return ck_fail_rule(n, "an operator needs a parameter whose type is a struct of this module"); }
+    if op == .EQ || op == .LT {
+        if pt.ret != ty_bool { return ck_fail_rule(n, "'operator ==' and 'operator <' must return bool"); }
+    } else if pt.ret == 0 || ty_table[pt.ret].kind == .TUPLE {
+        return ck_fail_rule(n, "an operator must return one value");
+    }
+    return true;
+}
+
+// Reports error E0558 at node n and gives false.
+ck_fail_rule :: (n: u32, text: *u8) -> bool {
+    ck_fail(ck_tok(n), 558, text);
+    return false;
+}
+
+// E0543 for call e, which an operator became: no procedure of the set
+// called name takes its operands.
+ck_fail_operands :: (e: u32, name: u32) {
+    ck_begin(ck_tok(e), 543);
+    err_text("no '");
+    ck_name(name);
+    err_text("' takes ");
+    a := nodes[e].b;
+    while a != 0 {
+        if ck_arg_kind(a) == CK_ARG_TYPED { ck_type(node_type[a]); } else { err_text("this constant"); }
+        a = nodes[a].next;
+        if a != 0 { err_text(" and "); }
+    }
+    err_finish();
+}

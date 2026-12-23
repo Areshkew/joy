@@ -161,6 +161,29 @@ now it is empty
 
 When you read `a.CIRCLE` and `a` is a square, the program stops and shows the place.
 
+A struct can have operators of its own:
+
+```joy
+Vec :: struct { x: f64; y: f64; }
+
+operator + :: (a: Vec, b: Vec) -> Vec { return Vec{a.x + b.x, a.y + b.y}; }
+operator * :: (k: f64, v: Vec) -> Vec { return Vec{k * v.x, k * v.y}; }
+
+main :: () -> s64 {
+    place := Vec{1.0, 2.0};
+    speed := Vec{3.0, 0.5};
+    place += 2.0 * speed;
+    print("%\n", place);
+    return 0;
+}
+```
+
+```text
+{x = 7.0, y = 3.0}
+```
+
+The operators you can declare are `+` `-` `*` `/` `==` `<` and `[]`. `!=`, `>`, `<=`, `>=`, `+=` and the like follow from them.
+
 ## Arrays and slices
 
 ```joy

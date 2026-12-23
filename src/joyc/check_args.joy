@@ -422,23 +422,28 @@ ck_overload_add :: (slot: s64, old: u32, d: u32) -> bool {
     if !ck_is_proc_kind(ck_decls[d].kind) { return false; }
     ok := ck_decls[old].kind;
     if ok != .OVERLOAD && !ck_is_proc_kind(ok) { return false; }
-    if ck_ovl_arena.base == null {
-        arena_init(*ck_ovl_arena);
-        ck_ovl_next = cast(*u32) ck_ovl_arena.base;
-    }
-    arena_commit(*ck_ovl_arena, (ck_decl_count + 1) * 4);
     set := old;
-    if ok != .OVERLOAD {
-        set = ck_new_decl(.OVERLOAD, ck_decls[old].name, ck_decls[old].node, ck_decls[old].module);
-        arena_commit(*ck_ovl_arena, (ck_decl_count + 1) * 4);
-        ck_decls[set].target = old;
-        ck_decls[set].state = 2;
-        ck_scope_vals[slot] = set;
-    }
+    if ok != .OVERLOAD { set = ck_overload_set(slot, old); }
+    arena_commit(*ck_ovl_arena, (ck_decl_count + 1) * 4);
     x := ck_decls[set].target;
     while ck_ovl_next[x] != 0 { x = ck_ovl_next[x]; }
     ck_ovl_next[x] = d;
     return true;
+}
+
+// Makes the overload set that has only procedure declaration d, whose
+// scope slot is slot, and returns it.
+ck_overload_set :: (slot: s64, d: u32) -> u32 {
+    if ck_ovl_arena.base == null {
+        arena_init(*ck_ovl_arena);
+        ck_ovl_next = cast(*u32) ck_ovl_arena.base;
+    }
+    set := ck_new_decl(.OVERLOAD, ck_decls[d].name, ck_decls[d].node, ck_decls[d].module);
+    arena_commit(*ck_ovl_arena, (ck_decl_count + 1) * 4);
+    ck_decls[set].target = d;
+    ck_decls[set].state = 2;
+    ck_scope_vals[slot] = set;
+    return set;
 }
 
 // Is declaration kind k a procedure: normal, foreign or polymorphic?
@@ -588,11 +593,17 @@ ck_costs_same :: (a: s64, b: s64, n: s64) -> bool {
 
 // A call e of overload set s.
 ck_call_overload :: (e: u32, s: u32) -> u32 {
+    nargs := ck_overload_args(e);
+    if nargs < 0 { return ty_err; }
+    return ck_call_overload_now(e, s, nargs);
+}
+
+// A call e of overload set s, whose nargs arguments went through
+// ck_overload_args.
+ck_call_overload_now :: (e: u32, s: u32, nargs: s64) -> u32 {
     t := ck_tok(e);
     callee := nodes[e].a;
     set_name := ck_decls[s].name;
-    nargs := ck_overload_args(e);
-    if nargs < 0 { return ty_err; }
     nproc, hidden := ck_overload_procs(s);
     if nproc < 0 { return ty_err; }
     saved_top := ck_args_top;
@@ -618,6 +629,25 @@ ck_call_overload :: (e: u32, s: u32) -> u32 {
     }
     if !ok { return ty_err; }
     return ty_table[pt].ret;
+}
+
+// Does a procedure of overload set s take the arguments of call e, which
+// went through ck_overload_args? Also true after an error.
+ck_overload_takes :: (e: u32, s: u32) -> bool {
+    nproc, hidden := ck_overload_procs(s);
+    if nproc < 0 { return true; }
+    saved_top := ck_args_top;
+    if ck_overload_costs(e, s, ck_list_count(nodes[e].b), nproc) > 0 { return true; }
+    d := ck_decls[s].target;
+    while d != 0 {
+        if ck_decls[d].kind == .POLY && ck_visible_file(d) && ck_poly_takes(e, d) {
+            ck_args_top = saved_top;
+            return true;
+        }
+        d = ck_ovl_next[d];
+    }
+    ck_args_top = saved_top;
+    return false;
 }
 
 // Checks the arguments of call e whose type does not depend on the
@@ -700,17 +730,30 @@ ck_overload_best :: (rows: s64, nargs: s64, count: s64) -> u32 {
     return chosen;
 }
 
-// Call e of overload set s that no plain procedure takes: a polymorph,
-// when exactly one takes this many arguments. hidden: a procedure left
-// out by #private, for the error.
+// Call e of overload set s that no plain procedure takes: the polymorph
+// that takes this many arguments, or when several do, the one that takes
+// arguments of these types. hidden: a procedure left out by #private, for
+// the error.
 ck_call_overload_poly :: (e: u32, s: u32, hidden: u32) -> u32 {
     t := ck_tok(e);
     set_name := ck_decls[s].name;
     saved_top := ck_args_top;
     chosen: u32 = 0;
+    count := 0;
     d := ck_decls[s].target;
     while d != 0 {
         if ck_decls[d].kind == .POLY && ck_visible_file(d) && ck_plan_args(e, ck_decls[d].node, set_name, false) {
+            chosen = d;
+            count += 1;
+        }
+        d = ck_ovl_next[d];
+    }
+    if count > 1 {
+        chosen = 0;
+        d = ck_decls[s].target;
+    }
+    while d != 0 {
+        if ck_decls[d].kind == .POLY && ck_visible_file(d) && ck_poly_takes(e, d) {
             if chosen != 0 {
                 ck_args_top = saved_top;
                 ck_fail_name(t, 542, "this call fits several polymorphic procedures named '", set_name, "'; give an argument a type, for example with cast");
@@ -721,9 +764,14 @@ ck_call_overload_poly :: (e: u32, s: u32, hidden: u32) -> u32 {
         d = ck_ovl_next[d];
     }
     ck_args_top = saved_top;
+    if ck_silent { return ty_err; }
     if chosen == 0 && hidden != 0 {
         ck_private_miss = hidden;
         ck_fail_private(t, set_name);
+        return ty_err;
+    }
+    if chosen == 0 && ck_is_operator_call(e) {
+        ck_fail_operands(e, set_name);
         return ty_err;
     }
     if chosen == 0 {

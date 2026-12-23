@@ -36,6 +36,7 @@ ck_expr_now :: (e: u32, expected: u32) -> u32 {
     ty := ty_err;
     k := nodes[e].kind;
     t := ck_tok(e);
+    if k == .TARGET || (k == .CALL && ck_is_operator_call(e)) { return node_type[e]; }
     if k == .NAME || k == .FIELD || k == .UNARY || k == .TYPE_OF || k == .T_SLICE || k == .T_ARRAY || k == .T_PROC
             || k == .CALL || k == .T_POLY || k == .T_RESIZABLE {
         tv := ck_type_as_value(e);
@@ -666,6 +667,10 @@ ck_unary :: (e: u32, expected: u32) -> u32 {
             }
             return ty;
         }
+        if op == .MINUS {
+            s := ck_operator_set(ty, op);
+            if s != 0 { return ck_operator_call(e, a, s, 0); }
+        }
         if op == .TILDE && !is_int(ty) {
             ck_fail_op(t, op, "needs an integer, got ", ty);
             return ty_err;
@@ -714,7 +719,7 @@ ck_is_place :: (e: u32) -> bool {
         if ty_table[node_type[a]].kind == .ARRAY { return ck_is_place(a); }
         return true;
     }
-    return k == .DEREF;
+    return k == .DEREF || k == .TARGET;
 }
 
 // Is operator op a comparison: == != < > <= >=?
@@ -733,8 +738,8 @@ ck_binary :: (e: u32, expected: u32) -> u32 {
         return ty_bool;
     }
     if ck_is_comparison(op) {
-        ty := ck_pair(a, b, 0);
-        if ty == ty_err { return ty_err; }
+        ty := ck_pair(e, a, b, 0);
+        if ty == ty_err || nodes[e].kind != .BINARY { return ty; }
         if ck_tag_operand(e, ty) { return ty_bool; }
         k := ty_table[ty].kind;
         ok := k == .INT || k == .FLOAT || k == .ENUM;
@@ -759,8 +764,8 @@ ck_binary :: (e: u32, expected: u32) -> u32 {
         }
         return left;
     }
-    ty := ck_pair(a, b, expected);
-    if ty == ty_err { return ty_err; }
+    ty := ck_pair(e, a, b, expected);
+    if ty == ty_err || nodes[e].kind != .BINARY { return ty; }
     if is_flags(ty) && (op == .PIPE || op == .AMP || op == .CARET) {
         ck_flags_fold(e);
         return ty;
@@ -822,22 +827,25 @@ ck_flags_fold :: (e: u32) {
 // Checks two operands that must have the same type, and returns it. A
 // side that can take its type from the context takes the other side's
 // type. If both can, they take the expected number type, else f64 when
-// one is a float literal, else s64.
-ck_pair :: (left: u32, right: u32, expected: u32) -> u32 {
-    left_flexible := ck_is_flexible(left);
-    ty := ty_err;
-    if left_flexible && !ck_is_flexible(right) {
-        ty = ck_value(right, 0);
-        if ty == ty_err || !ck_other_side(left, ty) { return ty_err; }
-    } else if !left_flexible {
-        ty = ck_value(left, 0);
-        if ty == ty_err || !ck_other_side(right, ty) { return ty_err; }
-    } else {
-        ty = ty_s64;
-        if ck_is_float_literal(left) || ck_is_float_literal(right) { ty = ty_f64; }
-        if is_int(expected) || is_float(expected) || is_flags(expected) { ty = expected; }
-        if !ck_expect(left, ty) || !ck_expect(right, ty) { return ty_err; }
-    }
+// one is a float literal, else s64. e is their binary expression, or 0: an
+// operator of a struct makes it a call, and then the type is the call's.
+ck_pair :: (e: u32, left: u32, right: u32, expected: u32) -> u32 {
+    if !ck_is_flexible(left) && !(nodes[left].kind == .LITERAL && nodes[left].b == 0) { return ck_sides(e, left, right); }
+    if !ck_is_flexible(right) { return ck_sides(e, right, left); }
+    ty := ty_s64;
+    if ck_is_float_literal(left) || ck_is_float_literal(right) { ty = ty_f64; }
+    if is_int(expected) || is_float(expected) || is_flags(expected) { ty = expected; }
+    if !ck_expect(left, ty) || !ck_expect(right, ty) { return ty_err; }
+    return ty;
+}
+
+// ck_pair when operand first gives its type to the other one.
+ck_sides :: (e: u32, first: u32, other: u32) -> u32 {
+    ty := ck_value(first, 0);
+    if ty == ty_err { return ty_err; }
+    op := ck_operator_base(nodes[e].op);
+    if oper_names[cast(s64) op] != 0 { return ck_operator_pair(e, op, first, other, ty); }
+    if !ck_other_side(other, ty) { return ty_err; }
     return ty;
 }
 
@@ -969,6 +977,8 @@ ck_index :: (e: u32) -> u32 {
     t := ck_tok(e);
     bt := ck_value(nodes[e].a, 0);
     if bt == ty_err { return ty_err; }
+    s := ck_operator_set(bt, .LBRACKET);
+    if s != 0 { return ck_operator_index(e, bt, s); }
     it := ck_value(nodes[e].b, 0);
     if it == ty_err { return ty_err; }
     if !is_int(it) {

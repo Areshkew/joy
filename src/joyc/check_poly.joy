@@ -526,6 +526,132 @@ ck_poly_match :: (pat: u32, ty: u32, base: s64, count: s64) -> bool {
     return false;
 }
 
+// Does polymorph d take the arguments of call e, by their types? The
+// arguments went through ck_overload_args. First the "$NAME"s are bound,
+// then each argument is compared with its parameter's type. True also
+// where only the instance can tell.
+ck_poly_takes :: (e: u32, d: u32) -> bool {
+    n := ck_decls[d].node;
+    if !ck_poly_ready(d) || !ck_plan_args(e, n, ck_decls[d].name, false) { return false; }
+    plan := ck_plan;
+    base := ck_pb_top;
+    count := ck_poly_names(n, base, false);
+    ck_pb_top = base + count;
+    saved_module := ck_match_module;
+    ck_match_module = ck_decls[d].module;
+    yes := true;
+    for round in 0..<2 {
+        i := 0;
+        p := nodes[n].a;
+        while p != 0 && yes {
+            if !ck_flag(p, F_CT_PARAM) {
+                a := ck_args_buf[plan.slots + i];
+                if plan.trivial { a = ck_nth_arg(e, i); }
+                if nodes[a].kind == .NAMED { a = nodes[a].a; }
+                if round == 1 { yes = ck_poly_fits(a, nodes[p].b, d, base, count); }
+                else if ck_has_dollar(nodes[p].b) { yes = ck_poly_match(nodes[p].b, ck_arg_type(a), base, count); }
+            }
+            i += 1;
+            p = nodes[p].next;
+        }
+    }
+    ck_match_module = saved_module;
+    ck_pb_top = base;
+    return yes;
+}
+
+// The type that argument a gives to a "$NAME", or 0 when it needs a type
+// from the context.
+ck_arg_type :: (a: u32) -> u32 {
+    k := ck_arg_kind(a);
+    if k == CK_ARG_TYPED { return node_type[a]; }
+    if k == CK_ARG_INT { return ty_s64; }
+    if k == CK_ARG_FLOAT { return ty_f64; }
+    if k == CK_ARG_STRING { return ty_string; }
+    return 0;
+}
+
+// Can argument a go to a parameter of polymorph d with type syntax pat,
+// whose names are bound at base?
+ck_poly_fits :: (a: u32, pat: u32, d: u32, base: s64, count: s64) -> bool {
+    k := ck_arg_kind(a);
+    want := ck_poly_named(pat, d, base, count);
+    if want != 0 { return ck_arg_cost(a, k, want) < CK_COST_NONE; }
+    if k == CK_ARG_TYPED { return ck_poly_same(pat, node_type[a], d, base, count); }
+    pk := nodes[pat].kind;
+    if k == CK_ARG_LITERAL { return pk == .T_INST || pk == .T_ARRAY; }
+    return k == CK_ARG_NULL && (pk == .T_POINTER || pk == .T_PROC);
+}
+
+// The type that type syntax pat of polymorph d names, bound at base or
+// declared, or 0 when pat is not just a name.
+ck_poly_named :: (pat: u32, d: u32, base: s64, count: s64) -> u32 {
+    k := nodes[pat].kind;
+    if k == .T_NAME || k == .NAME || k == .T_POLY {
+        i := ck_pb_find(base, count, ck_nm(pat));
+        if i >= 0 {
+            if ck_pbs[i].ty != ty_type { return 0; }
+            return cast(u32) ck_pbs[i].mag;
+        }
+    } else if k != .T_QUALIFIED && k != .FIELD {
+        return 0;
+    }
+    saved := ck_enter(d);
+    ty := ck_resolve_type(pat);
+    if !ck_leave(saved) { return ty_err; }
+    return ty;
+}
+
+// Is ty what type syntax pat gives, with the names bound at base?
+ck_poly_same :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool {
+    k := nodes[pat].kind;
+    tk := ty_table[ty].kind;
+    elem := nodes[pat].a;
+    if k == .T_POINTER || k == .UNARY { return tk == .POINTER && ck_poly_same(elem, ty_table[ty].elem, d, base, count); }
+    if k == .T_SLICE {
+        return (tk == .SLICE || tk == .ARRAY || tk == .RESIZABLE) && ck_poly_same(elem, ty_table[ty].elem, d, base, count);
+    }
+    if k == .T_RESIZABLE { return tk == .RESIZABLE && ck_poly_same(elem, ty_table[ty].elem, d, base, count); }
+    if k == .T_ARRAY {
+        return tk == .ARRAY && ck_poly_number(nodes[pat].b, cast(u64) ty_table[ty].count, base, count)
+            && ck_poly_same(elem, ty_table[ty].elem, d, base, count);
+    }
+    if k == .T_INST || k == .CALL { return ck_poly_same_inst(pat, ty, d, base, count); }
+    want := ck_poly_named(pat, d, base, count);
+    return want == 0 || want == ty;
+}
+
+// Is ty an instance of the polymorphic struct that pat names, with the
+// arguments of pat?
+ck_poly_same_inst :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool {
+    if ty_table[ty].kind != .STRUCT { return false; }
+    i := cast(s64) ck_inst_of(ty_table[ty].decl);
+    if i == 0 || ck_pattern_struct(nodes[pat].a) != ck_insts[i].poly { return false; }
+    k := cast(s64) ck_insts[i].binds;
+    arg := nodes[pat].b;
+    while arg != 0 {
+        bd := *ck_decls[ck_bind_decls[k]];
+        if bd.ty == ty_type {
+            if !ck_poly_same(arg, cast(u32) bd.mag, d, base, count) { return false; }
+        } else if !ck_poly_number(arg, bd.mag, base, count) {
+            return false;
+        }
+        arg = nodes[arg].next;
+        k += 1;
+    }
+    return true;
+}
+
+// Is mag the value of n, an integer or a name bound at base? True for
+// other expressions: only the instance can tell.
+ck_poly_number :: (n: u32, mag: u64, base: s64, count: s64) -> bool {
+    k := nodes[n].kind;
+    if k == .INT { return ck_int_value(n) == mag; }
+    if k != .NAME && k != .T_POLY { return true; }
+    i := ck_pb_find(base, count, ck_nm(n));
+    return i < 0 || ck_pbs[i].mag == mag;
+}
+
 // Writes type syntax n into the current message, as written.
 ck_pattern :: (n: u32) {
     k := nodes[n].kind;
