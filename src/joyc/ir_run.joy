@@ -277,6 +277,8 @@ ir_lower_ins :: (i: u32, frame: s64) -> s64 {
         aux: u16 = 0;
         if (ir_uses(op) & 1) != 0 { aux = cast(u16) ir_mem_ty(ir_ins[x.a].ty); }
         ir_put_code(op, x.ty, aux, i, x.a, x.b);
+        // The position goes in a word of its own, which ir_exec steps over.
+        if op >= .ADDO { ir_put_code(.NOP, .NONE, 0, 0, x.c, 0); }
     }
     return frame;
 }
@@ -621,8 +623,9 @@ ir_exec :: (d: u32, v: *u64) -> u64 {
             ir_poke(slots[c.a], slots[c.b], c.ty);
         } else if op == .CALL || op == .CALLI {
             slots[c.d] = ir_exec_call(c, slots, pc);
-        } else if op == .SUB {
-            slots[c.d] = ir_trunc_bits(slots[c.a] - slots[c.b], c.ty);
+        } else if op >= .ADDO {
+            ir_exec_over(c, slots, ir_code[pc].a);
+            pc += 1;
         } else if op == .ALLOC {
             slots[c.d] = frame + cast(u64) c.a;
         } else if op == .PARAM {
@@ -681,6 +684,8 @@ ir_exec_rest :: (c: *IrCode, slots: *u64, pc: s64) {
     op := c.op;
     if op == .EQ || op == .NE || (op >= .LTS && op <= .GEU) {
         slots[c.d] = cast(u64) ir_exec_compare(c, slots);
+    } else if op == .SUB {
+        slots[c.d] = ir_trunc_bits(slots[c.a] - slots[c.b], c.ty);
     } else if op == .MUL {
         slots[c.d] = ir_trunc_bits(slots[c.a] * slots[c.b], c.ty);
     } else if op == .AND {
@@ -751,6 +756,39 @@ ir_exec_compare :: (c: *IrCode, slots: *u64) -> bool {
     if op == .LEU { return ux <= uy; }
     if op == .GTU { return ux > uy; }
     return ux >= uy;
+}
+
+// ADDO, SUBO, MULO, ADDC and SUBC; pos is where the program stops when the
+// result does not fit (ir_over_sum says how a sum shows it).
+ir_exec_over :: (c: *IrCode, slots: *u64, pos: u32) {
+    op := c.op;
+    x := slots[c.a];
+    y := slots[c.b];
+    r := x + y;
+    if op == .SUBO || op == .SUBC { r = x - y; }
+    if op == .MULO { r = x * y; }
+    r = ir_trunc_bits(r, c.ty);
+    ok := true;
+    if op == .ADDC {
+        ok = r >= x;
+    } else if op == .SUBC {
+        ok = x >= y;
+    } else if op == .ADDO {
+        ok = ir_sx((x ^ r) & (y ^ r), c.ty) >= 0;
+    } else if op == .SUBO {
+        ok = ir_sx((x ^ y) & (x ^ r), c.ty) >= 0;
+    } else {
+        a := ir_sx(x, c.ty);
+        b := ir_sx(y, c.ty);
+        if c.ty == .I32 {
+            ok = a * b == ir_sx(r, .I32);
+        } else if a != cast(s64) cast(s32) a || b != cast(s64) cast(s32) b {
+            least := cast(s64) 1 << 63;
+            ok = b == 0 || (!(b == -1 && a == least) && cast(s64) r / b == a);
+        }
+    }
+    if !ok { ir_bounds_fail(cast(u64) pos); }
+    slots[c.d] = r;
 }
 
 // DIVS, REMS, DIVU and REMU at pc; a division by zero stops the program.
@@ -857,14 +895,14 @@ ir_convert :: (op: IrOp, t: IrTy, from: IrTy, a: u64) -> u64 {
     return cast(u64) ir_f32(a);
 }
 
-// "<file>:<line>:<column>: bounds check failed" and exit code 124, as
-// joy1's code does. pos is a token index; with IR_CAST_FAIL set, a
-// cast_checked failed there: "cast check failed"; with IR_MEMBER_FAIL, a
-// use of an enum union that holds another member.
+// "<file>:<line>:<column>: bounds check failed", or what ir_fail_text says
+// for the check at pos, and exit code 124, as joy1's code does.
 ir_bounds_fail :: (pos: u64) {
     t := cast(s64) pos;
     is_cast := (t & IR_CAST_FAIL) != 0;
     is_member := (t & IR_MEMBER_FAIL) != 0;
+    is_over := (t & IR_OVER_FAIL) != 0;
+    message := ir_fail_text(t);
     t = t & IR_FAIL_TOKEN;
     f := src_files[token_file(t)];
     line, col := line_column(f, cast(s64) tokens[t].start);
@@ -875,6 +913,8 @@ ir_bounds_fail :: (pos: u64) {
             err_text("this #run stopped: a checked cast failed at ");
         } else if is_member {
             err_text("this #run stopped: an enum union holds another member at ");
+        } else if is_over {
+            err_text("this #run stopped: an integer overflow at ");
         } else {
             err_text("this #run stopped: a bounds check failed at ");
         }
@@ -889,13 +929,9 @@ ir_bounds_fail :: (pos: u64) {
     out_dec(*o, line);
     out_byte(*o, #char ":");
     out_dec(*o, col);
-    if is_cast {
-        out_cstr(*o, ": cast check failed\n");
-    } else if is_member {
-        out_cstr(*o, ": the enum union holds another member\n");
-    } else {
-        out_cstr(*o, ": bounds check failed\n");
-    }
+    out_cstr(*o, ": ");
+    out_cstr(*o, message);
+    out_byte(*o, 10);
     out_flush(*o);
     ir_trace(t);
     exit(124);
@@ -1024,6 +1060,7 @@ ir_run_program :: (stop: s64) -> s64 {
     ir_nrargs = 0;
     for i in 0..<ck_decl_count + 1 { ir_fns[i].code = 0; }
     ir_ct_mode = false;
+    ir_run_mode = true;
     ir_steps_left = 0x7FFFFFFFFFFFFFFF;
     ir_depth = 0;
     ir_globals_init();

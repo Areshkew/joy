@@ -294,7 +294,7 @@ a64_proc_end :: (start: s64, label_mark: s64, reloc_mark: s64) -> s64 {
     a64_ret();
     for k in 0..<cg_nstubs {
         obj_place(cg_stub_labels[k]);
-        dbg_line(obj_pos(), cg_stub_tokens[k] & IR_FAIL_TOKEN);
+        dbg_line(obj_pos(), cg_stub_tokens[k] & IR_FAIL_TOKEN | DBG_STUB);
         cg_fail_stub(cg_stub_tokens[k]);
     }
     end := obj_pos();
@@ -466,17 +466,28 @@ a64_stack_param :: (i: s64, r: s64, off: s64) {
     }
 }
 
-// The call of the runtime's runtime_fail for a failed check, with the
-// message at label l, n bytes. The brk after the call keeps its return
+// The call of the runtime's runtime_fail for a failed check, with the path
+// at label l and the place. The brk after the call keeps its return
 // address in the procedure, for the stack trace.
-a64_fail_call :: (l: s64, n: s64) {
+a64_fail_call :: (l: s64, place: s64) {
     a64_lea(0, A64_Mem{A64_LABEL, 0, l});
-    a64_mov_ri(4, 1, n);
+    a64_mov_ri(8, 1, place);
     a64_bl(cg_proc_label(cast(s64) ck_rt_fail));
     a64_brk(A64_AFTER_FAIL);
 }
 
 // --- Instructions ---
+
+// A NEG, NOT or FNEG of a.
+a64_unary :: (i: s64, op: IrOp, a: s64, p: s64) {
+    ra := cg_reg(a, p);
+    d := a64_dest(i, a, 0, p);
+    ty := ir_ins[i].ty;
+    if op == .NEG { a64_rrr(A64_SUB, cg_alu_size(ty), d, A64_ZR, ra); }
+    if op == .NOT { a64_mvn(cg_alu_size(ty), d, ra); }
+    if op == .FNEG { a64_fneg(ir_size_of_ty(ty), d, ra); }
+    cg_def(i, d);
+}
 
 // The code of instruction i.
 a64_ins :: (i: s64) {
@@ -493,6 +504,12 @@ a64_ins :: (i: s64) {
         a64_alu(i, op, a, b, p);
     } else if op == .MUL {
         a64_mul(i, a, b, p);
+    } else if op == .ADDO || op == .ADDC {
+        a64_alu(i, .ADD, a, b, p);
+    } else if op == .SUBO || op == .SUBC {
+        a64_alu(i, .SUB, a, b, p);
+    } else if op == .MULO {
+        a64_mulo(i, a, b, p);
     } else if op >= .DIVS && op <= .REMU {
         a64_div(i, op, a, b, p);
     } else if op == .SHL || op == .SHRS || op == .SHRU {
@@ -500,13 +517,7 @@ a64_ins :: (i: s64) {
     } else if op == .OUT_OF_FRAME {
         a64_out_of_frame(i, a, p);
     } else if op == .NEG || op == .NOT || op == .FNEG {
-        ra := cg_reg(a, p);
-        d := a64_dest(i, a, 0, p);
-        size := cg_alu_size(x.ty);
-        if op == .NEG { a64_rrr(A64_SUB, size, d, A64_ZR, ra); }
-        if op == .NOT { a64_mvn(size, d, ra); }
-        if op == .FNEG { a64_fneg(ir_size_of_ty(x.ty), d, ra); }
-        cg_def(i, d);
+        a64_unary(i, op, a, p);
     } else if op >= .FADD && op <= .FDIV {
         a64_fbin(i, op, a, b, p);
     } else if op >= .EQ && op <= .GEU {
@@ -548,11 +559,13 @@ a64_dest :: (i: s64, a: s64, b: s64, p: s64) -> s64 {
 }
 
 // ADD, SUB, AND, OR or XOR instruction i of a and b at position p. A
-// constant goes second where the operation allows.
+// constant goes second where the operation allows. ADDO to SUBC take the
+// forms that set the flags.
 a64_alu :: (i: s64, op: IrOp, a0: s64, b0: s64, p: s64) {
     a := a0;
     b := b0;
     size := cg_alu_size(ir_ins[i].ty);
+    over := ir_ins[i].op >= .ADDO;
     if op != .SUB && ir_ins[a].op == .CONST && ir_ins[b].op != .CONST {
         a = b0;
         b = a0;
@@ -569,7 +582,8 @@ a64_alu :: (i: s64, op: IrOp, a0: s64, b0: s64, p: s64) {
         if mask >= 0 || (add && (a64_fits12(v) || a64_fits12(-v))) {
             ra := cg_reg(a, p);
             d := a64_dest(i, a, b, p);
-            if add { a64_add_ri(size, d, ra, v, false); } else { a64_logic_imm(logic, size, d, ra, mask); }
+            if add { a64_add_ri(size, d, ra, v, over); } else { a64_logic_imm(logic, size, d, ra, mask); }
+            if over { a64_over(i); }
             cg_def(i, d);
             return;
         }
@@ -579,10 +593,43 @@ a64_alu :: (i: s64, op: IrOp, a0: s64, b0: s64, p: s64) {
     if op == .AND { k = A64_AND; }
     if op == .OR { k = A64_ORR; }
     if op == .XOR { k = A64_EOR; }
+    if over {
+        if op == .SUB { k = A64_SUBS; } else { k = A64_ADDS; }
+    }
     ra := a64_reg0(a, p);
     rb := a64_reg0(b, p);
     d := a64_dest(i, a, b, p);
     a64_rrr(k, size, d, ra, rb);
+    if over { a64_over(i); }
+    cg_def(i, d);
+}
+
+// After the operation of instruction i, ADDO, SUBO, ADDC or SUBC: to the
+// stub when the flags say that the result does not fit.
+a64_over :: (i: s64) {
+    op := ir_ins[i].op;
+    cc := A64_CC_VS;
+    if op == .ADDC { cc = A64_CC_HS; }
+    if op == .SUBC { cc = A64_CC_LO; }
+    a64_branch(cc, cg_stub(cast(s64) ir_ins[i].c));
+}
+
+// MULO instruction i of a and b at position p. The whole product fits when
+// its high half has the sign of the low half in every bit.
+a64_mulo :: (i: s64, a: s64, b: s64, p: s64) {
+    ra := a64_reg0(a, p);
+    rb := a64_reg0(b, p);
+    d := a64_dest(i, a, b, p);
+    if ir_ins[i].ty == .I32 {
+        a64_smull(A64_TMP, ra, rb);
+        a64_mov(4, d, A64_TMP);
+        a64_cmp_sxtw(A64_TMP, A64_TMP);
+    } else {
+        a64_smulh(A64_TMP, ra, rb);
+        a64_madd(8, d, ra, rb, A64_ZR, false);
+        a64_cmp_sign(A64_TMP, d);
+    }
+    a64_branch(A64_CC_NE, cg_stub(cast(s64) ir_ins[i].c));
     cg_def(i, d);
 }
 

@@ -202,6 +202,27 @@ crash.joy:1:46: bounds check failed
   crash.joy:6: main
 ```
 
+It also checks that the result of `+`, `-` and `*` fits the type of the number. If not, the program stops with `integer overflow` in the same way. A program built with `--no-debug` does not check this: there the number wraps around. Some code needs numbers that wrap, such as a hash. Write `#wrap` before its block or before the body of the procedure:
+
+```joy
+hash :: (s: string) -> u32 #wrap {
+    h: u32 = 2166136261;
+    for i in 0..<s.count {
+        h = (h ^ cast(u32) s[i]) * 16777619;
+    }
+    return h;
+}
+
+main :: () -> s64 {
+    print("%\n", hash("hello"));
+    return 0;
+}
+```
+
+```text
+1335831723
+```
+
 ## Memory
 
 You ask for memory and you give it back. There is no garbage collector.

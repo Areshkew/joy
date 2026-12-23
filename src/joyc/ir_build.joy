@@ -53,6 +53,7 @@ ir_loop_arena: Arena;
 ir_loop_stack: *IrLoop;
 ir_loop_top: s64;
 ir_no_bounds: s64;      // inside #no_bounds_check blocks (Joy-2): no bounds checks
+ir_wrap: s64;           // inside #wrap blocks (Joy-2): no overflow checks
 
 // The groups of run-time checks that --no-check or build.set_check turned
 // off for the whole build (spec 31.10): bit 1 << Check of lib/build.
@@ -60,6 +61,7 @@ IR_CHECK_BOUNDS :: 1;
 IR_CHECK_CASTS :: 2;
 IR_CHECK_MEMORY :: 4;   // the tracking allocator and its checks (win64_start_code)
 IR_CHECK_ESCAPES :: 8;
+IR_CHECK_OVERFLOW :: 16;
 ir_checks_off: s64;
 ir_defer_arena: Arena;
 ir_defers: *u32;        // pairs: the deferred statement (bit 31: under
@@ -569,6 +571,7 @@ ir_unary :: (e: u32) -> u32 {
     x := ir_expr(a);
     if op == .MINUS {
         if is_float(t) { return ir_emit(.FNEG, ir_ty_of(t), x, 0, 0); }
+        if ir_over_on() { return ir_arith(.MINUS, t, ir_const(ir_ty_of(t), 0), x, ck_tok(e)); }
         return ir_emit(.NEG, ir_ty_of(t), x, 0, 0);
     }
     if op == .TILDE { return ir_emit(.NOT, ir_ty_of(t), x, 0, 0); }
@@ -600,8 +603,8 @@ ir_compare_op :: (op: Tk, ot: u32) -> IrOp {
     return .GEU;
 }
 
-// x op y on values of checker type t (+ - * / % & | ^ << >>).
-ir_arith :: (op: Tk, t: u32, x: u32, y: u32) -> u32 {
+// x op y on values of checker type t (+ - * / % & | ^ << >>), at token tok.
+ir_arith :: (op: Tk, t: u32, x: u32, y: u32, tok: s64) -> u32 {
     it := ir_ty_of(t);
     o := IrOp.ADD;
     if is_float(t) {
@@ -610,6 +613,10 @@ ir_arith :: (op: Tk, t: u32, x: u32, y: u32) -> u32 {
         else if op == .MINUS { o = .FSUB; }
         else if op == .STAR { o = .FMUL; }
         return ir_emit2(o, it, x, y);
+    }
+    if (op == .PLUS || op == .MINUS || op == .STAR || op == .SLASH) && ir_over_on() {
+        r := ir_over(op, t, x, y, tok);
+        if r != 0 { return r; }
     }
     signed := ty_table[t].signed;
     if op == .MINUS { o = .SUB; }
@@ -653,7 +660,7 @@ ir_binary :: (e: u32) -> u32 {
     }
     x := ir_expr(a);
     y := ir_expr(b);
-    return ir_arith(op, node_type[e], x, y);
+    return ir_arith(op, node_type[e], x, y, ck_tok(e));
 }
 
 // Branches to yes when bool expression e is true, else to no. The
@@ -695,7 +702,29 @@ ir_cast :: (e: u32) -> u32 {
 IR_CAST_FAIL :: 0x40000000;
 IR_FRAME_FAIL :: 0x20000000;    // a returned pointer into the frame (ir_frame_check)
 IR_MEMBER_FAIL :: 0x10000000;   // an enum union holds another member (ir_member_check)
-IR_FAIL_TOKEN :: 0x0FFFFFFF;    // the token
+IR_OVER_FAIL :: 0x08000000;     // integer overflow (ir_over)
+IR_FAIL_TOKEN :: 0x07FFFFFF;    // the token
+
+// What the check at pos, a token with one of these flags or none, says when
+// it fails. In a program runtime_fail says it (runtime.joy), by the number
+// that ir_fail_kind gives.
+ir_fail_text :: (pos: s64) -> *u8 {
+    kind := ir_fail_kind(pos);
+    if kind == 1 { return "cast check failed"; }
+    if kind == 2 { return "return of a pointer into the frame"; }
+    if kind == 3 { return "the enum union holds another member"; }
+    if kind == 4 { return "integer overflow"; }
+    return "bounds check failed";
+}
+
+// The number of the check at pos for runtime_fail: 0 for a bounds check.
+ir_fail_kind :: (pos: s64) -> s64 {
+    if (pos & IR_CAST_FAIL) != 0 { return 1; }
+    if (pos & IR_FRAME_FAIL) != 0 { return 2; }
+    if (pos & IR_MEMBER_FAIL) != 0 { return 3; }
+    if (pos & IR_OVER_FAIL) != 0 { return 4; }
+    return 0;
+}
 
 // cast_checked(T) x (Joy-2): goes to the fail block unless value x of
 // type s fits in integer type t. An integer or enum fits when it comes back
@@ -1319,6 +1348,7 @@ ir_stmt :: (s: u32) {
         ir_room(*ir_defer_arena, ir_ndefers * 2 + 1, 4);
         ir_defers[ir_ndefers * 2] = nodes[s].a;
         if ir_no_bounds > 0 { ir_defers[ir_ndefers * 2] = nodes[s].a | 0x80000000; }
+        if ir_wrap > 0 { ir_defers[ir_ndefers * 2] = ir_defers[ir_ndefers * 2] | 0x40000000; }
         ir_defers[ir_ndefers * 2 + 1] = ir_ctx;
         ir_ndefers += 1;
     } else if k == .S_SWITCH { ir_switch(s); }
@@ -1334,17 +1364,20 @@ ir_stmt :: (s: u32) {
 ir_run_defers :: (mark: s64) {
     saved := ir_ctx;
     saved_nb := ir_no_bounds;
+    saved_wrap := ir_wrap;
     i := ir_ndefers - 1;
     while i >= mark {
         ir_ctx = ir_defers[i * 2 + 1];
         st := ir_defers[i * 2];
         ir_no_bounds = 0;
         if (st & 0x80000000) != 0 { ir_no_bounds = 1; }
-        ir_stmt(st & 0x7FFFFFFF);
+        ir_wrap = cast(s64) (st >> 30 & 1);
+        ir_stmt(st & 0x3FFFFFFF);
         i -= 1;
     }
     ir_ctx = saved;
     ir_no_bounds = saved_nb;
+    ir_wrap = saved_wrap;
 }
 
 // with_context { member = value; ... } { body }: the values are computed
@@ -1367,11 +1400,14 @@ ir_with :: (s: u32) {
 }
 
 // Builds block b: its statements, then the deferred statements of
-// the block if the code can reach its end. Handles #no_bounds_check.
+// the block if the code can reach its end. Handles #no_bounds_check and
+// #wrap.
 ir_block :: (b: u32) {
     mark := ir_ndefers;
     nb := ck_flag(b, F_NO_BOUNDS);
     if nb { ir_no_bounds += 1; }
+    wrap := ck_flag(b, F_WRAP);
+    if wrap { ir_wrap += 1; }
     s := nodes[b].a;
     while s != 0 {
         ir_stmt(s);
@@ -1380,6 +1416,7 @@ ir_block :: (b: u32) {
     if ir_cur != 0 { ir_run_defers(mark); }
     ir_ndefers = mark;
     if nb { ir_no_bounds -= 1; }
+    if wrap { ir_wrap -= 1; }
 }
 
 // Builds variable declaration s: makes the variable or frame object,
@@ -1419,7 +1456,7 @@ ir_assign :: (s: u32) {
         } else {
             old := ir_get(var);
             y := ir_expr(b);
-            ir_set(var, ir_arith(op, t, old, y));
+            ir_set(var, ir_arith(op, t, old, y, ck_tok(s)));
         }
         return;
     }
@@ -1430,7 +1467,7 @@ ir_assign :: (s: u32) {
     }
     y := ir_expr(b);
     old := ir_load(ir_ty_of(t), p);
-    ir_store(p, ir_arith(op, t, old, y));
+    ir_store(p, ir_arith(op, t, old, y, ck_tok(s)));
 }
 
 // a, b := f(); and a, b = f(); the values are read from the tuple.

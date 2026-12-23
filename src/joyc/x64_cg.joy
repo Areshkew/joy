@@ -199,7 +199,7 @@ x64_proc_end :: (start: s64, label_mark: s64, reloc_mark: s64) -> s64 {
     frame, npush := cg_epilogue();
     for k in 0..<cg_nstubs {
         obj_place(cg_stub_labels[k]);
-        dbg_line(obj_pos(), cg_stub_tokens[k] & IR_FAIL_TOKEN);
+        dbg_line(obj_pos(), cg_stub_tokens[k] & IR_FAIL_TOKEN | DBG_STUB);
         cg_fail_stub(cg_stub_tokens[k]);
     }
     for k in 0..<cg_nparam_fields { obj_put32(cg_param_fields[k], cg_param_disps[k] + frame + 8 * npush); }
@@ -381,8 +381,12 @@ x64_ins :: (i: s64) {
         // Made where it is used (cg_addr, cg_load).
     } else if op == .ADD || op == .SUB || op == .AND || op == .OR || op == .XOR {
         cg_alu(i, op, a, b, p);
-    } else if op == .MUL {
+    } else if op == .MUL || op == .MULO {
         cg_mul(i, a, b, p);
+    } else if op == .ADDO || op == .ADDC {
+        cg_alu(i, .ADD, a, b, p);
+    } else if op == .SUBO || op == .SUBC {
+        cg_alu(i, .SUB, a, b, p);
     } else if op >= .DIVS && op <= .REMU {
         cg_div(i, op, a, b, p);
     } else if op == .SHL || op == .SHRS || op == .SHRU {
@@ -454,7 +458,7 @@ cg_load_ins :: (i: s64, a: s64, p: s64) {
 
 // ADD, SUB, AND, OR or XOR instruction i of a and b at position p. A
 // constant goes second where the operation allows. An ADD whose a stays
-// live is a lea.
+// live is a lea, but not an ADDO or ADDC, which needs the flags.
 cg_alu :: (i: s64, op: IrOp, a0: s64, b0: s64, p: s64) {
     a := a0;
     b := b0;
@@ -468,7 +472,7 @@ cg_alu :: (i: s64, op: IrOp, a0: s64, b0: s64, p: s64) {
         a = b0;
         b = a0;
     }
-    if op == .ADD && !(cg_vreg[a] != 0 && cg_last[a] <= p) {
+    if ir_ins[i].op == .ADD && !(cg_vreg[a] != 0 && cg_last[a] <= p) {
         // a stays: lea d, [a + b]
         ra := cg_reg(a, p);
         m := x64_mem(ra, 0);
@@ -487,16 +491,28 @@ cg_alu :: (i: s64, op: IrOp, a0: s64, b0: s64, p: s64) {
     if cg_is_imm(b, size) {
         d := cg_def_from(i, a, p);
         x64_alu_ri(k, size, d, cg_const_value(b));
+        x64_over(i);
         cg_def(i, d);
         return;
     }
     rb := cg_reg(b, p);
     d := cg_def_from(i, a, p);
     x64_alu_rr(k, size, d, rb);
+    x64_over(i);
     cg_def(i, d);
 }
 
-// MUL instruction i of a and b at position p: imul with an immediate
+// After the operation of instruction i, if it is one of ADDO to SUBC: to the
+// stub when the flags say that the result does not fit.
+x64_over :: (i: s64) {
+    op := ir_ins[i].op;
+    if op < .ADDO { return; }
+    cc := X64_CC_O;
+    if op >= .ADDC { cc = X64_CC_B; }
+    x64_jcc(cc, cg_stub(cast(s64) ir_ins[i].c));
+}
+
+// MUL or MULO instruction i of a and b at position p: imul with an immediate
 // into a new register, or imul r, r.
 cg_mul :: (i: s64, a0: s64, b0: s64, p: s64) {
     a := a0;
@@ -511,12 +527,14 @@ cg_mul :: (i: s64, a0: s64, b0: s64, p: s64) {
         cg_release(a, p);
         d := cg_new_reg(i, p);
         x64_imul_rri(size, d, ra, cg_const_value(b));
+        x64_over(i);
         cg_def(i, d);
         return;
     }
     rb := cg_reg(b, p);
     d := cg_def_from(i, a, p);
     x64_imul_rr(size, d, rb);
+    x64_over(i);
     cg_def(i, d);
 }
 

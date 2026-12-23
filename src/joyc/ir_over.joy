@@ -1,0 +1,174 @@
+// ir_over.joy: joyc's IR builder, the overflow checks (docs/language/spec.md,
+// 9.1 and 9.3). A debug build, joy run and #run stop when the result of
+// + - * / or unary minus does not fit its integer type, but not in a #wrap
+// block.
+//
+// ADDO, SUBO, MULO, ADDC and SUBC (ir.joy) are operation and check in one:
+// the CPU has the answer in its flags. The other cases, and wasm, which has
+// no flags, are made of plain operations and ir_bounds.
+
+ir_run_mode: bool;      // joy run: the IR is for the interpreter
+
+// Is arithmetic checked here: not in #wrap, and not turned off for the build?
+ir_over_on :: () -> bool {
+    return ir_wrap == 0 && (dbg_on || ir_ct_mode || ir_run_mode) && ir_check_on(IR_CHECK_OVERFLOW);
+}
+
+// x op y (+ - * /) on values of integer type t, which goes to the fail block
+// at token tok when the result does not fit. Returns the result, or 0 when
+// the plain operation is right after the checks made here.
+ir_over :: (op: Tk, t: u32, x0: u32, y0: u32, tok: s64) -> u32 {
+    x := x0;
+    y := y0;
+    pos := tok | IR_OVER_FAIL;
+    it := ir_ty_of(t);
+    signed := ty_table[t].signed;
+    if op == .SLASH {
+        if signed { ir_over_div(it, x, y, pos); }
+        return 0;
+    }
+    if op == .STAR && ir_ins[x].op == .CONST {
+        x = y0;
+        y = x0;
+    }
+    known := ir_ins[y].op == .CONST;
+    if known && cg_const_bits(cast(s64) y) == 0 { return 0; }
+    if ir_size_of_ty(it) < 4 { return ir_over_narrow(op, signed, it, x, y, pos); }
+    flags := ir_ct_mode || target_arch != TARGET_WASM32;
+    if op == .STAR {
+        if signed && flags { return ir_over_flags(.MULO, it, x, y, pos); }
+        if known && (it == .I64 || !signed) {
+            ir_over_factor(signed, it, x, cg_const_value(cast(s64) y), pos);
+            return 0;
+        }
+        if it == .I32 { return ir_over_wide(signed, x, y, pos); }
+        ir_over_mul64(signed, x, y, pos);
+        return 0;
+    }
+    if flags {
+        o := IrOp.ADDC;
+        if op == .MINUS { o = .SUBC; }
+        if signed { o = .ADDO; if op == .MINUS { o = .SUBO; } }
+        return ir_over_flags(o, it, x, y, pos);
+    }
+    return ir_over_sum(op, signed, it, x, y, pos);
+}
+
+// The operation op of ir.joy that checks its own result.
+ir_over_flags :: (op: IrOp, it: IrTy, x: u32, y: u32, pos: s64) -> u32 {
+    ir_nover += 1;
+    return ir_emit(op, it, x, y, cast(u32) pos);
+}
+
+// The smallest value of a signed type divided by -1 does not fit.
+ir_over_div :: (it: IrTy, x: u32, y: u32, pos: s64) {
+    least := ir_const(it, cast(u64) 1 << cast(u64) (ir_size_of_ty(it) * 8 - 1));
+    x_ok := ir_emit2(.NE, .I8, x, least);
+    if ir_ins[y].op == .CONST {
+        if cg_const_value(cast(s64) y) == -1 { ir_bounds(x_ok, pos); }
+        return;
+    }
+    y_ok := ir_emit2(.NE, .I8, y, ir_const(it, ~cast(u64) 0));
+    ir_bounds(ir_emit2(.OR, .I8, x_ok, y_ok), pos);
+}
+
+// + - or * on a type of 1 or 2 bytes: made in 32 bits, where every result
+// fits, and compared with what is left of it in the type.
+ir_over_narrow :: (op: Tk, signed: bool, it: IrTy, x: u32, y: u32, pos: s64) -> u32 {
+    if op == .MINUS && !signed {
+        ir_bounds(ir_emit2(.GEU, .I8, x, y), pos);
+        return 0;
+    }
+    extend := IrOp.ZEXT;
+    if signed { extend = .SEXT; }
+    o := IrOp.ADD;
+    if op == .MINUS { o = .SUB; }
+    if op == .STAR { o = .MUL; }
+    whole := ir_emit2(o, .I32, ir_emit(extend, .I32, x, 0, 0), ir_emit(extend, .I32, y, 0, 0));
+    r := ir_emit(.TRUNC, it, whole, 0, 0);
+    ir_bounds(ir_emit2(.EQ, .I8, ir_emit(extend, .I32, r, 0, 0), whole), pos);
+    return r;
+}
+
+// x * y on a type of 4 bytes: made in 64 bits.
+ir_over_wide :: (signed: bool, x: u32, y: u32, pos: s64) -> u32 {
+    extend := IrOp.ZEXT;
+    if signed { extend = .SEXT; }
+    whole := ir_emit2(.MUL, .I64, ir_emit(extend, .I64, x, 0, 0), ir_emit(extend, .I64, y, 0, 0));
+    r := ir_emit(.TRUNC, .I32, whole, 0, 0);
+    ir_bounds(ir_emit2(.EQ, .I8, ir_emit(extend, .I64, r, 0, 0), whole), pos);
+    return r;
+}
+
+// x * c for a constant c other than 0: x must be in the range that c leaves.
+ir_over_factor :: (signed: bool, it: IrTy, x: u32, c: s64, pos: s64) {
+    if !signed {
+        most := ir_trunc_bits(~cast(u64) 0, it) / ir_trunc_bits(cast(u64) c, it);
+        ir_bounds(ir_emit2(.LEU, .I8, x, ir_const(it, most)), pos);
+        return;
+    }
+    // Signed, and 64 bits.
+    least := cast(s64) 1 << 63;
+    lo := least;
+    hi := ~least;
+    if c > 0 {
+        lo = least / c;
+        hi = hi / c;
+    } else if c == -1 {
+        lo = -hi;
+    } else {
+        lo = hi / c;
+        hi = least / c;
+    }
+    ir_bounds(ir_emit2(.GES, .I8, x, ir_const(.I64, cast(u64) lo)), pos);
+    ir_bounds(ir_emit2(.LES, .I8, x, ir_const(.I64, cast(u64) hi)), pos);
+}
+
+// x * y in 64 bits. Two values of 32 bits always fit; for others a division
+// says so.
+ir_over_mul64 :: (signed: bool, x: u32, y: u32, pos: s64) {
+    a := x;
+    b := y;
+    if signed {
+        half := ir_const(.I64, 0x80000000);
+        a = ir_emit2(.ADD, .I64, x, half);
+        b = ir_emit2(.ADD, .I64, y, half);
+    }
+    high := ir_emit2(.SHRU, .I64, ir_emit2(.OR, .I64, a, b), ir_const(.I64, 32));
+    large := ir_new_block();
+    divide := ir_new_block();
+    good := ir_new_block();
+    zero := ir_const(.I64, 0);
+    ir_branch(ir_emit2(.EQ, .I8, high, zero), good, large);
+    ir_enter_sealed(large);
+    ir_branch(ir_emit2(.EQ, .I8, y, zero), good, divide);
+    ir_enter_sealed(divide);
+    if signed {
+        ir_over_div(.I64, x, y, pos);
+        back := ir_emit2(.DIVS, .I64, ir_emit2(.MUL, .I64, x, y), y);
+        ir_bounds(ir_emit2(.EQ, .I8, back, x), pos);
+    } else {
+        most := ir_emit2(.DIVU, .I64, ir_const(.I64, ~cast(u64) 0), y);
+        ir_bounds(ir_emit2(.LEU, .I8, x, most), pos);
+    }
+    ir_jump(good);
+    ir_enter_sealed(good);
+}
+
+// x + y or x - y, checked with plain operations: a signed sum is wrong when
+// its sign is not that of both x and y, a difference when x and y have
+// different signs and it has not that of x.
+ir_over_sum :: (op: Tk, signed: bool, it: IrTy, x: u32, y: u32, pos: s64) -> u32 {
+    o := IrOp.ADD;
+    if op == .MINUS { o = .SUB; }
+    r := ir_emit2(o, it, x, y);
+    if !signed {
+        if op == .MINUS { ir_bounds(ir_emit2(.GEU, .I8, x, y), pos); } else { ir_bounds(ir_emit2(.GEU, .I8, r, x), pos); }
+        return r;
+    }
+    other := r;
+    if op == .MINUS { other = x; }
+    signs := ir_emit2(.AND, it, ir_emit2(.XOR, it, x, r), ir_emit2(.XOR, it, y, other));
+    ir_bounds(ir_emit2(.GES, .I8, signs, ir_const(it, 0)), pos);
+    return r;
+}

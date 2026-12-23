@@ -6,7 +6,7 @@ Syntax coloring for Joy (`.joy` files), and the errors of `joy check` in the Pro
 
 - Colors comments (also nested `/* */`), strings and their escapes (a bad escape is marked), `#string` texts, numbers, keywords, directives such as `#import` and `#run`, notes such as `@test`, built-in types, `$T`, and the names of declared procedures and types. The colors come from your color theme.
 - Comments with Ctrl+/, matching brackets, auto-closing of brackets and quotes, indentation after `{`.
-- A problem matcher, `$joy`, that turns each error line of `joy check`, `joy build` or `joy run` into an entry of the Problems panel, at its file, line and column; and `$joy-run`, for the `bounds check failed`, `cast check failed` and `the enum union holds another member` lines of a program that `joy run` runs.
+- A problem matcher, `$joy`, that turns each error line of `joy check`, `joy build` or `joy run` into an entry of the Problems panel, at its file, line and column; and `$joy-run`, for the `bounds check failed`, `cast check failed`, `integer overflow` and `the enum union holds another member` lines of a program that `joy run` runs.
 
 It has no language server: no go to definition, hover or completion yet.
 
