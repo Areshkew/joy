@@ -1,0 +1,313 @@
+// dbg_vars.joy: the variables and types that a build with --debugger
+// describes for a debugger (docs/plan/joyc-abi-debug.md, "Variables").
+//
+// In such a build every local variable and parameter has a frame object of
+// its own (ir_declare), so it is at one place while its procedure runs, and
+// each statement leaves its result there. A block "{ ... }" with variables
+// is a scope. Which scopes a piece of code is in follows from the token of
+// its line record (dbg.joy). pdb.joy and dwarf_vars.joy write what this
+// file collects.
+
+DbgScope :: struct {
+    first: u32;         // the tokens of its '{' and '}'
+    last: u32;
+    parent: u32;        // the scope around it, 0 for the body of the procedure
+    count: u32;         // its variables
+}
+
+DbgVar :: struct {
+    decl: u32;
+    scope: u32;
+    offset: u32;        // of its frame object, from the stack pointer
+    ref: u32;           // 1: the frame object has its address, not its value
+}
+
+// The variables and scopes of the procedure of the same index in dbg_procs.
+DbgProcVars :: struct {
+    first: u32;
+    count: u32;
+    scope: u32;         // its scopes: the first is its body
+    nscopes: u32;
+}
+
+dbg_debugger: bool;     // --debugger
+dbg_vars: bool;         // the same, once code is made: not for #run
+dbg_scope_arena: Arena; // DbgScope array; none at index 0
+dbg_nscopes: s64;
+dbg_var_arena: Arena;   // DbgVar array; none at index 0
+dbg_nvars: s64;
+dbg_proc_var_arena: Arena;      // DbgProcVars array
+dbg_scope: s64;         // the scope of the code being built
+dbg_scope_from: s64;    // the first scope and variable of the procedure being made
+dbg_var_from: s64;
+
+dbg_types: *u32;        // the types to describe (dbg_collect); an element
+                        // comes before a type made of it, but for a struct
+dbg_ntypes: s64;
+dbg_type_names: *string;        // their names, all different for structs, unions and enums
+dbg_type_seen: *u8;     // per type: it is in dbg_types
+dbg_globals: *u32;      // the declarations of the global variables
+dbg_nglobals: s64;
+
+// The scopes, by index.
+dbg_scopes :: () -> *DbgScope { return cast(*DbgScope) dbg_scope_arena.base; }
+
+// The variables, by index.
+dbg_var_list :: () -> *DbgVar { return cast(*DbgVar) dbg_var_arena.base; }
+
+// Empties the records.
+dbg_init_vars :: () {
+    dbg_vars = dbg_debugger;
+    if !dbg_vars { return; }
+    arena_init(*dbg_scope_arena);
+    arena_init(*dbg_var_arena);
+    arena_init(*dbg_proc_var_arena);
+    arena_alloc(*dbg_scope_arena, size_of(DbgScope));
+    arena_alloc(*dbg_var_arena, size_of(DbgVar));
+    dbg_nscopes = 1;
+    dbg_nvars = 1;
+    dbg_scope_from = 1;
+    dbg_var_from = 1;
+    dbg_scope = 0;
+}
+
+// The code built from now on is in block b (an S_BLOCK node). The caller
+// sets dbg_scope back after it. The parameters and the variable of a loop
+// are declared before the block they belong to is built, which then has its
+// scope already.
+dbg_enter :: (b: u32) {
+    last := *dbg_scopes()[dbg_nscopes - 1];
+    if dbg_nscopes > dbg_scope_from && last.first == nodes[b].tok && last.last == nodes[b].b {
+        dbg_scope = dbg_nscopes - 1;
+        return;
+    }
+    s := cast(*DbgScope) arena_alloc(*dbg_scope_arena, size_of(DbgScope));
+    s.first = nodes[b].tok;
+    s.last = nodes[b].b;
+    s.parent = cast(u32) dbg_scope;
+    s.count = 0;
+    dbg_scope = dbg_nscopes;
+    dbg_nscopes += 1;
+}
+
+// A variable of the current scope: declaration d; ref: its frame object has
+// its address. Gives its index, for the ALLOC of the object (field c).
+dbg_new_var :: (d: u32, ref: bool) -> u32 {
+    v := cast(*DbgVar) arena_alloc(*dbg_var_arena, size_of(DbgVar));
+    v.decl = d;
+    v.scope = cast(u32) dbg_scope;
+    v.offset = 0;
+    v.ref = 0;
+    if ref { v.ref = 1; }
+    dbg_scopes()[dbg_scope].count += 1;
+    dbg_nvars += 1;
+    return cast(u32) (dbg_nvars - 1);
+}
+
+// Is v the frame object of a described variable? Then it keeps its place
+// and its value for the debugger.
+dbg_described :: (v: s64) -> bool {
+    return dbg_vars && ir_ins[v].op == .ALLOC && ir_ins[v].aux == 0 && ir_ins[v].c != 0;
+}
+
+// Ends the records of the procedure that dbg_proc_done ends. The code of a
+// procedure of the program has frame objects at cg_slot; others, such as
+// the atomic ones, have no variables.
+dbg_vars_done :: () {
+    if dbg_nvars > dbg_var_from {
+        v := cast(s64) ir_blocks[1].first;
+        while v != 0 {
+            if dbg_described(v) { dbg_var_list()[ir_ins[v].c].offset = cast(u32) cg_slot[v]; }
+            v = cast(s64) ir_next(cast(u32) v);
+        }
+    }
+    p := cast(*DbgProcVars) arena_alloc(*dbg_proc_var_arena, size_of(DbgProcVars));
+    p.first = cast(u32) dbg_var_from;
+    p.count = cast(u32) (dbg_nvars - dbg_var_from);
+    p.scope = cast(u32) dbg_scope_from;
+    p.nscopes = cast(u32) (dbg_nscopes - dbg_scope_from);
+    dbg_var_from = dbg_nvars;
+    dbg_scope_from = dbg_nscopes;
+    dbg_scope = 0;
+}
+
+// The variables of procedure i of dbg_list, or null when it has none.
+dbg_proc_vars :: (i: s64) -> *DbgProcVars {
+    if !dbg_vars || dbg_list[i].routine != 0 { return null; }
+    p := *(cast(*DbgProcVars) dbg_proc_var_arena.base)[i - (dbg_nlist - dbg_nprocs)];
+    if p.count == 0 { return null; }
+    return p;
+}
+
+// --- Scopes in the code ---
+
+// The scope of p that the code of token tok is in: the innermost with
+// variables, or the body. The text of an #insert has tokens elsewhere: its
+// code is in the scope before it, but for blocks of its own.
+dbg_scope_of :: (p: *DbgProcVars, tok: s64, before: s64) -> s64 {
+    list := dbg_scopes();
+    body := cast(s64) p.scope;
+    s := body + cast(s64) p.nscopes - 1;
+    while s >= body && (cast(s64) list[s].first > tok || cast(s64) list[s].last < tok) { s -= 1; }
+    if s < body { return before; }
+    while s != body && list[s].count == 0 { s = cast(s64) list[s].parent; }
+    return s;
+}
+
+// The scope with variables around s, or the body.
+dbg_scope_parent :: (body: s64, s: s64) -> s64 {
+    up := cast(s64) dbg_scopes()[s].parent;
+    while up != body && dbg_scopes()[up].count == 0 { up = cast(s64) dbg_scopes()[up].parent; }
+    return up;
+}
+
+// Calls open(s, offset) where the code of scope s of procedure i of dbg_list
+// starts and close(offset) where it ends, by code offset. The calls nest. A scope whose code
+// is in several pieces is opened for each. The body gets no call.
+dbg_walk_scopes :: (i: s64, open: (s64, s64), close: (s64)) {
+    p := dbg_proc_vars(i);
+    if p == null { return; }
+    recs := cast(*DbgLine) *(cast(*DbgLine) dbg_lines.base)[dbg_list[i].first];
+    body := cast(s64) p.scope;
+    now := body;
+    for k in 0..<cast(s64) dbg_list[i].count {
+        offset := cast(s64) recs[k].offset;
+        to := dbg_scope_of(p, cast(s64) (recs[k].tok & (DBG_STUB - 1)), now);
+        while now != body && !dbg_scope_holds(body, now, to) {
+            close(offset);
+            now = dbg_scope_parent(body, now);
+        }
+        dbg_open_scopes(body, now, to, offset, open);
+        now = to;
+    }
+    while now != body {
+        close(cast(s64) dbg_list[i].end);
+        now = dbg_scope_parent(body, now);
+    }
+}
+
+// Is scope s, not the body, to or around it?
+dbg_scope_holds :: (body: s64, s: s64, to: s64) -> bool {
+    x := to;
+    while x != body && x != s { x = dbg_scope_parent(body, x); }
+    return x == s;
+}
+
+// Opens the scopes from the one in now down to to.
+dbg_open_scopes :: (body: s64, now: s64, to: s64, offset: s64, open: (s64, s64)) {
+    if to == now { return; }
+    dbg_open_scopes(body, now, dbg_scope_parent(body, to), offset, open);
+    open(to, offset);
+}
+
+// --- Types ---
+
+// Collects the types of the variables, the global variables and the
+// procedures, and those they are made of. A struct comes before the types
+// of its members.
+dbg_collect :: () {
+    dbg_types = cast(*u32) arena_alloc(*misc, (ty_count + 1) * 4);
+    dbg_type_seen = arena_alloc(*misc, ty_count + 1);
+    dbg_globals = cast(*u32) arena_alloc(*misc, (ck_decl_count + 1) * 4);
+    for t in 0..<ty_count { dbg_type_seen[t] = 0; }
+    dbg_ntypes = 0;
+    dbg_nglobals = 0;
+    dbg_add_type(ty_s64);                       // the count of a slice
+    for v in 1..<dbg_nvars { dbg_add_type(ck_decls[dbg_var_list()[v].decl].ty); }
+    for d in 1..<ck_decl_count {
+        if ck_decls[d].kind != .GLOBAL || cg_global_labels[d] == 0 { continue; }
+        sect := obj_labels()[cg_global_labels[d] - 1].sect;
+        if sect != SECT_DATA && sect != SECT_BSS { continue; }
+        dbg_globals[dbg_nglobals] = cast(u32) d;
+        dbg_nglobals += 1;
+        dbg_add_type(ck_decls[d].ty);
+    }
+    for i in 0..<dbg_nlist {
+        if dbg_list[i].routine == 0 { dbg_add_type(ck_decls[dbg_list[i].decl].ty); }
+    }
+    i := 0;
+    while i < dbg_ntypes {
+        t := dbg_types[i];
+        if dbg_has_members(t) || ty_table[t].kind == .TUPLE {
+            f := ty_table[t].fields;
+            while f != 0 {
+                dbg_add_type(ty_fields[f].ty);
+                f = ty_fields[f].next;
+            }
+        }
+        i += 1;
+    }
+    dbg_name_types();
+}
+
+// Adds type t to dbg_types, after the types it is made of.
+dbg_add_type :: (t: u32) {
+    if t == 0 || dbg_type_seen[t] != 0 { return; }
+    dbg_type_seen[t] = 1;
+    k := ty_table[t].kind;
+    if k == .POINTER || k == .SLICE || k == .ARRAY || k == .ENUM { dbg_add_type(ty_table[t].elem); }
+    if k == .PROC {
+        f := ty_table[t].fields;
+        while f != 0 {
+            dbg_add_type(ty_fields[f].ty);
+            f = ty_fields[f].next;
+        }
+        dbg_add_type(ty_table[t].ret);
+    }
+    dbg_types[dbg_ntypes] = t;
+    dbg_ntypes += 1;
+}
+
+// Is t a type with named members whose layout is known? That of a struct
+// that the program only points to may not be.
+dbg_has_members :: (t: u32) -> bool {
+    k := ty_table[t].kind;
+    return k == .RESIZABLE || (k == .STRUCT && ti_final(t));
+}
+
+// The names of the types, as Joy writes them; the tag of enum union U is
+// "U.tag". The second struct, union or enum of a name, from another module,
+// is "name#2": a PDB finds them by name.
+dbg_name_types :: () {
+    dbg_type_names = cast(*string) arena_alloc(*misc, (dbg_ntypes + 1) * 16);
+    hashes := cast(*s64) arena_alloc(*misc, (dbg_ntypes + 1) * 8);
+    if ti_name_buf == null { ti_name_buf = arena_alloc(*misc, MSG_SIZE); }      // no type information in the program
+    for i in 0..<dbg_ntypes {
+        t := dbg_types[i];
+        s := ti_type_name(t);
+        k := ty_table[t].kind;
+        if k == .ENUM && ck_decls[ty_table[t].decl].ty != t { s = dbg_cat(s, ".tag"); } else { s = dbg_cat(s, ""); }
+        hashes[i] = -1;
+        if k == .STRUCT || k == .ENUM {
+            hashes[i] = pdb_hash(s.data, s.count);
+            same := 1;
+            for j in 0..<i {
+                if hashes[j] == hashes[i] { same += 1; }
+            }
+            if same > 1 { s = dbg_cat(s, dbg_number(same)); }
+        }
+        dbg_type_names[i] = s;
+    }
+}
+
+// A copy of a and b after it.
+dbg_cat :: (a: string, b: string) -> string {
+    out := arena_alloc(*misc, a.count + b.count + 1);
+    for x, i in a { out[i] = x; }
+    for y, j in b { out[a.count + j] = y; }
+    return []u8{out, a.count + b.count};
+}
+
+// "#" and n.
+dbg_number :: (n: s64) -> string {
+    digits := bld_dec(n);
+    return dbg_cat("#", []u8{digits, cstr_len(digits)});
+}
+
+// The name of member f, the k-th from 0, of struct, tuple or [..]T t. The tag
+// of an enum union has none of its own, nor have the values of a tuple.
+dbg_member_name :: (t: u32, f: u32, k: s64) -> string {
+    if ty_table[t].is_tagged && k == 0 { return "tag"; }
+    if ty_fields[f].name == 0 { return dbg_cat("value", dbg_number(k + 1)); }
+    return ti_name_bytes(ty_fields[f].name);
+}

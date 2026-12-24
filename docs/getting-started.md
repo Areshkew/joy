@@ -577,6 +577,40 @@ PASS area_of_nothing
 
 A test fails when an `assert` in it is false, when it crashes, or when it does not give its memory back.
 
+## A debugger
+
+`--debugger` makes a program that a debugger can show in full, with the values of its variables. Save this as `area.joy`:
+
+```joy
+Rect :: struct { width: s64; height: s64; }
+
+area :: (r: Rect) -> s64 {
+    result := r.width * r.height;
+    return result;
+}
+
+main :: () -> s64 {
+    small := Rect{3, 4};
+    print("%\n", area(small));
+    return 0;
+}
+```
+
+On Linux, `gdb` stops at a line and prints the values there:
+
+```text
+> joy build --debugger area.joy
+> gdb -q area
+(gdb) break area.joy:5
+(gdb) run
+(gdb) info args
+r = {width = 3, height = 4}
+(gdb) info locals
+result = 12
+```
+
+On macOS the debugger is `lldb`, where `breakpoint set -f area.joy -l 5` and `frame variable` do the same. On Windows it is WinDbg, which finds the variables in the `.pdb` file next to the program. Any other debug build works in a debugger too, with its procedures and lines but no variables.
+
 ## A project with several files
 
 Put the source files in a folder, `src`, and add a `build.joy` next to it. This is Joy code too. `joy build` with no file name runs it:

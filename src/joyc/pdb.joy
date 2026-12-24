@@ -7,13 +7,15 @@
 //
 //   stream 0 old directory (empty)     6 /names (the source paths)
 //          1 PDB info                  7 globals (S_PROCREF hash)
-//          2 TPI (no types)            8 publics (S_PUB32 hash, address map)
+//          2 TPI (types)               8 publics (S_PUB32 hash, address map)
 //          3 DBI (one module)          9 symbol records
 //          4 IPI (no types)           10 section headers (the image's)
 //          5 /LinkInfo (empty)        11 module 0: S_OBJNAME, S_COMPILE3,
 //                                        S_GPROC32 and S_END per procedure,
 //                                        file checksums and line tables
+//                                     12 the hashes of the types
 //
+// Only a build with --debugger has types and variables (pdb_types.joy).
 // The start code (joy_start, a .dll's entry too) and the stack probe
 // (joy_probe) are procedures with no lines, so a debugger names every
 // frame. Paths are those of dbg_path, relative to the current folder. Every procedure
@@ -21,12 +23,12 @@
 // gives the same bytes.
 
 PDB_BLOCK :: 4096;
-PDB_NSTREAMS :: 12;
+PDB_NSTREAMS :: 13;
 PDB_NAMES :: 6;
 PDB_MODULE :: 11;
 PDB_HIDDEN :: 0xF00F00;         // the line of code that has none, for debuggers
 
-pdb_s: [12]Arena;               // the streams
+pdb_s: [13]Arena;               // the streams
 pdb_guid: [16]u8;
 pdb_paths: **u8;                // per source file, as the PDB gives it
 
@@ -190,12 +192,15 @@ pdb_module_symbols :: (proc_off: *s64) {
         pdb_int(s, 0, 4);                           // next
         pdb_int(s, cast(s64) (p.end - p.begin), 4);
         pdb_int(s, 0, 8);                           // debug start and end, as LLVM writes
-        pdb_int(s, 0, 4);                           // T_NOTYPE
+        ty := 0;                                    // T_NOTYPE
+        if dbg_vars && p.routine == 0 { ty = pdb_type_byref[ck_decls[p.decl].ty]; }
+        pdb_int(s, ty, 4);
         pdb_int(s, cast(s64) p.begin, 4);
         pdb_int(s, 1, 2);                           // .text
         pdb_int(s, 0, 1);
         pdb_cstr(s, nm, nn);
         pdb_end_record(s, r);
+        pdb_proc_vars(i, r);
         pdb_set(s, r + 8, pdb_s[s].used, 4);
         pdb_int(s, 2, 2);
         pdb_int(s, 6, 2);                           // S_END
@@ -281,12 +286,22 @@ pdb_names :: (name_off: *s64) {
     pdb_int(s, src_count, 4);
 }
 
-// Does the name of procedure record i come before that of j in a GSI
+// The name of the i-th symbol with a hash: the procedures of dbg_list, then
+// the global variables.
+pdb_symbol_name :: (i: s64) -> *u8, s64 {
+    if i < dbg_nlist {
+        name, n := dbg_proc_name(*dbg_list[i]);
+        return name, n;
+    }
+    d := *ck_decls[dbg_globals[i - dbg_nlist]];
+    return names[d.name].text, cast(s64) names[d.name].len;
+}
+
+// Does the name of symbol i come before that of j in a GSI
 // bucket: shorter first, then without case (section 7, "GSI hash table")?
 pdb_gsi_before :: (i: s64, j: s64) -> bool {
-    procs := dbg_list;
-    a, an := dbg_proc_name(*procs[i]);
-    b, bn := dbg_proc_name(*procs[j]);
+    a, an := pdb_symbol_name(i);
+    b, bn := pdb_symbol_name(j);
     if an != bn { return an < bn; }
     for k in 0..<an {
         x := cast(s64) a[k];
@@ -298,17 +313,16 @@ pdb_gsi_before :: (i: s64, j: s64) -> bool {
     return false;
 }
 
-// A GSI hash table over one record per procedure, record i at offset
-// off[i] of the symbol record stream (section 7). Gives its size.
-pdb_gsi :: (s: s64, off: *s64) -> s64 {
-    n := dbg_nlist;
-    procs := dbg_list;
+// A GSI hash table over the records of the first n symbols (pdb_symbol_name),
+// record i at offset off[i] of the symbol record stream (section 7). Gives
+// its size.
+pdb_gsi :: (s: s64, off: *s64, n: s64) -> s64 {
     bucket := cast(*s64) arena_alloc(*misc, (n + 1) * 8);
     order := cast(*s64) arena_alloc(*misc, (n + 1) * 8);
     first := cast(*s64) arena_alloc(*misc, 4098 * 8);
     for b in 0..<4098 { first[b] = 0; }
     for i in 0..<n {
-        nm, nn := dbg_proc_name(*procs[i]);
+        nm, nn := pdb_symbol_name(i);
         bucket[i] = pdb_hash(nm, nn) % 4096;
         first[bucket[i] + 1] += 1;
     }
@@ -367,9 +381,14 @@ pdb_write :: (path: *u8, sections: *u8, nsect: s64) -> bool {
     name_off := cast(*s64) arena_alloc(*misc, (src_count + 1) * 8);
     proc_off := cast(*s64) arena_alloc(*misc, (dbg_nlist + 1) * 8);
     pdb_names(name_off);
-    sym_size, c13_size := pdb_module(name_off, proc_off);
-    pdb_info_stream();
     pdb_type_streams();
+    if dbg_vars {
+        dbg_collect();
+        pdb_types();
+    }
+    sym_size, c13_size := pdb_module(name_off, proc_off);
+    if dbg_vars { pdb_types_done(); }
+    pdb_info_stream();
     pdb_symbol_streams(proc_off);
     // 10: the section headers.
     for i in 0..<nsect * 40 { pdb_int(10, cast(s64) sections[i], 1); }
@@ -400,7 +419,7 @@ pdb_info_stream :: () {
     pdb_int(1, 20140508, 4);                        // VC140
 }
 
-// Streams 2 and 4: TPI and IPI with no records.
+// Streams 2 and 4: TPI and IPI with no records. pdb_types.joy adds those of TPI.
 pdb_type_streams :: () {
     for s in 0..<2 {
         t := 2 + 2 * s;
@@ -418,13 +437,13 @@ pdb_type_streams :: () {
 }
 
 // Stream 9: S_PUB32 per procedure, then S_PROCREF per procedure (to the
-// S_GPROC32 at proc_off[i] of the module). 7: the globals. 8: the
+// S_GPROC32 at proc_off[i] of the module), then the global variables. 7: the globals. 8: the
 // publics, then the address map (procedures are in code order) and no
 // thunks or sections.
 pdb_symbol_streams :: (proc_off: *s64) {
     procs := dbg_list;
     pub_off := cast(*s64) arena_alloc(*misc, (dbg_nlist + 1) * 8);
-    ref_off := cast(*s64) arena_alloc(*misc, (dbg_nlist + 1) * 8);
+    ref_off := cast(*s64) arena_alloc(*misc, (dbg_nlist + dbg_nglobals + 1) * 8);
     for i in 0..<dbg_nlist {
         p := *procs[i];
         nm, nn := dbg_proc_name(p);
@@ -450,9 +469,10 @@ pdb_symbol_streams :: (proc_off: *s64) {
         pdb_cstr(9, rnm, rnn);
         pdb_end_record(9, rr);
     }
-    pdb_gsi(7, ref_off);
+    pdb_global_vars(*ref_off[dbg_nlist]);
+    pdb_gsi(7, ref_off, dbg_nlist + dbg_nglobals);
     pdb_int(8, 0, 28);
-    pdb_set(8, 0, pdb_gsi(8, pub_off), 4);
+    pdb_set(8, 0, pdb_gsi(8, pub_off, dbg_nlist), 4);
     pdb_set(8, 4, 4 * dbg_nlist, 4);
     for i in 0..<dbg_nlist { pdb_int(8, pub_off[i], 4); }
 }

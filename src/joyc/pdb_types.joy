@@ -1,0 +1,418 @@
+// pdb_types.joy: the types and variables in the PDB of a build with
+// --debugger (dbg_vars.joy; docs/specs/pdb.md, "Type records" and "Symbols of
+// variables"): the records of the TPI stream with their hash stream, and the
+// symbols of the local and global variables.
+//
+// A record names a type by its index: below 0x1000 a basic type, above it a
+// record before it. So a struct has two records, one that only names it,
+// which the others use, and after them one with its members. A debugger goes
+// from the first to the second by the hash of the name.
+
+PDB_TYPE_HASH :: 12;                // the stream of the hashes of the type records
+PDB_LIST_MOST :: 0xF000;            // the most bytes of members in one record
+
+pdb_ntypes: s64;                    // the type records
+pdb_type_ref: *s64;                 // per type: its index in other records
+pdb_type_full: *s64;                // per type: its index in a variable's symbol
+pdb_offsets: Arena;                 // (index, offset) of a record about every 8 KB
+pdb_members: Arena;                 // the members of the type being written
+pdb_type_byref: *s64;               // per type: the index of a reference to it, or 0; for a
+                                    // procedure type, that of the procedure (the others: a pointer to it)
+pdb_open: Arena;                    // the places of the S_GPROC32 and S_BLOCK32 not ended yet
+pdb_vars_of: *DbgProcVars;          // the variables of the procedure being written
+
+// Starts a type record of the kind leaf. Gives its place in the stream.
+pdb_type_start :: (leaf: s64) -> s64 {
+    r := pdb_s[2].used;
+    pdb_int(2, 0, 2);
+    pdb_int(2, leaf, 2);
+    return r;
+}
+
+// Ends the type record that starts at r, with the hash of a name or -1 for
+// that of its bytes. Gives its index.
+pdb_type_end :: (r: s64, hash: s64) -> s64 {
+    pdb_pad_leaf(*pdb_s[2]);
+    pdb_set(2, r, pdb_s[2].used - r - 2, 2);
+    h := hash;
+    if h < 0 { h = pdb_crc(*pdb_s[2].base[r], pdb_s[2].used - r); }
+    pdb_int(PDB_TYPE_HASH, h % 0x3FFFF, 4);
+    index := 0x1000 + pdb_ntypes;
+    n := pdb_offsets.used;
+    if n == 0 || r - 56 - cast(s64) (cast(*u32) *pdb_offsets.base[n - 4]).* >= 8192 {
+        obj_append(*pdb_offsets, index, 4);
+        obj_append(*pdb_offsets, r - 56, 4);
+    }
+    pdb_ntypes += 1;
+    return index;
+}
+
+// Fills up to a multiple of 4 with LF_PAD3, LF_PAD2 and LF_PAD1.
+pdb_pad_leaf :: (o: *Arena) {
+    while o.used % 4 != 0 { obj_append(o, 0xF0 + 4 - o.used % 4, 1); }
+}
+
+// The CRC-32 of the n bytes at p that starts at 0 and is not inverted
+// (LLVM's hashBufferV8).
+pdb_crc :: (p: *u8, n: s64) -> s64 {
+    c := 0;
+    for i in 0..<n {
+        c = c ^ cast(s64) p[i];
+        for k in 0..<8 {
+            low := c & 1;
+            c = c >> 1;
+            if low != 0 { c = c ^ 0xEDB88320; }
+        }
+    }
+    return c;
+}
+
+// Appends name s and a zero byte to o.
+pdb_text :: (o: *Arena, s: string) {
+    for c in s { obj_append(o, cast(s64) c, 1); }
+    obj_append(o, 0, 1);
+}
+
+// A number of a type record: the value of an enum, a size or an offset.
+pdb_number :: (o: *Arena, neg: bool, mag: u64) {
+    v := cast(s64) mag;
+    if neg {
+        obj_append(o, 0x8009, 2);           // LF_QUADWORD
+        obj_append(o, 0 - v, 8);
+    } else if mag < 0x8000 {
+        obj_append(o, v, 2);
+    } else {
+        obj_append(o, 0x800A, 2);           // LF_UQUADWORD
+        obj_append(o, v, 8);
+    }
+}
+
+// A pointer to the type of index elem; mode 0, or 1 for a reference.
+pdb_pointer :: (elem: s64, mode: s64) -> s64 {
+    r := pdb_type_start(0x1002);            // LF_POINTER
+    pdb_int(2, elem, 4);
+    pdb_int(2, 0x1000C | (mode << 5), 4);   // 8 bytes, 64 bits
+    return pdb_type_end(r, -1);
+}
+
+// The index of basic type t, as C names it.
+pdb_basic :: (t: u32) -> s64 {
+    x := *ty_table[t];
+    if x.kind == .BOOL { return 0x30; }     // T_BOOL08
+    if x.kind == .FLOAT && x.size == 4 { return 0x40; }
+    if x.kind == .FLOAT { return 0x41; }
+    index := 0x20;                          // T_UCHAR
+    if x.size == 2 { index = 0x21; }        // T_USHORT
+    if x.size == 4 { index = 0x75; }        // T_UINT4
+    if x.size == 8 { index = 0x23; }        // T_UQUAD
+    if x.kind == .INT && x.signed {
+        index -= 0x10;                      // T_CHAR, T_SHORT, T_QUAD
+        if x.size == 4 { index = 0x74; }    // T_INT4
+    }
+    return index;
+}
+
+// Writes the records of dbg_types: the names of the structs, the types that
+// may use them, then the structs.
+pdb_types :: () {
+    pdb_ntypes = 0;
+    arena_init(*pdb_offsets);
+    arena_init(*pdb_members);
+    arena_init(*pdb_open);
+    pdb_type_ref = cast(*s64) arena_alloc(*misc, (ty_count + 1) * 8);
+    pdb_type_full = cast(*s64) arena_alloc(*misc, (ty_count + 1) * 8);
+    pdb_type_byref = cast(*s64) arena_alloc(*misc, (ty_count + 1) * 8);
+    for t in 0..<ty_count { pdb_type_byref[t] = 0; }
+    pdb_type_ref[0] = 3;                    // T_VOID
+    for i in 0..<dbg_ntypes {
+        t := dbg_types[i];
+        k := ty_table[t].kind;
+        if k == .STRUCT || k == .RESIZABLE || k == .TUPLE { pdb_type_ref[t] = pdb_struct(i, 0, 0x80, 0); }
+    }
+    for i in 0..<dbg_ntypes {
+        t := dbg_types[i];
+        k := ty_table[t].kind;
+        if k == .STRUCT || k == .RESIZABLE || k == .TUPLE { continue; }
+        if k == .POINTER {
+            pdb_type_ref[t] = pdb_pointer(pdb_type_ref[ty_table[t].elem], 0);
+        } else if k == .ARRAY {
+            r := pdb_type_start(0x1503);    // LF_ARRAY
+            pdb_int(2, pdb_type_ref[ty_table[t].elem], 4);
+            pdb_int(2, 0x23, 4);            // T_UQUAD
+            pdb_number(*pdb_s[2], false, cast(u64) ty_table[t].size);
+            pdb_int(2, 0, 1);
+            pdb_type_ref[t] = pdb_type_end(r, -1);
+        } else if k == .SLICE {
+            pdb_type_ref[t] = pdb_slice(i);
+        } else if k == .ENUM {
+            pdb_type_ref[t] = pdb_enum(i);
+        } else if k == .PROC {
+            pdb_type_byref[t] = pdb_proc_type(t);
+            pdb_type_ref[t] = pdb_pointer(pdb_type_byref[t], 0);
+        } else {
+            pdb_type_ref[t] = pdb_basic(t);
+        }
+        pdb_type_full[t] = pdb_type_ref[t];
+    }
+    for i in 0..<dbg_ntypes {
+        t := dbg_types[i];
+        if dbg_has_members(t) || ty_table[t].kind == .TUPLE {
+            pdb_type_full[t] = pdb_struct_members(i);
+        } else if ty_table[t].kind == .STRUCT {
+            pdb_type_full[t] = pdb_type_ref[t];
+        }
+    }
+}
+
+// The LF_STRUCTURE, or the LF_UNION, of type i of dbg_types: with count
+// members in the field list of index list, or only its name (flags 0x80).
+pdb_struct :: (i: s64, count: s64, flags: s64, list: s64) -> s64 {
+    t := *ty_table[dbg_types[i]];
+    union_ := t.is_union && !t.is_tagged;
+    leaf := 0x1505;
+    if union_ { leaf = 0x1506; }
+    r := pdb_type_start(leaf);
+    pdb_int(2, count, 2);
+    pdb_int(2, flags, 2);
+    pdb_int(2, list, 4);
+    if !union_ { pdb_int(2, 0, 8); }        // no base, no virtual table
+    size := t.size;
+    if flags != 0 { size = 0; }
+    pdb_number(*pdb_s[2], false, cast(u64) size);
+    name := dbg_type_names[i];
+    pdb_text(*pdb_s[2], name);
+    if flags != 0 { return pdb_type_end(r, -1); }
+    return pdb_type_end(r, pdb_hash(name.data, name.count));
+}
+
+// One member of the field list being made: LF_MEMBER.
+pdb_member :: (name: string, ty: s64, offset: s64) {
+    o := *pdb_members;
+    obj_append(o, 0x150D, 2);
+    obj_append(o, 3, 2);                    // public
+    obj_append(o, ty, 4);
+    pdb_number(o, false, cast(u64) offset);
+    pdb_text(o, name);
+    pdb_pad_leaf(o);
+}
+
+// The members of struct i of dbg_types and the struct.
+pdb_struct_members :: (i: s64) -> s64 {
+    t := dbg_types[i];
+    count := 0;
+    f := ty_table[t].fields;
+    while f != 0 {
+        pdb_member(dbg_member_name(t, f, count), pdb_type_ref[ty_fields[f].ty], ty_fields[f].offset);
+        count += 1;
+        f = ty_fields[f].next;
+    }
+    return pdb_struct(i, count, 0, pdb_field_list());
+}
+
+// A slice: a struct of its data and its count.
+pdb_slice :: (i: s64) -> s64 {
+    data := pdb_pointer(pdb_type_ref[ty_table[dbg_types[i]].elem], 0);
+    pdb_member("data", data, 0);
+    pdb_member("count", 0x13, 8);
+    return pdb_struct(i, 2, 0, pdb_field_list());
+}
+
+// An enum: LF_ENUM, its values each an LF_ENUMERATE.
+pdb_enum :: (i: s64) -> s64 {
+    t := *ty_table[dbg_types[i]];
+    o := *pdb_members;
+    count := 0;
+    if ti_final(dbg_types[i]) {
+        v := t.fields;
+        while v != 0 {
+            obj_append(o, 0x1502, 2);
+            obj_append(o, 3, 2);
+            pdb_number(o, ty_values[v].neg, ty_values[v].mag);
+            pdb_text(o, ti_name_bytes(ty_values[v].name));
+            pdb_pad_leaf(o);
+            count += 1;
+            v = ty_values[v].next;
+        }
+    }
+    list := pdb_field_list();
+    r := pdb_type_start(0x1507);            // LF_ENUM
+    pdb_int(2, count, 2);
+    pdb_int(2, 0, 2);
+    pdb_int(2, pdb_type_ref[t.elem], 4);
+    pdb_int(2, list, 4);
+    name := dbg_type_names[i];
+    pdb_text(*pdb_s[2], name);
+    return pdb_type_end(r, pdb_hash(name.data, name.count));
+}
+
+// The members in pdb_members as LF_FIELDLIST records. A record holds less
+// than 64 KB: the last members come first, and each list before them ends
+// with the index of the next (LF_INDEX). Every member is at a multiple of 4
+// and its size follows from its bytes, so the cuts are found from the front.
+pdb_field_list :: () -> s64 {
+    m := *pdb_members;
+    cuts := 0;
+    cut := cast(*s64) arena_alloc(*misc, (m.used / (PDB_LIST_MOST / 2) + 3) * 8);
+    cut[0] = 0;
+    pos := 0;
+    while pos < m.used {
+        size := pdb_member_size(*m.base[pos]);
+        if pos + size - cut[cuts] > PDB_LIST_MOST {
+            cuts += 1;
+            cut[cuts] = pos;
+        }
+        pos += size;
+    }
+    cut[cuts + 1] = m.used;
+    index := 0;
+    k := cuts;
+    while k >= 0 {
+        r := pdb_type_start(0x1203);
+        for j in cut[k]..<cut[k + 1] { pdb_int(2, cast(s64) m.base[j], 1); }
+        if k < cuts {
+            pdb_int(2, 0x1404, 4);
+            pdb_int(2, index, 4);
+        }
+        index = pdb_type_end(r, -1);
+        k -= 1;
+    }
+    m.used = 0;
+    return index;
+}
+
+// The bytes of the LF_MEMBER or LF_ENUMERATE at p.
+pdb_member_size :: (p: *u8) -> s64 {
+    n := 4;
+    if p[0] == 0x0D { n = 8; }              // LF_MEMBER: its type
+    if p[n + 1] >= 0x80 { n += 8; }         // the number is LF_QUADWORD or LF_UQUADWORD
+    n += 2;
+    while p[n] != 0 { n += 1; }
+    return round_up(n + 1, 4);
+}
+
+// The type of a procedure: LF_ARGLIST and LF_PROCEDURE. The arguments
+// joyc adds are left out.
+pdb_proc_type :: (t: u32) -> s64 {
+    r := pdb_type_start(0x1201);
+    pdb_int(2, 0, 4);                       // their number: below
+    n := 0;
+    f := ty_table[t].fields;
+    while f != 0 {
+        pdb_int(2, pdb_type_ref[ty_fields[f].ty], 4);
+        n += 1;
+        f = ty_fields[f].next;
+    }
+    pdb_set(2, r + 4, n, 4);
+    args := pdb_type_end(r, -1);
+    r = pdb_type_start(0x1008);
+    pdb_int(2, pdb_type_ref[ty_table[t].ret], 4);
+    pdb_int(2, 0, 2);
+    pdb_int(2, n, 2);
+    pdb_int(2, args, 4);
+    return pdb_type_end(r, -1);
+}
+
+// Fills in the TPI stream, which has its header and its records, and ends
+// the hash stream: the offsets of some records come after the hashes.
+pdb_types_done :: () {
+    size := pdb_s[2].used - 56;
+    pdb_set(2, 12, 0x1000 + pdb_ntypes, 4);
+    pdb_set(2, 16, size, 4);
+    pdb_set(2, 20, PDB_TYPE_HASH, 2);
+    pdb_set(2, 36, 4 * pdb_ntypes, 4);
+    pdb_set(2, 40, 4 * pdb_ntypes, 4);
+    pdb_set(2, 44, pdb_offsets.used, 4);
+    pdb_set(2, 48, 4 * pdb_ntypes + pdb_offsets.used, 4);
+    for i in 0..<pdb_offsets.used { pdb_int(PDB_TYPE_HASH, cast(s64) pdb_offsets.base[i], 1); }
+}
+
+// --- Variables ---
+
+// The symbols of the variables of procedure i of dbg_list, whose S_GPROC32
+// is at r: those of its body, then an S_BLOCK32 for each piece of code of an
+// inner scope.
+pdb_proc_vars :: (i: s64, r: s64) {
+    pdb_vars_of = dbg_proc_vars(i);
+    if pdb_vars_of == null { return; }
+    obj_append(*pdb_open, r, 8);
+    pdb_scope_vars(cast(s64) pdb_vars_of.scope);
+    dbg_walk_scopes(i, pdb_open_block, pdb_close_block);
+    pdb_open.used = 0;
+}
+
+// The place of the innermost symbol not ended yet.
+pdb_innermost :: () -> s64 { return (cast(*s64) *pdb_open.base[pdb_open.used - 8]).*; }
+
+// Starts the S_BLOCK32 of scope s, whose code starts at offset.
+pdb_open_block :: (s: s64, offset: s64) {
+    m := PDB_MODULE;
+    r := pdb_s[m].used;
+    pdb_int(m, 0, 2);
+    pdb_int(m, 0x1103, 2);
+    pdb_int(m, pdb_innermost(), 4);
+    pdb_int(m, 0, 8);                       // its end and its length: pdb_close_block
+    pdb_int(m, offset, 4);
+    pdb_int(m, 1, 2);                       // .text
+    pdb_int(m, 0, 1);
+    pdb_end_record(m, r);
+    obj_append(*pdb_open, r, 8);
+    pdb_scope_vars(s);
+}
+
+// Ends the innermost S_BLOCK32, whose code ends at offset.
+pdb_close_block :: (offset: s64) {
+    m := PDB_MODULE;
+    r := pdb_innermost();
+    pdb_set(m, r + 8, pdb_s[m].used, 4);
+    pdb_set(m, r + 12, offset - cast(s64) (cast(*u32) *pdb_s[m].base[r + 16]).*, 4);
+    pdb_int(m, 2, 2);
+    pdb_int(m, 6, 2);                       // S_END
+    pdb_open.used -= 8;
+}
+
+// The index of a reference to type t.
+pdb_reference :: (t: u32) -> s64 {
+    if pdb_type_byref[t] == 0 { pdb_type_byref[t] = pdb_pointer(pdb_type_ref[t], 1); }
+    return pdb_type_byref[t];
+}
+
+// The variables of scope s: S_REGREL32, from rsp.
+pdb_scope_vars :: (s: s64) {
+    m := PDB_MODULE;
+    p := pdb_vars_of;
+    for k in cast(s64) p.first..<cast(s64) p.first + cast(s64) p.count {
+        v := *dbg_var_list()[k];
+        if cast(s64) v.scope != s { continue; }
+        d := *ck_decls[v.decl];
+        r := pdb_s[m].used;
+        pdb_int(m, 0, 2);
+        pdb_int(m, 0x1111, 2);
+        pdb_int(m, cast(s64) v.offset, 4);
+        ty := pdb_type_full[d.ty];
+        if v.ref != 0 { ty = pdb_reference(d.ty); }
+        pdb_int(m, ty, 4);
+        pdb_int(m, 335, 2);                 // CV_AMD64_RSP
+        pdb_cstr(m, names[d.name].text, cast(s64) names[d.name].len);
+        pdb_end_record(m, r);
+    }
+}
+
+// The global variables as S_GDATA32 in the symbol record stream, their
+// places in the stream into off.
+pdb_global_vars :: (off: *s64) {
+    for g in 0..<dbg_nglobals {
+        d := *ck_decls[dbg_globals[g]];
+        l := *obj_labels()[cg_global_labels[dbg_globals[g]] - 1];
+        pos := l.pos;
+        if l.sect == SECT_BSS { pos += obj_align_up(obj_data.used, 16); }     // the zero tail of .data (pe_layout)
+        r := pdb_s[9].used;
+        off[g] = r;
+        pdb_int(9, 0, 2);
+        pdb_int(9, 0x110D, 2);
+        pdb_int(9, pdb_type_full[d.ty], 4);
+        pdb_int(9, pos, 4);
+        pdb_int(9, 2, 2);                   // .data
+        pdb_cstr(9, names[d.name].text, cast(s64) names[d.name].len);
+        pdb_end_record(9, r);
+    }
+}

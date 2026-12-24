@@ -501,11 +501,32 @@ ir_set :: (var: u32, v: u32) {
 // Gives local declaration d its variable or frame object.
 ir_declare :: (d: u32) {
     t := ck_decls[d].ty;
-    if is_aggregate(t) || ir_decl_mem[d] != 0 {
+    if is_aggregate(t) || ir_decl_mem[d] != 0 || dbg_vars {
         ir_decl_mem[d] = 1;
         ir_decl_val[d] = ir_temp(t);
+        if dbg_vars { ir_describe(d); }
     } else {
         ir_decl_val[d] = ir_new_var(ir_ty_of(t));
+    }
+}
+
+// The same for the variable of a loop, which is of the block body.
+ir_declare_in :: (d: u32, body: u32) {
+    scope := dbg_scope;
+    if dbg_vars { dbg_enter(body); }
+    ir_declare(d);
+    dbg_scope = scope;
+}
+
+// In a build for a debugger (dbg_vars.joy): the frame object of local d, or
+// one with the address of a parameter whose bytes the caller has, is a
+// described variable.
+ir_describe :: (d: u32) {
+    v := ir_decl_val[d];
+    if ir_ins[v].op == .ALLOC {
+        ir_ins[v].c = dbg_new_var(d, false);
+    } else {
+        ir_store(ir_emit_in(1, .ALLOC, .PTR, 8, 8, dbg_new_var(d, true)), v);
     }
 }
 
@@ -1406,6 +1427,8 @@ ir_with :: (s: u32) {
 // #wrap.
 ir_block :: (b: u32) {
     mark := ir_ndefers;
+    scope := dbg_scope;
+    if dbg_vars { dbg_enter(b); }
     nb := ck_flag(b, F_NO_BOUNDS);
     if nb { ir_no_bounds += 1; }
     wrap := ck_flag(b, F_WRAP);
@@ -1419,6 +1442,7 @@ ir_block :: (b: u32) {
     ir_ndefers = mark;
     if nb { ir_no_bounds -= 1; }
     if wrap { ir_wrap -= 1; }
+    dbg_scope = scope;
 }
 
 // Builds variable declaration s: makes the variable or frame object,
@@ -1575,7 +1599,7 @@ ir_for_range :: (s: u32) {
     last := ir_expr(nodes[s].b);
     counter := ir_new_var(it);
     ir_set(counter, start);
-    ir_declare(d);
+    ir_declare_in(d, nodes[s].c);
     head := ir_new_block();
     ir_jump(head);
     ir_cur = head;
@@ -1624,7 +1648,7 @@ ir_for_range_back :: (s: u32) {
     start := ir_expr(nodes[s].b);
     counter := ir_new_var(it);
     ir_set(counter, start);
-    ir_declare(d);
+    ir_declare_in(d, nodes[s].c);
     head := ir_new_block();
     ir_jump(head);
     ir_cur = head;
@@ -1674,9 +1698,9 @@ ir_for_each :: (s: u32) {
     index := ir_new_var(.I64);
     // Backward, the hidden index counts the elements still to go.
     if back { ir_set(index, count); } else { ir_set(index, ir_const(.I64, 0)); }
-    ir_declare(d);
+    ir_declare_in(d, nodes[s].c);
     with_index := ck_flag(s, F_INDEX);
-    if with_index { ir_declare(d + 1); }    // declared right after the loop variable (ck_for)
+    if with_index { ir_declare_in(d + 1, nodes[s].c); }     // declared right after the loop variable (ck_for)
     head := ir_new_block();
     ir_jump(head);
     ir_cur = head;
@@ -1739,9 +1763,9 @@ ir_for_own :: (s: u32) {
     second := ty_fields[f].next;
     more := second;
     if ty_fields[second].next != 0 { more = ty_fields[second].next; }
-    ir_declare(d);
+    ir_declare_in(d, nodes[s].c);
     with_second := ck_flag(s, F_INDEX);
-    if with_second { ir_declare(d + 1); }   // declared right after the loop variable (ck_for_own)
+    if with_second { ir_declare_in(d + 1, nodes[s].c); }    // declared right after the loop variable (ck_for_own)
     index := ir_new_var(.I64);              // counts the passes, for a second variable without a value
     ir_set(index, ir_const(.I64, 0));
     head := ir_new_block();
@@ -1915,6 +1939,43 @@ ir_switch :: (s: u32) {
 
 // --- Procedures ---
 
+// Gives each parameter of procedure node n its variable or frame object. The
+// first value parameter has parameter index first.
+ir_params :: (n: u32, first: u32) {
+    pt := ck_decls[node_ref[n]].ty;
+    index := first;
+    p := nodes[n].a;
+    while p != 0 {
+        // A compile-time parameter of an instance has no value at run time.
+        while p != 0 && ck_flag(p, F_CT_PARAM) { p = nodes[p].next; }
+        if p == 0 { break; }
+        pd := node_ref[p];
+        t := ck_decls[pd].ty;
+        if is_aggregate(t) && ir_unix_c(pt) {
+            ir_decl_mem[pd] = 1;
+            ir_decl_val[pd], index = ir_c_param(t, index);
+            if dbg_vars { ir_describe(pd); }
+            p = nodes[p].next;
+            continue;
+        }
+        pv: u32 = 0;
+        pv, index = ir_value_param(pt, t, index);
+        if is_aggregate(t) && !ir_in_reg(t) {
+            ir_decl_mem[pd] = 1;
+            ir_decl_val[pd] = pv;   // the caller's copy
+        } else if is_aggregate(t) || ir_decl_mem[pd] != 0 || dbg_vars {
+            ir_decl_mem[pd] = 1;
+            ir_decl_val[pd] = ir_temp(t);
+            ir_store(ir_decl_val[pd], pv);
+        } else {
+            ir_decl_val[pd] = ir_new_var(ir_ty_of(t));
+            ir_write(ir_decl_val[pd], 1, pv);
+        }
+        if dbg_vars { ir_describe(pd); }
+        p = nodes[p].next;
+    }
+}
+
 // Builds the IR of procedure declaration node n (a D_PROC with a body).
 ir_build_proc :: (n: u32) {
     d := node_ref[n];
@@ -1942,34 +2003,8 @@ ir_build_proc :: (n: u32) {
         index += 1;
     }
     ir_c_params(mode, ty_table[pt].ret);
-    p := nodes[n].a;
-    while p != 0 {
-        // A compile-time parameter of an instance has no value at run time.
-        while p != 0 && ck_flag(p, F_CT_PARAM) { p = nodes[p].next; }
-        if p == 0 { break; }
-        pd := node_ref[p];
-        t := ck_decls[pd].ty;
-        if is_aggregate(t) && ir_unix_c(pt) {
-            ir_decl_mem[pd] = 1;
-            ir_decl_val[pd], index = ir_c_param(t, index);
-            p = nodes[p].next;
-            continue;
-        }
-        pv: u32 = 0;
-        pv, index = ir_value_param(pt, t, index);
-        if is_aggregate(t) && !ir_in_reg(t) {
-            ir_decl_mem[pd] = 1;
-            ir_decl_val[pd] = pv;   // the caller's copy
-        } else if is_aggregate(t) || ir_decl_mem[pd] != 0 {
-            ir_decl_mem[pd] = 1;
-            ir_decl_val[pd] = ir_temp(t);
-            ir_store(ir_decl_val[pd], pv);
-        } else {
-            ir_decl_val[pd] = ir_new_var(ir_ty_of(t));
-            ir_write(ir_decl_val[pd], 1, pv);
-        }
-        p = nodes[p].next;
-    }
+    if dbg_vars { dbg_enter(nodes[n].c); }
+    ir_params(n, index);
     if out_kind != OUT_EXE && ck_flag(n, F_EXPORT) { ir_lazy_init(); }
     ir_block(nodes[n].c);
     if ir_cur != 0 { ir_return(0); }

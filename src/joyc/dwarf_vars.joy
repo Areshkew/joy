@@ -1,0 +1,309 @@
+// dwarf_vars.joy: the types and variables in the debug information of a
+// Linux or macOS program built with --debugger (dbg_vars.joy;
+// docs/specs/elf.md, "Debug information"): the entries that dwarf.joy adds to
+// the compile unit. An entry names a type by its offset in the unit; a type
+// that is not written yet is filled in at the end (dwarf_fixes).
+
+// The abbreviations after those of dwarf.joy.
+DWARF_PROC :: 4;            // a procedure with variables and no result
+DWARF_PROC_TYPE :: 5;       // the same with a result
+DWARF_PARAM :: 6;
+DWARF_VAR :: 7;
+DWARF_SCOPE :: 8;
+DWARF_BASE :: 9;
+DWARF_POINTER :: 10;
+DWARF_ARRAY :: 11;
+DWARF_COUNT :: 12;
+DWARF_STRUCT :: 13;
+DWARF_UNION :: 14;
+DWARF_MEMBER :: 15;
+DWARF_ENUM :: 16;
+DWARF_VALUE :: 17;
+DWARF_NAMED :: 18;          // a struct with only its name
+DWARF_PROCEDURE :: 19;      // the type of a procedure: a pointer goes to it
+
+DwarfFix :: struct {
+    pos: s64;               // where the offset of the type is missing
+    ty: s64;
+}
+
+dwarf_type_at: *s64;        // per type: the offset of its entry, 0 when not written yet
+dwarf_fixes: Arena;         // DwarfFix array
+dwarf_vars_of: *DbgProcVars;    // the variables of the procedure being written
+dwarf_text_at: s64;         // the address of the code
+dwarf_scope_at: Arena;      // of each scope not ended yet, the place of its length and its start
+
+// An abbreviation: number, tag, children or not, then pairs of attribute and
+// form in list, 0 at the end.
+dwarf_abbrev_of :: (number: s64, tag: s64, children: s64, list: []u8) {
+    o := *dwarf_abbrev;
+    obj_append(o, number, 1);
+    obj_append(o, tag, 1);
+    obj_append(o, children, 1);
+    for b in list { obj_append(o, cast(s64) b, 1); }
+    obj_append(o, 0, 2);
+}
+
+// The abbreviations of the numbers above. Attributes: 02 location, 03 name,
+// 0B byte_size, 11 low_pc, 12 high_pc, 1C const_value, 37 count, 38
+// data_member_location, 3A decl_file, 3B decl_line, 3C declaration, 3E
+// encoding, 49 type. Forms: 01 addr, 07 data8, 08 string, 0B data1, 0D sdata,
+// 0F udata, 13 ref4, 18 exprloc, 19 flag_present.
+dwarf_var_abbrevs :: () {
+    dwarf_abbrev_of(DWARF_PROC, 0x2E, 1, "\x03\x08\x11\x01\x12\x07\x3A\x0F\x3B\x0F");
+    dwarf_abbrev_of(DWARF_PROC_TYPE, 0x2E, 1, "\x03\x08\x11\x01\x12\x07\x3A\x0F\x3B\x0F\x49\x13");
+    dwarf_abbrev_of(DWARF_PARAM, 0x05, 0, "\x03\x08\x49\x13\x02\x18");
+    dwarf_abbrev_of(DWARF_VAR, 0x34, 0, "\x03\x08\x49\x13\x02\x18");
+    dwarf_abbrev_of(DWARF_SCOPE, 0x0B, 1, "\x11\x01\x12\x07");
+    dwarf_abbrev_of(DWARF_BASE, 0x24, 0, "\x03\x08\x3E\x0B\x0B\x0B");
+    dwarf_abbrev_of(DWARF_POINTER, 0x0F, 0, "\x0B\x0B\x49\x13");
+    dwarf_abbrev_of(DWARF_ARRAY, 0x01, 1, "\x49\x13");
+    dwarf_abbrev_of(DWARF_COUNT, 0x21, 0, "\x37\x0F");
+    dwarf_abbrev_of(DWARF_STRUCT, 0x13, 1, "\x03\x08\x0B\x0F");
+    dwarf_abbrev_of(DWARF_UNION, 0x17, 1, "\x03\x08\x0B\x0F");
+    dwarf_abbrev_of(DWARF_MEMBER, 0x0D, 0, "\x03\x08\x49\x13\x38\x0F");
+    dwarf_abbrev_of(DWARF_ENUM, 0x04, 1, "\x03\x08\x0B\x0B\x49\x13");
+    dwarf_abbrev_of(DWARF_VALUE, 0x28, 0, "\x03\x08\x1C\x0D");
+    dwarf_abbrev_of(DWARF_NAMED, 0x13, 0, "\x03\x08\x3C\x19");
+    dwarf_abbrev_of(DWARF_PROCEDURE, 0x15, 0, "");
+}
+
+// Starts the records of a unit whose code is at address text.
+dwarf_start_vars :: (text: s64) {
+    dbg_collect();
+    arena_init(*dwarf_fixes);
+    arena_init(*dwarf_scope_at);
+    dwarf_text_at = text;
+    dwarf_type_at = cast(*s64) arena_alloc(*misc, (ty_count + 1) * 8);
+    for t in 0..<ty_count { dwarf_type_at[t] = 0; }
+}
+
+// Appends the offset of the entry of type t (DW_FORM_ref4).
+dwarf_ref :: (t: u32) {
+    if dwarf_type_at[t] == 0 {
+        f := cast(*DwarfFix) arena_alloc(*dwarf_fixes, size_of(DwarfFix));
+        f.pos = dwarf_info.used;
+        f.ty = cast(s64) t;
+    }
+    obj_append(*dwarf_info, dwarf_type_at[t], 4);
+}
+
+// Appends v as signed LEB128.
+dwarf_signed :: (out: *Arena, value: s64) {
+    v := value;
+    while v < -64 || v > 63 {
+        obj_append(out, (v & 127) + 128, 1);
+        v = v >> 7;
+    }
+    obj_append(out, v & 127, 1);
+}
+
+// --- Procedures and variables ---
+
+// Does the entry of procedure i of dbg_list name its result? Only a result
+// in a register, where "finish" of gdb looks for it: not an aggregate.
+dwarf_has_result :: (i: s64) -> bool {
+    ret := ty_table[ck_decls[dbg_list[i].decl].ty].ret;
+    return ret != 0 && !is_aggregate(ret);
+}
+
+// The number of the abbreviation of procedure i of dbg_list.
+dwarf_proc_number :: (i: s64) -> s64 {
+    if dbg_list[i].routine != 0 { return 3; }
+    if !dbg_vars { return 2; }
+    if dwarf_has_result(i) { return DWARF_PROC_TYPE; }
+    return DWARF_PROC;
+}
+
+// The rest of the entry of procedure i of dbg_list: its result, its variables
+// and scopes, and the end of its children.
+dwarf_proc_vars :: (i: s64) {
+    if dwarf_has_result(i) { dwarf_ref(ty_table[ck_decls[dbg_list[i].decl].ty].ret); }
+    dwarf_vars_of = dbg_proc_vars(i);
+    if dwarf_vars_of != null {
+        dwarf_scope_vars(cast(s64) dwarf_vars_of.scope);
+        dbg_walk_scopes(i, dwarf_open_scope, dwarf_close_scope);
+    }
+    obj_append(*dwarf_info, 0, 1);
+}
+
+// Starts the entry of scope s, whose code starts at offset.
+dwarf_open_scope :: (s: s64, offset: s64) {
+    o := *dwarf_info;
+    obj_append(o, DWARF_SCOPE, 1);
+    obj_append(o, dwarf_text_at + offset, 8);
+    obj_append(*dwarf_scope_at, o.used, 8);
+    obj_append(*dwarf_scope_at, offset, 8);
+    obj_append(o, 0, 8);
+    dwarf_scope_vars(s);
+}
+
+// Ends the innermost scope, whose code ends at offset.
+dwarf_close_scope :: (offset: s64) {
+    dwarf_scope_at.used -= 16;
+    top := cast(*s64) *dwarf_scope_at.base[dwarf_scope_at.used];
+    obj_set(dwarf_info.base, top[0], offset - top[1], 8);
+    obj_append(*dwarf_info, 0, 1);
+}
+
+// The variables of scope s, at their offsets from the stack pointer.
+dwarf_scope_vars :: (s: s64) {
+    o := *dwarf_info;
+    p := dwarf_vars_of;
+    base := 0x77;                           // DW_OP_breg7: rsp
+    if target_arch == TARGET_ARM64 { base = 0x8F; }     // DW_OP_breg31: sp
+    for k in cast(s64) p.first..<cast(s64) p.first + cast(s64) p.count {
+        v := *dbg_var_list()[k];
+        if cast(s64) v.scope != s { continue; }
+        d := *ck_decls[v.decl];
+        if d.kind == .PARAM { obj_append(o, DWARF_PARAM, 1); } else { obj_append(o, DWARF_VAR, 1); }
+        dwarf_text(o, ti_name_bytes(d.name));
+        dwarf_ref(d.ty);
+        start := o.used;
+        obj_append(o, 0, 1);                // its length: below
+        obj_append(o, base, 1);
+        dwarf_signed(o, cast(s64) v.offset);
+        if v.ref != 0 { obj_append(o, 6, 1); }          // DW_OP_deref
+        obj_set(o.base, start, o.used - start - 1, 1);
+    }
+}
+
+// The global variables, for sections at the addresses in places.
+dwarf_globals :: (places: *s64) {
+    o := *dwarf_info;
+    for g in 0..<dbg_nglobals {
+        d := *ck_decls[dbg_globals[g]];
+        l := *obj_labels()[cg_global_labels[dbg_globals[g]] - 1];
+        obj_append(o, DWARF_VAR, 1);
+        dwarf_text(o, ti_name_bytes(d.name));
+        dwarf_ref(d.ty);
+        obj_append(o, 0x0309, 2);           // 9 bytes: DW_OP_addr
+        obj_append(o, places[l.sect] + l.pos, 8);
+    }
+}
+
+// --- Types ---
+
+// The entries of dbg_types, then the offsets that were missing.
+dwarf_types :: () {
+    for i in 0..<dbg_ntypes {
+        t := dbg_types[i];
+        dwarf_type_at[t] = dwarf_info.used;
+        k := ty_table[t].kind;
+        if k == .POINTER {
+            dwarf_pointer(ty_table[t].elem);
+        } else if k == .ARRAY {
+            obj_append(*dwarf_info, DWARF_ARRAY, 1);
+            dwarf_ref(ty_table[t].elem);
+            obj_append(*dwarf_info, DWARF_COUNT, 1);
+            obj_leb(*dwarf_info, cast(u64) ty_table[t].count);
+            obj_append(*dwarf_info, 0, 1);
+        } else if k == .SLICE {
+            dwarf_slice(i);
+        } else if k == .ENUM {
+            dwarf_enum(i);
+        } else if k == .PROC {
+            obj_append(*dwarf_info, DWARF_POINTER, 1);
+            obj_append(*dwarf_info, 8, 1);
+            obj_append(*dwarf_info, dwarf_info.used + 4, 4);    // the entry after this one
+            obj_append(*dwarf_info, DWARF_PROCEDURE, 1);
+        } else if dbg_has_members(t) || k == .TUPLE {
+            dwarf_struct(i);
+        } else if k == .STRUCT {
+            obj_append(*dwarf_info, DWARF_NAMED, 1);
+            dwarf_text(*dwarf_info, dbg_type_names[i]);
+        } else {
+            dwarf_basic(i);
+        }
+    }
+    fixes := cast(*DwarfFix) dwarf_fixes.base;
+    for i in 0..<dwarf_fixes.used / size_of(DwarfFix) {
+        obj_set(dwarf_info.base, fixes[i].pos, dwarf_type_at[fixes[i].ty], 4);
+    }
+}
+
+// A pointer to type elem.
+dwarf_pointer :: (elem: u32) {
+    obj_append(*dwarf_info, DWARF_POINTER, 1);
+    obj_append(*dwarf_info, 8, 1);
+    dwarf_ref(elem);
+}
+
+// Basic type i of dbg_types.
+dwarf_basic :: (i: s64) {
+    t := *ty_table[dbg_types[i]];
+    code := 7;                              // DW_ATE_unsigned
+    if t.kind == .INT && t.signed { code = 5; }         // DW_ATE_signed
+    if t.kind == .INT && !t.signed && t.size == 1 { code = 8; }         // DW_ATE_unsigned_char
+    if t.kind == .FLOAT { code = 4; }       // DW_ATE_float
+    if t.kind == .BOOL { code = 2; }        // DW_ATE_boolean
+    obj_append(*dwarf_info, DWARF_BASE, 1);
+    dwarf_text(*dwarf_info, dbg_type_names[i]);
+    obj_append(*dwarf_info, code, 1);
+    obj_append(*dwarf_info, t.size, 1);
+}
+
+// One member of a struct or union, up to its type.
+dwarf_member :: (name: string) {
+    obj_append(*dwarf_info, DWARF_MEMBER, 1);
+    dwarf_text(*dwarf_info, name);
+}
+
+// Struct, union, tuple or [..]T i of dbg_types.
+dwarf_struct :: (i: s64) {
+    o := *dwarf_info;
+    t := dbg_types[i];
+    number := DWARF_STRUCT;
+    if ty_table[t].is_union && !ty_table[t].is_tagged { number = DWARF_UNION; }
+    obj_append(o, number, 1);
+    dwarf_text(o, dbg_type_names[i]);
+    obj_leb(o, cast(u64) ty_table[t].size);
+    count := 0;
+    f := ty_table[t].fields;
+    while f != 0 {
+        dwarf_member(dbg_member_name(t, f, count));
+        dwarf_ref(ty_fields[f].ty);
+        obj_leb(o, cast(u64) ty_fields[f].offset);
+        count += 1;
+        f = ty_fields[f].next;
+    }
+    obj_append(o, 0, 1);
+}
+
+// Slice i of dbg_types: a struct of its data and its count.
+dwarf_slice :: (i: s64) {
+    o := *dwarf_info;
+    obj_append(o, DWARF_STRUCT, 1);
+    dwarf_text(o, dbg_type_names[i]);
+    obj_append(o, 16, 1);
+    dwarf_member("data");
+    data := o.used;
+    obj_append(o, 0, 5);                    // its type, below, at offset 0
+    dwarf_member("count");
+    dwarf_ref(ty_s64);
+    obj_append(o, 8, 1);
+    obj_append(o, 0, 1);
+    obj_set(o.base, data, o.used, 4);
+    dwarf_pointer(ty_table[dbg_types[i]].elem);
+}
+
+// Enum i of dbg_types.
+dwarf_enum :: (i: s64) {
+    o := *dwarf_info;
+    t := *ty_table[dbg_types[i]];
+    obj_append(o, DWARF_ENUM, 1);
+    dwarf_text(o, dbg_type_names[i]);
+    obj_append(o, t.size, 1);
+    dwarf_ref(t.elem);
+    v := t.fields;
+    if !ti_final(dbg_types[i]) { v = 0; }
+    while v != 0 {
+        obj_append(o, DWARF_VALUE, 1);
+        dwarf_text(o, ti_name_bytes(ty_values[v].name));
+        value := cast(s64) ty_values[v].mag;
+        if ty_values[v].neg { value = 0 - value; }
+        dwarf_signed(o, value);
+        v = ty_values[v].next;
+    }
+    obj_append(o, 0, 1);
+}
