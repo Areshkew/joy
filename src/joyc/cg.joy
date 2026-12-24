@@ -35,60 +35,6 @@
 CG_INF :: 0x7FFFFFFFFFFFFFFF;
 CG_NREG :: 64;              // the most registers of a target
 
-cg_tmp: Arena;              // per procedure; reset for the next one
-
-// Per value (instruction index).
-cg_pos: *s64;               // position of its definition
-cg_last: *s64;              // position of its last use, 0 if unused
-cg_ext: *s64;               // cg_last extended over loops and phi writes
-cg_extblk: *s64;            // layout index of the block of cg_ext
-cg_ustart: *s64;            // its uses: cg_uses[cg_ustart ..< cg_ustart + cg_unum]
-cg_unum: *s64;
-cg_ucur: *s64;              // uses before this one are passed
-cg_uses: *s64;
-cg_fold: *s64;              // 1: an ADD made in the address of its one use (cg_can_fold)
-cg_private: *s64;           // ALLOC: 1 if no pointer can point into it (cg_analyze)
-cg_home: *s64;              // home register + 1, 0 if the value has none (cg_find_homes)
-cg_posblk: *s64;            // per position: the layout index of its block
-cg_share: *s64;             // ALLOC: 1 if no pointer to it outlives its uses (cg_find_private)
-cg_vreg: *s64;              // register + 1, 0 if none
-cg_slot: *s64;              // ALLOC: its offset from rsp; others: slot offset + 1, 0 if none
-cg_slotnext: *s64;          // values whose slots end after the same block
-
-// Per IR block.
-cg_lay: *s64;               // layout index + 1, 0 if not laid out
-cg_bstart: *s64;            // position of its phis
-cg_bterm: *s64;             // position of its terminator
-cg_blabel: *s64;
-
-// Per layout index.
-cg_order: *s64;             // the IR block
-cg_nlay: s64;
-cg_lend: *s64;              // loop header: layout index of the loop's last block; -1 otherwise
-cg_lpar: *s64;              // loop header: the header of the loop around it, -1 if none
-cg_inloop: *s64;            // the header of the innermost loop around the block, -1 if none
-cg_bfree: *s64;             // first value whose slot is given back after this block
-cg_home_blk: *s64;          // the home registers that hold a range in this block
-
-cg_ncall: *s64;             // per position: calls at positions before it
-cg_npos: s64;
-
-cg_rval: [CG_NREG]s64;           // the value in each register, 0 if none
-cg_rdirty: [CG_NREG]bool;        // the value is not in its slot yet
-cg_rtop: s64;               // no register from this one up has a value
-cg_lock: s64;               // registers the current instruction uses
-cg_callee_used: s64;        // callee-saved registers the procedure uses
-
-cg_free_slots: *s64;
-cg_nfree_slots: s64;
-cg_out_area: s64;           // bytes for the arguments of calls at [rsp]
-cg_spill_base: s64;
-cg_spill_top: s64;
-cg_has_call: bool;
-cg_objects: bool;           // the procedure has frame objects (cg_has_objects)
-cg_max_stack_args: s64;     // the most stack slots the arguments of a call take
-cg_cur_bterm: s64;          // position of the current block's terminator
-
 // The register tables, filled by the target (tg_init_regs).
 cg_caller_regs: [15]s64;    // caller-saved integer registers to give out
 cg_ncaller: s64;
@@ -101,11 +47,12 @@ cg_float_mask: s64;         // the float registers
 cg_never_mask: s64;         // registers never given to a value
 CG_NHOME :: 6;
 cg_home_regs: [6]s64;       // rbx, r14, r15, r12, r13, rbp: not rsi and rdi, which copies use
-cg_home_used: s64;          // the home registers of the procedure
-cg_reserved: s64;           // the home registers that hold a range in the current block
 
 // n bytes of zero memory from cg_tmp (see arena_clear).
-cg_zalloc :: (n: s64) -> *u8 { return arena_alloc(*cg_tmp, n); }
+cg_zalloc :: (n: s64) -> *u8 {
+    w := cast(*Work) context.user_data;
+    return arena_alloc(*w.cg_tmp, n);
+}
 
 // An array of n zeroed s64 values from the code generator arena.
 cg_words :: (n: s64) -> *s64 { return cast(*s64) cg_zalloc(n * 8); }
@@ -115,7 +62,8 @@ cg_is_float :: (t: IrTy) -> bool { return t == .F32 || t == .F64; }
 
 // A constant, an address or a procedure: made again where it is used.
 cg_remat :: (v: s64) -> bool {
-    op := ir_ins[v].op;
+    w := cast(*Work) context.user_data;
+    op := w.ir_ins[v].op;
     return op == .CONST || op == .ALLOC || op == .GLOBAL || op == .STR || op == .FUNC || cg_fixed_addr(v);
 }
 
@@ -123,9 +71,10 @@ cg_remat :: (v: s64) -> bool {
 // GLOBAL or STR plus a constant? Then it is a memory operand,
 // cg_fixed_mem(v), made where it is used, as theirs is.
 cg_fixed_addr :: (v: s64) -> bool {
-    x := *ir_ins[v];
-    if x.op != .ADD || x.ty != .PTR || ir_ins[cast(s64) x.b].op != .CONST { return false; }
-    bop := ir_ins[cast(s64) x.a].op;
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[v];
+    if x.op != .ADD || x.ty != .PTR || w.ir_ins[cast(s64) x.b].op != .CONST { return false; }
+    bop := w.ir_ins[cast(s64) x.a].op;
     if bop != .ALLOC && bop != .GLOBAL && bop != .STR { return false; }
     c := cg_const_value(cast(s64) x.b);
     return c >= -0x40000000 && c <= 0x40000000;
@@ -133,19 +82,22 @@ cg_fixed_addr :: (v: s64) -> bool {
 
 // The 64 bits of constant v, from its two 32-bit halves a and b.
 cg_const_bits :: (v: s64) -> s64 {
-    return cast(s64) (cast(u64) ir_ins[v].a | (cast(u64) ir_ins[v].b << 32));
+    w := cast(*Work) context.user_data;
+    return cast(s64) (cast(u64) w.ir_ins[v].a | (cast(u64) w.ir_ins[v].b << 32));
 }
 
 // The value of constant v as a signed number of its type.
 cg_const_value :: (v: s64) -> s64 {
-    return x64_signed(ir_size_of_ty(ir_ins[v].ty), cg_const_bits(v));
+    w := cast(*Work) context.user_data;
+    return x64_signed(ir_size_of_ty(w.ir_ins[v].ty), cg_const_bits(v));
 }
 
 // --- Analysis ---
 
 // The number of successors of block b: 1 for JMP, 2 for BR, else 0.
 cg_succ_count :: (b: s64) -> s64 {
-    t := ir_blocks[b].term;
+    w := cast(*Work) context.user_data;
+    t := w.ir_blocks[b].term;
     if t == .JMP { return 1; }
     if t == .BR { return 2; }
     return 0;
@@ -154,17 +106,19 @@ cg_succ_count :: (b: s64) -> s64 {
 // Successor k of block b, in the order the walk visits them: for a branch
 // the false target first, so the true target comes right after b.
 cg_succ :: (b: s64, k: s64) -> s64 {
-    if ir_blocks[b].term == .BR && k == 0 { return cast(s64) ir_blocks[b].t2; }
-    return cast(s64) ir_blocks[b].t1;
+    w := cast(*Work) context.user_data;
+    if w.ir_blocks[b].term == .BR && k == 0 { return cast(s64) w.ir_blocks[b].t2; }
+    return cast(s64) w.ir_blocks[b].t1;
 }
 
 // Index of b's edge in the predecessor list of block s.
 cg_edge_index :: (b: s64, s: s64) -> s64 {
+    w := cast(*Work) context.user_data;
     k := 0;
-    e := ir_blocks[s].pred;
-    while e != 0 && cast(s64) ir_edges[e].from != b {
+    e := w.ir_blocks[s].pred;
+    while e != 0 && cast(s64) w.ir_edges[e].from != b {
         k += 1;
-        e = ir_edges[e].next;
+        e = w.ir_edges[e].next;
     }
     return k;
 }
@@ -173,37 +127,38 @@ cg_edge_index :: (b: s64, s: s64) -> s64 {
 // procedure: they are asked for nearly in order, so the search goes on from
 // the edge found last, and from the first one when that finds nothing.
 cg_fail_edge_index :: (b: s64, s: s64) -> s64 {
-    k := cg_fail_index;
-    e := cg_fail_edge;
-    if s != cg_fail_to { e = 0; }
-    while e != 0 && cast(s64) ir_edges[e].from != b {
+    w := cast(*Work) context.user_data;
+    k := w.cg_fail_index;
+    e := w.cg_fail_edge;
+    if s != w.cg_fail_to { e = 0; }
+    while e != 0 && cast(s64) w.ir_edges[e].from != b {
         k += 1;
-        e = ir_edges[e].next;
+        e = w.ir_edges[e].next;
     }
     if e == 0 {
         k = 0;
-        e = ir_blocks[s].pred;
-        while e != 0 && cast(s64) ir_edges[e].from != b {
+        e = w.ir_blocks[s].pred;
+        while e != 0 && cast(s64) w.ir_edges[e].from != b {
             k += 1;
-            e = ir_edges[e].next;
+            e = w.ir_edges[e].next;
         }
     }
-    cg_fail_to = s;
-    cg_fail_edge = e;
-    cg_fail_index = k;
+    w.cg_fail_to = s;
+    w.cg_fail_edge = e;
+    w.cg_fail_index = k;
     return k;
 }
 
-cg_fail_to: s64;        // the failure block of the last search, 0 for none
-cg_fail_edge: u32;      // the edge it found, and its index
-cg_fail_index: s64;
-
 // Does block b end in FAIL (a bounds-check failure block)?
-cg_is_fail :: (b: s64) -> bool { return ir_blocks[b].term == .FAIL; }
+cg_is_fail :: (b: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    return w.ir_blocks[b].term == .FAIL;
+}
 
 // A use of value x at position p in the block at layout index u.
 cg_count_use :: (x: s64) {
-    if x != 0 { cg_unum[x] += 1; }
+    w := cast(*Work) context.user_data;
+    if x != 0 { w.cg_unum[x] += 1; }
 }
 
 // Records a use of value x at position p in the block at layout index
@@ -211,44 +166,46 @@ cg_count_use :: (x: s64) {
 // hold the definition, the live range of x is extended to the end of the
 // outermost such loop.
 cg_add_use :: (x: s64, p: s64, u: s64) {
+    w := cast(*Work) context.user_data;
     if x == 0 { return; }
-    cg_uses[cg_ustart[x] + cg_unum[x]] = p;
-    cg_unum[x] += 1;
-    cg_last[x] = p;
-    if p > cg_ext[x] {
-        cg_ext[x] = p;
-        cg_extblk[x] = u;
+    w.cg_uses[w.cg_ustart[x] + w.cg_unum[x]] = p;
+    w.cg_unum[x] += 1;
+    w.cg_last[x] = p;
+    if p > w.cg_ext[x] {
+        w.cg_ext[x] = p;
+        w.cg_extblk[x] = u;
     }
     // The outermost loop around the use that does not hold the definition.
-    l := cg_inloop[u];
+    l := w.cg_inloop[u];
     if l < 0 { return; }
-    d := cg_lay[cast(s64) ir_blk(cast(u32) x)] - 1;
+    d := w.cg_lay[cast(s64) ir_blk(cast(u32) x)] - 1;
     best := -1;
     while l >= 0 && l > d {
         best = l;
-        l = cg_lpar[l];
+        l = w.cg_lpar[l];
     }
     if best >= 0 {
-        e := cg_bterm[cg_order[cg_lend[best]]];
-        if e > cg_ext[x] {
-            cg_ext[x] = e;
-            cg_extblk[x] = cg_lend[best];
+        e := w.cg_bterm[w.cg_order[w.cg_lend[best]]];
+        if e > w.cg_ext[x] {
+            w.cg_ext[x] = e;
+            w.cg_extblk[x] = w.cg_lend[best];
         }
     }
 }
 
 // Calls fn on every value operand of instruction i, except phi operands.
 cg_operands :: (i: s64, p: s64, u: s64, fn: (s64, s64, s64)) {
-    x := *ir_ins[i];
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
     if x.op == .CALL || x.op == .CALLI {
         if x.op == .CALLI { fn(cast(s64) x.a, p, u); }
-        for j in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c { fn(cast(s64) ir_args[j], p, u); }
+        for j in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c { fn(cast(s64) w.ir_args[j], p, u); }
         return;
     }
-    k := cast(s64) ir_uses_tab[cast(s64) x.op];
+    k := cast(s64) w.ir_uses_tab[cast(s64) x.op];
     if (k & 1) != 0 {
         fn(cast(s64) x.a, p, u);
-        if cg_fold[cast(s64) x.a] != 0 { fn(cast(s64) ir_ins[cast(s64) x.a].a, p, u); }
+        if w.cg_fold[cast(s64) x.a] != 0 { fn(cast(s64) w.ir_ins[cast(s64) x.a].a, p, u); }
     }
     if (k & 2) != 0 { fn(cast(s64) x.b, p, u); }
 }
@@ -258,9 +215,10 @@ cg_operands :: (i: s64, p: s64, u: s64, fn: (s64, s64, s64)) {
 // a constant (and not one cg_fixed_addr takes), in blk, used only there,
 // and its base is not folded itself.
 cg_can_fold :: (x: s64, blk: s64) -> bool {
-    a := *ir_ins[x];
-    if a.op != .ADD || a.ty != .PTR || cg_unum[x] != 1 || cg_fixed_addr(x) { return false; }
-    if cast(s64) ir_blk(cast(u32) x) != blk || ir_ins[cast(s64) a.b].op != .CONST || cg_fold[cast(s64) a.a] != 0 { return false; }
+    w := cast(*Work) context.user_data;
+    a := *w.ir_ins[x];
+    if a.op != .ADD || a.ty != .PTR || w.cg_unum[x] != 1 || cg_fixed_addr(x) { return false; }
+    if cast(s64) ir_blk(cast(u32) x) != blk || w.ir_ins[cast(s64) a.b].op != .CONST || w.cg_fold[cast(s64) a.a] != 0 { return false; }
     c := cg_const_value(cast(s64) a.b);
     return c >= -0x40000000 && c <= 0x40000000;
 }
@@ -272,21 +230,22 @@ cg_count_op :: (x: s64, p: s64, u: s64) { cg_count_use(x); }
 // The uses of block at layout index u: its instructions, its terminator
 // and the phi operands of its successors. fn is cg_count_op or cg_add_use.
 cg_block_uses :: (u: s64, fn: (s64, s64, s64)) {
-    b := cg_order[u];
-    i := cast(s64) ir_blocks[b].first;
+    w := cast(*Work) context.user_data;
+    b := w.cg_order[u];
+    i := cast(s64) w.ir_blocks[b].first;
     while i != 0 {
-        cg_operands(i, cg_pos[i], u, fn);
-        i = cast(s64) ir_meta[i * 3];      // ir_next, written out: this runs for every instruction
+        cg_operands(i, w.cg_pos[i], u, fn);
+        i = cast(s64) w.ir_meta[i * 3];      // ir_next, written out: this runs for every instruction
     }
-    t := cg_bterm[b];
-    if ir_blocks[b].term == .BR || ir_blocks[b].term == .RET { fn(cast(s64) ir_blocks[b].cond, t, u); }
+    t := w.cg_bterm[b];
+    if w.ir_blocks[b].term == .BR || w.ir_blocks[b].term == .RET { fn(cast(s64) w.ir_blocks[b].cond, t, u); }
     for k in 0..<cg_succ_count(b) {
         s := cg_succ(b, k);
-        if !cg_is_fail(s) && (ir_blocks[b].term != .BR || k == 0 || ir_blocks[b].t1 != ir_blocks[b].t2) {
+        if !cg_is_fail(s) && (w.ir_blocks[b].term != .BR || k == 0 || w.ir_blocks[b].t1 != w.ir_blocks[b].t2) {
             e := cg_edge_index(b, s);
-            p := cast(s64) ir_blocks[s].phis;
+            p := cast(s64) w.ir_blocks[s].phis;
             while p != 0 {
-                fn(cast(s64) ir_phiops[cast(s64) ir_ins[p].a + e], t, u);
+                fn(cast(s64) w.ir_phiops[cast(s64) w.ir_ins[p].a + e], t, u);
                 p = cast(s64) ir_next(cast(u32) p);
             }
         }
@@ -297,12 +256,13 @@ cg_block_uses :: (u: s64, fn: (s64, s64, s64)) {
 // layout, the positions, the frame, the loops, the uses of each value and
 // how long each phi lives.
 cg_analyze :: () {
-    arena_clear(*cg_tmp, 0);
-    cg_fail_to = 0;
-    cg_alloc_tables(ir_nins, ir_nblocks);
+    w := cast(*Work) context.user_data;
+    arena_clear(*w.cg_tmp, 0);
+    w.cg_fail_to = 0;
+    cg_alloc_tables(w.ir_nins, w.ir_nblocks);
     cg_layout();
-    cg_objects = cg_has_objects();
-    if cg_objects { cg_tidy(); }
+    w.cg_objects = cg_has_objects();
+    if w.cg_objects { cg_tidy(); }
     cg_positions();
     cg_find_loops();
     cg_find_uses();
@@ -317,31 +277,34 @@ cg_analyze :: () {
 
 // Does the procedure have frame objects? They are ALLOCs of the first block.
 cg_has_objects :: () -> bool {
-    i := cast(s64) ir_blocks[1].first;
+    w := cast(*Work) context.user_data;
+    i := cast(s64) w.ir_blocks[1].first;
     while i != 0 {
-        if ir_ins[i].op == .ALLOC { return true; }
-        i = cast(s64) ir_meta[i * 3];      // ir_next, written out
+        if w.ir_ins[i].op == .ALLOC { return true; }
+        i = cast(s64) w.ir_meta[i * 3];      // ir_next, written out
     }
     return false;
 }
 
 // cg_posblk: the layout index of the block of each position.
 cg_pos_blocks :: () {
-    cg_posblk = cg_words(cg_npos + 1);
-    for u in 0..<cg_nlay {
-        b := cg_order[u];
-        for p in cg_bstart[b]..<cg_bterm[b] + 1 { cg_posblk[p] = u; }
+    w := cast(*Work) context.user_data;
+    w.cg_posblk = cg_words(w.cg_npos + 1);
+    for u in 0..<w.cg_nlay {
+        b := w.cg_order[u];
+        for p in w.cg_bstart[b]..<w.cg_bterm[b] + 1 { w.cg_posblk[p] = u; }
     }
 }
 
 // Does value v want a home register: an integer or pointer value, not
 // made again where it is used, that a later block uses or that is a phi?
 cg_wants_home :: (v: s64) -> bool {
-    x := *ir_ins[v];
-    if x.ty == .NONE || cg_last[v] == 0 { return false; }
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[v];
+    if x.ty == .NONE || w.cg_last[v] == 0 { return false; }
     b := cast(s64) ir_blk(cast(u32) v);
-    if x.op != .PHI && cg_extblk[v] == cg_lay[b] - 1 { return false; }
-    if cg_is_float(x.ty) || cg_remat(v) || cg_lay[b] == 0 || cg_is_fail(b) { return false; }
+    if x.op != .PHI && w.cg_extblk[v] == w.cg_lay[b] - 1 { return false; }
+    if cg_is_float(x.ty) || cg_remat(v) || w.cg_lay[b] == 0 || cg_is_fail(b) { return false; }
     return x.op != .NOP && x.op != .LINE && (x.op != .PARAM || !cg_param_on_stack(v));
 }
 
@@ -353,21 +316,22 @@ cg_wants_home :: (v: s64) -> bool {
 // range that ends last keeps a slot. Then cg_home_blk and cg_home_used;
 // the other tables go back to cg_tmp at the end.
 cg_find_homes :: () {
-    n := ir_nins;
-    cg_home_blk = cg_words(cg_nlay + 1);
-    mark := cg_tmp.used;
+    w := cast(*Work) context.user_data;
+    n := w.ir_nins;
+    w.cg_home_blk = cg_words(w.cg_nlay + 1);
+    mark := w.cg_tmp.used;
     start := cg_words(n);
-    head := cg_words(cg_npos + 1);
+    head := cg_words(w.cg_npos + 1);
     next := cg_words(n);
     for v in 1..<n {
         if !cg_wants_home(v) { continue; }
-        s := cg_pos[v];
-        if ir_ins[v].op == .PHI {
-            e := ir_blocks[cast(s64) ir_blk(cast(u32) v)].pred;
+        s := w.cg_pos[v];
+        if w.ir_ins[v].op == .PHI {
+            e := w.ir_blocks[cast(s64) ir_blk(cast(u32) v)].pred;
             while e != 0 {
-                f := cast(s64) ir_edges[e].from;
-                if cg_lay[f] != 0 && cg_bterm[f] < s { s = cg_bterm[f]; }
-                e = ir_edges[e].next;
+                f := cast(s64) w.ir_edges[e].from;
+                if w.cg_lay[f] != 0 && w.cg_bterm[f] < s { s = w.cg_bterm[f]; }
+                e = w.ir_edges[e].next;
             }
         }
         start[v] = s;
@@ -376,28 +340,28 @@ cg_find_homes :: () {
     }
     act: [6]s64;
     for k in 0..<CG_NHOME { act[k] = 0; }
-    for p in 0..<cg_npos {
+    for p in 0..<w.cg_npos {
         v := head[p];
         while v != 0 {
             free := -1;
             far := -1;
             for k in 0..<CG_NHOME {
-                if free < 0 && (act[k] == 0 || cg_ext[act[k]] < p) { free = k; }
-                if act[k] != 0 && (far < 0 || cg_ext[act[k]] > cg_ext[act[far]]) { far = k; }
+                if free < 0 && (act[k] == 0 || w.cg_ext[act[k]] < p) { free = k; }
+                if act[k] != 0 && (far < 0 || w.cg_ext[act[k]] > w.cg_ext[act[far]]) { far = k; }
             }
-            if free < 0 && cg_ext[act[far]] > cg_ext[v] {
-                cg_home[act[far]] = 0;
+            if free < 0 && w.cg_ext[act[far]] > w.cg_ext[v] {
+                w.cg_home[act[far]] = 0;
                 free = far;
             }
             if free >= 0 {
                 act[free] = v;
-                cg_home[v] = free + 1;
+                w.cg_home[v] = free + 1;
             }
             v = next[v];
         }
     }
     cg_home_blocks(start);
-    arena_clear(*cg_tmp, mark);
+    arena_clear(*w.cg_tmp, mark);
 }
 
 // cg_home as a register + 1, cg_home_used, and cg_home_blk: the blocks
@@ -405,59 +369,62 @@ cg_find_homes :: () {
 // the block of the start and -1 after the block of the end, then running
 // sums.
 cg_home_blocks :: (start: *s64) {
-    n := ir_nins;
-    cg_home_used = 0;
-    diff := cg_words((cg_nlay + 1) * CG_NHOME);
+    w := cast(*Work) context.user_data;
+    n := w.ir_nins;
+    w.cg_home_used = 0;
+    diff := cg_words((w.cg_nlay + 1) * CG_NHOME);
     for hv in 1..<n {
-        if cg_home[hv] == 0 { continue; }
-        k := cg_home[hv] - 1;
-        diff[cg_posblk[start[hv]] * CG_NHOME + k] += 1;
-        diff[(cg_posblk[cg_ext[hv]] + 1) * CG_NHOME + k] -= 1;
-        cg_home[hv] = cg_home_regs[k] + 1;
-        cg_home_used = cg_home_used | cg_bit(cg_home_regs[k]);
+        if w.cg_home[hv] == 0 { continue; }
+        k := w.cg_home[hv] - 1;
+        diff[w.cg_posblk[start[hv]] * CG_NHOME + k] += 1;
+        diff[(w.cg_posblk[w.cg_ext[hv]] + 1) * CG_NHOME + k] -= 1;
+        w.cg_home[hv] = cg_home_regs[k] + 1;
+        w.cg_home_used = w.cg_home_used | cg_bit(cg_home_regs[k]);
     }
     for k in 0..<CG_NHOME {
         run := 0;
-        for u in 0..<cg_nlay {
+        for u in 0..<w.cg_nlay {
             run += diff[u * CG_NHOME + k];
-            if run > 0 { cg_home_blk[u] = cg_home_blk[u] | cg_bit(cg_home_regs[k]); }
+            if run > 0 { w.cg_home_blk[u] = w.cg_home_blk[u] | cg_bit(cg_home_regs[k]); }
         }
     }
 }
 
 // The tables of cg_analyze, for n values and nb blocks.
 cg_alloc_tables :: (n: s64, nb: s64) {
-    cg_pos = cg_words(n);
-    cg_last = cg_words(n);
-    cg_ext = cg_words(n);
-    cg_extblk = cg_words(n);
-    cg_ustart = cg_words(n);
-    cg_unum = cg_words(n);
-    cg_ucur = cg_words(n);
-    cg_fold = cg_words(n);
-    cg_private = cg_words(n);
-    cg_home = cg_words(n);
-    cg_share = cg_words(n);
-    cg_vreg = cg_words(n);
-    cg_slot = cg_words(n);
-    cg_slotnext = cg_words(n);
-    cg_free_slots = cg_words(n + 1);
-    cg_nfree_slots = 0;
-    cg_lay = cg_words(nb);
-    cg_bstart = cg_words(nb);
-    cg_bterm = cg_words(nb);
-    cg_blabel = cg_words(nb);
-    cg_order = cg_words(nb);
-    cg_lend = cg_words(nb);
-    cg_lpar = cg_words(nb);
-    cg_inloop = cg_words(nb);
-    cg_bfree = cg_words(nb);
+    w := cast(*Work) context.user_data;
+    w.cg_pos = cg_words(n);
+    w.cg_last = cg_words(n);
+    w.cg_ext = cg_words(n);
+    w.cg_extblk = cg_words(n);
+    w.cg_ustart = cg_words(n);
+    w.cg_unum = cg_words(n);
+    w.cg_ucur = cg_words(n);
+    w.cg_fold = cg_words(n);
+    w.cg_private = cg_words(n);
+    w.cg_home = cg_words(n);
+    w.cg_share = cg_words(n);
+    w.cg_vreg = cg_words(n);
+    w.cg_slot = cg_words(n);
+    w.cg_slotnext = cg_words(n);
+    w.cg_free_slots = cg_words(n + 1);
+    w.cg_nfree_slots = 0;
+    w.cg_lay = cg_words(nb);
+    w.cg_bstart = cg_words(nb);
+    w.cg_bterm = cg_words(nb);
+    w.cg_blabel = cg_words(nb);
+    w.cg_order = cg_words(nb);
+    w.cg_lend = cg_words(nb);
+    w.cg_lpar = cg_words(nb);
+    w.cg_inloop = cg_words(nb);
+    w.cg_bfree = cg_words(nb);
 }
 
 // The layout: the blocks in reverse post order of a depth-first walk, into
 // cg_order and cg_nlay, each with its place (cg_lay) and label.
 cg_layout :: () {
-    nb := ir_nblocks;
+    w := cast(*Work) context.user_data;
+    nb := w.ir_nblocks;
     stack := cg_words(nb);
     next := cg_words(nb);
     seen := cg_words(nb);
@@ -482,74 +449,76 @@ cg_layout :: () {
             np += 1;
         }
     }
-    cg_nlay = np;
+    w.cg_nlay = np;
     for i in 0..<np {
         b := post[np - 1 - i];
-        cg_order[i] = b;
-        cg_lay[b] = i + 1;
-        cg_lend[i] = -1;
-        cg_blabel[b] = obj_label();
+        w.cg_order[i] = b;
+        w.cg_lay[b] = i + 1;
+        w.cg_lend[i] = -1;
+        w.cg_blabel[b] = obj_label();
     }
 }
 
 // The position of every phi, instruction and terminator in layout order,
 // and the calls: cg_ncall[p] counts the calls before position p.
 cg_positions :: () {
-    np := cg_nlay;
+    w := cast(*Work) context.user_data;
+    np := w.cg_nlay;
     pos := 1;
-    cg_has_call = false;
-    cg_max_stack_args = 0;
-    cg_ncall = cg_words(ir_nins + 2 * np + 2);     // at least the last position + 1
+    w.cg_has_call = false;
+    w.cg_max_stack_args = 0;
+    w.cg_ncall = cg_words(w.ir_nins + 2 * np + 2);     // at least the last position + 1
     for i in 0..<np {
-        b := cg_order[i];
-        cg_bstart[b] = pos;
-        p := cast(s64) ir_blocks[b].phis;
+        b := w.cg_order[i];
+        w.cg_bstart[b] = pos;
+        p := cast(s64) w.ir_blocks[b].phis;
         while p != 0 {
-            cg_pos[p] = pos;
+            w.cg_pos[p] = pos;
             p = cast(s64) ir_next(cast(u32) p);
         }
         pos += 1;
-        j := cast(s64) ir_blocks[b].first;
+        j := cast(s64) w.ir_blocks[b].first;
         while j != 0 {
-            cg_pos[j] = pos;
+            w.cg_pos[j] = pos;
             pos += 1;
-            op := ir_ins[j].op;
+            op := w.ir_ins[j].op;
             if op == .CALL || op == .CALLI {
-                cg_ncall[pos] = 1;
-                cg_has_call = true;
+                w.cg_ncall[pos] = 1;
+                w.cg_has_call = true;
                 slots := tg_stack_args(j);
-                if slots > cg_max_stack_args { cg_max_stack_args = slots; }
+                if slots > w.cg_max_stack_args { w.cg_max_stack_args = slots; }
             }
-            j = cast(s64) ir_meta[j * 3];      // ir_next, written out
+            j = cast(s64) w.ir_meta[j * 3];      // ir_next, written out
         }
-        cg_bterm[b] = pos;
+        w.cg_bterm[b] = pos;
         pos += 1;
     }
-    cg_npos = pos;
-    for p in 1..<pos + 1 { cg_ncall[p] += cg_ncall[p - 1]; }
+    w.cg_npos = pos;
+    for p in 1..<pos + 1 { w.cg_ncall[p] += w.cg_ncall[p - 1]; }
 }
 
 // The frame below the spill slots: the area for the arguments of calls,
 // the frame objects that share places (cg_shared_objects), then the other
 // frame objects (the ALLOCs of the first block).
 cg_frame_objects :: () {
-    cg_out_area = tg_out_area();
-    off := cg_out_area;
+    w := cast(*Work) context.user_data;
+    w.cg_out_area = tg_out_area();
+    off := w.cg_out_area;
     j: s64 = 0;
-    if cg_objects {
+    if w.cg_objects {
         off = cg_shared_objects(off);
-        j = cast(s64) ir_blocks[1].first;
+        j = cast(s64) w.ir_blocks[1].first;
     }
     while j != 0 {
-        if ir_ins[j].op == .ALLOC && cg_share[j] == 0 {
-            off = round_up(off, cast(s64) ir_ins[j].b);
-            cg_slot[j] = off;
-            off += cast(s64) ir_ins[j].a;
+        if w.ir_ins[j].op == .ALLOC && w.cg_share[j] == 0 {
+            off = round_up(off, cast(s64) w.ir_ins[j].b);
+            w.cg_slot[j] = off;
+            off += cast(s64) w.ir_ins[j].a;
         }
         j = cast(s64) ir_next(cast(u32) j);
     }
-    cg_spill_base = round_up(off, 8);
-    cg_spill_top = cg_spill_base;
+    w.cg_spill_base = round_up(off, 8);
+    w.cg_spill_top = w.cg_spill_base;
 }
 
 // Places the frame objects whose uses (and those of the fixed addresses
@@ -561,24 +530,25 @@ cg_frame_objects :: () {
 // new place. Objects never in use at the same time so share bytes; spec
 // 29.9 lets a variable with no first value ("---") hold any bytes.
 cg_shared_objects :: (off: s64) -> s64 {
-    n := ir_nins;
+    w := cast(*Work) context.user_data;
+    n := w.ir_nins;
     first := cg_words(n);
     last := cg_words(n);
     for v in 1..<n {
         a := v;
-        if ir_ins[v].op == .ADD && cg_fixed_addr(v) { a = cast(s64) ir_ins[v].a; }
-        if ir_ins[a].op != .ALLOC || cg_share[a] == 0 || cg_unum[v] == 0 { continue; }
-        f := cg_uses[cg_ustart[v]];
-        l := cg_uses[cg_ustart[v] + cg_unum[v] - 1];
+        if w.ir_ins[v].op == .ADD && cg_fixed_addr(v) { a = cast(s64) w.ir_ins[v].a; }
+        if w.ir_ins[a].op != .ALLOC || w.cg_share[a] == 0 || w.cg_unum[v] == 0 { continue; }
+        f := w.cg_uses[w.cg_ustart[v]];
+        l := w.cg_uses[w.cg_ustart[v] + w.cg_unum[v] - 1];
         if first[a] == 0 || f < first[a] { first[a] = f; }
         if l > last[a] { last[a] = l; }
     }
     list := cg_words(n);
     count := 0;
     for v in 1..<n {
-        if ir_ins[v].op != .ALLOC || cg_share[v] == 0 { continue; }
-        if first[v] == 0 || cg_posblk[first[v]] != cg_posblk[last[v]] || cg_carries(v, first[v]) {
-            cg_share[v] = 0;
+        if w.ir_ins[v].op != .ALLOC || w.cg_share[v] == 0 { continue; }
+        if first[v] == 0 || w.cg_posblk[first[v]] != w.cg_posblk[last[v]] || cg_carries(v, first[v]) {
+            w.cg_share[v] = 0;
             continue;
         }
         k := count;
@@ -596,8 +566,8 @@ cg_shared_objects :: (off: s64) -> s64 {
     top := off;
     for i in 0..<count {
         v := list[i];
-        size := cast(s64) ir_ins[v].a;
-        align := cast(s64) ir_ins[v].b;
+        size := cast(s64) w.ir_ins[v].a;
+        align := cast(s64) w.ir_ins[v].b;
         k := 0;
         while k < places && (pend[k] >= first[v] || psize[k] < size || poff[k] % align != 0) { k += 1; }
         if k == places {
@@ -608,7 +578,7 @@ cg_shared_objects :: (off: s64) -> s64 {
             places += 1;
         }
         pend[k] = last[v];
-        cg_slot[v] = poff[k];
+        w.cg_slot[v] = poff[k];
     }
     return top;
 }
@@ -619,13 +589,14 @@ cg_shared_objects :: (off: s64) -> s64 {
 // it): a variable with no first value ("---") keeps the bytes it had
 // (spec 29.9), so another object must not use them in between.
 cg_carries :: (v: s64, f: s64) -> bool {
-    u := cg_posblk[f];
-    if cg_inloop[u] < 0 { return false; }
-    j := cast(s64) ir_blocks[cg_order[u]].first;
-    while j != 0 && cg_pos[j] != f { j = cast(s64) ir_next(cast(u32) j); }
+    w := cast(*Work) context.user_data;
+    u := w.cg_posblk[f];
+    if w.cg_inloop[u] < 0 { return false; }
+    j := cast(s64) w.ir_blocks[w.cg_order[u]].first;
+    while j != 0 && w.cg_pos[j] != f { j = cast(s64) ir_next(cast(u32) j); }
     if j == 0 { return true; }
-    x := *ir_ins[j];
-    whole := (x.op == .ZERO || x.op == .COPY) && cast(s64) x.a == v && cast(s64) x.c == cast(s64) ir_ins[v].a;
+    x := *w.ir_ins[j];
+    whole := (x.op == .ZERO || x.op == .COPY) && cast(s64) x.a == v && cast(s64) x.c == cast(s64) w.ir_ins[v].a;
     return !whole;
 }
 
@@ -634,53 +605,55 @@ cg_carries :: (v: s64, f: s64) -> bool {
 // interval that holds the header of another holds all of it. cg_lpar is
 // the loop around a loop, cg_inloop the innermost loop of a block.
 cg_find_loops :: () {
-    np := cg_nlay;
+    w := cast(*Work) context.user_data;
+    np := w.cg_nlay;
     for i in 0..<np {
-        b := cg_order[i];
+        b := w.cg_order[i];
         for k in 0..<cg_succ_count(b) {
-            h := cg_lay[cg_succ(b, k)] - 1;
-            if h <= i && cg_lend[h] < i { cg_lend[h] = i; }
+            h := w.cg_lay[cg_succ(b, k)] - 1;
+            if h <= i && w.cg_lend[h] < i { w.cg_lend[h] = i; }
         }
     }
     h := np - 1;
     while h >= 0 {
-        if cg_lend[h] >= 0 {
-            e := cg_lend[h];
+        if w.cg_lend[h] >= 0 {
+            e := w.cg_lend[h];
             k := h + 1;
             while k <= e {
-                if cg_lend[k] > e { e = cg_lend[k]; }
+                if w.cg_lend[k] > e { e = w.cg_lend[k]; }
                 k += 1;
             }
-            cg_lend[h] = e;
+            w.cg_lend[h] = e;
         }
         h -= 1;
     }
     top := -1;
     for i in 0..<np {
-        while top >= 0 && cg_lend[top] < i { top = cg_lpar[top]; }
-        if cg_lend[i] >= 0 {
-            cg_lpar[i] = top;
+        while top >= 0 && w.cg_lend[top] < i { top = w.cg_lpar[top]; }
+        if w.cg_lend[i] >= 0 {
+            w.cg_lpar[i] = top;
             top = i;
         }
-        cg_inloop[i] = top;
+        w.cg_inloop[i] = top;
     }
 }
 
 // Uses: count them, place the lists, then fill them in position order.
 // A folded ADD's base is used where the ADD is (cg_operands).
 cg_find_uses :: () {
-    np := cg_nlay;
-    n := ir_nins;
+    w := cast(*Work) context.user_data;
+    np := w.cg_nlay;
+    n := w.ir_nins;
     for i in 0..<np { cg_block_uses(i, cg_count_op); }
-    if cg_objects { cg_find_private(); }
+    if w.cg_objects { cg_find_private(); }
     cg_find_folds();
     total := 0;
     for v in 0..<n {
-        cg_ustart[v] = total;
-        total += cg_unum[v];
-        cg_unum[v] = 0;
+        w.cg_ustart[v] = total;
+        total += w.cg_unum[v];
+        w.cg_unum[v] = 0;
     }
-    cg_uses = cg_words(total + 1);
+    w.cg_uses = cg_words(total + 1);
     for i in 0..<np { cg_block_uses(i, cg_add_use); }
 }
 
@@ -688,56 +661,58 @@ cg_find_uses :: () {
 // of a LOAD, STORE, COPY or ZERO, also through a constant offset
 // (cg_fixed_addr): no pointer can point into it (cg_apart).
 cg_find_private :: () {
-    n := ir_nins;
+    w := cast(*Work) context.user_data;
+    n := w.ir_nins;
     naddr := cg_words(n);
-    for pu in 0..<cg_nlay {
-        pi := cast(s64) ir_blocks[cg_order[pu]].first;
+    for pu in 0..<w.cg_nlay {
+        pi := cast(s64) w.ir_blocks[w.cg_order[pu]].first;
         while pi != 0 {
-            pop := ir_ins[pi].op;
-            if pop == .LOAD || pop == .STORE || pop == .ZERO || pop == .COPY { naddr[cast(s64) ir_ins[pi].a] += 1; }
-            if pop == .COPY { naddr[cast(s64) ir_ins[pi].b] += 1; }
-            pi = cast(s64) ir_meta[pi * 3];    // ir_next, written out, as below
+            pop := w.ir_ins[pi].op;
+            if pop == .LOAD || pop == .STORE || pop == .ZERO || pop == .COPY { naddr[cast(s64) w.ir_ins[pi].a] += 1; }
+            if pop == .COPY { naddr[cast(s64) w.ir_ins[pi].b] += 1; }
+            pi = cast(s64) w.ir_meta[pi * 3];    // ir_next, written out, as below
         }
     }
     for fv in 1..<n {
-        if ir_ins[fv].op == .ADD && cg_fixed_addr(fv) && naddr[fv] == cg_unum[fv] { naddr[cast(s64) ir_ins[fv].a] += 1; }
+        if w.ir_ins[fv].op == .ADD && cg_fixed_addr(fv) && naddr[fv] == w.cg_unum[fv] { naddr[cast(s64) w.ir_ins[fv].a] += 1; }
     }
     for av in 1..<n {
-        if ir_ins[av].op == .ALLOC && naddr[av] == cg_unum[av] { cg_private[av] = 1; }
+        if w.ir_ins[av].op == .ALLOC && naddr[av] == w.cg_unum[av] { w.cg_private[av] = 1; }
     }
     // An argument copy (aux IR_AUX_COPY or IR_AUX_STACK) may also be an
     // argument of its call: the callee's pointer to it ends with the call.
-    for cu in 0..<cg_nlay {
-        ci := cast(s64) ir_blocks[cg_order[cu]].first;
+    for cu in 0..<w.cg_nlay {
+        ci := cast(s64) w.ir_blocks[w.cg_order[cu]].first;
         while ci != 0 {
-            cx := *ir_ins[ci];
+            cx := *w.ir_ins[ci];
             if cx.op == .CALL || cx.op == .CALLI {
                 for k in cast(s64) cx.b..<cast(s64) cx.b + cast(s64) cx.c {
-                    ca := cast(s64) ir_args[k];
-                    if ir_ins[ca].op == .ALLOC && ir_ins[ca].aux != 0 { naddr[ca] += 1; }
+                    ca := cast(s64) w.ir_args[k];
+                    if w.ir_ins[ca].op == .ALLOC && w.ir_ins[ca].aux != 0 { naddr[ca] += 1; }
                 }
             }
-            ci = cast(s64) ir_meta[ci * 3];
+            ci = cast(s64) w.ir_meta[ci * 3];
         }
     }
     for sv in 1..<n {
-        if ir_ins[sv].op == .ALLOC && naddr[sv] == cg_unum[sv] && !dbg_described(sv) { cg_share[sv] = 1; }
+        if w.ir_ins[sv].op == .ALLOC && naddr[sv] == w.cg_unum[sv] && !dbg_described(sv) { w.cg_share[sv] = 1; }
     }
 }
 
 // The ADDs folded into the address of the LOAD, STORE or ZERO that uses
 // them (cg_can_fold); the ADD's base gets one more use.
 cg_find_folds :: () {
-    for lu in 0..<cg_nlay {
-        lb := cg_order[lu];
-        li := cast(s64) ir_blocks[lb].first;
+    w := cast(*Work) context.user_data;
+    for lu in 0..<w.cg_nlay {
+        lb := w.cg_order[lu];
+        li := cast(s64) w.ir_blocks[lb].first;
         while li != 0 {
-            lop := ir_ins[li].op;
-            lx := cast(s64) ir_ins[li].a;
-            addr := lop == .LOAD || (lop == .STORE && ir_ins[li].b != ir_ins[li].a) || (lop == .ZERO && ir_ins[li].c <= 128);
+            lop := w.ir_ins[li].op;
+            lx := cast(s64) w.ir_ins[li].a;
+            addr := lop == .LOAD || (lop == .STORE && w.ir_ins[li].b != w.ir_ins[li].a) || (lop == .ZERO && w.ir_ins[li].c <= 128);
             if addr && cg_can_fold(lx, lb) {
-                cg_fold[lx] = 1;
-                cg_unum[cast(s64) ir_ins[lx].a] += 1;
+                w.cg_fold[lx] = 1;
+                w.cg_unum[cast(s64) w.ir_ins[lx].a] += 1;
             }
             li = cast(s64) ir_next(cast(u32) li);
         }
@@ -747,22 +722,23 @@ cg_find_folds :: () {
 // A phi is written at the end of each predecessor: its slot must last to
 // there (cg_ext, and cg_extblk the layout place of that block).
 cg_phi_extents :: () {
-    for i in 0..<cg_nlay {
-        b := cg_order[i];
-        p := cast(s64) ir_blocks[b].phis;
+    w := cast(*Work) context.user_data;
+    for i in 0..<w.cg_nlay {
+        b := w.cg_order[i];
+        p := cast(s64) w.ir_blocks[b].phis;
         while p != 0 {
-            if cg_ext[p] < cg_pos[p] {
-                cg_ext[p] = cg_pos[p];
-                cg_extblk[p] = i;
+            if w.cg_ext[p] < w.cg_pos[p] {
+                w.cg_ext[p] = w.cg_pos[p];
+                w.cg_extblk[p] = i;
             }
-            e := ir_blocks[b].pred;
+            e := w.ir_blocks[b].pred;
             while e != 0 {
-                f := cast(s64) ir_edges[e].from;
-                if cg_bterm[f] > cg_ext[p] {
-                    cg_ext[p] = cg_bterm[f];
-                    cg_extblk[p] = cg_lay[f] - 1;
+                f := cast(s64) w.ir_edges[e].from;
+                if w.cg_bterm[f] > w.cg_ext[p] {
+                    w.cg_ext[p] = w.cg_bterm[f];
+                    w.cg_extblk[p] = w.cg_lay[f] - 1;
                 }
-                e = ir_edges[e].next;
+                e = w.ir_edges[e].next;
             }
             p = cast(s64) ir_next(cast(u32) p);
         }
@@ -771,16 +747,20 @@ cg_phi_extents :: () {
 
 // The position of the next use of v after position p, CG_INF if none.
 cg_next_use :: (v: s64, p: s64) -> s64 {
-    s := cg_ustart[v];
-    k := cg_ucur[v];
-    while k < cg_unum[v] && cg_uses[s + k] <= p { k += 1; }
-    cg_ucur[v] = k;
-    if k < cg_unum[v] { return cg_uses[s + k]; }
+    w := cast(*Work) context.user_data;
+    s := w.cg_ustart[v];
+    k := w.cg_ucur[v];
+    while k < w.cg_unum[v] && w.cg_uses[s + k] <= p { k += 1; }
+    w.cg_ucur[v] = k;
+    if k < w.cg_unum[v] { return w.cg_uses[s + k]; }
     return CG_INF;
 }
 
 // v has a use at position p or later.
-cg_needed :: (v: s64, p: s64) -> bool { return cg_last[v] >= p; }
+cg_needed :: (v: s64, p: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    return w.cg_last[v] >= p;
+}
 
 // --- Copies and zeros made in place ---
 
@@ -792,89 +772,90 @@ cg_needed :: (v: s64, p: s64) -> bool { return cg_last[v] >= p; }
 // and checked before cg_proc). Only frame objects that no pointer can
 // point into take part, so no other instruction can see the difference.
 
-cg_nref: *s64;              // per value: its operand uses (cg_tidy)
-cg_naddr: *s64;             // per ALLOC: its uses as an address (cg_tidy)
-cg_seen: *s64;              // per fixed address: its uses seen in the window (cg_forward)
-cg_seen_id: *s64;           // the window cg_seen belongs to
-
 // Callback for cg_block_uses: counts a use of x in cg_nref.
-cg_ref_op :: (x: s64, p: s64, u: s64) { cg_nref[x] += 1; }
+cg_ref_op :: (x: s64, p: s64, u: s64) {
+    w := cast(*Work) context.user_data;
+    w.cg_nref[x] += 1;
+}
 
 // Copies forwarded, then zeros dropped, in each laid-out block. Its
 // tables go back to cg_tmp at the end. Without a COPY or a ZERO there is
 // nothing to do.
 cg_tidy :: () {
-    n := ir_nins;
+    w := cast(*Work) context.user_data;
+    n := w.ir_nins;
     some := false;
     for v in 1..<n {
-        if ir_ins[v].op == .COPY || ir_ins[v].op == .ZERO {
+        if w.ir_ins[v].op == .COPY || w.ir_ins[v].op == .ZERO {
             some = true;
             break;
         }
     }
     if !some { return; }
-    mark := cg_tmp.used;
-    cg_nref = cg_words(n);
-    cg_naddr = cg_words(n);
-    cg_seen = cg_words(n);
-    cg_seen_id = cg_words(n);
+    mark := w.cg_tmp.used;
+    w.cg_nref = cg_words(n);
+    w.cg_naddr = cg_words(n);
+    w.cg_seen = cg_words(n);
+    w.cg_seen_id = cg_words(n);
     cg_tidy_counts();
-    for u in 0..<cg_nlay {
-        b := cg_order[u];
+    for u in 0..<w.cg_nlay {
+        b := w.cg_order[u];
         count := 0;
-        i := cast(s64) ir_blocks[b].first;
+        i := cast(s64) w.ir_blocks[b].first;
         while i != 0 {
             count += 1;
-            i = cast(s64) ir_meta[i * 3];      // ir_next, written out
+            i = cast(s64) w.ir_meta[i * 3];      // ir_next, written out
         }
         list := cg_words(count + 1);
         count = 0;
-        i = cast(s64) ir_blocks[b].first;
+        i = cast(s64) w.ir_blocks[b].first;
         while i != 0 {
             list[count] = i;
             count += 1;
-            i = cast(s64) ir_meta[i * 3];      // ir_next, written out
+            i = cast(s64) w.ir_meta[i * 3];      // ir_next, written out
         }
         for k in 0..<count {
-            if ir_ins[list[k]].op == .COPY { cg_forward(list, k); }
+            if w.ir_ins[list[k]].op == .COPY { cg_forward(list, k); }
         }
         for k in 0..<count {
-            if ir_ins[list[k]].op == .ZERO { cg_drop_zero(list, k, count); }
+            if w.ir_ins[list[k]].op == .ZERO { cg_drop_zero(list, k, count); }
         }
     }
-    arena_clear(*cg_tmp, mark);
+    arena_clear(*w.cg_tmp, mark);
 }
 
 // cg_nref and cg_naddr: the uses of each value, and of each ALLOC those
 // that are an address: of a LOAD, STORE, ZERO or COPY, an argument copy
 // passed to its call, or a constant offset whose uses are all addresses.
 cg_tidy_counts :: () {
-    for u in 0..<cg_nlay { cg_block_uses(u, cg_ref_op); }
-    for u in 0..<cg_nlay {
-        i := cast(s64) ir_blocks[cg_order[u]].first;
+    w := cast(*Work) context.user_data;
+    for u in 0..<w.cg_nlay { cg_block_uses(u, cg_ref_op); }
+    for u in 0..<w.cg_nlay {
+        i := cast(s64) w.ir_blocks[w.cg_order[u]].first;
         while i != 0 {
-            x := *ir_ins[i];
-            if x.op == .LOAD || x.op == .STORE || x.op == .ZERO || x.op == .COPY { cg_naddr[cast(s64) x.a] += 1; }
-            if x.op == .COPY { cg_naddr[cast(s64) x.b] += 1; }
+            x := *w.ir_ins[i];
+            if x.op == .LOAD || x.op == .STORE || x.op == .ZERO || x.op == .COPY { w.cg_naddr[cast(s64) x.a] += 1; }
+            if x.op == .COPY { w.cg_naddr[cast(s64) x.b] += 1; }
             if x.op == .CALL || x.op == .CALLI {
                 for k in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c {
-                    ca := cast(s64) ir_args[k];
-                    if ir_ins[ca].op == .ALLOC && ir_ins[ca].aux != 0 { cg_naddr[ca] += 1; }
+                    ca := cast(s64) w.ir_args[k];
+                    if w.ir_ins[ca].op == .ALLOC && w.ir_ins[ca].aux != 0 { w.cg_naddr[ca] += 1; }
                 }
             }
-            i = cast(s64) ir_meta[i * 3];      // ir_next, written out
+            i = cast(s64) w.ir_meta[i * 3];      // ir_next, written out
         }
     }
-    for v in 1..<ir_nins {
-        if cg_offset_of(v) >= 0 && cg_naddr[v] == cg_nref[v] { cg_naddr[cast(s64) ir_ins[v].a] += 1; }
+    for v in 1..<w.ir_nins {
+        if cg_offset_of(v) >= 0 && w.cg_naddr[v] == w.cg_nref[v] { w.cg_naddr[cast(s64) w.ir_ins[v].a] += 1; }
     }
 }
 
 // The constant offset of v from an ALLOC, when v is ADD alloc, constant;
 // else -1.
 cg_offset_of :: (v: s64) -> s64 {
-    x := *ir_ins[v];
-    if x.op != .ADD || ir_ins[cast(s64) x.a].op != .ALLOC || ir_ins[cast(s64) x.b].op != .CONST { return -1; }
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[v];
+    if x.op != .ADD || w.ir_ins[cast(s64) x.a].op != .ALLOC || w.ir_ins[cast(s64) x.b].op != .CONST { return -1; }
     c := cg_const_value(cast(s64) x.b);
     if c < 0 || c > 0x40000000 { return -1; }
     return c;
@@ -882,21 +863,24 @@ cg_offset_of :: (v: s64) -> s64 {
 
 // Is v the frame object a, or a constant offset into it?
 cg_in_object :: (v: s64, a: s64) -> bool {
-    return v == a || (cg_offset_of(v) >= 0 && cast(s64) ir_ins[v].a == a);
+    w := cast(*Work) context.user_data;
+    return v == a || (cg_offset_of(v) >= 0 && cast(s64) w.ir_ins[v].a == a);
 }
 
 // Is ALLOC a private: is every use of it an address (cg_tidy)?
 cg_tidy_private :: (a: s64) -> bool {
-    return ir_ins[a].op == .ALLOC && cg_naddr[a] == cg_nref[a];
+    w := cast(*Work) context.user_data;
+    return w.ir_ins[a].op == .ALLOC && w.cg_naddr[a] == w.cg_nref[a];
 }
 
-// Does instruction w use a value in frame object a (cg_in_object)?
-cg_uses_object :: (w: s64, a: s64) -> bool {
-    x := *ir_ins[w];
+// Does instruction u use a value in frame object a (cg_in_object)?
+cg_uses_object :: (u: s64, a: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[u];
     if x.op == .CALL || x.op == .CALLI {
         if x.op == .CALLI && cg_in_object(cast(s64) x.a, a) { return true; }
         for k in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c {
-            if cg_in_object(cast(s64) ir_args[k], a) { return true; }
+            if cg_in_object(cast(s64) w.ir_args[k], a) { return true; }
         }
         return false;
     }
@@ -912,21 +896,22 @@ cg_uses_object :: (w: s64, a: s64) -> bool {
 // used only so, and the window does not use d, then the window writes d
 // in place of t and the copy and t go.
 cg_forward :: (list: *s64, k: s64) {
+    w := cast(*Work) context.user_data;
     i := list[k];
-    d := cast(s64) ir_ins[i].a;
-    t := cast(s64) ir_ins[i].b;
-    size := cast(s64) ir_ins[i].c;
+    d := cast(s64) w.ir_ins[i].a;
+    t := cast(s64) w.ir_ins[i].b;
+    size := cast(s64) w.ir_ins[i].c;
     if t == d || !cg_tidy_private(t) || !cg_tidy_private(d) || dbg_described(t) { return; }
-    if cast(s64) ir_ins[t].a != size || cast(s64) ir_ins[d].a < size || ir_ins[d].b < ir_ins[t].b { return; }
-    need := cg_nref[t] - 1;
+    if cast(s64) w.ir_ins[t].a != size || cast(s64) w.ir_ins[d].a < size || w.ir_ins[d].b < w.ir_ins[t].b { return; }
+    need := w.cg_nref[t] - 1;
     j := k - 1;
     while need > 0 && j >= 0 {
-        w := list[j];
-        x := *ir_ins[w];
-        if cg_uses_object(w, d) { return; }
-        if cg_uses_object(w, t) {
+        u := list[j];
+        x := *w.ir_ins[u];
+        if cg_uses_object(u, d) { return; }
+        if cg_uses_object(u, t) {
             if x.op == .ADD {
-                if cg_seen_id[w] != i || cg_seen[w] != cg_nref[w] { return; }
+                if w.cg_seen_id[u] != i || w.cg_seen[u] != w.cg_nref[u] { return; }
                 need -= 1;
             } else {
                 if x.op != .STORE && x.op != .ZERO && x.op != .COPY { return; }
@@ -935,11 +920,11 @@ cg_forward :: (list: *s64, k: s64) {
                 if a == t {
                     need -= 1;
                 } else {
-                    if cg_seen_id[a] != i {
-                        cg_seen_id[a] = i;
-                        cg_seen[a] = 0;
+                    if w.cg_seen_id[a] != i {
+                        w.cg_seen_id[a] = i;
+                        w.cg_seen[a] = 0;
                     }
-                    cg_seen[a] += 1;
+                    w.cg_seen[a] += 1;
                 }
             }
         }
@@ -947,38 +932,39 @@ cg_forward :: (list: *s64, k: s64) {
     }
     if need != 0 { return; }
     for m in j + 1..<k {
-        if ir_ins[list[m]].a == cast(u32) t && cg_uses_object(list[m], t) { ir_ins[list[m]].a = cast(u32) d; }
+        if w.ir_ins[list[m]].a == cast(u32) t && cg_uses_object(list[m], t) { w.ir_ins[list[m]].a = cast(u32) d; }
     }
-    ir_ins[i].op = .NOP;
-    ir_ins[t].op = .NOP;
-    ir_ins[t].ty = .NONE;
-    cg_nref[d] += cg_nref[t] - 2;
-    cg_naddr[d] += cg_nref[t] - 2;
-    cg_nref[t] = 0;
+    w.ir_ins[i].op = .NOP;
+    w.ir_ins[t].op = .NOP;
+    w.ir_ins[t].ty = .NONE;
+    w.cg_nref[d] += w.cg_nref[t] - 2;
+    w.cg_naddr[d] += w.cg_nref[t] - 2;
+    w.cg_nref[t] = 0;
 }
 
 // ZERO list[k] of a private frame object goes when the STOREs and COPYs
 // into it that follow in the block write every byte before anything else
 // uses it.
 cg_drop_zero :: (list: *s64, k: s64, count: s64) {
+    w := cast(*Work) context.user_data;
     i := list[k];
-    a := cast(s64) ir_ins[i].a;
-    size := cast(s64) ir_ins[i].c;
+    a := cast(s64) w.ir_ins[i].a;
+    size := cast(s64) w.ir_ins[i].c;
     if !cg_tidy_private(a) || size > 64 || size <= 0 || dbg_described(a) { return; }
     want: u64 = 0xFFFFFFFFFFFFFFFF;
     if size < 64 { want = (cast(u64) 1 << cast(u64) size) - 1; }
     done: u64 = 0;
     for j in k + 1..<count {
-        w := list[j];
-        x := *ir_ins[w];
-        if cg_uses_object(w, a) {
+        u := list[j];
+        x := *w.ir_ins[u];
+        if cg_uses_object(u, a) {
             if x.op == .ADD { continue; }
             if x.op != .STORE && x.op != .COPY { return; }
             if cg_in_object(cast(s64) x.b, a) { return; }
             off := 0;
             if cast(s64) x.a != a { off = cg_offset_of(cast(s64) x.a); }
             n := cast(s64) x.c;
-            if x.op == .STORE { n = ir_size_of_ty(ir_ins[cast(s64) x.b].ty); }
+            if x.op == .STORE { n = ir_size_of_ty(w.ir_ins[cast(s64) x.b].ty); }
             if off + n > size { return; }
             if n >= 64 {
                 done = want;
@@ -986,7 +972,7 @@ cg_drop_zero :: (list: *s64, k: s64, count: s64) {
                 done = done | (((cast(u64) 1 << cast(u64) n) - 1) << cast(u64) off);
             }
             if done == want {
-                ir_ins[i].op = .NOP;
+                w.ir_ins[i].op = .NOP;
                 return;
             }
         }
@@ -999,30 +985,32 @@ cg_drop_zero :: (list: *s64, k: s64, count: s64) {
 // use, from the free list or the top of the spill area, and is freed
 // after the last block that uses v.
 cg_slot_of :: (v: s64) -> s64 {
-    if cg_slot[v] == 0 {
+    w := cast(*Work) context.user_data;
+    if w.cg_slot[v] == 0 {
         off := 0;
-        if cg_nfree_slots > 0 {
-            cg_nfree_slots -= 1;
-            off = cg_free_slots[cg_nfree_slots];
+        if w.cg_nfree_slots > 0 {
+            w.cg_nfree_slots -= 1;
+            off = w.cg_free_slots[w.cg_nfree_slots];
         } else {
-            off = cg_spill_top;
-            cg_spill_top += 8;
+            off = w.cg_spill_top;
+            w.cg_spill_top += 8;
         }
-        cg_slot[v] = off + 1;
-        e := cg_extblk[v];
-        cg_slotnext[v] = cg_bfree[e];
-        cg_bfree[e] = v;
+        w.cg_slot[v] = off + 1;
+        e := w.cg_extblk[v];
+        w.cg_slotnext[v] = w.cg_bfree[e];
+        w.cg_bfree[e] = v;
     }
-    return cg_slot[v] - 1;
+    return w.cg_slot[v] - 1;
 }
 
 // Gives back the slots that end after the block at layout index u.
 cg_free_block_slots :: (u: s64) {
-    v := cg_bfree[u];
+    w := cast(*Work) context.user_data;
+    v := w.cg_bfree[u];
     while v != 0 {
-        cg_free_slots[cg_nfree_slots] = cg_slot[v] - 1;
-        cg_nfree_slots += 1;
-        v = cg_slotnext[v];
+        w.cg_free_slots[w.cg_nfree_slots] = w.cg_slot[v] - 1;
+        w.cg_nfree_slots += 1;
+        v = w.cg_slotnext[v];
     }
 }
 
@@ -1034,19 +1022,21 @@ cg_bit :: (r: s64) -> s64 { return 1 << r; }
 // Binds value v to register r. dirty means the slot of v is out of
 // date. Records a callee-saved register as used.
 cg_bind :: (v: s64, r: s64, dirty: bool) {
-    cg_rval[r] = v;
-    cg_rdirty[r] = dirty;
-    if r >= cg_rtop { cg_rtop = r + 1; }
-    cg_vreg[v] = r + 1;
-    if cg_is_callee(r) { cg_callee_used = cg_callee_used | cg_bit(r); }
+    w := cast(*Work) context.user_data;
+    w.cg_rval[r] = v;
+    w.cg_rdirty[r] = dirty;
+    if r >= w.cg_rtop { w.cg_rtop = r + 1; }
+    w.cg_vreg[v] = r + 1;
+    if cg_is_callee(r) { w.cg_callee_used = w.cg_callee_used | cg_bit(r); }
 }
 
 // Frees register r: its value, if any, is no longer in a register.
 cg_unbind :: (r: s64) {
-    v := cg_rval[r];
-    if v != 0 { cg_vreg[v] = 0; }
-    cg_rval[r] = 0;
-    cg_rdirty[r] = false;
+    w := cast(*Work) context.user_data;
+    v := w.cg_rval[r];
+    if v != 0 { w.cg_vreg[v] = 0; }
+    w.cg_rval[r] = 0;
+    w.cg_rdirty[r] = false;
 }
 
 // Is r a callee-saved register?
@@ -1057,44 +1047,47 @@ cg_is_freg :: (r: s64) -> bool { return (cg_float_mask & cg_bit(r)) != 0; }
 
 // Stores register r's value to its slot if it is not there and still needed.
 cg_spill :: (r: s64, p: s64) {
-    v := cg_rval[r];
+    w := cast(*Work) context.user_data;
+    v := w.cg_rval[r];
     if v == 0 { return; }
-    if cg_rdirty[r] && cg_needed(v, p) {
-        if cg_home[v] != 0 { cg_to_home(v, r); } else { tg_store(v, r); }
+    if w.cg_rdirty[r] && cg_needed(v, p) {
+        if w.cg_home[v] != 0 { cg_to_home(v, r); } else { tg_store(v, r); }
     }
     cg_unbind(r);
 }
 
 // Moves value v from register r to its home register, if it is not there.
 cg_to_home :: (v: s64, r: s64) {
-    h := cg_home[v] - 1;
+    w := cast(*Work) context.user_data;
+    h := w.cg_home[v] - 1;
     if r != h { tg_move(h, r); }
 }
 
 // A free register for a value of class float or not, at position p; want
 // a callee-saved one when the value lives across a call.
 cg_alloc :: (float: bool, p: s64, callee: bool) -> s64 {
+    w := cast(*Work) context.user_data;
     if float {
         for k in 0..<cg_nfloat {
             r := cg_float_regs[k];
-            if cg_rval[r] == 0 && (cg_lock & cg_bit(r)) == 0 { return r; }
+            if w.cg_rval[r] == 0 && (w.cg_lock & cg_bit(r)) == 0 { return r; }
         }
         return cg_evict(true, p);
     }
     if callee {
         for k in 0..<cg_ncallee {
             r := cg_callee_regs[k];
-            if cg_rval[r] == 0 && (cg_lock & cg_bit(r)) == 0 { return r; }
+            if w.cg_rval[r] == 0 && (w.cg_lock & cg_bit(r)) == 0 { return r; }
         }
     }
     for k in 0..<cg_ncaller {
         r := cg_caller_regs[k];
-        if cg_rval[r] == 0 && (cg_lock & cg_bit(r)) == 0 { return r; }
+        if w.cg_rval[r] == 0 && (w.cg_lock & cg_bit(r)) == 0 { return r; }
     }
     if !callee {
         for k in 0..<cg_ncallee {
             r := cg_callee_regs[k];
-            if cg_rval[r] == 0 && (cg_lock & cg_bit(r)) == 0 { return r; }
+            if w.cg_rval[r] == 0 && (w.cg_lock & cg_bit(r)) == 0 { return r; }
         }
     }
     return cg_evict(false, p);
@@ -1103,11 +1096,12 @@ cg_alloc :: (float: bool, p: s64, callee: bool) -> s64 {
 // Spills the value in a float register, or an integer one, whose next use
 // is farthest.
 cg_evict :: (float: bool, p: s64) -> s64 {
+    w := cast(*Work) context.user_data;
     best := -1;
     far := -1;
-    for r in 0..<cg_rtop {
-        if cg_is_freg(r) == float && ((cg_never_mask | cg_lock) & cg_bit(r)) == 0 && cg_rval[r] != 0 {
-            u := cg_next_use(cg_rval[r], p - 1);
+    for r in 0..<w.cg_rtop {
+        if cg_is_freg(r) == float && ((cg_never_mask | w.cg_lock) & cg_bit(r)) == 0 && w.cg_rval[r] != 0 {
+            u := cg_next_use(w.cg_rval[r], p - 1);
             if u > far {
                 far = u;
                 best = r;
@@ -1121,36 +1115,39 @@ cg_evict :: (float: bool, p: s64) -> s64 {
 
 // The value lives across a call before its next use in this block.
 cg_crosses_call :: (v: s64, p: s64) -> bool {
-    q := cg_last[v];
-    if q > cg_cur_bterm { q = cg_cur_bterm; }
-    return q > p + 1 && cg_ncall[q] - cg_ncall[p + 1] > 0;
+    w := cast(*Work) context.user_data;
+    q := w.cg_last[v];
+    if q > w.cg_cur_bterm { q = w.cg_cur_bterm; }
+    return q > p + 1 && w.cg_ncall[q] - w.cg_ncall[p + 1] > 0;
 }
 
 // A register for the result v at position p: a float or integer one,
 // callee-saved if v lives across a call.
 cg_new_reg :: (v: s64, p: s64) -> s64 {
-    if cg_home[v] != 0 {
-        h := cg_home[v] - 1;
-        u := cg_rval[h];
+    w := cast(*Work) context.user_data;
+    if w.cg_home[v] != 0 {
+        h := w.cg_home[v] - 1;
+        u := w.cg_rval[h];
         if u != 0 && u != v {
             if cg_needed(u, p) { cg_internal("a home register holds a value that is still needed"); }
             cg_unbind(h);
         }
         return h;
     }
-    return cg_alloc(cg_is_float(ir_ins[v].ty), p, cg_crosses_call(v, p));
+    return cg_alloc(cg_is_float(w.ir_ins[v].ty), p, cg_crosses_call(v, p));
 }
 
 // Makes register r free, moving its value to another register if the
 // value is still needed.
 cg_take :: (r: s64, p: s64) {
-    cg_lock = cg_lock | cg_bit(r);
-    v := cg_rval[r];
+    w := cast(*Work) context.user_data;
+    w.cg_lock = w.cg_lock | cg_bit(r);
+    v := w.cg_rval[r];
     if v == 0 { return; }
     if cg_needed(v, p) {
         s := cg_alloc(cg_is_freg(r), p, cg_crosses_call(v, p));
         tg_move(s, r);
-        dirty := cg_rdirty[r];
+        dirty := w.cg_rdirty[r];
         cg_unbind(r);
         cg_bind(v, s, dirty);
     } else {
@@ -1160,22 +1157,24 @@ cg_take :: (r: s64, p: s64) {
 
 // A register with value v, at position p, locked for this instruction.
 cg_reg :: (v: s64, p: s64) -> s64 {
-    if cg_vreg[v] != 0 {
-        r := cg_vreg[v] - 1;
-        cg_lock = cg_lock | cg_bit(r);
+    w := cast(*Work) context.user_data;
+    if w.cg_vreg[v] != 0 {
+        r := w.cg_vreg[v] - 1;
+        w.cg_lock = w.cg_lock | cg_bit(r);
         return r;
     }
     r := cg_new_reg(v, p);
     tg_load(v, r);
     cg_bind(v, r, false);
-    cg_lock = cg_lock | cg_bit(r);
+    w.cg_lock = w.cg_lock | cg_bit(r);
     return r;
 }
 
 // Copies value v into register r, which cg_take made free.
 cg_copy_to :: (v: s64, r: s64) {
-    if cg_vreg[v] != 0 {
-        s := cg_vreg[v] - 1;
+    w := cast(*Work) context.user_data;
+    if w.cg_vreg[v] != 0 {
+        s := w.cg_vreg[v] - 1;
         if s != r { tg_move(r, s); }
         return;
     }
@@ -1184,19 +1183,21 @@ cg_copy_to :: (v: s64, r: s64) {
 
 // Lets go of v's register if position p is its last use.
 cg_release :: (v: s64, p: s64) {
-    if v != 0 && cg_last[v] <= p && cg_vreg[v] != 0 { cg_unbind(cg_vreg[v] - 1); }
+    w := cast(*Work) context.user_data;
+    if v != 0 && w.cg_last[v] <= p && w.cg_vreg[v] != 0 { cg_unbind(w.cg_vreg[v] - 1); }
 }
 
 // Gives the result v its register r.
 cg_def :: (v: s64, r: s64) {
-    if cg_last[v] == 0 { return; }
-    if cg_rval[r] != 0 { cg_unbind(r); }
-    if cg_home[v] != 0 {
+    w := cast(*Work) context.user_data;
+    if w.cg_last[v] == 0 { return; }
+    if w.cg_rval[r] != 0 { cg_unbind(r); }
+    if w.cg_home[v] != 0 {
         // In its home register, which is its slot: not dirty.
-        h := cg_home[v] - 1;
+        h := w.cg_home[v] - 1;
         if r != h {
             tg_move(h, r);
-            if cg_rval[h] != 0 { cg_unbind(h); }
+            if w.cg_rval[h] != 0 { cg_unbind(h); }
         }
         cg_bind(v, h, false);
         return;
@@ -1207,15 +1208,16 @@ cg_def :: (v: s64, r: s64) {
 // A register for the result v of a two-operand instruction on a: a's
 // register if a's last use is here, else a new register with a copy of a.
 cg_def_from :: (v: s64, a: s64, p: s64) -> s64 {
-    if cg_vreg[a] != 0 && cg_last[a] <= p && (cg_reserved & cg_bit(cg_vreg[a] - 1)) == 0 {
-        r := cg_vreg[a] - 1;
+    w := cast(*Work) context.user_data;
+    if w.cg_vreg[a] != 0 && w.cg_last[a] <= p && (w.cg_reserved & cg_bit(w.cg_vreg[a] - 1)) == 0 {
+        r := w.cg_vreg[a] - 1;
         cg_unbind(r);
-        cg_lock = cg_lock | cg_bit(r);
+        w.cg_lock = w.cg_lock | cg_bit(r);
         return r;
     }
     ra := cg_reg(a, p);
     r := cg_new_reg(v, p);
-    cg_lock = cg_lock | cg_bit(r);
+    w.cg_lock = w.cg_lock | cg_bit(r);
     tg_move(r, ra);
     return r;
 }
@@ -1223,20 +1225,21 @@ cg_def_from :: (v: s64, a: s64, p: s64) -> s64 {
 // Before a call at position p: values in caller-saved registers that are
 // needed after the call go to callee-saved registers or to their slots.
 cg_save_for_call :: (p: s64) {
-    t := cg_cur_bterm;
-    for r in 0..<cg_rtop {
-        v := cg_rval[r];
+    w := cast(*Work) context.user_data;
+    t := w.cg_cur_bterm;
+    for r in 0..<w.cg_rtop {
+        v := w.cg_rval[r];
         if v != 0 && !cg_is_callee(r) {
             u := cg_next_use(v, p);
             if u <= t && !cg_is_freg(r) {
                 s := -1;
                 for k in 0..<cg_ncallee {
                     c := cg_callee_regs[k];
-                    if s < 0 && cg_rval[c] == 0 && (cg_reserved & cg_bit(c)) == 0 { s = c; }
+                    if s < 0 && w.cg_rval[c] == 0 && (w.cg_reserved & cg_bit(c)) == 0 { s = c; }
                 }
                 if s >= 0 {
                     tg_move(s, r);
-                    dirty := cg_rdirty[r];
+                    dirty := w.cg_rdirty[r];
                     cg_unbind(r);
                     cg_bind(v, s, dirty);
                 } else {
@@ -1251,27 +1254,29 @@ cg_save_for_call :: (p: s64) {
 
 // Spills every register whose value a later block uses, then forgets all.
 cg_end_block_spill :: (t: s64) {
-    for r in 0..<cg_rtop {
-        v := cg_rval[r];
-        if v != 0 && cg_rdirty[r] && cg_last[v] > t {
-            if cg_home[v] != 0 { cg_to_home(v, r); } else { tg_store(v, r); }
-            cg_rdirty[r] = false;
+    w := cast(*Work) context.user_data;
+    for r in 0..<w.cg_rtop {
+        v := w.cg_rval[r];
+        if v != 0 && w.cg_rdirty[r] && w.cg_last[v] > t {
+            if w.cg_home[v] != 0 { cg_to_home(v, r); } else { tg_store(v, r); }
+            w.cg_rdirty[r] = false;
         }
     }
 }
 
 // Unbinds every register, at a block boundary.
 cg_forget_all :: () {
+    w := cast(*Work) context.user_data;
     // cg_unbind of each register, written out: this runs for every block.
-    for r in 0..<cg_rtop {
-        v := cg_rval[r];
+    for r in 0..<w.cg_rtop {
+        v := w.cg_rval[r];
         if v != 0 {
-            cg_vreg[v] = 0;
-            cg_rval[r] = 0;
+            w.cg_vreg[v] = 0;
+            w.cg_rval[r] = 0;
         }
-        cg_rdirty[r] = false;
+        w.cg_rdirty[r] = false;
     }
-    cg_rtop = 0;
+    w.cg_rtop = 0;
 }
 
 // Reports an internal code generator error with what and exits with

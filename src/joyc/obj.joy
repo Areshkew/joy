@@ -93,16 +93,6 @@ OUT_DLL :: 1;
 OUT_OBJ :: 2;
 out_kind: s64;                  // OUT_EXE, OUT_DLL or OUT_OBJ: what joyc build writes (--dll, --obj)
 
-obj_code: Arena;                // the code: base[0 ..< used]
-obj_label_arena: Arena;         // ObjLabel array
-obj_label_count: s64;
-obj_jump_arena: Arena;          // ObjJump array; free entries are reused
-obj_jump_count: s64;
-obj_jump_free: s64;
-obj_reloc_arena: Arena;         // ObjReloc array
-obj_reloc_count: s64;
-obj_rel_arena: Arena;           // ObjRel array: every jump field since obj_rel_count was 0
-obj_rel_count: s64;
 obj_rdata: Arena;               // .rdata bytes: base[0 ..< used]
 obj_data: Arena;                // .data bytes
 obj_bss_size: s64;              // size of the zero tail
@@ -116,21 +106,22 @@ obj_export_count: s64;
 
 // Empties every arena of the model and sets the counters to zero.
 obj_init :: () {
-    arena_init(*obj_code);
-    arena_init(*obj_label_arena);
-    arena_init(*obj_jump_arena);
-    arena_init(*obj_reloc_arena);
-    arena_init(*obj_rel_arena);
+    w := cast(*Work) context.user_data;
+    arena_init(*w.obj_code);
+    arena_init(*w.obj_label_arena);
+    arena_init(*w.obj_jump_arena);
+    arena_init(*w.obj_reloc_arena);
+    arena_init(*w.obj_rel_arena);
     arena_init(*obj_rdata);
     arena_init(*obj_data);
     arena_init(*obj_lib_arena);
     arena_init(*obj_import_arena);
     arena_init(*obj_export_arena);
-    obj_rel_count = 0;
-    obj_label_count = 0;
-    obj_jump_count = 0;
-    obj_jump_free = -1;
-    obj_reloc_count = 0;
+    w.obj_rel_count = 0;
+    w.obj_label_count = 0;
+    w.obj_jump_count = 0;
+    w.obj_jump_free = -1;
+    w.obj_reloc_count = 0;
     obj_bss_size = 0;
     for i in 0..<SECT_COUNT { obj_max_align[i] = 16; }
     obj_lib_count = 0;
@@ -151,31 +142,35 @@ obj_bad :: (message: *u8) {
 
 // The current code offset: the number of code bytes made so far.
 obj_pos :: () -> s64 {
-    return obj_code.used;
+    w := cast(*Work) context.user_data;
+    return w.obj_code.used;
 }
 
 // Appends the low byte of v to the code, committing memory if needed.
 obj_byte :: (v: s64) {
-    if obj_code.used == obj_code.committed { arena_commit(*obj_code, obj_code.used + 1); }
-    obj_code.base[obj_code.used] = cast(u8) v;
-    obj_code.used += 1;
+    w := cast(*Work) context.user_data;
+    if w.obj_code.used == w.obj_code.committed { arena_commit(*w.obj_code, w.obj_code.used + 1); }
+    w.obj_code.base[w.obj_code.used] = cast(u8) v;
+    w.obj_code.used += 1;
 }
 
 // The n low bytes of v, little endian.
 obj_imm :: (n: s64, v: s64) {
-    if obj_code.used + n > obj_code.committed { arena_commit(*obj_code, obj_code.used + n); }
-    p := *obj_code.base[obj_code.used];
+    w := cast(*Work) context.user_data;
+    if w.obj_code.used + n > w.obj_code.committed { arena_commit(*w.obj_code, w.obj_code.used + n); }
+    p := *w.obj_code.base[w.obj_code.used];
     if n == 4 {
         (cast(*u32) p).* = cast(u32) v;
     } else {
         for i in 0..<n { p[i] = cast(u8) (v >> (8 * i)); }
     }
-    obj_code.used += n;
+    w.obj_code.used += n;
 }
 
 // Writes a 32-bit value over the 4 code bytes at offset field.
 obj_put32 :: (field: s64, v: s64) {
-    for i in 0..<4 { obj_code.base[field + i] = cast(u8) (v >> (8 * i)); }
+    w := cast(*Work) context.user_data;
+    for i in 0..<4 { w.obj_code.base[field + i] = cast(u8) (v >> (8 * i)); }
 }
 
 // Stores the n low bytes of v at p[pos].
@@ -216,16 +211,18 @@ obj_align_up :: (v: s64, a: s64) -> s64 {
 
 // The array of all labels, as ObjLabel records.
 obj_labels :: () -> *ObjLabel {
-    return cast(*ObjLabel) obj_label_arena.base;
+    w := cast(*Work) context.user_data;
+    return cast(*ObjLabel) w.obj_label_arena.base;
 }
 
 // A new label, not placed.
 obj_label :: () -> s64 {
-    l := cast(*ObjLabel) arena_alloc(*obj_label_arena, size_of(ObjLabel));
+    w := cast(*Work) context.user_data;
+    l := cast(*ObjLabel) arena_alloc(*w.obj_label_arena, size_of(ObjLabel));
     l.sect = SECT_NONE;
     l.chain = -1;
-    obj_label_count += 1;
-    return obj_label_count - 1;
+    w.obj_label_count += 1;
+    return w.obj_label_count - 1;
 }
 
 // A new label at offset pos of section sect (used by the file writers).
@@ -240,17 +237,18 @@ obj_label_at :: (sect: s64, pos: s64) -> s64 {
 // Places label at the current end of the code and fills in the jumps that
 // wait for it.
 obj_place :: (label: s64) {
+    w := cast(*Work) context.user_data;
     l := *obj_labels()[label];
     if l.sect != SECT_NONE { obj_bad("label placed twice"); }
     l.sect = SECT_TEXT;
-    l.pos = obj_code.used;
-    jumps := cast(*ObjJump) obj_jump_arena.base;
+    l.pos = w.obj_code.used;
+    jumps := cast(*ObjJump) w.obj_jump_arena.base;
     j := l.chain;
     while j >= 0 {
         tg_patch_rel(jumps[j].field, l.pos);
         following := jumps[j].next;
-        jumps[j].next = obj_jump_free;
-        obj_jump_free = j;
+        jumps[j].next = w.obj_jump_free;
+        w.obj_jump_free = j;
         j = following;
     }
     l.chain = -1;
@@ -261,26 +259,27 @@ obj_place :: (label: s64) {
 // field. Else the field waits in the label's chain, and obj_place fills
 // it in.
 obj_ref :: (label: s64) -> bool {
+    w := cast(*Work) context.user_data;
     l := *obj_labels()[label];
-    rel := cast(*ObjRel) arena_alloc(*obj_rel_arena, size_of(ObjRel));
-    rel.field = obj_code.used;
+    rel := cast(*ObjRel) arena_alloc(*w.obj_rel_arena, size_of(ObjRel));
+    rel.field = w.obj_code.used;
     rel.label = label;
     rel.jump = -1;
     rel.op = 0;
-    obj_rel_count += 1;
+    w.obj_rel_count += 1;
     if l.sect == SECT_TEXT { return true; }
     if l.sect != SECT_NONE { obj_bad("jump to a data label"); }
-    j := obj_jump_free;
+    j := w.obj_jump_free;
     if j >= 0 {
-        obj_jump_free = (cast(*ObjJump) obj_jump_arena.base)[j].next;
+        w.obj_jump_free = (cast(*ObjJump) w.obj_jump_arena.base)[j].next;
     } else {
-        arena_alloc(*obj_jump_arena, size_of(ObjJump));
-        j = obj_jump_count;
-        obj_jump_count += 1;
+        arena_alloc(*w.obj_jump_arena, size_of(ObjJump));
+        j = w.obj_jump_count;
+        w.obj_jump_count += 1;
     }
     rel.jump = j;
-    jump := *(cast(*ObjJump) obj_jump_arena.base)[j];
-    jump.field = obj_code.used;
+    jump := *(cast(*ObjJump) w.obj_jump_arena.base)[j];
+    jump.field = w.obj_code.used;
     jump.next = l.chain;
     l.chain = j;
     return false;
@@ -288,25 +287,28 @@ obj_ref :: (label: s64) -> bool {
 
 // The array of all relocations, as ObjReloc records.
 obj_relocs :: () -> *ObjReloc {
-    return cast(*ObjReloc) obj_reloc_arena.base;
+    w := cast(*Work) context.user_data;
+    return cast(*ObjReloc) w.obj_reloc_arena.base;
 }
 
 // A relocation of kind at offset pos of section sect, to label + addend.
 obj_reloc :: (sect: s64, pos: s64, kind: s64, label: s64, addend: s64) {
-    r := cast(*ObjReloc) arena_alloc(*obj_reloc_arena, size_of(ObjReloc));
+    w := cast(*Work) context.user_data;
+    r := cast(*ObjReloc) arena_alloc(*w.obj_reloc_arena, size_of(ObjReloc));
     r.sect = sect;
     r.pos = pos;
     r.kind = kind;
     r.label = label;
     r.addend = addend;
-    obj_reloc_count += 1;
+    w.obj_reloc_count += 1;
 }
 
 // False, after a message "joy: <who>: ...", if a jump waits for a label
 // that is not placed.
 obj_jumps_placed :: (who: *u8) -> bool {
+    w := cast(*Work) context.user_data;
     labels := obj_labels();
-    for i in 0..<obj_label_count {
+    for i in 0..<w.obj_label_count {
         if labels[i].sect == SECT_NONE && labels[i].chain >= 0 {
             write_error("joy: ");
             write_error(who);
@@ -321,10 +323,11 @@ obj_jumps_placed :: (who: *u8) -> bool {
 // addrs from the image base. False, after a message "joy: <who>: ...", if a
 // label they or the jumps need is not placed.
 obj_relocate :: (who: *u8, addrs: *s64, base: s64) -> bool {
+    w := cast(*Work) context.user_data;
     if !obj_jumps_placed(who) { return false; }
     labels := obj_labels();
     relocs := obj_relocs();
-    for i in 0..<obj_reloc_count {
+    for i in 0..<w.obj_reloc_count {
         r := *relocs[i];
         rl := *labels[r.label];
         if rl.sect == SECT_NONE {
@@ -351,7 +354,8 @@ obj_relocate :: (who: *u8, addrs: *s64, base: s64) -> bool {
 
 // The bytes of section sect: the code, .rdata or .data.
 obj_sect_base :: (sect: s64) -> *u8 {
-    if sect == SECT_TEXT { return obj_code.base; }
+    w := cast(*Work) context.user_data;
+    if sect == SECT_TEXT { return w.obj_code.base; }
     return obj_arena(sect).base;
 }
 

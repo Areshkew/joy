@@ -31,72 +31,69 @@ DbgProc :: struct {
 
 dbg_on: bool;           // a debug build: the memory checks and the PDB
 dbg_no_trace: bool;     // --no-trace: no trace table
-dbg_lines: Arena;       // DbgLine array
-dbg_nlines: s64;
-dbg_procs: Arena;       // DbgProc array
-dbg_nprocs: s64;
 dbg_list: *DbgProc;     // the start code, the stack probe, then dbg_procs (dbg_list_procs)
 dbg_nlist: s64;
-dbg_first: s64;         // the first record of the procedure being made
-
-dbg_last_file: s64;         // the last answer of dbg_line_of: file and line index
-dbg_last_line: s64;
 
 // Empties the line and procedure records and sets their counters to
 // zero.
 dbg_init :: () {
-    arena_init(*dbg_lines);
-    arena_init(*dbg_procs);
-    dbg_nlines = 0;
-    dbg_nprocs = 0;
-    dbg_first = 0;
+    w := cast(*Work) context.user_data;
+    arena_init(*w.dbg_lines);
+    arena_init(*w.dbg_procs);
+    w.dbg_nlines = 0;
+    w.dbg_nprocs = 0;
+    w.dbg_first = 0;
     dbg_init_vars();
 }
 
 // Marks the first line record of the procedure being made.
 dbg_proc_start :: () {
-    dbg_first = dbg_nlines;
+    w := cast(*Work) context.user_data;
+    w.dbg_first = w.dbg_nlines;
 }
 
 // The code of the statement at token tok starts at code offset offset. A
 // record at the offset of the one before replaces it: no code is between.
 dbg_line :: (offset: s64, tok: s64) {
-    recs := cast(*DbgLine) dbg_lines.base;
-    if dbg_nlines > dbg_first && cast(s64) recs[dbg_nlines - 1].offset == offset {
-        recs[dbg_nlines - 1].tok = cast(u32) tok;
+    w := cast(*Work) context.user_data;
+    recs := cast(*DbgLine) w.dbg_lines.base;
+    if w.dbg_nlines > w.dbg_first && cast(s64) recs[w.dbg_nlines - 1].offset == offset {
+        recs[w.dbg_nlines - 1].tok = cast(u32) tok;
         return;
     }
-    r := cast(*DbgLine) arena_alloc(*dbg_lines, size_of(DbgLine));
+    r := cast(*DbgLine) arena_alloc(*w.dbg_lines, size_of(DbgLine));
     r.offset = cast(u32) offset;
     r.tok = cast(u32) tok;
-    dbg_nlines += 1;
+    w.dbg_nlines += 1;
 }
 
 // Procedure decl takes the code from begin to end.
 dbg_proc_done :: (decl: u32, begin: s64, end: s64) {
-    p := cast(*DbgProc) arena_alloc(*dbg_procs, size_of(DbgProc));
+    w := cast(*Work) context.user_data;
+    p := cast(*DbgProc) arena_alloc(*w.dbg_procs, size_of(DbgProc));
     p.decl = decl;
     p.begin = cast(u32) begin;
     p.end = cast(u32) end;
-    p.first = cast(u32) dbg_first;
-    p.count = cast(u32) (dbg_nlines - dbg_first);
+    p.first = cast(u32) w.dbg_first;
+    p.count = cast(u32) (w.dbg_nlines - w.dbg_first);
     p.routine = 0;
-    dbg_nprocs += 1;
+    w.dbg_nprocs += 1;
     if dbg_vars { dbg_vars_done(); }
 }
 
 // The procedures for a debugger: the start code and the stack probe (arm64
 // has none), which come first in .text, then those of dbg_procs.
 dbg_list_procs :: () {
-    procs := cast(*DbgProc) dbg_procs.base;
+    w := cast(*Work) context.user_data;
+    procs := cast(*DbgProc) w.dbg_procs.base;
     first := 2;
     if target_arch == TARGET_ARM64 { first = 1; }
-    dbg_nlist = dbg_nprocs + first;
+    dbg_nlist = w.dbg_nprocs + first;
     dbg_list = cast(*DbgProc) arena_alloc(*misc, dbg_nlist * size_of(DbgProc));
     sl := *obj_labels()[cg_start_label];
     pl := *obj_labels()[cg_probe_label];
-    text_end := obj_code.used;
-    if dbg_nprocs > 0 { text_end = cast(s64) procs[0].begin; }
+    text_end := w.obj_code.used;
+    if w.dbg_nprocs > 0 { text_end = cast(s64) procs[0].begin; }
     for k in 0..<first {
         q := *dbg_list[k];
         q.decl = 0;
@@ -107,7 +104,7 @@ dbg_list_procs :: () {
         if k == 1 { q.begin = cast(u32) pl.pos; }
         if k == first - 1 { q.end = cast(u32) text_end; } else { q.end = cast(u32) pl.pos; }
     }
-    for i in 0..<dbg_nprocs {
+    for i in 0..<w.dbg_nprocs {
         from := *procs[i];
         to := *dbg_list[i + first];
         to.decl = from.decl;
@@ -129,6 +126,7 @@ dbg_proc_name :: (p: *DbgProc) -> *u8, s64 {
 
 // The file and the line (from 1) of token t.
 dbg_line_of :: (t: s64) -> s64, s64 {
+    w := cast(*Work) context.user_data;
     file := token_file(t);
     if src_files[file].line_starts == null { dbg_make_starts(file); }
     starts := src_files[file].line_starts;
@@ -136,13 +134,13 @@ dbg_line_of :: (t: s64) -> s64, s64 {
     n := src_files[file].line_count;
     // The callers walk the code in order: try the last line and the 8
     // after it.
-    k := dbg_last_line;
-    if file == dbg_last_file && starts[k] <= off {
+    k := w.dbg_last_line;
+    if file == w.dbg_last_file && starts[k] <= off {
         stop := k + 9;
         if stop > n { stop = n; }
         while k + 1 < stop && starts[k + 1] <= off { k += 1; }
         if k + 1 == n || off < starts[k + 1] {
-            dbg_last_line = k;
+            w.dbg_last_line = k;
             return file, k + 1;
         }
     }
@@ -152,8 +150,8 @@ dbg_line_of :: (t: s64) -> s64, s64 {
         mid := (lo + hi) / 2;
         if starts[mid] <= off { lo = mid; } else { hi = mid; }
     }
-    dbg_last_file = file;
-    dbg_last_line = lo;
+    w.dbg_last_file = file;
+    w.dbg_last_line = lo;
     return file, lo + 1;
 }
 
@@ -309,13 +307,14 @@ dbg_lib_root: *u8;          // the full path of joyc's lib folder, once found
 // table (elf.joy), and the procedure entries start at 32:
 //   24 u32  frames              28 u32  offset of the frame entries
 dbg_trace_table :: () -> s64 {
+    w := cast(*Work) context.user_data;
     obj_align(SECT_RDATA, 8);
     label := obj_data_label(SECT_RDATA);
     start := obj_rdata.used;
-    procs := cast(*DbgProc) dbg_procs.base;
-    shown := cast(*s64) arena_alloc(*misc, (dbg_nprocs + 1) * 8);
+    procs := cast(*DbgProc) w.dbg_procs.base;
+    shown := cast(*s64) arena_alloc(*misc, (w.dbg_nprocs + 1) * 8);
     nshown := 0;
-    for j in 0..<dbg_nprocs {
+    for j in 0..<w.dbg_nprocs {
         pd := procs[j].decl;
         if cast(s64) ck_decls[pd].module != rt_module && !ck_is_entry(pd) {
             shown[nshown] = j;
@@ -361,7 +360,8 @@ dbg_trace_table :: () -> s64 {
 // The line records of procedure p in the trace table, as
 // dbg_trace_table says, from its start at line line_in of file file_in.
 dbg_trace_lines :: (p: *DbgProc, file_in: s64, line_in: s64) {
-    recs := cast(*DbgLine) dbg_lines.base;
+    w := cast(*Work) context.user_data;
+    recs := cast(*DbgLine) w.dbg_lines.base;
     file := file_in;
     line := line_in;
     obj_leb(*obj_rdata, cast(u64) p.count);

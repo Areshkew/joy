@@ -37,6 +37,7 @@ elf_names: Arena;               // .shstrtab
 // entry is the code label where it starts. false (after a message on
 // standard error) if a label is not placed or the file cannot be written.
 elf_write :: (path: *u8, entry: s64) -> bool {
+    w := cast(*Work) context.user_data;
     elf_page = 0x1000;
     if target_arch == TARGET_ARM64 { elf_page = 0x10000; }
     elf_nphdrs = 4;
@@ -53,7 +54,7 @@ elf_write :: (path: *u8, entry: s64) -> bool {
     arena_init(*elf_out);
     if out_kind == OUT_DLL { elf_header(3, 0); } else { elf_header(3, elf_at[SECT_TEXT] + obj_labels()[entry].pos); }
     elf_segments();
-    elf_bytes(elf_file[SECT_TEXT], *obj_code);
+    elf_bytes(elf_file[SECT_TEXT], *w.obj_code);
     elf_bytes(elf_file[SECT_RDATA], *obj_rdata);
     elf_bytes(elf_file[SECT_DATA], *obj_data);
     if dbg_on || elf_dynamic { elf_sections(); }
@@ -75,13 +76,14 @@ elf_save :: (path: *u8) -> bool {
 // bytes, then one for each address in .rodata and .data. With a dynamic linker
 // only its label is needed, as the start code that uses it does not run.
 elf_self_table :: () {
+    w := cast(*Work) context.user_data;
     obj_align(SECT_RDATA, 4);
     l := *obj_labels()[elf_self_label];
     l.sect = SECT_RDATA;
     l.pos = obj_rdata.used;
     if elf_dynamic { return; }
     n := 4;
-    for i in 0..<obj_reloc_count {
+    for i in 0..<w.obj_reloc_count {
         if obj_relocs()[i].kind == RELOC_ABS64 { n += 1; }
     }
     for i in 0..<n { obj_int(SECT_RDATA, 0, 4); }
@@ -91,9 +93,10 @@ elf_self_table :: () {
 // start of .rodata and the end of its pages, the number of addresses, and the
 // place of each.
 elf_self_fill :: () {
+    w := cast(*Work) context.user_data;
     first := obj_labels()[elf_self_label].pos;
     pos := first + 16;
-    for i in 0..<obj_reloc_count {
+    for i in 0..<w.obj_reloc_count {
         r := *obj_relocs()[i];
         if r.kind == RELOC_ABS64 {
             obj_set(obj_rdata.base, pos, elf_at[r.sect] + r.pos, 4);
@@ -109,13 +112,14 @@ elf_self_fill :: () {
 // The places of the sections in the file, one after the other at
 // multiples of 16 or more, and in memory, each segment on pages of its own.
 elf_layout :: () {
+    w := cast(*Work) context.user_data;
     // After the ELF header and the program headers.
     elf_file[SECT_TEXT] = obj_align_up(64 + 56 * elf_nphdrs, obj_max_align[SECT_TEXT]);
-    elf_file[SECT_RDATA] = obj_align_up(elf_file[SECT_TEXT] + obj_code.used, obj_max_align[SECT_RDATA]);
+    elf_file[SECT_RDATA] = obj_align_up(elf_file[SECT_TEXT] + w.obj_code.used, obj_max_align[SECT_RDATA]);
     elf_file[SECT_DATA] = obj_align_up(elf_file[SECT_RDATA] + obj_rdata.used, obj_max_align[SECT_DATA]);
     elf_file[SECT_BSS] = elf_file[SECT_DATA] + obj_data.used;
     elf_at[SECT_TEXT] = elf_file[SECT_TEXT];
-    elf_at[SECT_RDATA] = elf_next(elf_at[SECT_TEXT] + obj_code.used, elf_file[SECT_RDATA]);
+    elf_at[SECT_RDATA] = elf_next(elf_at[SECT_TEXT] + w.obj_code.used, elf_file[SECT_RDATA]);
     elf_at[SECT_DATA] = elf_next(elf_at[SECT_RDATA] + obj_rdata.used, elf_file[SECT_DATA]);
     elf_at[SECT_BSS] = obj_align_up(elf_at[SECT_DATA] + obj_data.used, obj_max_align[SECT_BSS]);
 }
@@ -154,7 +158,8 @@ elf_header :: (kind: s64, entry: s64) {
 
 // The program headers.
 elf_segments :: () {
-    text := elf_file[SECT_TEXT] + obj_code.used;
+    w := cast(*Work) context.user_data;
+    text := elf_file[SECT_TEXT] + w.obj_code.used;
     // .rodata in memory goes to the end of its last page, as all of that is
     // made read only: the pages of the system may be smaller than elf_page.
     rodata := obj_align_up(elf_at[SECT_RDATA] + obj_rdata.used, elf_page) - elf_at[SECT_RDATA];
@@ -190,6 +195,7 @@ elf_segment :: (kind: s64, flags: s64, pos: s64, addr: s64, size: s64, memory: s
 
 // The section headers, after the debug sections in a debug build.
 elf_sections :: () {
+    w := cast(*Work) context.user_data;
     elf_sections_start();
     rdata := obj_rdata.used;
     data := obj_data.used;
@@ -197,7 +203,7 @@ elf_sections :: () {
         rdata = elf_tab[0];
         data = elf_tab[ELF_DYNAMIC];
     }
-    elf_section(".text", 1, 6, elf_at[SECT_TEXT], elf_file[SECT_TEXT], obj_code.used);
+    elf_section(".text", 1, 6, elf_at[SECT_TEXT], elf_file[SECT_TEXT], w.obj_code.used);
     elf_section(".rodata", 1, 2, elf_at[SECT_RDATA], elf_file[SECT_RDATA], rdata);
     if elf_dynamic { elf_dyn_sections(); }
     elf_section(".data", 1, 3, elf_at[SECT_DATA], elf_file[SECT_DATA], data);
@@ -314,12 +320,13 @@ elf_symbols :: (symbols: *Arena, texts: *Arena) {
 //   12 u16  the registers it pushes (bit r for register r), lowest first
 //   14 u16  the size of the prologue
 elf_frame_table :: (table: s64) {
+    w := cast(*Work) context.user_data;
     obj_align(SECT_RDATA, 4);
-    obj_set(obj_rdata.base, table + 24, x64_unwind_count, 4);
+    obj_set(obj_rdata.base, table + 24, w.x64_unwind_count, 4);
     obj_set(obj_rdata.base, table + 28, obj_rdata.used - table, 4);
-    units := cast(*X64_Unwind) x64_unwind_arena.base;
-    ops := cast(*X64_UnwindOp) x64_unwind_op_arena.base;
-    for i in 0..<x64_unwind_count {
+    units := cast(*X64_Unwind) w.x64_unwind_arena.base;
+    ops := cast(*X64_UnwindOp) w.x64_unwind_op_arena.base;
+    for i in 0..<w.x64_unwind_count {
         u := *units[i];
         size := 0;
         pushed := 0;

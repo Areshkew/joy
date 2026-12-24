@@ -32,14 +32,6 @@ DbgProcVars :: struct {
 
 dbg_debugger: bool;     // --debugger
 dbg_vars: bool;         // the same, once code is made: not for #run
-dbg_scope_arena: Arena; // DbgScope array; none at index 0
-dbg_nscopes: s64;
-dbg_var_arena: Arena;   // DbgVar array; none at index 0
-dbg_nvars: s64;
-dbg_proc_var_arena: Arena;      // DbgProcVars array
-dbg_scope: s64;         // the scope of the code being built
-dbg_scope_from: s64;    // the first scope and variable of the procedure being made
-dbg_var_from: s64;
 
 dbg_types: *u32;        // the types to describe (dbg_collect); an element
                         // comes before a type made of it, but for a struct
@@ -50,25 +42,32 @@ dbg_globals: *u32;      // the declarations of the global variables
 dbg_nglobals: s64;
 
 // The scopes, by index.
-dbg_scopes :: () -> *DbgScope { return cast(*DbgScope) dbg_scope_arena.base; }
+dbg_scopes :: () -> *DbgScope {
+    w := cast(*Work) context.user_data;
+    return cast(*DbgScope) w.dbg_scope_arena.base;
+}
 
 // The variables, by index.
-dbg_var_list :: () -> *DbgVar { return cast(*DbgVar) dbg_var_arena.base; }
+dbg_var_list :: () -> *DbgVar {
+    w := cast(*Work) context.user_data;
+    return cast(*DbgVar) w.dbg_var_arena.base;
+}
 
 // Empties the records.
 dbg_init_vars :: () {
+    w := cast(*Work) context.user_data;
     dbg_vars = dbg_debugger;
     if !dbg_vars { return; }
-    arena_init(*dbg_scope_arena);
-    arena_init(*dbg_var_arena);
-    arena_init(*dbg_proc_var_arena);
-    arena_alloc(*dbg_scope_arena, size_of(DbgScope));
-    arena_alloc(*dbg_var_arena, size_of(DbgVar));
-    dbg_nscopes = 1;
-    dbg_nvars = 1;
-    dbg_scope_from = 1;
-    dbg_var_from = 1;
-    dbg_scope = 0;
+    arena_init(*w.dbg_scope_arena);
+    arena_init(*w.dbg_var_arena);
+    arena_init(*w.dbg_proc_var_arena);
+    arena_alloc(*w.dbg_scope_arena, size_of(DbgScope));
+    arena_alloc(*w.dbg_var_arena, size_of(DbgVar));
+    w.dbg_nscopes = 1;
+    w.dbg_nvars = 1;
+    w.dbg_scope_from = 1;
+    w.dbg_var_from = 1;
+    w.dbg_scope = 0;
 }
 
 // The code built from now on is in block b (an S_BLOCK node). The caller
@@ -76,65 +75,70 @@ dbg_init_vars :: () {
 // are declared before the block they belong to is built, which then has its
 // scope already.
 dbg_enter :: (b: u32) {
-    last := *dbg_scopes()[dbg_nscopes - 1];
-    if dbg_nscopes > dbg_scope_from && last.first == nodes[b].tok && last.last == nodes[b].b {
-        dbg_scope = dbg_nscopes - 1;
+    w := cast(*Work) context.user_data;
+    last := *dbg_scopes()[w.dbg_nscopes - 1];
+    if w.dbg_nscopes > w.dbg_scope_from && last.first == nodes[b].tok && last.last == nodes[b].b {
+        w.dbg_scope = w.dbg_nscopes - 1;
         return;
     }
-    s := cast(*DbgScope) arena_alloc(*dbg_scope_arena, size_of(DbgScope));
+    s := cast(*DbgScope) arena_alloc(*w.dbg_scope_arena, size_of(DbgScope));
     s.first = nodes[b].tok;
     s.last = nodes[b].b;
-    s.parent = cast(u32) dbg_scope;
+    s.parent = cast(u32) w.dbg_scope;
     s.count = 0;
-    dbg_scope = dbg_nscopes;
-    dbg_nscopes += 1;
+    w.dbg_scope = w.dbg_nscopes;
+    w.dbg_nscopes += 1;
 }
 
 // A variable of the current scope: declaration d; ref: its frame object has
 // its address. Gives its index, for the ALLOC of the object (field c).
 dbg_new_var :: (d: u32, ref: bool) -> u32 {
-    v := cast(*DbgVar) arena_alloc(*dbg_var_arena, size_of(DbgVar));
+    w := cast(*Work) context.user_data;
+    v := cast(*DbgVar) arena_alloc(*w.dbg_var_arena, size_of(DbgVar));
     v.decl = d;
-    v.scope = cast(u32) dbg_scope;
+    v.scope = cast(u32) w.dbg_scope;
     v.offset = 0;
     v.ref = 0;
     if ref { v.ref = 1; }
-    dbg_scopes()[dbg_scope].count += 1;
-    dbg_nvars += 1;
-    return cast(u32) (dbg_nvars - 1);
+    dbg_scopes()[w.dbg_scope].count += 1;
+    w.dbg_nvars += 1;
+    return cast(u32) (w.dbg_nvars - 1);
 }
 
 // Is v the frame object of a described variable? Then it keeps its place
 // and its value for the debugger.
 dbg_described :: (v: s64) -> bool {
-    return dbg_vars && ir_ins[v].op == .ALLOC && ir_ins[v].aux == 0 && ir_ins[v].c != 0;
+    w := cast(*Work) context.user_data;
+    return dbg_vars && w.ir_ins[v].op == .ALLOC && w.ir_ins[v].aux == 0 && w.ir_ins[v].c != 0;
 }
 
 // Ends the records of the procedure that dbg_proc_done ends. The code of a
 // procedure of the program has frame objects at cg_slot; others, such as
 // the atomic ones, have no variables.
 dbg_vars_done :: () {
-    if dbg_nvars > dbg_var_from {
-        v := cast(s64) ir_blocks[1].first;
+    w := cast(*Work) context.user_data;
+    if w.dbg_nvars > w.dbg_var_from {
+        v := cast(s64) w.ir_blocks[1].first;
         while v != 0 {
-            if dbg_described(v) { dbg_var_list()[ir_ins[v].c].offset = cast(u32) cg_slot[v]; }
+            if dbg_described(v) { dbg_var_list()[w.ir_ins[v].c].offset = cast(u32) w.cg_slot[v]; }
             v = cast(s64) ir_next(cast(u32) v);
         }
     }
-    p := cast(*DbgProcVars) arena_alloc(*dbg_proc_var_arena, size_of(DbgProcVars));
-    p.first = cast(u32) dbg_var_from;
-    p.count = cast(u32) (dbg_nvars - dbg_var_from);
-    p.scope = cast(u32) dbg_scope_from;
-    p.nscopes = cast(u32) (dbg_nscopes - dbg_scope_from);
-    dbg_var_from = dbg_nvars;
-    dbg_scope_from = dbg_nscopes;
-    dbg_scope = 0;
+    p := cast(*DbgProcVars) arena_alloc(*w.dbg_proc_var_arena, size_of(DbgProcVars));
+    p.first = cast(u32) w.dbg_var_from;
+    p.count = cast(u32) (w.dbg_nvars - w.dbg_var_from);
+    p.scope = cast(u32) w.dbg_scope_from;
+    p.nscopes = cast(u32) (w.dbg_nscopes - w.dbg_scope_from);
+    w.dbg_var_from = w.dbg_nvars;
+    w.dbg_scope_from = w.dbg_nscopes;
+    w.dbg_scope = 0;
 }
 
 // The variables of procedure i of dbg_list, or null when it has none.
 dbg_proc_vars :: (i: s64) -> *DbgProcVars {
+    w := cast(*Work) context.user_data;
     if !dbg_vars || dbg_list[i].routine != 0 { return null; }
-    p := *(cast(*DbgProcVars) dbg_proc_var_arena.base)[i - (dbg_nlist - dbg_nprocs)];
+    p := *(cast(*DbgProcVars) w.dbg_proc_var_arena.base)[i - (dbg_nlist - w.dbg_nprocs)];
     if p.count == 0 { return null; }
     return p;
 }
@@ -165,9 +169,10 @@ dbg_scope_parent :: (body: s64, s: s64) -> s64 {
 // starts and close(offset) where it ends, by code offset. The calls nest. A scope whose code
 // is in several pieces is opened for each. The body gets no call.
 dbg_walk_scopes :: (i: s64, open: (s64, s64), close: (s64)) {
+    w := cast(*Work) context.user_data;
     p := dbg_proc_vars(i);
     if p == null { return; }
-    recs := cast(*DbgLine) *(cast(*DbgLine) dbg_lines.base)[dbg_list[i].first];
+    recs := cast(*DbgLine) *(cast(*DbgLine) w.dbg_lines.base)[dbg_list[i].first];
     body := cast(s64) p.scope;
     now := body;
     for k in 0..<cast(s64) dbg_list[i].count {
@@ -206,6 +211,7 @@ dbg_open_scopes :: (body: s64, now: s64, to: s64, offset: s64, open: (s64, s64))
 // procedures, and those they are made of. A struct comes before the types
 // of its members.
 dbg_collect :: () {
+    w := cast(*Work) context.user_data;
     dbg_types = cast(*u32) arena_alloc(*misc, (ty_count + 1) * 4);
     dbg_type_seen = arena_alloc(*misc, ty_count + 1);
     dbg_globals = cast(*u32) arena_alloc(*misc, (ck_decl_count + 1) * 4);
@@ -213,7 +219,7 @@ dbg_collect :: () {
     dbg_ntypes = 0;
     dbg_nglobals = 0;
     dbg_add_type(ty_s64);                       // the count of a slice
-    for v in 1..<dbg_nvars { dbg_add_type(ck_decls[dbg_var_list()[v].decl].ty); }
+    for v in 1..<w.dbg_nvars { dbg_add_type(ck_decls[dbg_var_list()[v].decl].ty); }
     for d in 1..<ck_decl_count {
         if ck_decls[d].kind != .GLOBAL || cg_global_labels[d] == 0 { continue; }
         sect := obj_labels()[cg_global_labels[d] - 1].sect;

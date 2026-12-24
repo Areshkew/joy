@@ -32,15 +32,8 @@ IR_RET_REG :: 2;
 IR_RET_HIDDEN :: 3;
 IR_RET_PAIR :: 4;       // an aggregate in two registers (Linux C)
 
-ir_decl_val: *u32;      // per declaration: its SSA variable, or the value of its address
-ir_decl_mem: *u8;       // per declaration: 1 if it lives in memory
 ir_dval_arena: Arena;
 ir_dmem_arena: Arena;
-ir_proc: u32;           // the procedure being built
-ir_hidden: u32;         // its hidden return pointer, or 0
-ir_ctx: u32;            // the context pointer that calls pass on now
-ir_fail_blk: u32;
-ir_pos_var: u32;
 // The loops around the statement being built, innermost last: where
 // break and continue go, and the deferred statements to run first. A
 // "break name;" (Joy-2) goes to the loop node_ref[s] places out.
@@ -49,11 +42,6 @@ IrLoop :: struct {
     next: u32;
     mark: s64;
 }
-ir_loop_arena: Arena;
-ir_loop_stack: *IrLoop;
-ir_loop_top: s64;
-ir_no_bounds: s64;      // inside #no_bounds_check blocks (Joy-2): no bounds checks
-ir_wrap: s64;           // inside #wrap blocks (Joy-2): no overflow checks
 
 // The groups of run-time checks that --no-check or build.set_check turned
 // off for the whole build (spec 31.10): bit 1 << Check of lib/build.
@@ -63,30 +51,28 @@ IR_CHECK_MEMORY :: 4;   // the tracking allocator and its checks (win64_start_co
 IR_CHECK_ESCAPES :: 8;
 IR_CHECK_OVERFLOW :: 16;
 ir_checks_off: s64;
-ir_defer_arena: Arena;
-ir_defers: *u32;        // pairs: the deferred statement (bit 31: under
-                        // #no_bounds_check), the context pointer then
-ir_ndefers: s64;
 
 // Makes the per-declaration tables and marks every declaration as
 // not in memory.
 ir_init_program :: () {
+    w := cast(*Work) context.user_data;
     ir_decl_room();
-    for i in 0..<ck_decl_count + 1 { ir_decl_mem[i] = 0; }
+    for i in 0..<ck_decl_count + 1 { w.ir_decl_mem[i] = 0; }
 }
 
 // Makes the per-declaration tables of the builder as long as the
 // declaration table, which grows while a #run checks more code (ct.joy).
 ir_decl_room :: () {
+    w := cast(*Work) context.user_data;
     if ir_dval_arena.base == null {
         arena_init(*ir_dval_arena);
         arena_init(*ir_dmem_arena);
-        arena_init(*ir_defer_arena);
-        arena_init(*ir_loop_arena);
-        ir_loop_stack = cast(*IrLoop) ir_loop_arena.base;
-        ir_decl_val = cast(*u32) ir_dval_arena.base;
-        ir_decl_mem = ir_dmem_arena.base;
-        ir_defers = cast(*u32) ir_defer_arena.base;
+        arena_init(*w.ir_defer_arena);
+        arena_init(*w.ir_loop_arena);
+        w.ir_loop_stack = cast(*IrLoop) w.ir_loop_arena.base;
+        w.ir_decl_val = cast(*u32) ir_dval_arena.base;
+        w.ir_decl_mem = ir_dmem_arena.base;
+        w.ir_defers = cast(*u32) w.ir_defer_arena.base;
     }
     ir_room(*ir_dval_arena, ck_decl_count, 4);
     ir_room(*ir_dmem_arena, ck_decl_count, 1);
@@ -190,10 +176,6 @@ IR_PAIR_FLOAT0 :: 2;    // its first half is a float
 IR_PAIR_FLOAT1 :: 4;
 IR_AUX_RESULT :: 16;
 
-ir_ret_aux: u16;        // of the procedure being built: ir_pair_aux, or 0
-ir_c_ints: s64;         // the integer and float registers that the parameters
-ir_c_floats: s64;       // or arguments placed so far take, or more
-
 // Does procedure type pt follow the C rules of Linux or macOS?
 ir_unix_c :: (pt: u32) -> bool { return ty_table[pt].c_abi && ir_unix_target(); }
 
@@ -216,35 +198,39 @@ ir_c_parts :: (t: u32) -> s64, IrTy, IrTy {
 
 // Starts a list of parameters or arguments for a result of mode.
 ir_c_start :: (mode: s64) {
-    ir_c_ints = 0;
-    ir_c_floats = 0;
-    if mode == IR_RET_HIDDEN { ir_c_ints = 1; }
+    w := cast(*Work) context.user_data;
+    w.ir_c_ints = 0;
+    w.ir_c_floats = 0;
+    if mode == IR_RET_HIDDEN { w.ir_c_ints = 1; }
 }
 
 // Starts the parameters of the procedure being built, which returns rt.
 ir_c_params :: (mode: s64, rt: u32) {
-    ir_ret_aux = 0;
-    if mode == IR_RET_PAIR { ir_ret_aux = ir_pair_aux(rt); }
+    w := cast(*Work) context.user_data;
+    w.ir_ret_aux = 0;
+    if mode == IR_RET_PAIR { w.ir_ret_aux = ir_pair_aux(rt); }
     ir_c_start(mode);
     if target_arch == TARGET_ARM64 { a64_c_list_start(); }
 }
 
 // Counts a value of type t.
 ir_c_count :: (t: IrTy) {
-    if t == .F32 || t == .F64 { ir_c_floats += 1; } else { ir_c_ints += 1; }
+    w := cast(*Work) context.user_data;
+    if t == .F32 || t == .F64 { w.ir_c_floats += 1; } else { w.ir_c_ints += 1; }
 }
 
 // The number of values that aggregate t is passed as, and their types; 0
 // for one in the stack arguments.
 ir_c_place :: (t: u32) -> s64, IrTy, IrTy {
+    w := cast(*Work) context.user_data;
     n, p0, p1 := sysv64_parts(t);
-    ints := ir_c_ints;
-    floats := ir_c_floats;
+    ints := w.ir_c_ints;
+    floats := w.ir_c_floats;
     if n > 0 { ir_c_count(p0); }
     if n > 1 { ir_c_count(p1); }
-    if n == 0 || (ints != ir_c_ints && ir_c_ints > SYSV64_INTS) || (floats != ir_c_floats && ir_c_floats > SYSV64_FLOATS) {
-        ir_c_ints = ints;
-        ir_c_floats = floats;
+    if n == 0 || (ints != w.ir_c_ints && w.ir_c_ints > SYSV64_INTS) || (floats != w.ir_c_floats && w.ir_c_floats > SYSV64_FLOATS) {
+        w.ir_c_ints = ints;
+        w.ir_c_floats = floats;
         return 0, .NONE, .NONE;
     }
     return n, p0, p1;
@@ -270,18 +256,19 @@ ir_pair_aux :: (t: u32) -> u16 {
 // type pt: each argument with aux IR_AUX_C becomes its values, or stays, with
 // aux IR_AUX_STACK. varargs: its last parameter stands for C varargs.
 ir_c_args :: (base: s64, pt: u32, varargs: bool) {
+    w := cast(*Work) context.user_data;
     if ir_arm64_c(pt) {
         a64_c_args(base, pt, varargs);
         return;
     }
     mode := ir_ret_mode(pt);
     ir_c_start(mode);
-    top := ir_nstk;
+    top := w.ir_nstk;
     first := base;
     if mode == IR_RET_HIDDEN { first += 1; }
     for i in first..<top {
-        v := ir_stk[i];
-        x := *ir_ins[v];
+        v := w.ir_stk[i];
+        x := *w.ir_ins[v];
         if x.op != .ALLOC || x.aux != IR_AUX_C {
             ir_c_count(x.ty);
             ir_stk_push(v);
@@ -298,8 +285,8 @@ ir_c_args :: (base: s64, pt: u32, varargs: bool) {
         ir_stk_push(ir_load(p0, v));
         if n == 2 { ir_stk_push(ir_load(p1, ir_ptr_add(v, 8))); }
     }
-    for i in top..<ir_nstk { ir_stk[first + i - top] = ir_stk[i]; }
-    ir_nstk = first + ir_nstk - top;
+    for i in top..<w.ir_nstk { w.ir_stk[first + i - top] = w.ir_stk[i]; }
+    w.ir_nstk = first + w.ir_nstk - top;
 }
 
 // Parameter index of type t of a procedure of type pt that is no aggregate,
@@ -317,6 +304,7 @@ ir_value_param :: (pt: u32, t: u32, index: u32) -> u32, u32 {
 // Parameter index of aggregate type t of a procedure of ir_unix_c: the
 // address of its bytes, and the index of the next one.
 ir_c_param :: (t: u32, index: u32) -> u32, u32 {
+    w := cast(*Work) context.user_data;
     if target_arch == TARGET_ARM64 {
         v, after := a64_c_param(t, index);
         return v, after;
@@ -324,7 +312,7 @@ ir_c_param :: (t: u32, index: u32) -> u32, u32 {
     n, p0, p1 := ir_c_place(t);
     if n == 0 {
         p := ir_emit_in(1, .PARAM, .PTR, index, ir_c_size(t), 0);
-        ir_ins[p].aux = IR_AUX_STACK;
+        w.ir_ins[p].aux = IR_AUX_STACK;
         return p, index + 1;
     }
     m := ir_c_temp(t);
@@ -392,6 +380,7 @@ ir_scan :: (n: u32) {
 
 // *e: the variable under fields and array elements of e is in memory.
 ir_mark_root :: (n: u32) {
+    w := cast(*Work) context.user_data;
     e := n;
     while true {
         k := nodes[e].kind;
@@ -405,7 +394,7 @@ ir_mark_root :: (n: u32) {
     }
     if nodes[e].kind == .NAME {
         d := node_ref[e];
-        if ck_decls[d].kind == .LOCAL || ck_decls[d].kind == .PARAM { ir_decl_mem[d] = 1; }
+        if ck_decls[d].kind == .LOCAL || ck_decls[d].kind == .PARAM { w.ir_decl_mem[d] = 1; }
     }
 }
 
@@ -463,14 +452,15 @@ ir_index64 :: (n: u32) -> u32 {
 // block of the procedure, with position t. Makes the fail block at
 // the first use.
 ir_bounds :: (ok: u32, t: s64) {
-    if ir_fail_blk == 0 {
-        ir_fail_blk = ir_new_block();
-        ir_pos_var = ir_new_var(.I32);
+    w := cast(*Work) context.user_data;
+    if w.ir_fail_blk == 0 {
+        w.ir_fail_blk = ir_new_block();
+        w.ir_pos_var = ir_new_var(.I32);
     }
     ir_need_block();
-    ir_write(ir_pos_var, ir_cur, ir_const(.I32, cast(u64) t));
+    ir_write(w.ir_pos_var, w.ir_cur, ir_const(.I32, cast(u64) t));
     next_blk := ir_new_block();
-    ir_branch(ok, next_blk, ir_fail_blk);
+    ir_branch(ok, next_blk, w.ir_fail_blk);
     ir_enter_sealed(next_blk);
 }
 
@@ -487,52 +477,58 @@ ir_const_node :: (e: u32) -> u32 {
 // Is e a NAME (or module.NAME) of a local or parameter that is an SSA
 // variable?
 ir_is_var :: (e: u32) -> bool {
+    w := cast(*Work) context.user_data;
     k := nodes[e].kind;
     if k != .NAME && !(k == .FIELD && ck_flag(e, F_CK_MODULE)) { return false; }
     d := node_ref[e];
     dk := ck_decls[d].kind;
-    return (dk == .LOCAL || dk == .PARAM) && ir_decl_mem[d] == 0;
+    return (dk == .LOCAL || dk == .PARAM) && w.ir_decl_mem[d] == 0;
 }
 
 // The value of SSA variable var in the current block.
 ir_get :: (var: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     ir_need_block();
-    return ir_read(var, ir_cur);
+    return ir_read(var, w.ir_cur);
 }
 
 // Sets SSA variable var to v in the current block.
 ir_set :: (var: u32, v: u32) {
+    w := cast(*Work) context.user_data;
     ir_need_block();
-    ir_write(var, ir_cur, v);
+    ir_write(var, w.ir_cur, v);
 }
 
 // Gives local declaration d its variable or frame object.
 ir_declare :: (d: u32) {
+    w := cast(*Work) context.user_data;
     t := ck_decls[d].ty;
-    if is_aggregate(t) || ir_decl_mem[d] != 0 || dbg_vars {
-        ir_decl_mem[d] = 1;
-        ir_decl_val[d] = ir_frame(ty_table[t].size, ck_decl_align(d));
+    if is_aggregate(t) || w.ir_decl_mem[d] != 0 || dbg_vars {
+        w.ir_decl_mem[d] = 1;
+        w.ir_decl_val[d] = ir_frame(ty_table[t].size, ck_decl_align(d));
         if dbg_vars { ir_describe(d); }
     } else {
-        ir_decl_val[d] = ir_new_var(ir_ty_of(t));
+        w.ir_decl_val[d] = ir_new_var(ir_ty_of(t));
     }
 }
 
 // The same for the variable of a loop, which is of the block body.
 ir_declare_in :: (d: u32, body: u32) {
-    scope := dbg_scope;
+    w := cast(*Work) context.user_data;
+    scope := w.dbg_scope;
     if dbg_vars { dbg_enter(body); }
     ir_declare(d);
-    dbg_scope = scope;
+    w.dbg_scope = scope;
 }
 
 // In a build for a debugger (dbg_vars.joy): the frame object of local d, or
 // one with the address of a parameter whose bytes the caller has, is a
 // described variable.
 ir_describe :: (d: u32) {
-    v := ir_decl_val[d];
-    if ir_ins[v].op == .ALLOC {
-        ir_ins[v].c = dbg_new_var(d, false);
+    w := cast(*Work) context.user_data;
+    v := w.ir_decl_val[d];
+    if w.ir_ins[v].op == .ALLOC {
+        w.ir_ins[v].c = dbg_new_var(d, false);
     } else {
         ir_store(ir_emit_in(1, .ALLOC, .PTR, 8, 8, dbg_new_var(d, true)), v);
     }
@@ -540,7 +536,8 @@ ir_describe :: (d: u32) {
 
 // Sets scalar local d to v.
 ir_set_local :: (d: u32, v: u32) {
-    if ir_decl_mem[d] != 0 { ir_store(ir_decl_val[d], v); } else { ir_set(ir_decl_val[d], v); }
+    w := cast(*Work) context.user_data;
+    if w.ir_decl_mem[d] != 0 { ir_store(w.ir_decl_val[d], v); } else { ir_set(w.ir_decl_val[d], v); }
 }
 
 // --- Expressions ---
@@ -576,12 +573,13 @@ ir_expr :: (e: u32) -> u32 {
 // The value of name e: a local or parameter, a global (loaded), or
 // the address of a procedure.
 ir_name_value :: (e: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     d := node_ref[e];
     dk := ck_decls[d].kind;
     t := ir_ty_of(node_type[e]);
     if dk == .LOCAL || dk == .PARAM {
-        if ir_decl_mem[d] != 0 { return ir_load(t, ir_decl_val[d]); }
-        return ir_get(ir_decl_val[d]);
+        if w.ir_decl_mem[d] != 0 { return ir_load(t, w.ir_decl_val[d]); }
+        return ir_get(w.ir_decl_val[d]);
     }
     if dk == .GLOBAL { return ir_load(t, ir_emit(.GLOBAL, .PTR, d, 0, 0)); }
     if ck_flag(e, F_CK_CENTRY) { return ir_emit(.FUNC, .PTR, ck_decls[d].target, 0, 0); }
@@ -830,14 +828,15 @@ ir_cast_value :: (x: u32, s: u32, t: u32) -> u32 {
 // The address of place e, or of the memory with the value of aggregate
 // expression e.
 ir_addr :: (e: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     nd := *nodes[e];
     k := nd.kind;
-    if k == .NAME && ck_flag(e, F_CK_CONTEXT) { return ir_ctx; }
+    if k == .NAME && ck_flag(e, F_CK_CONTEXT) { return w.ir_ctx; }
     if k == .NAME || (k == .FIELD && ck_flag(e, F_CK_MODULE)) {
         d := node_ref[e];
         if ck_decls[d].kind == .GLOBAL { return ir_emit(.GLOBAL, .PTR, d, 0, 0); }
-        if ir_decl_mem[d] == 0 { ir_internal(e, "the address of a variable that is not in memory"); }
-        return ir_decl_val[d];
+        if w.ir_decl_mem[d] == 0 { ir_internal(e, "the address of a variable that is not in memory"); }
+        return w.ir_decl_val[d];
     }
     if k == .FIELD {
         bt := node_type[nd.a];
@@ -859,7 +858,7 @@ ir_addr :: (e: u32) -> u32 {
     }
     if k == .INDEX { return ir_index_addr(e); }
     if k == .DEREF { return ir_expr(nd.a); }
-    if k == .TARGET { return ir_target; }
+    if k == .TARGET { return w.ir_target; }
     return ir_agg(e);
 }
 
@@ -1154,6 +1153,7 @@ ir_call_here :: (e: u32, d: u32, pt: u32) -> u32, bool {
 // A call. Returns the value, 0 for none, or for an aggregate or several
 // values the address of memory with them.
 ir_call :: (e: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     callee := nodes[e].a;
     pt := node_type[callee];
     direct: u32 = 0;
@@ -1170,10 +1170,10 @@ ir_call :: (e: u32) -> u32 {
     if direct == 0 { fv = ir_expr(callee); }
     rt := ty_table[pt].ret;
     mode := ir_ret_mode(pt);
-    base := ir_nstk;
+    base := w.ir_nstk;
     res: u32 = 0;
     unix_c := ir_unix_c(pt);
-    if !ty_table[pt].c_abi { ir_stk_push(ir_ctx); }
+    if !ty_table[pt].c_abi { ir_stk_push(w.ir_ctx); }
     if mode == IR_RET_HIDDEN {
         res = ir_temp(rt);
         ir_stk_push(res);
@@ -1184,12 +1184,12 @@ ir_call :: (e: u32) -> u32 {
         res = ir_c_temp(rt);
         ir_stk_push(res);
     }
-    n := ir_nstk - base;
-    first := ir_nargs;
-    ir_room(*ir_arg_arena, first + n, 4);
-    for i in 0..<n { ir_args[first + i] = ir_stk[base + i]; }
-    ir_nargs += n;
-    ir_nstk = base;
+    n := w.ir_nstk - base;
+    first := w.ir_nargs;
+    ir_room(*w.ir_arg_arena, first + n, 4);
+    for i in 0..<n { w.ir_args[first + i] = w.ir_stk[base + i]; }
+    w.ir_nargs += n;
+    w.ir_nstk = base;
     v: u32 = 0;
     if direct != 0 {
         v = ir_emit(.CALL, ir_ret_ty(pt), direct, cast(u32) first, cast(u32) n);
@@ -1202,8 +1202,8 @@ ir_call :: (e: u32) -> u32 {
         ir_store(r, v);
         return r;
     }
-    if mode == IR_RET_PAIR { ir_ins[v].aux = ir_pair_aux(rt); }
-    if mode == IR_RET_HIDDEN && ir_arm64_c(pt) { ir_ins[v].aux = IR_AUX_RESULT; }
+    if mode == IR_RET_PAIR { w.ir_ins[v].aux = ir_pair_aux(rt); }
+    if mode == IR_RET_HIDDEN && ir_arm64_c(pt) { w.ir_ins[v].aux = IR_AUX_RESULT; }
     if mode == IR_RET_HIDDEN || mode == IR_RET_PAIR { return res; }
     if mode == IR_RET_NONE { return 0; }
     return v;
@@ -1269,6 +1269,7 @@ ir_c_widen :: (v: u32, t: u32) -> u32 {
 // copy with aux IR_AUX_C for each aggregate, and a value of less than 32
 // bits is widened: code that clang makes needs that.
 ir_call_arg :: (arg: u32, arg_ty: u32, unix_c: bool) -> u32 {
+    w := cast(*Work) context.user_data;
     if !is_aggregate(arg_ty) {
         if unix_c { return ir_c_widen(ir_expr(arg), arg_ty); }
         return ir_expr(arg);
@@ -1276,8 +1277,8 @@ ir_call_arg :: (arg: u32, arg_ty: u32, unix_c: bool) -> u32 {
     if unix_c {
         whole := ir_c_temp(arg_ty);
         ir_store_expr(whole, arg, arg_ty);
-        ir_ins[whole].aux = IR_AUX_C;
-        ir_ins[whole].c = arg_ty;
+        w.ir_ins[whole].aux = IR_AUX_C;
+        w.ir_ins[whole].c = arg_ty;
         return whole;
     }
     if ir_in_reg(arg_ty) {
@@ -1291,7 +1292,7 @@ ir_call_arg :: (arg: u32, arg_ty: u32, unix_c: bool) -> u32 {
         copy = ir_temp(arg_ty);
     } else {
         copy = ir_emit_in(1, .ALLOC, .PTR, cast(u32) ty_table[arg_ty].size, 16, 0);
-        ir_ins[cast(s64) copy].aux = IR_AUX_COPY;
+        w.ir_ins[cast(s64) copy].aux = IR_AUX_COPY;
     }
     ir_store_expr(copy, arg, arg_ty);
     return copy;
@@ -1336,7 +1337,8 @@ ir_args_in_order :: (e: u32) -> bool {
 // computed in written order: a slot per argument, then each argument in
 // turn, the one with the smallest key first.
 ir_call_args_written :: (e: u32, pt: u32) {
-    slots := ir_nstk;
+    w := cast(*Work) context.user_data;
+    slots := w.ir_nstk;
     m := 0;
     a := nodes[e].b;
     while a != 0 {
@@ -1357,7 +1359,7 @@ ir_call_args_written :: (e: u32, pt: u32) {
         while a != 0 {
             if !ck_flag(a, F_CK_CTARG) && !ck_flag(a, F_CK_CVARARGS) {
                 key := ir_arg_key(a);
-                if ir_stk[slots + i] == 0 && (best < 0 || key < best_key) {
+                if w.ir_stk[slots + i] == 0 && (best < 0 || key < best_key) {
                     best = i;
                     best_key = key;
                     best_arg = a;
@@ -1369,7 +1371,7 @@ ir_call_args_written :: (e: u32, pt: u32) {
             a = nodes[a].next;
         }
         v := ir_call_arg(best_arg, best_ty, ir_unix_c(pt));
-        ir_stk[slots + best] = v;
+        w.ir_stk[slots + best] = v;
     }
 }
 
@@ -1378,9 +1380,10 @@ ir_call_args_written :: (e: u32, pt: u32) {
 // Builds statement s: a line instruction, then the code for its kind.
 // break and continue run the deferred statements first.
 ir_stmt :: (s: u32) {
+    w := cast(*Work) context.user_data;
     k := nodes[s].kind;
     // Where the statement's code starts, for the line table (dbg.joy).
-    if ir_cur != 0 && k != .S_BLOCK { ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0); }
+    if w.ir_cur != 0 && k != .S_BLOCK { ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0); }
     if k == .S_VAR { ir_var_stmt(s); }
     else if k == .S_ASSIGN { ir_assign(s); }
     else if k == .S_MULTI { ir_multi(s); }
@@ -1390,18 +1393,18 @@ ir_stmt :: (s: u32) {
     else if k == .S_FOR {
         if nodes[s].op != .EOF { ir_for_range(s); } else if nodes[s].b != 0 { ir_for_own(s); } else { ir_for_each(s); }
     } else if k == .S_BREAK || k == .S_CONTINUE {
-        lp := ir_loop_stack[ir_loop_top - 1 - cast(s64) node_ref[s]];
+        lp := w.ir_loop_stack[w.ir_loop_top - 1 - cast(s64) node_ref[s]];
         ir_run_defers(lp.mark);
         if k == .S_BREAK { ir_jump(lp.brk); } else { ir_jump(lp.next); }
     } else if k == .S_RETURN { ir_return_stmt(s); }
     else if k == .S_BLOCK { ir_block(s); }
     else if k == .S_DEFER {
-        ir_room(*ir_defer_arena, ir_ndefers * 2 + 1, 4);
-        ir_defers[ir_ndefers * 2] = nodes[s].a;
-        if ir_no_bounds > 0 { ir_defers[ir_ndefers * 2] = nodes[s].a | 0x80000000; }
-        if ir_wrap > 0 { ir_defers[ir_ndefers * 2] = ir_defers[ir_ndefers * 2] | 0x40000000; }
-        ir_defers[ir_ndefers * 2 + 1] = ir_ctx;
-        ir_ndefers += 1;
+        ir_room(*w.ir_defer_arena, w.ir_ndefers * 2 + 1, 4);
+        w.ir_defers[w.ir_ndefers * 2] = nodes[s].a;
+        if w.ir_no_bounds > 0 { w.ir_defers[w.ir_ndefers * 2] = nodes[s].a | 0x80000000; }
+        if w.ir_wrap > 0 { w.ir_defers[w.ir_ndefers * 2] = w.ir_defers[w.ir_ndefers * 2] | 0x40000000; }
+        w.ir_defers[w.ir_ndefers * 2 + 1] = w.ir_ctx;
+        w.ir_ndefers += 1;
     } else if k == .S_SWITCH { ir_switch(s); }
     else if k == .S_WITH { ir_with(s); }
     else if k == .S_STATIC_IF || k == .S_INSERT {
@@ -1413,31 +1416,33 @@ ir_stmt :: (s: u32) {
 // Builds the deferred statements above mark, last first, each with the
 // context of the place where it was deferred.
 ir_run_defers :: (mark: s64) {
-    saved := ir_ctx;
-    saved_nb := ir_no_bounds;
-    saved_wrap := ir_wrap;
-    i := ir_ndefers - 1;
+    w := cast(*Work) context.user_data;
+    saved := w.ir_ctx;
+    saved_nb := w.ir_no_bounds;
+    saved_wrap := w.ir_wrap;
+    i := w.ir_ndefers - 1;
     while i >= mark {
-        ir_ctx = ir_defers[i * 2 + 1];
-        st := ir_defers[i * 2];
-        ir_no_bounds = 0;
-        if (st & 0x80000000) != 0 { ir_no_bounds = 1; }
-        ir_wrap = cast(s64) (st >> 30 & 1);
+        w.ir_ctx = w.ir_defers[i * 2 + 1];
+        st := w.ir_defers[i * 2];
+        w.ir_no_bounds = 0;
+        if (st & 0x80000000) != 0 { w.ir_no_bounds = 1; }
+        w.ir_wrap = cast(s64) (st >> 30 & 1);
         ir_stmt(st & 0x3FFFFFFF);
         i -= 1;
     }
-    ir_ctx = saved;
-    ir_no_bounds = saved_nb;
-    ir_wrap = saved_wrap;
+    w.ir_ctx = saved;
+    w.ir_no_bounds = saved_nb;
+    w.ir_wrap = saved_wrap;
 }
 
 // with_context { member = value; ... } { body }: the values are computed
 // with the current context, then the body runs with a changed copy.
 ir_with :: (s: u32) {
+    w := cast(*Work) context.user_data;
     ct := ck_decls[ck_rt_context].ty;
     size := ty_table[ct].size;
     copy := ir_temp(ct);
-    ir_emit(.COPY, .NONE, copy, ir_ctx, cast(u32) size);
+    ir_emit(.COPY, .NONE, copy, w.ir_ctx, cast(u32) size);
     m := nodes[s].a;
     while m != 0 {
         f := node_ref[m];
@@ -1445,38 +1450,40 @@ ir_with :: (s: u32) {
         ir_store_expr(ir_ptr_add(copy, offset), nodes[m].a, ty_fields[f].ty);
         m = nodes[m].next;
     }
-    saved := ir_ctx;
-    ir_ctx = copy;
+    saved := w.ir_ctx;
+    w.ir_ctx = copy;
     ir_block(nodes[s].b);
-    ir_ctx = saved;
+    w.ir_ctx = saved;
 }
 
 // Builds block b: its statements, then the deferred statements of
 // the block if the code can reach its end. Handles #no_bounds_check and
 // #wrap.
 ir_block :: (b: u32) {
-    mark := ir_ndefers;
-    scope := dbg_scope;
+    w := cast(*Work) context.user_data;
+    mark := w.ir_ndefers;
+    scope := w.dbg_scope;
     if dbg_vars { dbg_enter(b); }
     nb := ck_flag(b, F_NO_BOUNDS);
-    if nb { ir_no_bounds += 1; }
+    if nb { w.ir_no_bounds += 1; }
     wrap := ck_flag(b, F_WRAP);
-    if wrap { ir_wrap += 1; }
+    if wrap { w.ir_wrap += 1; }
     s := nodes[b].a;
     while s != 0 {
         ir_stmt(s);
         s = nodes[s].next;
     }
-    if ir_cur != 0 { ir_run_defers(mark); }
-    ir_ndefers = mark;
-    if nb { ir_no_bounds -= 1; }
-    if wrap { ir_wrap -= 1; }
-    dbg_scope = scope;
+    if w.ir_cur != 0 { ir_run_defers(mark); }
+    w.ir_ndefers = mark;
+    if nb { w.ir_no_bounds -= 1; }
+    if wrap { w.ir_wrap -= 1; }
+    w.dbg_scope = scope;
 }
 
 // Builds variable declaration s: makes the variable or frame object,
 // then sets it to the value, zero, or the default bytes (not for ---).
 ir_var_stmt :: (s: u32) {
+    w := cast(*Work) context.user_data;
     d := node_ref[s];
     t := ck_decls[d].ty;
     a := nodes[s].a;
@@ -1484,30 +1491,29 @@ ir_var_stmt :: (s: u32) {
     // "---" (Joy-2): memory keeps what it has; a value in a register
     // needs one, so it is zero.
     uninit := a != 0 && nodes[a].kind == .UNINIT;
-    if ir_decl_mem[d] == 0 {
+    if w.ir_decl_mem[d] == 0 {
         v: u32 = 0;
         if a == 0 || uninit { v = ir_zero_of(ir_ty_of(t)); } else { v = ir_expr(a); }
-        ir_set(ir_decl_val[d], v);
+        ir_set(w.ir_decl_val[d], v);
     } else if a != 0 {
-        if !uninit { ir_store_expr(ir_decl_val[d], a, t); }
+        if !uninit { ir_store_expr(w.ir_decl_val[d], a, t); }
     } else if is_aggregate(t) {
-        ir_init_mem(ir_decl_val[d], t);
+        ir_init_mem(w.ir_decl_val[d], t);
     } else {
-        ir_store(ir_decl_val[d], ir_zero_of(ir_ty_of(t)));
+        ir_store(w.ir_decl_val[d], ir_zero_of(ir_ty_of(t)));
     }
 }
-
-ir_target: u32;     // the address that the assignment being built changes (TARGET)
 
 // a = b: the address of a first, then b. a op= b computes the address
 // of a once, then b, then reads a (joy1's gen_assign).
 ir_assign :: (s: u32) {
+    w := cast(*Work) context.user_data;
     target := nodes[s].a;
     b := nodes[s].b;
     op := nodes[s].op;
     t := node_type[target];
     if ir_is_var(target) {
-        var := ir_decl_val[node_ref[target]];
+        var := w.ir_decl_val[node_ref[target]];
         if op == .EOF {
             ir_set(var, ir_expr(b));
         } else {
@@ -1518,7 +1524,7 @@ ir_assign :: (s: u32) {
         return;
     }
     p := ir_addr(target);
-    ir_target = p;
+    w.ir_target = p;
     if is_aggregate(t) || op == .EOF {
         ir_store_expr(p, b, t);
         return;
@@ -1530,6 +1536,7 @@ ir_assign :: (s: u32) {
 
 // a, b := f(); and a, b = f(); the values are read from the tuple.
 ir_multi :: (s: u32) {
+    w := cast(*Work) context.user_data;
     call := nodes[s].a;
     tp := ir_call(call);
     f := ty_table[node_type[call]].fields;
@@ -1541,13 +1548,13 @@ ir_multi :: (s: u32) {
         if nodes[s].op == .DEFINE {
             d := node_ref[v];
             ir_declare(d);
-            if ir_decl_mem[d] == 0 {
-                ir_set(ir_decl_val[d], ir_load(ir_ty_of(ft), src));
+            if w.ir_decl_mem[d] == 0 {
+                ir_set(w.ir_decl_val[d], ir_load(ir_ty_of(ft), src));
             } else {
-                dst = ir_decl_val[d];
+                dst = w.ir_decl_val[d];
             }
         } else if ir_is_var(v) {
-            ir_set(ir_decl_val[node_ref[v]], ir_load(ir_ty_of(ft), src));
+            ir_set(w.ir_decl_val[node_ref[v]], ir_load(ir_ty_of(ft), src));
         } else {
             dst = ir_addr(v);
         }
@@ -1565,6 +1572,7 @@ ir_multi :: (s: u32) {
 
 // Builds if statement s with its else branch, if there is one.
 ir_if :: (s: u32) {
+    w := cast(*Work) context.user_data;
     yes := ir_new_block();
     no := ir_new_block();
     ir_cond(nodes[s].a, yes, no);
@@ -1572,40 +1580,42 @@ ir_if :: (s: u32) {
     ir_block(nodes[s].b);
     c := nodes[s].c;
     if c == 0 {
-        if ir_cur != 0 { ir_jump(no); }
+        if w.ir_cur != 0 { ir_jump(no); }
         ir_enter_sealed(no);
         return;
     }
     join := ir_new_block();
-    if ir_cur != 0 { ir_jump(join); }
+    if w.ir_cur != 0 { ir_jump(join); }
     ir_enter_sealed(no);
     if nodes[c].kind == .S_BLOCK { ir_block(c); } else { ir_stmt(c); }
-    if ir_cur != 0 { ir_jump(join); }
+    if w.ir_cur != 0 { ir_jump(join); }
     ir_enter_sealed(join);
 }
 
 // The body of a loop: break goes to done, continue to next.
 ir_loop_body :: (body: u32, done: u32, next_blk: u32) {
-    ir_room(*ir_loop_arena, ir_loop_top, size_of(IrLoop));
-    ir_loop_stack[ir_loop_top] = IrLoop{done, next_blk, ir_ndefers};
-    ir_loop_top += 1;
+    w := cast(*Work) context.user_data;
+    ir_room(*w.ir_loop_arena, w.ir_loop_top, size_of(IrLoop));
+    w.ir_loop_stack[w.ir_loop_top] = IrLoop{done, next_blk, w.ir_ndefers};
+    w.ir_loop_top += 1;
     ir_block(body);
-    ir_loop_top -= 1;
+    w.ir_loop_top -= 1;
 }
 
 // Builds while statement s: a head block that tests the condition,
 // the body, and a jump back to the head.
 ir_while :: (s: u32) {
+    w := cast(*Work) context.user_data;
     head := ir_new_block();
     ir_jump(head);
-    ir_cur = head;
+    w.ir_cur = head;
     ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
     body := ir_new_block();
     done := ir_new_block();
     ir_cond(nodes[s].a, body, done);
     ir_enter_sealed(body);
     ir_loop_body(nodes[s].b, done, head);
-    if ir_cur != 0 { ir_jump(head); }
+    if w.ir_cur != 0 { ir_jump(head); }
     ir_seal(head);
     ir_enter_sealed(done);
 }
@@ -1615,6 +1625,7 @@ ir_while :: (s: u32) {
 // after b, so b may be the largest value of the type (joy1's
 // gen_for_range).
 ir_for_range :: (s: u32) {
+    w := cast(*Work) context.user_data;
     if ck_flag(s, F_FOR_REV) {
         ir_for_range_back(s);
         return;
@@ -1631,7 +1642,7 @@ ir_for_range :: (s: u32) {
     ir_declare_in(d, nodes[s].c);
     head := ir_new_block();
     ir_jump(head);
-    ir_cur = head;
+    w.ir_cur = head;
     ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
     c := ir_read(counter, head);
     o := IrOp.LTU;
@@ -1648,7 +1659,7 @@ ir_for_range :: (s: u32) {
     ir_set_local(d, c);
     next_blk := ir_new_block();
     ir_loop_body(nodes[s].c, done, next_blk);
-    if ir_cur != 0 { ir_jump(next_blk); }
+    if w.ir_cur != 0 { ir_jump(next_blk); }
     ir_enter_sealed(next_blk);
     c2 := ir_read(counter, next_blk);
     if inclusive {
@@ -1668,6 +1679,7 @@ ir_for_range :: (s: u32) {
 // i is c, and the loop stops after a, so a may be the smallest value of
 // the type.
 ir_for_range_back :: (s: u32) {
+    w := cast(*Work) context.user_data;
     d := node_ref[s];
     t := ck_decls[d].ty;
     it := ir_ty_of(t);
@@ -1680,7 +1692,7 @@ ir_for_range_back :: (s: u32) {
     ir_declare_in(d, nodes[s].c);
     head := ir_new_block();
     ir_jump(head);
-    ir_cur = head;
+    w.ir_cur = head;
     ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
     c := ir_read(counter, head);
     o := IrOp.GTU;
@@ -1699,7 +1711,7 @@ ir_for_range_back :: (s: u32) {
     ir_set_local(d, v);
     next_blk := ir_new_block();
     ir_loop_body(nodes[s].c, done, next_blk);
-    if ir_cur != 0 { ir_jump(next_blk); }
+    if w.ir_cur != 0 { ir_jump(next_blk); }
     ir_enter_sealed(next_blk);
     c2 := ir_read(counter, next_blk);
     if inclusive {
@@ -1717,6 +1729,7 @@ ir_for_range_back :: (s: u32) {
 // once (joy1's gen_for_each). Joy-2: "for <" goes from the last element
 // to the first, and "for *x" makes x the address of the element.
 ir_for_each :: (s: u32) {
+    w := cast(*Work) context.user_data;
     d := node_ref[s];
     a := nodes[s].a;
     bt := node_type[a];
@@ -1732,7 +1745,7 @@ ir_for_each :: (s: u32) {
     if with_index { ir_declare_in(d + 1, nodes[s].c); }     // declared right after the loop variable (ck_for)
     head := ir_new_block();
     ir_jump(head);
-    ir_cur = head;
+    w.ir_cur = head;
     ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
     i := ir_read(index, head);
     body := ir_new_block();
@@ -1749,14 +1762,14 @@ ir_for_each :: (s: u32) {
     if ck_flag(s, F_FOR_PTR) {
         ir_set_local(d, p);
     } else if is_aggregate(elem) {
-        ir_emit(.COPY, .NONE, ir_decl_val[d], p, cast(u32) size);
+        ir_emit(.COPY, .NONE, w.ir_decl_val[d], p, cast(u32) size);
     } else {
         ir_set_local(d, ir_load(ir_ty_of(elem), p));
     }
     if with_index { ir_set_local(d + 1, k); }
     next_blk := ir_new_block();
     ir_loop_body(nodes[s].c, done, next_blk);
-    if ir_cur != 0 { ir_jump(next_blk); }
+    if w.ir_cur != 0 { ir_jump(next_blk); }
     ir_enter_sealed(next_blk);
     i2 := ir_read(index, next_blk);
     if back {
@@ -1774,6 +1787,7 @@ ir_for_each :: (s: u32) {
 // each pass. The state of the loop is v itself, or what the first call
 // makes of it. A v that is no place is kept in a frame object.
 ir_for_own :: (s: u32) {
+    w := cast(*Work) context.user_data;
     d := node_ref[s];
     a := nodes[s].a;
     call := nodes[s].b;
@@ -1785,7 +1799,7 @@ ir_for_own :: (s: u32) {
         state = p;
     }
     if start != 0 {
-        ir_target = state;
+        w.ir_target = state;
         state = ir_call(start);
     }
     f := ty_table[node_type[call]].fields;
@@ -1799,9 +1813,9 @@ ir_for_own :: (s: u32) {
     ir_set(index, ir_const(.I64, 0));
     head := ir_new_block();
     ir_jump(head);
-    ir_cur = head;
+    w.ir_cur = head;
     ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
-    ir_target = state;
+    w.ir_target = state;
     r := ir_call(call);
     body := ir_new_block();
     done := ir_new_block();
@@ -1816,16 +1830,17 @@ ir_for_own :: (s: u32) {
         ir_load_local(d + 1, ir_ptr_add(r, ty_fields[second].offset));
     }
     ir_loop_body(nodes[s].c, done, head);
-    if ir_cur != 0 { ir_jump(head); }
+    if w.ir_cur != 0 { ir_jump(head); }
     ir_seal(head);
     ir_enter_sealed(done);
 }
 
 // Sets local d to the value at address p.
 ir_load_local :: (d: u32, p: u32) {
+    w := cast(*Work) context.user_data;
     t := ck_decls[d].ty;
     if is_aggregate(t) {
-        ir_emit(.COPY, .NONE, ir_decl_val[d], p, cast(u32) ty_table[t].size);
+        ir_emit(.COPY, .NONE, w.ir_decl_val[d], p, cast(u32) ty_table[t].size);
     } else {
         ir_set_local(d, ir_load(ir_ty_of(t), p));
     }
@@ -1846,8 +1861,9 @@ ir_for_data :: (a: u32) -> u32, u32 {
 
 // return: the value is computed before the deferred statements run.
 ir_return_stmt :: (s: u32) {
+    w := cast(*Work) context.user_data;
     values := nodes[s].a;
-    pt := ck_decls[ir_proc].ty;
+    pt := ck_decls[w.ir_proc].ty;
     rt := ty_table[pt].ret;
     mode := ir_ret_mode(pt);
     v: u32 = 0;
@@ -1864,21 +1880,21 @@ ir_return_stmt :: (s: u32) {
     } else if mode == IR_RET_HIDDEN {
         if ty_table[rt].kind == .TUPLE && node_type[values] == rt {
             // "return f();" with all the values of f.
-            ir_emit(.COPY, .NONE, ir_hidden, ir_call(values), cast(u32) ty_table[rt].size);
+            ir_emit(.COPY, .NONE, w.ir_hidden, ir_call(values), cast(u32) ty_table[rt].size);
         } else if ty_table[rt].kind == .TUPLE {
             f := ty_table[rt].fields;
             x := values;
             while x != 0 {
-                ir_store_expr(ir_ptr_add(ir_hidden, ty_fields[f].offset), x, ty_fields[f].ty);
+                ir_store_expr(ir_ptr_add(w.ir_hidden, ty_fields[f].offset), x, ty_fields[f].ty);
                 f = ty_fields[f].next;
                 x = nodes[x].next;
             }
         } else {
-            ir_store_expr(ir_hidden, values, rt);
+            ir_store_expr(w.ir_hidden, values, rt);
         }
-        v = ir_hidden;
+        v = w.ir_hidden;
     }
-    if dbg_on && (ir_checks_off & IR_CHECK_ESCAPES) == 0 && cast(s64) ck_decls[ir_proc].module != rt_module {
+    if dbg_on && (ir_checks_off & IR_CHECK_ESCAPES) == 0 && cast(s64) ck_decls[w.ir_proc].module != rt_module {
         if place == 0 { place = v; }
         ir_frame_check(s, rt, place);
     }
@@ -1889,7 +1905,8 @@ ir_return_stmt :: (s: u32) {
 // Are bounds checks made here: not in #no_bounds_check, and not turned off
 // for the build?
 ir_bounds_on :: () -> bool {
-    return ir_no_bounds == 0 && ir_check_on(IR_CHECK_BOUNDS);
+    w := cast(*Work) context.user_data;
+    return w.ir_no_bounds == 0 && ir_check_on(IR_CHECK_BOUNDS);
 }
 
 // Is group bit of run-time checks on? Compile-time code keeps every check:
@@ -1905,6 +1922,7 @@ ir_check_on :: (bit: s64) -> bool {
 // else it goes to the fail block, at return s with IR_FRAME_FAIL. Not in
 // the runtime module, whose frames traces leave out.
 ir_frame_check :: (s: u32, rt: u32, v: u32) {
+    w := cast(*Work) context.user_data;
     k := ty_table[rt].kind;
     p: u32 = 0;
     if k == .POINTER {
@@ -1918,11 +1936,11 @@ ir_frame_check :: (s: u32, rt: u32, v: u32) {
     }
     pos := cast(s64) ck_tok(s) | IR_FRAME_FAIL;
     ir_bounds(ir_emit(.OUT_OF_FRAME, .I8, p, 0, 0), pos);
-    q := nodes[ck_decls[ir_proc].node].a;
+    q := nodes[ck_decls[w.ir_proc].node].a;
     while q != 0 {
         t := ck_decls[node_ref[q]].ty;
         if !ck_flag(q, F_CT_PARAM) && is_aggregate(t) && !ir_in_reg(t) {
-            from := ir_emit(.BITS, .I64, ir_decl_val[node_ref[q]], 0, 0);
+            from := ir_emit(.BITS, .I64, w.ir_decl_val[node_ref[q]], 0, 0);
             off := ir_emit2(.SUB, .I64, ir_emit(.BITS, .I64, p, 0, 0), from);
             ir_bounds(ir_emit2(.GEU, .I8, off, ir_const(.I64, cast(u64) ty_table[t].size)), pos);
         }
@@ -1933,11 +1951,12 @@ ir_frame_check :: (s: u32, rt: u32, v: u32) {
 // switch: compares the value with each case value in order; no case falls
 // through (joy1's gen_switch).
 ir_switch :: (s: u32) {
+    w := cast(*Work) context.user_data;
     a := nodes[s].a;
     v := ir_expr(a);
     done := ir_new_block();
     other := done;
-    base := ir_nstk;
+    base := w.ir_nstk;
     c := nodes[s].b;
     while c != 0 {
         cb := ir_new_block();
@@ -1956,13 +1975,13 @@ ir_switch :: (s: u32) {
     i := base;
     c = nodes[s].b;
     while c != 0 {
-        ir_enter_sealed(ir_stk[i]);
+        ir_enter_sealed(w.ir_stk[i]);
         i += 1;
         ir_block(nodes[c].b);
-        if ir_cur != 0 { ir_jump(done); }
+        if w.ir_cur != 0 { ir_jump(done); }
         c = nodes[c].next;
     }
-    ir_nstk = base;
+    w.ir_nstk = base;
     ir_enter_sealed(done);
 }
 
@@ -1971,6 +1990,7 @@ ir_switch :: (s: u32) {
 // Gives each parameter of procedure node n its variable or frame object. The
 // first value parameter has parameter index first.
 ir_params :: (n: u32, first: u32) {
+    w := cast(*Work) context.user_data;
     pt := ck_decls[node_ref[n]].ty;
     index := first;
     p := nodes[n].a;
@@ -1981,8 +2001,8 @@ ir_params :: (n: u32, first: u32) {
         pd := node_ref[p];
         t := ck_decls[pd].ty;
         if is_aggregate(t) && ir_unix_c(pt) {
-            ir_decl_mem[pd] = 1;
-            ir_decl_val[pd], index = ir_c_param(t, index);
+            w.ir_decl_mem[pd] = 1;
+            w.ir_decl_val[pd], index = ir_c_param(t, index);
             if dbg_vars { ir_describe(pd); }
             p = nodes[p].next;
             continue;
@@ -1990,15 +2010,15 @@ ir_params :: (n: u32, first: u32) {
         pv: u32 = 0;
         pv, index = ir_value_param(pt, t, index);
         if is_aggregate(t) && !ir_in_reg(t) {
-            ir_decl_mem[pd] = 1;
-            ir_decl_val[pd] = pv;   // the caller's copy
-        } else if is_aggregate(t) || ir_decl_mem[pd] != 0 || dbg_vars {
-            ir_decl_mem[pd] = 1;
-            ir_decl_val[pd] = ir_temp(t);
-            ir_store(ir_decl_val[pd], pv);
+            w.ir_decl_mem[pd] = 1;
+            w.ir_decl_val[pd] = pv;   // the caller's copy
+        } else if is_aggregate(t) || w.ir_decl_mem[pd] != 0 || dbg_vars {
+            w.ir_decl_mem[pd] = 1;
+            w.ir_decl_val[pd] = ir_temp(t);
+            ir_store(w.ir_decl_val[pd], pv);
         } else {
-            ir_decl_val[pd] = ir_new_var(ir_ty_of(t));
-            ir_write(ir_decl_val[pd], 1, pv);
+            w.ir_decl_val[pd] = ir_new_var(ir_ty_of(t));
+            ir_write(w.ir_decl_val[pd], 1, pv);
         }
         if dbg_vars { ir_describe(pd); }
         p = nodes[p].next;
@@ -2007,28 +2027,29 @@ ir_params :: (n: u32, first: u32) {
 
 // Builds the IR of procedure declaration node n (a D_PROC with a body).
 ir_build_proc :: (n: u32) {
+    w := cast(*Work) context.user_data;
     d := node_ref[n];
     pt := ck_decls[d].ty;
     ir_init_proc();
-    ir_proc = d;
+    w.ir_proc = d;
     race_begin(d, ck_tok(n));
-    ir_ndefers = 0;
-    ir_fail_blk = 0;
-    ir_loop_top = 0;
-    ir_no_bounds = 0;
+    w.ir_ndefers = 0;
+    w.ir_fail_blk = 0;
+    w.ir_loop_top = 0;
+    w.ir_no_bounds = 0;
     ir_scan(nodes[n].c);
-    ir_hidden = 0;
+    w.ir_hidden = 0;
     index: u32 = 0;
     if ty_table[pt].c_abi {
-        ir_ctx = ir_emit_in(1, .GLOBAL, .PTR, ck_rt_default, 0, 0);
+        w.ir_ctx = ir_emit_in(1, .GLOBAL, .PTR, ck_rt_default, 0, 0);
     } else {
-        ir_ctx = ir_emit_in(1, .PARAM, .PTR, 0, 0, 0);
+        w.ir_ctx = ir_emit_in(1, .PARAM, .PTR, 0, 0, 0);
         index = 1;
     }
     mode := ir_ret_mode(pt);
     if mode == IR_RET_HIDDEN {
-        ir_hidden = ir_emit_in(1, .PARAM, .PTR, index, 0, 0);
-        if ir_arm64_c(pt) { ir_ins[ir_hidden].aux = IR_AUX_RESULT; }
+        w.ir_hidden = ir_emit_in(1, .PARAM, .PTR, index, 0, 0);
+        if ir_arm64_c(pt) { w.ir_ins[w.ir_hidden].aux = IR_AUX_RESULT; }
         index += 1;
     }
     ir_c_params(mode, ty_table[pt].ret);
@@ -2036,7 +2057,7 @@ ir_build_proc :: (n: u32) {
     ir_params(n, index);
     if out_kind != OUT_EXE && ck_flag(n, F_EXPORT) { ir_lazy_init(); }
     ir_block(nodes[n].c);
-    if ir_cur != 0 { ir_return(0); }
+    if w.ir_cur != 0 { ir_return(0); }
     ir_end_fail_block();
     ir_finish();
 }
@@ -2047,24 +2068,26 @@ ir_build_proc :: (n: u32) {
 // procedure of null means it has not run. ir_ctx is the default context,
 // and the allocator's procedure is its first field.
 ir_lazy_init :: () {
-    proc := ir_load(.PTR, ir_ctx);
+    w := cast(*Work) context.user_data;
+    proc := ir_load(.PTR, w.ir_ctx);
     init := ir_new_block();
     done := ir_new_block();
     ir_branch(ir_emit2(.EQ, .I8, proc, ir_const(.PTR, 0)), init, done);
     ir_enter_sealed(init);
-    ir_emit(.CALL, .NONE, ck_rt_init, cast(u32) ir_nargs, 0);
+    ir_emit(.CALL, .NONE, ck_rt_init, cast(u32) w.ir_nargs, 0);
     ir_jump(done);
     ir_enter_sealed(done);
 }
 
 // The block where the bounds checks of the procedure fail, if any.
 ir_end_fail_block :: () {
-    if ir_fail_blk != 0 {
-        ir_enter_sealed(ir_fail_blk);
-        pos := ir_read(ir_pos_var, ir_fail_blk);
-        ir_blocks[ir_fail_blk].term = .FAIL;
-        ir_blocks[ir_fail_blk].cond = pos;
-        ir_cur = 0;
+    w := cast(*Work) context.user_data;
+    if w.ir_fail_blk != 0 {
+        ir_enter_sealed(w.ir_fail_blk);
+        pos := ir_read(w.ir_pos_var, w.ir_fail_blk);
+        w.ir_blocks[w.ir_fail_blk].term = .FAIL;
+        w.ir_blocks[w.ir_fail_blk].cond = pos;
+        w.ir_cur = 0;
     }
 }
 
@@ -2078,6 +2101,7 @@ ir_lower_on: bool;
 // and lowers it for the interpreter as asked. Returns 0, or 3 if the
 // verifier found a problem.
 ir_build_program :: (want_print: bool, want_verify: bool, want_lower: bool) -> s64 {
+    w := cast(*Work) context.user_data;
     ir_init_program();
     ir_print_on = want_print;
     ir_verify_on = want_verify;
@@ -2090,7 +2114,7 @@ ir_build_program :: (want_print: bool, want_verify: bool, want_lower: bool) -> s
     ck_each_instance(ir_build_decl);
     ir_each_entry(ir_build_entry_done);
     if want_print { out_flush(*ir_out); }
-    if ir_verify_errors > 0 { return 3; }
+    if w.ir_verify_errors > 0 { return 3; }
     return 0;
 }
 
@@ -2104,12 +2128,13 @@ ir_build_decl :: (n: u32) {
 
 // Verifies, prints and lowers the procedure just built, as asked.
 ir_build_done :: () {
+    w := cast(*Work) context.user_data;
     if ir_verify_on { ir_verify(); }
     if ir_print_on { ir_print_proc(); }
     if ir_lower_on { ir_lower_proc(); }
     if ir_run_mode {
-        for i in 1..<ir_nins {
-            x := *ir_ins[i];
+        for i in 1..<w.ir_nins {
+            x := *w.ir_ins[i];
             if (x.op == .CALL || x.op == .FUNC) && ck_decls[x.a].kind == .FOREIGN { lnr_note(cast(s64) x.a); }
         }
     }
@@ -2119,27 +2144,28 @@ ir_build_done :: () {
 // parameters are passed on, after runtime_context. In a Linux or macOS
 // program it also goes from the C rules to those of Joy procedures.
 ir_build_entry :: (e: u32) {
+    w := cast(*Work) context.user_data;
     d := ck_decls[e].target;
     pt := ck_decls[d].ty;
     rt := ty_table[pt].ret;
     unix_c := ir_unix_c(ck_decls[e].ty);
     mode := ir_ret_mode(ck_decls[e].ty);
     ir_init_proc();
-    ir_proc = e;
-    ir_ndefers = 0;
-    ir_fail_blk = 0;
-    ir_hidden = 0;
-    ir_no_bounds = 0;
-    ir_ctx = ir_emit_in(1, .GLOBAL, .PTR, ck_rt_default, 0, 0);
-    base := ir_nstk;
-    ir_stk_push(ir_ctx);
+    w.ir_proc = e;
+    w.ir_ndefers = 0;
+    w.ir_fail_blk = 0;
+    w.ir_hidden = 0;
+    w.ir_no_bounds = 0;
+    w.ir_ctx = ir_emit_in(1, .GLOBAL, .PTR, ck_rt_default, 0, 0);
+    base := w.ir_nstk;
+    ir_stk_push(w.ir_ctx);
     index: u32 = 0;
     ir_c_params(mode, rt);
     whole: u32 = 0;     // the result, when registers return it by the rules of ir_unix_c
     if unix_c && rt != 0 && is_aggregate(rt) && mode != IR_RET_HIDDEN { whole = ir_c_temp(rt); }
     if mode == IR_RET_HIDDEN {
         hidden := ir_emit_in(1, .PARAM, .PTR, 0, 0, 0);
-        if ir_arm64_c(ck_decls[e].ty) { ir_ins[hidden].aux = IR_AUX_RESULT; }
+        if ir_arm64_c(ck_decls[e].ty) { w.ir_ins[hidden].aux = IR_AUX_RESULT; }
         ir_stk_push(hidden);
         index = 1;
     } else if ir_ret_mode(pt) == IR_RET_HIDDEN {
@@ -2160,12 +2186,12 @@ ir_build_entry :: (e: u32) {
         pv, index = ir_value_param(ck_decls[e].ty, t, index);
         ir_stk_push(pv);
     }
-    n := ir_nstk - base;
-    first := ir_nargs;
-    ir_room(*ir_arg_arena, first + n, 4);
-    for i in 0..<n { ir_args[first + i] = ir_stk[base + i]; }
-    ir_nargs += n;
-    ir_nstk = base;
+    n := w.ir_nstk - base;
+    first := w.ir_nargs;
+    ir_room(*w.ir_arg_arena, first + n, 4);
+    for i in 0..<n { w.ir_args[first + i] = w.ir_stk[base + i]; }
+    w.ir_nargs += n;
+    w.ir_nstk = base;
     v := ir_emit(.CALL, ir_ret_ty(pt), d, cast(u32) first, cast(u32) n);
     if ir_ret_ty(pt) == .NONE { v = 0; }
     if whole != 0 {

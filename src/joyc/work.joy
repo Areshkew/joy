@@ -1,0 +1,273 @@
+// work.joy: the state of a thread that makes code, from the IR of a procedure
+// to its machine code and debug data.
+//
+// Each thread has a Work of its own. The user_data of the context points to it,
+// so a procedure that needs it starts with
+//
+//     w := cast(*Work) context.user_data;
+//
+// The main thread has work_main. It is that of the default context, so also of
+// #c_abi procedures (threads.joy).
+//
+// The other globals of these files are set before code is made, and the threads
+// only read them.
+
+Work :: struct {
+    // --- ir.joy ---
+
+    ir_ins_arena: Arena;
+    ir_ins: *IrIns;
+    ir_nins: s64;
+    ir_meta_arena: Arena;   // per instruction: next, block, alias (3 u32)
+    ir_meta: *u32;
+    ir_block_arena: Arena;
+    ir_blocks: *IrBlock;
+    ir_nblocks: s64;        // blocks are 1 ..< ir_nblocks
+    ir_edge_arena: Arena;
+    ir_edges: *IrEdge;
+    ir_nedges: s64;
+    ir_phiop_arena: Arena;
+    ir_phiops: *u32;
+    ir_nphiops: s64;
+    ir_arg_arena: Arena;
+    ir_args: *u32;
+    ir_nargs: s64;
+    ir_nover: s64;          // the instructions ADDO to MULC
+    ir_inc_arena: Arena;
+    ir_incs: *IrIncomplete;
+    ir_nincs: s64;
+    ir_var_arena: Arena;
+    ir_var_ty: *IrTy;
+    ir_nvars: s64;
+    ir_stk_arena: Arena;    // a stack of u32 for the builder
+    ir_stk: *u32;
+    ir_nstk: s64;
+    ir_tmp: Arena;          // hash tables; reset per procedure
+
+    ir_cur: u32;            // the current block, 0 after a jump or return
+
+    // Current definitions of variables: (block, variable) -> value, open
+    // addressing. A key is block << 32 | variable, plus 1; 0 is empty.
+    ir_def_keys: *u64;
+    ir_def_vals: *u32;
+    ir_def_mask: s64;
+    ir_def_used: s64;
+
+    // The constants of the procedure: (type, bits) -> CONST instruction.
+    ir_k_bits: *u64;
+    ir_k_ins: *u32;
+    ir_k_mask: s64;
+    ir_k_used: s64;
+
+    ir_proc_count: s64;     // procedures built
+    ir_ins_total: s64;      // instructions made, all procedures
+
+    ir_uses_tab: [256]u8;       // ir_uses_of of each op, made by ir_init_proc
+
+    // --- ir_build.joy ---
+
+    ir_decl_val: *u32;      // per declaration: its SSA variable, or the value of its address
+    ir_decl_mem: *u8;       // per declaration: 1 if it lives in memory
+    ir_proc: u32;           // the procedure being built
+    ir_hidden: u32;         // its hidden return pointer, or 0
+    ir_ctx: u32;            // the context pointer that calls pass on now
+    ir_fail_blk: u32;
+    ir_pos_var: u32;
+    ir_loop_arena: Arena;
+    ir_loop_stack: *IrLoop;
+    ir_loop_top: s64;
+    ir_no_bounds: s64;      // inside #no_bounds_check blocks (Joy-2): no bounds checks
+    ir_wrap: s64;           // inside #wrap blocks (Joy-2): no overflow checks
+
+    ir_defer_arena: Arena;
+    ir_defers: *u32;        // pairs: the deferred statement (bit 31: under
+                            // #no_bounds_check), the context pointer then
+    ir_ndefers: s64;
+
+    ir_ret_aux: u16;        // of the procedure being built: ir_pair_aux, or 0
+    ir_c_ints: s64;         // the integer and float registers that the parameters
+    ir_c_floats: s64;       // or arguments placed so far take, or more
+
+    ir_target: u32;     // the address that the assignment being built changes (TARGET)
+
+    // --- ir_verify.joy ---
+
+    ir_verify_errors: s64;
+    ir_rpo: *u32;           // per block: its number in reverse post order, 0 for dead
+    ir_rpo_list: *u32;      // the live blocks in reverse post order
+    ir_rpo_count: s64;
+    ir_idom: *u32;
+    ir_vpos: *u32;          // per instruction: its position in its block (phis 0)
+
+    // --- ir_text.joy ---
+
+    ir_name_buf: [256]u8;
+
+    // --- cg.joy ---
+
+    cg_tmp: Arena;              // per procedure; reset for the next one
+
+    // Per value (instruction index).
+    cg_pos: *s64;               // position of its definition
+    cg_last: *s64;              // position of its last use, 0 if unused
+    cg_ext: *s64;               // cg_last extended over loops and phi writes
+    cg_extblk: *s64;            // layout index of the block of cg_ext
+    cg_ustart: *s64;            // its uses: cg_uses[cg_ustart ..< cg_ustart + cg_unum]
+    cg_unum: *s64;
+    cg_ucur: *s64;              // uses before this one are passed
+    cg_uses: *s64;
+    cg_fold: *s64;              // 1: an ADD made in the address of its one use (cg_can_fold)
+    cg_private: *s64;           // ALLOC: 1 if no pointer can point into it (cg_analyze)
+    cg_home: *s64;              // home register + 1, 0 if the value has none (cg_find_homes)
+    cg_posblk: *s64;            // per position: the layout index of its block
+    cg_share: *s64;             // ALLOC: 1 if no pointer to it outlives its uses (cg_find_private)
+    cg_vreg: *s64;              // register + 1, 0 if none
+    cg_slot: *s64;              // ALLOC: its offset from rsp; others: slot offset + 1, 0 if none
+    cg_slotnext: *s64;          // values whose slots end after the same block
+
+    // Per IR block.
+    cg_lay: *s64;               // layout index + 1, 0 if not laid out
+    cg_bstart: *s64;            // position of its phis
+    cg_bterm: *s64;             // position of its terminator
+    cg_blabel: *s64;
+
+    // Per layout index.
+    cg_order: *s64;             // the IR block
+    cg_nlay: s64;
+    cg_lend: *s64;              // loop header: layout index of the loop's last block; -1 otherwise
+    cg_lpar: *s64;              // loop header: the header of the loop around it, -1 if none
+    cg_inloop: *s64;            // the header of the innermost loop around the block, -1 if none
+    cg_bfree: *s64;             // first value whose slot is given back after this block
+    cg_home_blk: *s64;          // the home registers that hold a range in this block
+
+    cg_ncall: *s64;             // per position: calls at positions before it
+    cg_npos: s64;
+
+    cg_rval: [CG_NREG]s64;           // the value in each register, 0 if none
+    cg_rdirty: [CG_NREG]bool;        // the value is not in its slot yet
+    cg_rtop: s64;               // no register from this one up has a value
+    cg_lock: s64;               // registers the current instruction uses
+    cg_callee_used: s64;        // callee-saved registers the procedure uses
+
+    cg_free_slots: *s64;
+    cg_nfree_slots: s64;
+    cg_out_area: s64;           // bytes for the arguments of calls at [rsp]
+    cg_spill_base: s64;
+    cg_spill_top: s64;
+    cg_has_call: bool;
+    cg_objects: bool;           // the procedure has frame objects (cg_has_objects)
+    cg_max_stack_args: s64;     // the most stack slots the arguments of a call take
+    cg_cur_bterm: s64;          // position of the current block's terminator
+
+    cg_home_used: s64;          // the home registers of the procedure
+    cg_reserved: s64;           // the home registers that hold a range in the current block
+
+    cg_fail_to: s64;        // the failure block of the last search, 0 for none
+    cg_fail_edge: u32;      // the edge it found, and its index
+    cg_fail_index: s64;
+
+    cg_nref: *s64;              // per value: its operand uses (cg_tidy)
+    cg_naddr: *s64;             // per ALLOC: its uses as an address (cg_tidy)
+    cg_seen: *s64;              // per fixed address: its uses seen in the window (cg_forward)
+    cg_seen_id: *s64;           // the window cg_seen belongs to
+
+    // --- cg_pass.joy ---
+
+    cg_stub_labels: *s64;       // the stubs of the checks of the procedure
+    cg_stub_tokens: *s64;
+    cg_nstubs: s64;
+
+    // --- cg_call.joy ---
+
+    cg_param_places: *s64;      // the place of each parameter (cg_find_params)
+
+    // The counts of cg_place_next.
+    cg_place_ints: s64;
+    cg_place_floats: s64;
+    cg_place_slots: s64;
+
+    cg_mv_dst: [18]s64;
+    cg_mv_src: [18]s64;
+    cg_mv_todo: [18]bool;
+
+    cg_fused: s64;              // a compare whose flags the branch uses, or 0
+    cg_fused_cc: s64;           // its condition; with bit 0 changed it is the opposite one
+    cg_epi: s64;                // label of the epilogue
+
+    // --- cg_prog.joy ---
+
+    cg_ti_used: bool;           // a procedure other than type_info uses type_info
+
+    cg_msg: [600]u8;
+    cg_msg_len: s64;
+
+    // --- x64.joy ---
+
+    x64_all_rel32: bool;            // jmp and jcc always rel32: cg_close_gap makes them short
+
+    // --- x64_cg.joy ---
+
+    cg_param_fields: *s64;      // code offsets of the displacements of stack parameters
+    cg_param_disps: *s64;
+    cg_nparam_fields: s64;
+
+    // --- x64_unwind.joy ---
+
+    x64_unwind_arena: Arena;         // X64_Unwind array
+    x64_unwind_count: s64;
+    x64_unwind_op_arena: Arena;      // X64_UnwindOp array
+    x64_unwind_op_count: s64;
+
+    // --- arm64_cg.joy ---
+
+    a64_far: bool;              // the procedure may be too large for the field of b.cc
+
+    // --- arm64_c.joy ---
+
+    a64_c_stack: s64;           // the bytes of the stack arguments placed so far
+    a64_c_area: u32;            // the ALLOC or PARAM for them, or 0
+
+    // --- obj.joy ---
+
+    obj_code: Arena;                // the code: base[0 ..< used]
+    obj_label_arena: Arena;         // ObjLabel array
+    obj_label_count: s64;
+    obj_jump_arena: Arena;          // ObjJump array; free entries are reused
+    obj_jump_count: s64;
+    obj_jump_free: s64;
+    obj_reloc_arena: Arena;         // ObjReloc array
+    obj_reloc_count: s64;
+    obj_rel_arena: Arena;           // ObjRel array: every jump field since obj_rel_count was 0
+    obj_rel_count: s64;
+
+    // --- dbg.joy ---
+
+    dbg_lines: Arena;       // DbgLine array
+    dbg_nlines: s64;
+    dbg_procs: Arena;       // DbgProc array
+    dbg_nprocs: s64;
+    dbg_first: s64;         // the first record of the procedure being made
+
+    dbg_last_file: s64;         // the last answer of dbg_line_of: file and line index
+    dbg_last_line: s64;
+
+    // --- dbg_vars.joy ---
+
+    dbg_scope_arena: Arena; // DbgScope array; none at index 0
+    dbg_nscopes: s64;
+    dbg_var_arena: Arena;   // DbgVar array; none at index 0
+    dbg_nvars: s64;
+    dbg_proc_var_arena: Arena;      // DbgProcVars array
+    dbg_scope: s64;         // the scope of the code being built
+    dbg_scope_from: s64;    // the first scope and variable of the procedure being made
+    dbg_var_from: s64;
+
+    // --- race.joy ---
+
+    race_here: bool;        // the procedure that is built gets the calls
+    race_tok: u32;          // the token of its statement
+    race_text: u32;         // the string with the place of race_text_tok, in it
+    race_text_tok: u32;
+}
+
+work_main: Work;
