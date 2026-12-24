@@ -1,0 +1,98 @@
+// cg_part.joy: the code of each procedure as a part of its own, and the
+// program made of the parts (docs/plan/phase4.md, 4.1).
+//
+// A part is made in a Work of its own and knows nothing of the other parts.
+// What its code uses outside the procedure has a label from LABEL_PROC up
+// (obj.joy), and each field with such a label is an ObjReloc of the part.
+// cg_add_part puts a part after the code of the program so far, which is in
+// work_main, and gives those fields the labels of the program. It is called
+// in the order in which the code before it names the procedures, so the
+// program is the same no matter when a part was made.
+//
+// Code for WebAssembly has no parts: it is made in work_main.
+
+// The code of one procedure, in the arenas of work.
+CgPart :: struct {
+    work: *Work;
+    proc: s64;          // its record in dbg_procs, and with dbg_vars in dbg_proc_var_arena
+    reloc: s64;         // its relocations: reloc ..< reloc + nrelocs
+    nrelocs: s64;
+    unwind: s64;        // its first unwind record, and how many it has: 0 or 1
+    nunwind: s64;
+}
+
+work_part: Work;        // where the parts are made
+cg_part: CgPart;        // the last part made
+
+// Makes the arenas of a Work for parts, that of the context.
+cg_part_init :: (unused: s64) {
+    w := cast(*Work) context.user_data;
+    w.part = true;
+    obj_init_code();
+    x64_unwind_init();
+    dbg_init();
+    arena_init(*w.cg_tmp);
+    ir_decl_room();
+}
+
+// Makes the part of procedure d in the Work of the context, in place of the
+// part before it: cg_part.
+cg_make_part :: (d: s64) {
+    w := cast(*Work) context.user_data;
+    obj_empty_code();
+    x64_unwind_empty();
+    dbg_empty();
+    cg_build_code(d);
+    if w.dbg_nprocs != 1 { cg_internal("a part is not one procedure"); }
+    cg_part.work = w;
+    cg_part.proc = 0;
+    cg_part.reloc = 0;
+    cg_part.nrelocs = w.obj_reloc_count;
+    cg_part.unwind = 0;
+    cg_part.nunwind = w.x64_unwind_count;
+}
+
+// Adds part p to the program.
+cg_add_part :: (p: *CgPart) {
+    w := cast(*Work) context.user_data;
+    from := *(cast(*DbgProc) p.work.dbg_procs.base)[p.proc];
+    begin := cast(s64) from.begin;
+    size := cast(s64) from.end - begin;
+    shift := obj_pos() - begin;
+    obj_place(cg_proc_label(cast(s64) from.decl));
+    if w.obj_code.used + size > w.obj_code.committed { arena_commit(*w.obj_code, w.obj_code.used + size); }
+    RtlMoveMemory(*w.obj_code.base[w.obj_code.used], *p.work.obj_code.base[begin], size);
+    w.obj_code.used += size;
+    dbg_add_proc(p.work, p.proc, shift);
+    for k in 0..<p.nunwind { x64_unwind_add(p.work, p.unwind + k, shift); }
+    if p.work.cg_ti_used { w.cg_ti_used = true; }
+    w.ir_verify_errors += p.work.ir_verify_errors;
+    p.work.ir_verify_errors = 0;
+    relocs := cast(*ObjReloc) p.work.obj_reloc_arena.base;
+    for k in p.reloc..<p.reloc + p.nrelocs {
+        r := *relocs[k];
+        label := cg_program_label(r.label);
+        if r.kind == RELOC_CALL { obj_jump_to(r.pos + shift, label); } else { obj_reloc(SECT_TEXT, r.pos + shift, r.kind, label, r.addend); }
+    }
+}
+
+// The label in the program for label, which is one from LABEL_PROC up.
+cg_program_label :: (label: s64) -> s64 {
+    n := label & 0xFFFFFFFF;
+    kind := label - n;
+    if kind == LABEL_PROC { return cg_proc_label(n); }
+    if kind == LABEL_STR { return cg_str_label(n); }
+    if kind == LABEL_IMPORT { return cg_import_of(n); }
+    if kind == LABEL_STATIC { return ln_proc_label(n); }
+    if kind == LABEL_FAIL { return cg_fail_label(n); }
+    if kind == LABEL_PATH { return cg_path_label(n); }
+    if kind != LABEL_PROGRAM { cg_internal("a part refers to a label of its own"); }
+    return n;
+}
+
+// The label of the program l, as code of the program or of a part names it.
+cg_program_ref :: (l: s64) -> s64 {
+    w := cast(*Work) context.user_data;
+    if w.part { return LABEL_PROGRAM + l; }
+    return l;
+}

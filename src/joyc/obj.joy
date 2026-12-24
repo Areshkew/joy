@@ -58,6 +58,17 @@ RELOC_PAGE21 :: 3;
 RELOC_PAGEOFF12 :: 4;
 RELOC_RVA32 :: 5;
 RELOC_BRANCH26 :: 6;
+RELOC_CALL :: 7;        // only in a part: a jump field (obj_ref) for a label of the program
+
+// The labels of what the code of a part uses outside of it (cg_part.joy):
+// one of these and a number.
+LABEL_PROC :: 0x100000000;      // the code of a procedure, by its declaration
+LABEL_STR :: 0x200000000;       // the bytes of a string
+LABEL_IMPORT :: 0x300000000;    // the address of a #foreign procedure of a DLL, by its declaration
+LABEL_STATIC :: 0x400000000;    // the code of one of a static library
+LABEL_FAIL :: 0x500000000;      // the routine for failed checks of a source file
+LABEL_PATH :: 0x600000000;      // the path of a source file
+LABEL_PROGRAM :: 0x700000000;   // a label that the program has already
 
 // A jump field, for code that moves (cg_close_gap): the jump waiting
 // for label, or -1 if the label was placed; op is the length of the
@@ -106,27 +117,43 @@ obj_export_count: s64;
 
 // Empties every arena of the model and sets the counters to zero.
 obj_init :: () {
+    obj_init_code();
+    arena_init(*obj_rdata);
+    arena_init(*obj_data);
+    arena_init(*obj_lib_arena);
+    arena_init(*obj_import_arena);
+    arena_init(*obj_export_arena);
+    obj_bss_size = 0;
+    for i in 0..<SECT_COUNT { obj_max_align[i] = 16; }
+    obj_lib_count = 0;
+    obj_import_count = 0;
+    obj_export_count = 0;
+}
+
+// Makes the arenas for code, with its labels and relocations, all empty.
+obj_init_code :: () {
     w := cast(*Work) context.user_data;
     arena_init(*w.obj_code);
     arena_init(*w.obj_label_arena);
     arena_init(*w.obj_jump_arena);
     arena_init(*w.obj_reloc_arena);
     arena_init(*w.obj_rel_arena);
-    arena_init(*obj_rdata);
-    arena_init(*obj_data);
-    arena_init(*obj_lib_arena);
-    arena_init(*obj_import_arena);
-    arena_init(*obj_export_arena);
+    obj_empty_code();
+}
+
+// Empties them.
+obj_empty_code :: () {
+    w := cast(*Work) context.user_data;
+    w.obj_code.used = 0;
+    w.obj_label_arena.used = 0;
+    w.obj_jump_arena.used = 0;
+    w.obj_reloc_arena.used = 0;
+    w.obj_rel_arena.used = 0;
     w.obj_rel_count = 0;
     w.obj_label_count = 0;
     w.obj_jump_count = 0;
     w.obj_jump_free = -1;
     w.obj_reloc_count = 0;
-    obj_bss_size = 0;
-    for i in 0..<SECT_COUNT { obj_max_align[i] = 16; }
-    obj_lib_count = 0;
-    obj_import_count = 0;
-    obj_export_count = 0;
 }
 
 // Reports an internal error of the object model with message and exits
@@ -257,9 +284,13 @@ obj_place :: (label: s64) {
 // Records a jump field to code label label at the current end of the
 // code (an ObjRel). True if the label is placed: the caller writes the
 // field. Else the field waits in the label's chain, and obj_place fills
-// it in.
+// it in. In a part, a label of the program gets a relocation.
 obj_ref :: (label: s64) -> bool {
     w := cast(*Work) context.user_data;
+    if label >= LABEL_PROC {
+        obj_reloc(SECT_TEXT, w.obj_code.used, RELOC_CALL, label, 0);
+        return false;
+    }
     l := *obj_labels()[label];
     rel := cast(*ObjRel) arena_alloc(*w.obj_rel_arena, size_of(ObjRel));
     rel.field = w.obj_code.used;
@@ -268,6 +299,22 @@ obj_ref :: (label: s64) -> bool {
     rel.op = 0;
     w.obj_rel_count += 1;
     if l.sect == SECT_TEXT { return true; }
+    rel.jump = obj_wait(label, w.obj_code.used);
+    return false;
+}
+
+// Makes the jump field at code offset field one to code label label: filled in
+// now, or when the label is placed.
+obj_jump_to :: (field: s64, label: s64) {
+    l := *obj_labels()[label];
+    if l.sect == SECT_TEXT { tg_patch_rel(field, l.pos); } else { obj_wait(label, field); }
+}
+
+// Puts the jump field at code offset field in the chain of code label label,
+// which is not placed. Gives its ObjJump.
+obj_wait :: (label: s64, field: s64) -> s64 {
+    w := cast(*Work) context.user_data;
+    l := *obj_labels()[label];
     if l.sect != SECT_NONE { obj_bad("jump to a data label"); }
     j := w.obj_jump_free;
     if j >= 0 {
@@ -277,12 +324,11 @@ obj_ref :: (label: s64) -> bool {
         j = w.obj_jump_count;
         w.obj_jump_count += 1;
     }
-    rel.jump = j;
     jump := *(cast(*ObjJump) w.obj_jump_arena.base)[j];
-    jump.field = w.obj_code.used;
+    jump.field = field;
     jump.next = l.chain;
     l.chain = j;
-    return false;
+    return j;
 }
 
 // The array of all relocations, as ObjReloc records.

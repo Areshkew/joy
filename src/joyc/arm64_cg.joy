@@ -113,11 +113,15 @@ a64_lea :: (dst: s64, m: A64_Mem) {
 }
 
 // Is the address label + off a multiple of size? A label that is not placed
-// yet is one of 8 bytes (cg_type_infos, cg_trace, an import slot).
+// yet is one of 8 bytes (cg_type_infos, cg_trace, an import slot). Where a
+// string will be is not known in a part.
 a64_aligned :: (label: s64, off: s64, size: s64) -> bool {
-    l := *obj_labels()[label];
+    if label >= LABEL_STR && label < LABEL_IMPORT { return size == 1; }
     pos := off;
-    if l.sect != SECT_NONE { pos += l.pos; }
+    if label < LABEL_PROC || label >= LABEL_PROGRAM {
+        l := *(cast(*ObjLabel) work_main.obj_label_arena.base)[label & 0xFFFFFFFF];
+        if l.sect != SECT_NONE { pos += l.pos; }
+    }
     return pos % size == 0;
 }
 
@@ -147,7 +151,7 @@ a64_data_mem :: (v: s64) -> A64_Mem {
     w := cast(*Work) context.user_data;
     x := *w.ir_ins[v];
     if x.op == .STR { return A64_Mem{A64_LABEL, 0, cg_str_label(cast(s64) x.a)}; }
-    return A64_Mem{A64_LABEL, 0, cg_global_labels[cast(s64) x.a] - 1};
+    return A64_Mem{A64_LABEL, 0, cg_program_ref(cg_global_labels[cast(s64) x.a] - 1)};
 }
 
 // The place of fixed address v (cg_fixed_addr).
@@ -315,7 +319,6 @@ a64_proc_end :: (start: s64, label_mark: s64, reloc_mark: s64) -> s64 {
     }
     end := obj_pos();
     w.obj_code.used = start;
-    obj_place(cg_proc_label(cast(s64) w.ir_proc));
     a64_prologue(frame);
     size := obj_pos() - start;
     if size > A64_PROLOGUE { cg_internal("prologue size"); }
@@ -336,7 +339,7 @@ a64_prologue :: (frame: s64) {
     a64_add_ri(8, A64_FP, A64_SP, 0, false);
     if frame >= 4096 {
         a64_mov_ri(8, A64_PHI, frame);
-        a64_bl(a64_probe_label);
+        a64_bl(cg_program_ref(a64_probe_label));
         a64_sub_sp(A64_PHI);
     } else if frame > 0 {
         a64_add_ri(8, A64_SP, A64_SP, -frame, false);
@@ -487,33 +490,30 @@ a64_stack_param :: (i: s64, r: s64, off: s64) {
 }
 
 // The call of the runtime's runtime_fail for a failed check, with the path
-// of file f and the place. What comes after the call, a short place or brk,
+// of source file f and the place. What comes after the call, a short place or brk,
 // keeps its return address in the procedure, for the stack trace.
-a64_fail_call :: (f: *SrcFile, place: s64) {
+a64_fail_call :: (f: s64, place: s64) {
     short := cg_short_place(place);
     if short == 0 {
-        a64_lea(0, A64_Mem{A64_LABEL, 0, f.path_label - 1});
+        a64_lea(0, A64_Mem{A64_LABEL, 0, cg_path_label(f)});
         a64_mov_ri(8, 1, place);
         a64_bl(cg_proc_label(cast(s64) ck_rt_fail));
         a64_brk(A64_AFTER_FAIL);
         return;
     }
-    first := f.fail_label == 0;
-    if first { f.fail_label = obj_label() + 1; }
-    a64_bl(f.fail_label - 1);
+    a64_bl(cg_fail_label(f));
     a64_word(short);
-    if first { a64_fail_routine(f); }
 }
 
-// The routine of file f for failed checks (cg_short_place).
-a64_fail_routine :: (f: *SrcFile) {
-    obj_place(f.fail_label - 1);
+// The routine for failed checks of the source file with its path at label path
+// (cg_short_place).
+a64_fail_routine :: (path: s64) {
     a64_ls(true, 4, 1, A64_LR, 0);
     a64_bits(A64_UBFM, 4, 0, 1, 0, 11);
     a64_bits(A64_UBFM, 4, 1, 1, 12, 31);
     a64_lsl(1, 1, 32);
     a64_rrr(A64_ORR, 8, 1, 1, 0);
-    a64_lea(0, A64_Mem{A64_LABEL, 0, f.path_label - 1});
+    a64_lea(0, A64_Mem{A64_LABEL, 0, path});
     a64_b(cg_proc_label(cast(s64) ck_rt_fail));
 }
 
@@ -1007,7 +1007,7 @@ a64_copy :: (ma: A64_Mem, mb: A64_Mem, n: s64) {
         a64_lea(A64_PHI, ma);
         a64_lea(A64_TMP, mb);
         a64_mov_ri(8, A64_ADDR, n);
-        a64_bl(a64_copy_label);
+        a64_bl(cg_program_ref(a64_copy_label));
         return;
     }
     u := a64_piece(n);
@@ -1022,7 +1022,7 @@ a64_zero :: (m: A64_Mem, n: s64) {
     if n > A64_MOVE_MAX {
         a64_lea(A64_PHI, m);
         a64_mov_ri(8, A64_TMP, n);
-        a64_bl(a64_zero_label);
+        a64_bl(cg_program_ref(a64_zero_label));
         return;
     }
     u := a64_piece(n);
