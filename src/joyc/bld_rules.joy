@@ -1,0 +1,200 @@
+// bld_rules.joy: the rules of a project (docs/language/spec.md, 27.8).
+//
+// When build.joy declares check_program, the joyc that builds the program
+// gets "--rules build.joy" (bld.joy, bld_main). It loads that file as a module
+// of its own, after the program and the runtime, with "#run check_program();"
+// in a source file "build.joy@check_program". Like every top-level #run it runs
+// only when the program has no errors, and as the last one. The other #runs
+// of build.joy have run before configure, in the first joyc.
+//
+// The procedure asks for the declarations of the project through host calls
+// (lib/build/build.joy), which all have the kind BLD_RULES:
+//     build_declaration_count()                   how many there are
+//     build_declaration_number(i, what)           kind, line, lines, notes of i
+//     build_declaration_text(i, what, buf, size)  name, file, target, a note
+//     build_error(i, text, count)                 reports E0812 at i
+
+BLD_RULES :: 45;        // host-call kind (ct.joy); the argument count tells the calls apart
+
+rules_path: *u8;        // --rules <file>, or null
+rules_module: s64;      // the module of that file
+rules_run: u32;         // the D_RUN node "#run check_program();"
+rules_on: bool;         // it runs now
+rules_arena: Arena;
+rules_list: *RulesDecl; // the declarations of the project, by file and place
+rules_count: s64;       // 0: not collected yet
+
+RulesDecl :: struct {
+    node: u32;
+    line: u32;
+}
+
+// Whether the host call fname with nparams parameters is one of these.
+rules_is_call :: (fname: *u8, nparams: s64) -> bool {
+    if same_cstr(fname, "build_declaration_count") { return nparams == 0; }
+    if same_cstr(fname, "build_declaration_number") { return nparams == 2; }
+    if same_cstr(fname, "build_error") { return nparams == 3; }
+    return same_cstr(fname, "build_declaration_text") && nparams == 4;
+}
+
+// Loads the file of --rules as the last module. A file that is also one of
+// the program's stays in its module.
+rules_load :: () {
+    if rules_path == null { return; }
+    if module_count == MAX_MODULES {
+        write_error("joy: error: too many modules\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    m := module_count;
+    module_dirs[m] = path_full(rules_path);
+    files := src_count;
+    if !load_file(m, rules_path) { fail_read(rules_path); }
+    if src_count == files { return; }
+    module_count += 1;
+    parse_module(m);
+    import_modules(m);
+    rules_module = m;
+    f := bld_add_run(src_files[files], "@check_program", "#run check_program();\n");
+    rules_run = src_files[f].decls;
+}
+
+// Is top-level #run n one of build.joy that ran in the first joyc?
+rules_skips :: (n: u32) -> bool {
+    return rules_run != 0 && n != rules_run && cast(s64) ck_module == rules_module;
+}
+
+// Puts the declarations of the project in rules_list: those of every file
+// but the library's, the packages' and the rules' own.
+rules_collect :: () {
+    arena_init(*rules_arena);
+    rules_list = cast(*RulesDecl) rules_arena.base;
+    for i in 0..<src_count {
+        f := src_files[i];
+        if cast(s64) f.module == rules_module || pkg_display(f.path) != null || dbg_lib_path(f.path) != null { continue; }
+        line := 1;
+        from := 0;      // line is the line of this offset
+        n := f.decls;
+        while n != 0 {
+            t := ck_tok(n);
+            // A procedure literal has no name.
+            if rules_kind(n) >= 0 && token_file(t) == i && tk_kinds[t] == .NAME {
+                offset := cast(s64) tokens[t].start;
+                if offset < from {
+                    line = 1;
+                    from = 0;
+                }
+                line += rules_lines(f, from, offset);
+                from = offset;
+                arena_commit(*rules_arena, (rules_count + 1) * size_of(RulesDecl));
+                rules_list[rules_count] = RulesDecl{n, cast(u32) line};
+                rules_count += 1;
+            }
+            n = nodes[n].next;
+        }
+    }
+}
+
+// The number of line ends in file f from offset a up to offset b.
+rules_lines :: (f: *SrcFile, a: s64, b: s64) -> s64 {
+    count := 0;
+    for i in a..<b {
+        if f.text[i] == 10 { count += 1; }
+    }
+    return count;
+}
+
+// DeclarationKind of lib/build for declaration node n, or -1 for a #load,
+// #run, #if or #insert.
+rules_kind :: (n: u32) -> s64 {
+    k := nodes[n].kind;
+    if k == .D_PROC { return 0; }
+    if k == .D_STRUCT {
+        if ck_flag(n, F_UNION) { return 2; }
+        return 1;
+    }
+    if k == .D_ENUM { return 3; }
+    if k == .D_CONST { return 4; }
+    if k == .D_GLOBAL { return 5; }
+    if k == .D_LIBRARY { return 6; }
+    if k == .D_IMPORT { return 7; }
+    return -1;
+}
+
+// Host call d of check_program, with n arguments.
+rules_call :: (d: u32, v: *u64, n: s64) -> u64 {
+    if !rules_on { ir_ct_deny_here(d, ": the declarations of the program are known only in check_program of build.joy, with \"joy build\" and no input files"); }
+    if rules_list == null { rules_collect(); }
+    if n == 0 { return cast(u64) rules_count; }
+    i := cast(s64) v[0];
+    if i < 0 || i >= rules_count { ir_ct_fail(801, "this #run gives the build module a declaration that it did not make", "", ""); }
+    node := rules_list[i].node;
+    if n == 2 { return cast(u64) rules_number(rules_list[i], cast(s64) v[1]); }
+    if n == 3 {
+        len := cast(s64) v[2];
+        ir_ct_host_access(d, v[1], len, false);
+        err_quiet = false;
+        err_begin(ck_tok(node), 812);
+        err_bytes(string{cast(*u8) cast(s64) v[1], len});
+        err_finish();
+        return 0;
+    }
+    text := rules_text(node, cast(s64) v[1]);
+    m := cast(s64) v[3];
+    if m > text.count { m = text.count; }
+    if m > 0 {
+        ir_ct_host_access(d, v[2], m, true);
+        buf := cast(*u8) cast(s64) v[2];
+        for j in 0..<m { buf[j] = text[j]; }
+    }
+    return cast(u64) text.count;
+}
+
+// Number what of declaration r: 0 its kind, 1 its line, 2 the lines of its
+// body with the line of its name (1 when it has no body), 3 its notes.
+rules_number :: (r: RulesDecl, what: s64) -> s64 {
+    n := r.node;
+    if what == 0 { return rules_kind(n); }
+    if what == 1 { return cast(s64) r.line; }
+    if nodes[n].kind != .D_PROC {
+        if what == 2 { return 1; }
+        return 0;
+    }
+    if what == 2 {
+        if ck_flag(n, F_FOREIGN) || nodes[n].c == 0 { return 1; }
+        t := ck_tok(n);
+        close := cast(s64) nodes[nodes[n].c].b;
+        return 1 + rules_lines(src_files[token_file(t)], cast(s64) tokens[t].start, cast(s64) tokens[close].start);
+    }
+    count := 0;
+    for i in 0..<proc_note_count {
+        if proc_notes[i].proc == n { count += 1; }
+    }
+    return count;
+}
+
+// Text what of declaration node n: 0 its name, 1 its file with '/' between
+// folders, 2 the text after #import or #library, 3 and more its notes.
+rules_text :: (n: u32, what: s64) -> string {
+    t := ck_tok(n);
+    if what == 1 {
+        path := dbg_slashes(dbg_make_path(src_files[token_file(t)].path), #char "\\", #char "/");
+        return string{path, cstr_len(path)};
+    }
+    if what == 2 {
+        if nodes[n].kind != .D_IMPORT && nodes[n].kind != .D_LIBRARY { return ""; }
+        s := strings[tokens[t + 3].val];
+        return string{s.data, s.len};
+    }
+    if what > 2 {
+        left := what - 3;
+        t = 0;
+        for i in 0..<proc_note_count {
+            if proc_notes[i].proc != n { continue; }
+            if left == 0 { t = cast(s64) proc_notes[i].tok; }
+            left -= 1;
+        }
+        if t == 0 { return ""; }
+    }
+    nm := *names[tokens[t].val];
+    return string{nm.text, cast(s64) nm.len};
+}

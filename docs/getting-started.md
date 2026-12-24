@@ -619,6 +619,18 @@ The program gives the value when it imports the module:
 geometry :: #import "geometry" (TRACE = true);
 ```
 
+`build.joy` can also check rules that you make for your project. `check_program` runs when the program has no errors, and sees its declarations. A place that breaks a rule is a compile error:
+
+```joy
+check_program :: () {
+    for d in build.declarations() {
+        if d.kind == .PROCEDURE && d.lines > 60 {
+            build.error(d, "a procedure of more than 60 lines");
+        }
+    }
+}
+```
+
 `build.joy` cannot start programs or write files, so you can build a project that you do not trust. When a build needs more steps, write them as a normal program. This `make.joy` builds the program if its source is newer, and puts it in a folder with its other files:
 
 ```joy
