@@ -40,8 +40,8 @@ The largest square is 81.
 
 | What | Joy |
 |---|---:|
-| Time to build a program of 100,000 lines | 0.17 s |
-| Memory that this build uses | 77 MB |
+| Time to build a program of 100,000 lines | 0.16 s |
+| Memory that this build uses | 54 MB |
 | Time to build a program of a million lines | 1.4 s |
 | Size of the compiler with its library | 1.5 MB |
 | Size of a hello world program on Windows, without debug data | 13.5 KB |

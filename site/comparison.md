@@ -1,6 +1,6 @@
 # Comparison
 
-Joy next to C with tcc and eight other languages. All of them build the same two programs on the same PC, on 24 December 2026. The rows are in order of the build time of the large program. A second test, with Go, Rust and Blood, builds a million lines.
+Joy next to C with tcc and nine other languages. All of them build the same two programs on the same PC, on 24 December 2026. The rows are in order of the build time of the large program. A second test, with Go, Rust and Blood, builds a million lines.
 
 ## Build a large program
 
@@ -9,19 +9,20 @@ The program has 6,700 small functions, about 100,000 lines. Each compiler makes 
 | Compiler | Build time | Memory |
 |---|---:|---:|
 | [tcc](https://bellard.org/tcc/) (C) | 0.073 s | 14 MB |
+| **Joy** | **0.157 s** | **54 MB** |
 | [Vox](https://github.com/MrSmith33/vox) | 0.163 s | 109 MB |
-| **Joy** | **0.174 s** | **77 MB** |
-| [Onyx](https://onyxlang.io) | 0.251 s | 254 MB |
-| [D](https://dlang.org) | 0.816 s | 581 MB |
-| [C3](https://c3-lang.org) | 0.884 s | 324 MB |
-| [Go](https://go.dev) | 1.704 s | 399 MB |
-| [Odin](https://odin-lang.org) | 2.021 s | 1,359 MB |
-| [BL](https://github.com/biscuitlang/bl) | 3.137 s | 898 MB |
-| [Zig](https://ziglang.org) | 5.387 s | 1,423 MB |
+| [Onyx](https://onyxlang.io) | 0.249 s | 254 MB |
+| [D](https://dlang.org) | 0.818 s | 581 MB |
+| [C3](https://c3-lang.org) | 0.886 s | 324 MB |
+| [Go](https://go.dev) | 1.694 s | 398 MB |
+| [Odin](https://odin-lang.org) | 2.011 s | 1,359 MB |
+| [BL](https://github.com/biscuitlang/bl) | 3.150 s | 897 MB |
+| [Blood](https://blood-lang.org) | 4.715 s | 1,237 MB |
+| [Zig](https://ziglang.org) | 5.370 s | 1,423 MB |
 
 Memory is the most that all processes of the build had reserved at one time.
 
-Two days before, Joy needed 0.143 s and 60 MB. Since then a debug build of Joy also stops when a whole number gets too large for its type, and that code has to be made. tcc and Vox do not check this.
+A debug build of Joy also stops when a whole number gets too large for its type, and that code has to be made. tcc and Vox do not check this. Blood and Zig do, but the program turns it off for them, because its sums get too large on purpose. Two days before, without this check, Joy needed 0.143 s and 60 MB.
 
 ## Build a million lines
 
@@ -29,7 +30,7 @@ This project has 50 packages in a chain, 4,500 files and 1.04 million lines. It 
 
 | Compiler | From zero | After a change in the last package | After a change in the middle package | Memory |
 |---|---:|---:|---:|---:|
-| **Joy** | **1.42 s** | **1.45 s** | **1.51 s** | **563 MB** |
+| **Joy** | **1.40 s** | **1.42 s** | **1.46 s** | **541 MB** |
 | Go | 12.26 s | 0.85 s | 1.06 s | 321 MB |
 | Blood | 18.06 s | 5.39 s | 5.46 s | 3,075 MB |
 | Rust | 30.78 s | 0.46 s | 3.95 s | 426 MB |
@@ -42,9 +43,9 @@ A compiler can also only look for errors. Go has no command for this.
 |---|---:|---:|
 | Blood | 0.08 s | 0.07 s |
 | Rust | 0.30 s | 3.98 s |
-| **Joy** | **0.69 s** | **0.66 s** |
+| **Joy** | **0.64 s** | **0.62 s** |
 
-Most projects are smaller. The same test with 35,600 lines takes Joy 0.06 s from zero. After a change of one line Rust needs 0.12 s to 0.26 s, Go 0.15 s to 0.19 s, and Blood 0.35 s to 0.36 s.
+Most projects are smaller. The same test with 35,600 lines takes Joy 0.05 s from zero. After a change of one line Rust needs 0.12 s to 0.26 s, Go 0.15 s to 0.19 s, and Blood 0.35 s to 0.36 s.
 
 ## Hello world and the install
 
@@ -52,17 +53,19 @@ Most projects are smaller. The same test with 35,600 lines takes Joy 0.06 s from
 |---|---:|---:|---:|---|
 | tcc (C) | 0.009 s | 3.5 KB | 1.6 MB | nothing |
 | Vox | 0.011 s | 2.5 KB | 2.8 MB | nothing |
-| **Joy** | **0.009 s** | **23 KB** | **1.5 MB** | nothing |
-| Onyx | 0.090 s | 82 KB | 29 MB | nothing |
-| D | 0.283 s | 1,707 KB | 314 MB | nothing |
-| C3 | 0.380 s | 258 KB | 81 MB | Microsoft's SDK |
-| Go | 0.420 s | 2,388 KB | 236 MB | nothing |
-| Odin | 0.235 s | 555 KB | 482 MB | Microsoft's SDK |
+| **Joy** | **0.009 s** | **20 KB** | **1.5 MB** | nothing |
+| Onyx | 0.091 s | 82 KB | 29 MB | nothing |
+| D | 0.282 s | 1,707 KB | 314 MB | nothing |
+| C3 | 0.378 s | 258 KB | 81 MB | Microsoft's SDK |
+| Go | 0.424 s | 2,388 KB | 236 MB | nothing |
+| Odin | 0.238 s | 555 KB | 482 MB | Microsoft's SDK |
 | BL | 0.163 s | 53 KB | 254 MB | Microsoft's SDK |
-| Zig | 2.003 s | 1,918 KB | 361 MB | nothing |
+| Blood | 0.599 s | 275 KB | 208 MB | LLVM and Microsoft's SDK |
+| Zig | 1.998 s | 1,918 KB | 361 MB | nothing |
 
-- The size of the compiler is the unpacked download, with its library. The parts from Microsoft are not counted.
+- The size of the compiler is the unpacked download, with its library. The parts from Microsoft and LLVM are not counted.
 - [Odin](https://github.com/odin-lang/Odin/blob/75bf49a8166bc194b5dece13fc43caf12ee111d7/src/linker.cpp), [BL](https://github.com/biscuitlang/bl/blob/0.14.0/src/setup.c) and [C3](https://github.com/c3lang/c3c/blob/v0.8.7/src/compiler/linker.c) link with the C++ libraries and the Windows SDK of Microsoft. C3 can download them by itself.
+- Blood [needs clang, lld-link and Microsoft's libraries](https://github.com/anomalyco/blood/blob/0d07ddcf89721ce27cff19f8a346029fc0f28937/docs/windows-bootstrap.md). It calls its version for Windows experimental.
 - D [brings its own libraries](https://dlang.org/blog/2018/03/03/dmd-2-079-0-released/) and uses Microsoft's when they are installed, as on this PC.
 - Onyx [makes only WebAssembly](https://github.com/onyx-lang/onyx/blob/v2611-beta/README.md), so its program needs a WebAssembly runner. Onyx has one inside.
 
@@ -72,18 +75,18 @@ Joy has no optimizing build yet, so this table has only C next to it: tcc, which
 
 | Program | Joy | tcc | clang `-O2` |
 |---|---:|---:|---:|
-| `qoa`: packs and unpacks sound | 12.8 ms | 15.8 ms | 7.8 ms |
-| `fuzzy-match`: searches 13,164 file names | 30.8 ms | 48.6 ms | 13.6 ms |
-| `real`: many small texts, maps and lists | 16.9 ms | 5.6 ms | 5.9 ms |
+| `qoa`: packs and unpacks sound | 12.8 ms | 15.9 ms | 7.8 ms |
+| `fuzzy-match`: searches 13,164 file names | 31.2 ms | 48.7 ms | 14.0 ms |
+| `real`: many small texts, maps and lists | 16.8 ms | 5.8 ms | 5.9 ms |
 
 A debug build of Joy looks for memory that is not freed, freed twice or used after it is freed. The C builds do not. That is why `real` is slow: with `--no-debug`, which leaves these checks out, it takes 5.3 ms.
 
 ## Where the others are better
 
-- **tcc** builds more than twice as fast as Joy and uses less than a fifth of the memory. **Vox** builds a little faster than Joy.
+- **tcc** builds more than twice as fast as Joy and uses a quarter of the memory.
 - **Rust and Go** build a million lines faster than Joy after a small change, and **Blood** checks them faster.
 - **tcc** and **Vox** make a smaller hello world. Without debug data Joy's is 13.5 KB, still larger than both.
-- **C3, D, Go, Odin, BL and Zig** have an optimizing build. Joy has none, and clang's programs above show the difference.
+- **C3, D, Go, Odin, BL, Blood and Zig** have an optimizing build. Joy has none, and clang's programs above show the difference.
 - **Go and Zig** build programs for many more systems. Joy has [four](home.md).
 - **Go, D and Zig** have years of releases, large libraries and many users. Joy has no release yet.
 
@@ -98,14 +101,15 @@ A debug build of Joy looks for memory that is not freed, freed twice or used aft
 - **The programs**: a script writes the same functions in each language. Each program must print the right result, or the measurement stops.
 - **Joy's overflow check**: the sums of the large program get too large on purpose, and a debug build of Joy stops there. So the build that is timed has the check, and a second one with `--no-check overflow` prints the result. The run times of `real` are without the check for the same reason.
 - **The runs**: three rounds in a different order. In each round a compiler builds a program 10 times, or 5 times if a build takes over 1 s. The numbers are the middle values of all these builds.
-- **Between builds**: the output is deleted. The parts that a compiler keeps for all programs stay: the standard library of Go and the shared cache of Zig.
+- **Between builds**: the output is deleted. The parts that a compiler keeps for all programs stay: the standard library of Go and of Blood, and the shared cache of Zig.
 - **BL** needs the large program in four files, because it counts at most 65,535 lines in a file.
+- **Blood** has two ways to turn its overflow check off. The program uses the one that builds faster, `@overflow(wrap)`.
 - **Vox** has no option for a debug build and writes no debug data. Its two optimizing steps were turned off.
 
 | Compiler | Version | Command |
 |---|---|---|
 | tcc | 0.9.27 | `tcc -g big100k.c -o big100k.exe` |
-| Joy | commit `ef3c350` | `joy build -o big100k.exe big100k.joy` |
+| Joy | commit `e8a1927` | `joy build -o big100k.exe big100k.joy` |
 | Vox | 0.2.0, from 2022 | `vox big100k.vx --no-dce --no-inline --of big100k.exe` |
 | Onyx | 2611 beta | `onyx build --debug -o big100k.wasm big100k.onyx` |
 | D | DMD 2.114.0 | `dmd -g big100k.d -ofbig100k.exe` |
@@ -113,19 +117,20 @@ A debug build of Joy looks for memory that is not freed, freed twice or used aft
 | Go | 1.27.5 | `go build "-gcflags=all=-N -l" -o big100k.exe big100k.go` |
 | Odin | dev-2026-12 | `odin build big100k.odin -file -debug -o:none -out:big100k.exe` |
 | BL | 0.14.0 | `blc big100k.bl --output=big100k` |
+| Blood | 0.0.22, with clang 23.1.7 | `blood build --dev big100k.main -o big100k.exe` |
 | Zig | 0.17.1 | `zig build-exe big100k.zig -femit-bin=big100k.exe` |
 
 The test with a million lines ran on the same PC, with Linux in WSL 2:
 
 - **The programs**: [a script of Blood](https://github.com/anomalyco/blood-benchmarks/blob/0e90979cd3e180ba52350dc0aea21c9154237f90/benches/compile-scale/gen_matrix.py) writes them for Blood, Go and Rust, and ours writes the same for Joy. The four must print the same number after every build.
-- **The runs**: three sessions in a different order. The numbers are the middle values of 3 to 6 builds.
+- **The runs**: three sessions in a different order. The numbers are the middle values of 3 to 9 builds. Joy's sessions were run again later that day, by themselves, for a newer version of Joy.
 - **From zero** means that nothing of the program is kept. The standard library of each language is already built.
 - **Memory** is the most that one process of the build from zero used. Go and Rust start several at a time, so they need more than the table shows.
 - **Debug data**: the programs of Go, Joy and Rust have it, and that of Blood has none.
 
 | Compiler | Version | Command |
 |---|---|---|
-| Joy | commit `1cd56cc` | `joy build -o app app.joy` |
+| Joy | commit `e8a1927` | `joy build -o app app.joy` |
 | Go | 1.27.5 | `go build "-gcflags=all=-N -l" -o app ./cmd/app` |
 | Blood | 0.0.22, with clang 23.1.8 | `blood build --dev app.main -o app.out` |
 | Rust | 1.100.1 | `cargo build --bin app` |
