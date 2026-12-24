@@ -1,7 +1,7 @@
-"""The comparison program of gen_bench.py in four more languages: Onyx, Vox, BL and Capy.
+"""The comparison program of gen_bench.py in five more languages: Onyx, Vox, BL, Capy and Blood.
 
 compare.py calls write_all, which writes next to the sources of gen_bench.py:
-  joy-tools/bench-src/big100k/big100k.{onyx,vx,bl,capy}  and  joy-tools/bench-src/hello/hello.{onyx,vx,bl,capy}
+  joy-tools/bench-src/big100k/big100k.{onyx,vx,bl,capy,blood}  and  joy-tools/bench-src/hello/hello.{onyx,vx,bl,capy,blood}
 """
 
 from gen_bench import OUT, STRUCTS, make_plan
@@ -287,11 +287,78 @@ def gen_capy(plan):
     return o
 
 
+# ---------- Blood ----------
+# + and * stop the program on overflow. With @overflow(wrap) they do not, as +% and *% of Zig. It builds faster than
+# with wrapping_add and wrapping_mul.
+
+BLOOD_MAIN = """@overflow(wrap)
+priv fn run() needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{
+{body}
+}}
+
+pub fn main() -> u8 {{
+    provide {{ std.sys.SystemStdio }} {{
+        try {{
+            run()?
+            0u8
+        }} catch {{
+            std.sys.IoError {{ .. }} => 1u8
+        }}
+    }}
+}}
+"""
+
+HELLO_BLOOD = "namespace hello\n\n" + BLOOD_MAIN.format(body='    std.sys.Stdio.write_out("Hello, world!\\n")?')
+
+
+def gen_blood(plan):
+    o = ["namespace big100k", ""]
+    for k in range(STRUCTS):
+        o += [f"priv struct Pair{k} {{", "    a: u64,", "    b: u64,", "}", ""]
+    for i, f in enumerate(plan):
+        o += ["@overflow(wrap)", f"priv fn fun{i}(x: u64) -> u64 {{"]
+        if f["kind"] == "plain":
+            t = f"fun{f['j1']}(b)" if f["j1"] is not None else f"{f['c1']}u64"
+            e = f"fun{f['j2']}(a >> 3u64)" if f["j2"] is not None else f"{f['c2']}u64"
+            o += [
+                f"    let a: u64 = x * {f['mul']}u64 + {f['add']}u64",
+                f"    let b: u64 = a ^ (a >> {f['sh']}u64)",
+                f"    if (b & {f['mask']}u64) < {f['lim']}u64 {{",
+                f"        a = a + {t}",
+                "    } else {",
+                f"        a = a ^ {e}",
+                "    }",
+                f"    for i in 0u64..{f['loop']}u64 {{",
+                "        b = b * 3u64 + i",
+                "    }",
+                "    a + b",
+            ]
+        else:
+            t = f"fun{f['j1']}(s.a)" if f["j1"] is not None else f"{f['add']}u64"
+            o += [
+                f"    let s = Pair{f['st']} {{ a: x + {f['c1']}u64, b: x ^ {f['c2']}u64 }}",
+                f"    for i in 0u64..{f['loop']}u64 {{",
+                f"        s.a = s.a * {f['mul']}u64 + s.b",
+                f"        s.b = s.b ^ (s.a >> {f['sh']}u64)",
+                "    }",
+                "    if s.a > s.b {",
+                f"        s.b = s.b + {t}",
+                "    }",
+                "    s.a ^ s.b",
+            ]
+        o += ["}", ""]
+    body = ["    let sum: u64 = 0u64"]
+    body += [f"    sum = sum * 31u64 + fun{i}({i}u64)" for i in range(len(plan))]
+    body += ['    std.sys.Stdio.write_out("$sum\\n")?']
+    return o + BLOOD_MAIN.format(body="\n".join(body)).split("\n")
+
+
 def write_all():
     plan = make_plan(6700)
     bl_main, bl_parts = split_parts(gen_bl(plan))
     files = {"big100k/big100k.onyx": gen_onyx(plan), "big100k/big100k.vx": gen_vox(plan),
              "big100k/big100k.bl": bl_main, "big100k/big100k.capy": gen_capy(plan),
+             "big100k/big100k.blood": gen_blood(plan), "hello/hello.blood": [HELLO_BLOOD],
              "hello/hello.onyx": [HELLO_ONYX], "hello/hello.vx": [HELLO_VOX],
              "hello/hello.bl": [HELLO_BL], "hello/hello.capy": [HELLO_CAPY]}
     for name, lines in bl_parts.items():
