@@ -76,6 +76,7 @@
 //     557 a literal of an enum union that does not give one value by name
 //     558 wrong operator declaration      559 'x => expr' without its types
 //     560 not a parameter of the module   561 module parameter set wrongly
+//     562 a wrong #align                  563 a struct with #align passed to C by value
 //   E06xx statements
 //     601 missing return                  602 expression statement
 //     603 break/continue outside a loop   604 break/continue/return in defer
@@ -115,6 +116,7 @@
 CK_MAX_FRAME :: 4096;   // bytes of locals in one procedure (joy0.md, 6)
 CK_MAX_LOCALS :: 65536;
 CK_MAX_SIZE :: 0x7FFFFFFF;  // bytes in one type: offsets fit a 32-bit displacement
+CK_MAX_ALIGN :: 4096;   // the most that #align gives: a page, which every target has
 CK_MAX_DEPTH :: 4000;       // stack units for recursion (ck_deeper): about 1,000 levels of a + b; 64 MB stack (main.joy)
 
 F_CK_CONST :: 0x8000;
@@ -899,6 +901,47 @@ ck_resolve_proc_type :: (n: u32) -> u32 {
     return proc_type(first, ret, ck_flag(n, F_C_ABI));
 }
 
+// The alignment of what node n declares (a variable, a global, a member or a
+// struct), which needs natural without the #align it may have.
+ck_align_of :: (n: u32, natural: s64) -> s64 {
+    x := nodes[n].c;
+    while x != 0 && nodes[x].kind != .ALIGNED { x = nodes[x].next; }
+    if x == 0 { return natural; }
+    e := nodes[x].a;
+    if !ck_fold(e) { return natural; }
+    if cv_neg || cv_mag == 0 || cv_mag > CK_MAX_ALIGN || (cv_mag & (cv_mag - 1)) != 0 {
+        ck_fail(ck_tok(e), 562, "#align needs a power of two from 1 to 4096");
+        return natural;
+    }
+    if cast(s64) cv_mag < natural {
+        ck_begin(ck_tok(e), 562);
+        err_text("#align cannot give less than the type needs, ");
+        err_dec(natural);
+        err_finish();
+        return natural;
+    }
+    return cast(s64) cv_mag;
+}
+
+// The alignment of variable or global d: that of its type, or of its #align.
+ck_decl_align :: (d: u32) -> s64 {
+    if ck_decls[d].target != 0 { return cast(s64) ck_decls[d].target; }
+    return ty_table[ck_decls[d].ty].align;
+}
+
+// C compilers differ in how they pass a struct with more alignment than its
+// members need, so a procedure of type pt with the C rules has none. t: the
+// token for the error.
+ck_c_by_value :: (pt: u32, t: s64) {
+    f := ty_table[pt].fields;
+    while f != 0 && ck_complete(ty_fields[f].ty, t) && !is_raised(ty_fields[f].ty) { f = ty_fields[f].next; }
+    ty := ty_table[pt].ret;
+    if f != 0 { ty = ty_fields[f].ty; }
+    if ty != 0 && ck_complete(ty, t) && is_raised(ty) {
+        ck_fail_type(t, 563, "a value of type ", ty, " has #align and cannot be passed to C or returned from it; use a pointer");
+    }
+}
+
 // Parameters and return values cannot be fixed arrays.
 ck_value_type :: (ty: u32, t: s64, what: *u8) -> bool {
     if ty_table[ty].kind == .ARRAY {
@@ -985,6 +1028,7 @@ ck_complete_struct :: (ty: u32) {
     }
     offset: s64 = 0;
     align: s64 = 1;
+    raised := false;
     last: u32 = 0;
     m := nodes[n].a;
     while m != 0 {
@@ -1009,10 +1053,12 @@ ck_complete_struct :: (ty: u32) {
         f := ty_new_field(mname, mt, ck_tok(m));
         if ck_flag(m, F_USING) && !ck_using_member(m, f, mt) { return; }
         if nodes[m].a != 0 && !ck_member_default(ty, f, nodes[m].a) { return; }
+        own := ck_align_of(m, ty_table[mt].align);
+        if own > ty_table[mt].align || is_raised(mt) { raised = true; }
         if ty_table[ty].is_union {
             if ty_table[mt].size > offset { offset = ty_table[mt].size; }
         } else {
-            offset = round_up(offset, ty_table[mt].align);
+            offset = round_up(offset, own);
             ty_fields[f].offset = offset;
             offset += ty_table[mt].size;
         }
@@ -1020,13 +1066,15 @@ ck_complete_struct :: (ty: u32) {
             ck_fail_too_big(ck_tok(m));
             return;
         }
-        if ty_table[mt].align > align { align = ty_table[mt].align; }
+        if own > align { align = own; }
         if last == 0 { ty_table[ty].fields = f; } else { ty_fields[last].next = f; }
         last = f;
         m = nodes[m].next;
     }
-    ty_table[ty].size = round_up(offset, align);
-    ty_table[ty].align = align;
+    all := ck_align_of(n, align);
+    ty_table[ty].raised = raised || all > align;
+    ty_table[ty].size = round_up(offset, all);
+    ty_table[ty].align = all;
     if ty_table[ty].size > CK_MAX_SIZE { ck_fail_too_big(ck_tok(n)); }
 }
 
@@ -1069,7 +1117,9 @@ ck_complete_tagged :: (ty: u32) {
             ty_fields[last].next = f;
             last = f;
             if ty_table[mt].size > size { size = ty_table[mt].size; }
-            if ty_table[mt].align > align { align = ty_table[mt].align; }
+            own := ck_align_of(m, ty_table[mt].align);
+            if own > ty_table[mt].align || is_raised(mt) { ty_table[ty].raised = true; }
+            if own > align { align = own; }
         }
         m = nodes[m].next;
     }
@@ -1114,6 +1164,9 @@ ck_tagged_sizes :: (ty: u32, tag: u32, count: s64, size: s64, align: s64) {
     ty_table[tag].align = tag_size;
     all := align;
     if tag_size > all { all = tag_size; }
+    own := ck_align_of(ck_decls[ty_table[ty].decl].node, all);
+    if own > all { ty_table[ty].raised = true; }
+    all = own;
     start := round_up(tag_size, align);
     f := ty_fields[ty_table[ty].fields].next;
     while f != 0 {
@@ -2127,6 +2180,7 @@ ck_check_global :: (d: u32) {
         if ty == 0 { ty = got; }
         if !ck_expect_type(a, got, ty) { return; }
     }
+    ck_decls[d].target = cast(u32) ck_align_of(n, ty_table[ty].align);
     ck_decls[d].ty = ty;
     ck_decls[d].state = 2;
 }
@@ -2190,6 +2244,7 @@ ck_signature_now :: (d: u32) {
     ret, ok := ck_signature_returns(n, foreign);
     if !ok { return; }
     ck_decls[d].ty = proc_type(first, ret, foreign || ck_flag(n, F_C_ABI));
+    if ty_table[ck_decls[d].ty].c_abi { ck_c_by_value(ck_decls[d].ty, ck_tok(n)); }
     if ck_decls[d].kind == .FOREIGN {
         lib_node := nodes[n].c;
         lib := ck_lookup(ck_nm(lib_node));

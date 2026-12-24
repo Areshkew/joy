@@ -69,6 +69,7 @@ Some C types have another size on another system, such as `long`. So make one fi
 | A struct whose members the header does not give | A struct with the member `opaque`, for use through a pointer |
 | Bit fields | Integers `bits1`, `bits2` and so on, with a comment that says which bits are which |
 | A member of a packed struct that Joy cannot put there | An array of its bytes |
+| A struct with `_Alignas`, `__declspec(align(n))` or `aligned` | A struct with `#align n`, for use through a pointer |
 | `enum` | A name for its integer type, and a constant for each value |
 | `#define` with a constant value | A constant |
 | `...` at the end of the parameters | `args: ..Any` |

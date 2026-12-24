@@ -64,6 +64,7 @@ There is no release yet, and the language may still change.
 
 ## News
 
+- **24 December 2026**: the [library](../lib/std/README.md) has `exp`, `log`, `pow`, `sin`, `cos`, `tan` and `atan2`. They give the same bits on every system.
 - **24 December 2026**: Joy builds programs for Linux on arm64, and the compiler runs there.
 - **24 December 2026**: a `for` loop can go over [your own structs](../docs/getting-started.md), and over a map or a set.
 - **24 December 2026**: the [comparison](comparison.md) has a program of a million lines. Joy builds it in 1.4 seconds.

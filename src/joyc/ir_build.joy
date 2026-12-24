@@ -413,8 +413,16 @@ ir_mark_root :: (n: u32) {
 
 // Makes a frame object (ALLOC in the entry block) for checker type
 // t. Returns its address.
-ir_temp :: (t: u32) -> u32 {
-    return ir_emit_in(1, .ALLOC, .PTR, cast(u32) ty_table[t].size, cast(u32) ty_table[t].align, 0);
+ir_temp :: (t: u32) -> u32 { return ir_frame(ty_table[t].size, ty_table[t].align); }
+
+// The same for size bytes at a multiple of align. A frame is only sure to
+// be at a multiple of 8. For more (#align), the object gets extra bytes, and
+// its address is the last good one in it.
+ir_frame :: (size: s64, align: s64) -> u32 {
+    if align <= 8 { return ir_emit_in(1, .ALLOC, .PTR, cast(u32) size, cast(u32) align, 0); }
+    all := ir_emit_in(1, .ALLOC, .PTR, cast(u32) (size + align - 8), 8, 0);
+    last := ir_emit(.BITS, .I64, ir_ptr_add(all, align - 8), 0, 0);
+    return ir_emit(.BITS, .PTR, ir_emit2(.AND, .I64, last, ir_const(.I64, cast(u64) -align)), 0, 0);
 }
 
 // Loads a value of IR type t from address p.
@@ -503,7 +511,7 @@ ir_declare :: (d: u32) {
     t := ck_decls[d].ty;
     if is_aggregate(t) || ir_decl_mem[d] != 0 || dbg_vars {
         ir_decl_mem[d] = 1;
-        ir_decl_val[d] = ir_temp(t);
+        ir_decl_val[d] = ir_frame(ty_table[t].size, ck_decl_align(d));
         if dbg_vars { ir_describe(d); }
     } else {
         ir_decl_val[d] = ir_new_var(ir_ty_of(t));
@@ -930,14 +938,18 @@ ir_agg :: (e: u32) -> u32 {
 
 // The value of a #run of aggregate type (ct.joy): its bytes are string
 // node_ref[e]. A slice gets its data from them; the count follows from
-// their length.
+// their length. The bytes are at any address, so a type with #align gets a
+// copy.
 ir_blob :: (e: u32) -> u32 {
     t := node_type[e];
     s := node_ref[e];
     p := ir_emit(.STR, .PTR, s, 0, 0);
     if ty_table[t].kind != .SLICE {
         ti_mark_bytes(t, strings[s].data);
-        return p;
+        if !is_raised(t) { return p; }
+        copy := ir_temp(t);
+        ir_emit(.COPY, .NONE, copy, p, cast(u32) ty_table[t].size);
+        return copy;
     }
     ti_mark_elems(ty_table[t].elem, []u8{strings[s].data, strings[s].len});
     r := ir_temp(t);
@@ -1274,8 +1286,13 @@ ir_call_arg :: (arg: u32, arg_ty: u32, unix_c: bool) -> u32 {
     }
     // The ABI wants the caller's copy 16-byte aligned (cg_find_private uses
     // the aux).
-    copy := ir_emit_in(1, .ALLOC, .PTR, cast(u32) ty_table[arg_ty].size, 16, 0);
-    ir_ins[cast(s64) copy].aux = IR_AUX_COPY;
+    copy: u32 = 0;
+    if ty_table[arg_ty].align > 16 {
+        copy = ir_temp(arg_ty);
+    } else {
+        copy = ir_emit_in(1, .ALLOC, .PTR, cast(u32) ty_table[arg_ty].size, 16, 0);
+        ir_ins[cast(s64) copy].aux = IR_AUX_COPY;
+    }
     ir_store_expr(copy, arg, arg_ty);
     return copy;
 }
@@ -1419,7 +1436,7 @@ ir_run_defers :: (mark: s64) {
 ir_with :: (s: u32) {
     ct := ck_decls[ck_rt_context].ty;
     size := ty_table[ct].size;
-    copy := ir_emit_in(1, .ALLOC, .PTR, cast(u32) size, cast(u32) ty_table[ct].align, 0);
+    copy := ir_temp(ct);
     ir_emit(.COPY, .NONE, copy, ir_ctx, cast(u32) size);
     m := nodes[s].a;
     while m != 0 {
