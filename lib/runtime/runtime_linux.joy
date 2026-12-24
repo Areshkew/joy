@@ -80,7 +80,15 @@ rt_lock :: (lock: **u8) {
     while rt_swap(lock, 1) != 0 { rt_sched_yield(); }
 }
 
-rt_unlock :: (lock: **u8) { lock.* = null; }
+rt_unlock :: (lock: **u8) {
+    // On arm64 other threads may see a plain store before the ones it follows.
+    #if TARGET_ARCH == .ARM64 {
+        if #is_compile_time { return; }
+        rt_swap(lock, 0);
+    } else {
+        lock.* = null;
+    }
+}
 
 // --- Crashes (docs/plan/joyc-abi-debug.md) ---
 
@@ -106,8 +114,8 @@ rt_crash_stack: [32768]u8;      // the handler's stack, as the program's may be 
 // Run first by the start code of a static program, which Linux loads at any
 // address: adds that address to each address in the constants and globals, and
 // makes the constants read only. table is from joyc (elf.joy, elf_self_fill):
-// its own place in the image, the place and size of the pages of the constants,
-// the number of addresses, and the place of each. Until this is done the code
+// its own place in the image, the start of the constants and the end of their
+// pages, the number of addresses, and the place of each. Until this is done the code
 // cannot use a constant or global that holds an address.
 runtime_relocate :: (table: *u32) #c_abi {
     image := cast(u64) cast(s64) table - cast(u64) table[0];
@@ -115,7 +123,13 @@ runtime_relocate :: (table: *u32) #c_abi {
         p := cast(*u64) cast(s64) (image + cast(u64) table[4 + i]);
         p.* += image;
     }
-    rt_mprotect(cast(*u8) cast(s64) (image + cast(u64) table[1]), cast(s64) table[2], 1);
+    // The kernel takes only an address where one of its pages starts: 4, 16 or 64 KB.
+    page: u64 = 4096;
+    while page <= RT_PAGE {
+        start := cast(u64) table[1] & ~(page - 1);
+        if rt_mprotect(cast(*u8) cast(s64) (image + start), cast(s64) (cast(u64) table[2] - start), 1) == 0 { return; }
+        page *= 4;
+    }
 }
 
 // Writes the stack trace from the caller on standard error: a line
