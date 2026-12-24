@@ -224,7 +224,7 @@ is_decl_start :: (t: s64, local: bool) -> bool {
     if offset > 0 && ps_text[offset - 1] != 10 { return false; }
     k := tk_kinds[t];
     if k == .LOAD { return true; }
-    if k == .RUN || k == .STATIC_IF || k == .INSERT || k == .PRIVATE || k == .MODULE_PARAM { return !local; }
+    if k == .RUN || k == .STATIC_IF || k == .INSERT || k == .PRIVATE || k == .MODULE_PARAM || k == .ADD_CONTEXT { return !local; }
     if k != .NAME { return false; }
     k1 := tk_kinds[t + 1];
     if at_operator(t) { return true; }
@@ -351,7 +351,8 @@ parse_top_level :: () -> u32 {
     return d;
 }
 
-// One top level declaration: #load, #run, #if, #insert, #param, or a name
+// One top level declaration: #load, #run, #if, #insert, #param,
+// #add_context, or a name
 // followed by '::' (a constant, procedure, struct, enum or library),
 // ':' or ':=' (a global), or an operator. Gives 0 after an error.
 parse_top_level_one :: () -> u32 {
@@ -377,6 +378,7 @@ parse_top_level_one :: () -> u32 {
         return n;
     }
     if at(.MODULE_PARAM) { return parse_module_param(); }
+    if at(.ADD_CONTEXT) { return parse_add_context(); }
     name := expect_kind(.NAME, "a declaration");
     if at(.COLON2) {
         advance();
@@ -418,6 +420,26 @@ parse_module_param :: () -> u32 {
         return 0;
     }
     nodes[n].flags = nodes[n].flags | F_PARAM;
+    return n;
+}
+
+// "#add_context NAME :: struct { ... }" (Joy-2): a struct whose members the
+// module adds to the context.
+parse_add_context :: () -> u32 {
+    t := advance();
+    name := expect_kind(.NAME, "the name of a struct after #add_context");
+    if ps_failed { return 0; }
+    n: u32 = 0;
+    if at(.COLON2) {
+        advance();
+        n = parse_top_value(name);
+        if ps_failed { return 0; }
+    }
+    if n == 0 || nodes[n].kind != .D_STRUCT || nodes[n].b != 0 || (nodes[n].flags & F_UNION) != 0 {
+        ps_error(t, 209, "#add_context needs a struct without parameters, as in '#add_context Settings :: struct { depth: s64; }'");
+        return 0;
+    }
+    nodes[n].flags = nodes[n].flags | F_CONTEXT;
     return n;
 }
 
@@ -1339,7 +1361,8 @@ parse_static_if :: () -> u32 {
     return n;
 }
 
-// with_context { name = value; ... } { body }: a NAMED node per member.
+// with_context { name = value; module.name = value; ... } { body }: a NAMED
+// node per member.
 parse_with :: () -> u32 {
     n := new_node(.S_WITH, advance());
     expect(.LBRACE);
@@ -1347,7 +1370,14 @@ parse_with :: () -> u32 {
     last: u32 = 0;
     while !at(.RBRACE) && !ps_failed {
         t := expect_kind(.NAME, "a member of Context or '}'");
+        module: u32 = 0;
+        if at(.DOT) {
+            advance();
+            module = new_node(.NAME, t);
+            t = expect_kind(.NAME, "a member that the module adds to the context");
+        }
         m := new_node(.NAMED, t);
+        nodes[m].b = module;
         expect(.ASSIGN);
         nodes[m].a = parse_expression(1);
         expect(.SEMI);

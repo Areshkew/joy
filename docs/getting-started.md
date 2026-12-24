@@ -328,7 +328,7 @@ leak: 1 blocks, 8 bytes not freed
 
 `joy build --no-debug` makes a smaller and faster program without this report, for other people to use. When it fails it still says where. With `--no-trace` it does not.
 
-Procedures get their allocator from the `context`, a value that every call passes on. Section 20 of `language/spec.md` shows how to use another allocator for a part of the program.
+Procedures get their allocator from the `context`, a value that every call passes on. Section 20 of `language/spec.md` shows how to use another allocator for a part of the program, and how a module adds members of its own to the context.
 
 ## Code that runs at compile time
 

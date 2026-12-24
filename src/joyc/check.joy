@@ -42,7 +42,7 @@
 //     419 constant depends on itself      421 locals over 4096 bytes
 //     422 aggregate global initialized    423 global initial value
 //     424 member default value            425 default value in a union
-//     426 using on a wrong type
+//     426 using on a wrong type           428 second #add_context
 //   E05xx types and expressions
 //     501 wrong type                      502 bad array size
 //     503 fixed array parameter/return    505 enum base type
@@ -228,6 +228,7 @@ ck_name_race_checks: u32;
 // Declarations of the runtime module (load.joy) that joyc itself uses.
 ck_rt_context: u32;     // the struct Context
 ck_rt_default: u32;     // the global runtime_context, the default context
+ck_ctx_decls: [MAX_MODULES]u32;     // per module: its #add_context struct, or 0
 ck_rt_init: u32;        // runtime_init, run by the start code before main
 ck_rt_location: u32;    // the struct SourceLocation, the type of #caller_location
 ck_rt_any: u32;         // the struct Any (F_CK_ANY)
@@ -596,6 +597,91 @@ ck_context_type :: (t: s64) -> u32 {
     return ty;
 }
 
+// Declaration d is the #add_context struct of its module, which may have
+// one. After a second one the context has an error, so its uses give none.
+ck_ctx_declare :: (d: u32) {
+    m := cast(s64) ck_module;
+    old := ck_ctx_decls[m];
+    ck_ctx_decls[m] = d;
+    if old == 0 { return; }
+    // The token before the name is #add_context.
+    ck_begin(ck_tok(ck_decls[d].node) - 1, 428);
+    err_text("a module has one #add_context; the first is at ");
+    ck_pos(ck_tok(ck_decls[old].node) - 1);
+    err_finish();
+}
+
+// Puts the #add_context struct of each module after the runtime's members
+// of Context ty, one member per module (spec.md, 20.9).
+ck_ctx_lay_out :: (ty: u32) {
+    c := *ty_table[ty];
+    last := c.fields;
+    while ty_fields[last].next != 0 { last = ty_fields[last].next; }
+    offset := c.size;
+    for m in 0..<module_count {
+        d := ck_ctx_decls[m];
+        if d == 0 { continue; }
+        t := ck_tok(ck_decls[d].node);
+        mt := ck_decl_type(d);
+        ck_chain_push(ty, t);
+        ok := ck_complete(mt, t);
+        ck_chain_n -= 1;
+        if !ok || !ck_ctx_names_free(ty, mt) { return; }
+        f := ty_new_field(ck_ctx_name(m), mt, t);
+        offset = round_up(offset, ty_table[mt].align);
+        ty_fields[f].offset = offset;
+        offset += ty_table[mt].size;
+        if ty_table[mt].align > c.align { c.align = ty_table[mt].align; }
+        ty_fields[last].next = f;
+        last = f;
+    }
+    c.size = round_up(offset, c.align);
+    if c.size > CK_MAX_SIZE { ck_fail_too_big(ck_tok(ck_decls[c.decl].node)); }
+}
+
+// Does no member of #add_context struct mt have the name of a member of
+// Context ty? Otherwise E0410.
+ck_ctx_names_free :: (ty: u32, mt: u32) -> bool {
+    f := ty_table[mt].fields;
+    while f != 0 {
+        if ck_find_field(ty_table[ty].fields, ty_fields[f].name) != 0 {
+            ck_fail_name(cast(s64) ty_fields[f].tok, 410, "struct 'Context' already has a member '", ty_fields[f].name, "'");
+            return false;
+        }
+        f = ty_fields[f].next;
+    }
+    return true;
+}
+
+// The name of the member of Context for module m, as print shows it:
+// "module " and its folder, a name that no program can write.
+ck_ctx_name :: (m: s64) -> u32 {
+    dir: *u8 = "program";
+    if m != 0 { dir = module_dirs[m]; }
+    n := cstr_len(dir);
+    while n > 0 && dir[n - 1] != #char "/" && dir[n - 1] != #char "\\" { n -= 1; }
+    text := pkg_cat("module ", *dir[n]);
+    return intern(text, cstr_len(text));
+}
+
+// The member of Context for the #add_context struct of module m, or 0 if it
+// has none or the code being checked may not use it.
+ck_ctx_field :: (m: s64) -> u32 {
+    d := ck_ctx_decls[m];
+    if d == 0 || !ck_visible_file(d) { return 0; }
+    f := ty_table[ck_decls[ck_rt_context].ty].fields;
+    while f != 0 && ty_fields[f].ty != ck_decls[d].ty { f = ty_fields[f].next; }
+    return f;
+}
+
+// The same for the module that this one imports as name, or 0. An #import
+// is never in an #if, so it waits for none.
+ck_ctx_import :: (name: u32) -> u32 {
+    d := ck_scope_vals[ck_scope_slot(ck_scope_key(ck_module, name))];
+    if d == 0 || ck_decls[d].kind != .MODULE || !ck_visible(d) { return 0; }
+    return ck_ctx_field(cast(s64) ck_decls[d].target);
+}
+
 // Is declaration d the C entry of a Joy procedure (made by ck_c_entry)?
 ck_is_entry :: (d: u32) -> bool {
     return ck_decls[d].kind == .PROC && node_ref[ck_decls[d].node] != d;
@@ -859,6 +945,7 @@ ck_complete :: (ty: u32, t: s64) -> bool {
     if ty_table[ty].is_tagged { ck_complete_tagged(ty); }
     else if k == .STRUCT { ck_complete_struct(ty); }
     else { ck_complete_enum(ty); }
+    if d == ck_rt_context && dd.state == 1 { ck_ctx_lay_out(ty); }
     if dd.state == 1 { dd.state = 2; }
     ck_poly_types = poly_types;
     ck_depth -= 3;
@@ -1194,8 +1281,14 @@ ck_type_has :: (ty: u32, name: u32, depth: s64, t: s64) -> bool {
 }
 
 // The "using" member of struct st through which it has a member called
-// name, or 0. Two such members are E0546; then ck_silent is set.
+// name, or 0. Two such members are E0546; then ck_silent is set. In Context
+// the #add_context struct of the module is such a member.
 ck_using_way :: (st: u32, name: u32, depth: s64, t: s64) -> u32 {
+    if ty_table[st].decl == ck_rt_context {
+        own := ck_ctx_field(cast(s64) ck_module);
+        if own != 0 && !ck_type_has(ty_fields[own].ty, name, depth, t) { own = 0; }
+        return own;
+    }
     found: u32 = 0;
     f := ty_table[st].fields;
     while f != 0 && !ck_silent {
@@ -1785,6 +1878,7 @@ ck_add_top_decl :: (n: u32) {
     if ck_operator_of(n) != .EOF { ck_overload_set(slot, d); }
     ck_scope_used += 1;
     if ck_scope_used * 2 > ck_scope_mask + 1 { ck_scope_grow(); }
+    if k == .D_STRUCT && ck_flag(n, F_CONTEXT) { ck_ctx_declare(d); }
 }
 
 // Doubles the table of top-level names; #if and #insert add names.
