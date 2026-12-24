@@ -1,5 +1,5 @@
 // check_oper.joy: operators for structs (Joy-2; docs/language/spec.md,
-// 28.15 to 28.19).
+// 28.15 to 28.21).
 //
 // "operator + :: (a: V, b: V) -> V { ... }" is a procedure whose name,
 // "operator +", no program can write (parse_operator). Its declarations in
@@ -18,8 +18,11 @@
 //   a[i]       operator [](*a, i).*
 //   a += b     a = operator +(a, b), where the a in the call is a TARGET
 //              node: the place of the assignment, computed once.
-// The callee of such a call is a NAME whose token is the operator, which
-// has no name (ck_nm gives 0).
+//   for x in v state := operator for(*v), and before each pass
+//              x, more := operator for(*state). When the first of these
+//              gives x and more itself, v is the state (ck_operator_loop).
+// The callee of such a call is a NAME whose token is the operator, or the
+// 'for' of a loop, and so no name.
 
 // The operator whose declaration decides comparison op: '==' for '!=',
 // and '<' for '>', '<=' and '>='. Any other op is its own.
@@ -47,7 +50,7 @@ ck_operator_set :: (ty: u32, op: Tk) -> u32 {
 // Is e a call that an operator became? It is checked already.
 ck_is_operator_call :: (e: u32) -> bool {
     callee := nodes[e].a;
-    return nodes[callee].kind == .NAME && ck_nm(callee) == 0;
+    return nodes[callee].kind == .NAME && tk_kinds[ck_tok(callee)] != .NAME;
 }
 
 // The operands of binary expression e, whose operator is or follows from
@@ -159,6 +162,64 @@ ck_operator_assign :: (s: u32, ty: u32) {
     ck_expect(value, ty);
 }
 
+// The calls for loop s over a value of struct type ty. S_FOR's b becomes
+// the call that gives the next value, or two values, and whether there was
+// one. After it (next) comes the call that makes the state of the loop, if
+// the value is not the state. The argument of both is the address of a
+// TARGET node. Returns the tuple type of what b gives, or ty_err.
+ck_operator_loop :: (s: u32, ty: u32) -> u32 {
+    start: u32 = 0;
+    state := ty;
+    a := ck_tok(nodes[s].a);
+    set := ck_operator_set(ty, .FOR);
+    if set == 0 {
+        ck_fail_type(a, 616, "for needs a slice, an array, a range or a struct with 'operator for', got ", ty, "");
+        return ty_err;
+    }
+    while set != 0 {
+        place := new_node(.TARGET, ck_tok(s));
+        p := new_node(.UNARY, ck_tok(s));
+        call := new_node(.CALL, ck_tok(s));
+        ck_nodes_room();
+        node_type[place] = state;
+        nodes[p].op = .STAR;
+        nodes[p].a = place;
+        node_type[p] = pointer_to(state);
+        r := ck_operator_call(call, p, set, 0);
+        if r == ty_err { return ty_err; }
+        if ty_table[r].kind == .TUPLE {
+            nodes[call].next = start;
+            nodes[s].b = call;
+            return r;
+        }
+        set = 0;
+        if start == 0 { set = ck_operator_set(r, .FOR); }
+        start = call;
+        state = r;
+    }
+    ck_fail_type(a, 558, "the state of this loop needs an 'operator for' that gives the next value and a bool, and there is none for ", state, "");
+    return ty_err;
+}
+
+// Loop s over a value of struct type ty: its variables have the types of
+// the values that ck_operator_loop's call gives. With one value, a second
+// variable counts the passes.
+ck_for_own :: (s: u32, ty: u32) {
+    r := ck_operator_loop(s, ty);
+    if r == ty_err { return; }
+    var_tok := for_var_tok(s);
+    if ck_flag(s, F_FOR_PTR) || ck_flag(s, F_FOR_REV) {
+        ck_fail(var_tok - 1, 625, "'for *x' and 'for < x' go over a slice or an array, not over a struct");
+        return;
+    }
+    f := ty_table[r].fields;
+    node_ref[s] = ck_declare_local(tokens[var_tok].val, var_tok, ty_fields[f].ty);
+    if ck_silent || !ck_flag(s, F_INDEX) { return; }
+    second := ty_s64;
+    if ty_table[r].count == 3 { second = ty_fields[ty_fields[f].next].ty; }
+    ck_declare_local(tokens[var_tok + 2].val, var_tok + 2, second);
+}
+
 // Checks the signature of declaration d, which is just made and declares
 // operator op. False after error E0558.
 ck_operator_rules :: (d: u32, op: Tk) -> bool {
@@ -172,6 +233,8 @@ ck_operator_rules :: (d: u32, op: Tk) -> bool {
     pt := *ty_table[ck_decls[d].ty];
     if op == .MINUS {
         if pt.count != 1 && pt.count != 2 { return ck_fail_rule(n, "'operator -' has one or two parameters"); }
+    } else if op == .FOR {
+        if pt.count != 1 { return ck_fail_rule(n, "'operator for' has one parameter"); }
     } else if pt.count != 2 {
         return ck_fail_rule(n, "this operator has two parameters");
     }
@@ -179,7 +242,7 @@ ck_operator_rules :: (d: u32, op: Tk) -> bool {
     f := pt.fields;
     while f != 0 {
         ty := ty_fields[f].ty;
-        if op == .LBRACKET {
+        if op == .LBRACKET || op == .FOR {
             f = 0;
             if ty_table[ty].kind == .POINTER { ty = ty_table[ty].elem; } else { ty = 0; }
         } else {
@@ -192,6 +255,11 @@ ck_operator_rules :: (d: u32, op: Tk) -> bool {
         if ty_table[pt.ret].kind != .POINTER { return ck_fail_rule(n, "'operator []' must return a pointer to the element"); }
         return true;
     }
+    if op == .FOR {
+        if !own { return ck_fail_rule(n, "the parameter of 'operator for' must be a pointer to a struct of this module"); }
+        if !ck_loop_result(pt.ret) { return ck_fail_rule(n, "'operator for' must return a struct, the state of the loop, or one or two values and a bool"); }
+        return true;
+    }
     if !own { return ck_fail_rule(n, "an operator needs a parameter whose type is a struct of this module"); }
     if op == .EQ || op == .LT {
         if pt.ret != ty_bool { return ck_fail_rule(n, "'operator ==' and 'operator <' must return bool"); }
@@ -199,6 +267,15 @@ ck_operator_rules :: (d: u32, op: Tk) -> bool {
         return ck_fail_rule(n, "an operator must return one value");
     }
     return true;
+}
+
+// May an "operator for" return type ret: a struct, or one or two values
+// and a bool?
+ck_loop_result :: (ret: u32) -> bool {
+    if ty_table[ret].kind != .TUPLE { return ty_table[ret].kind == .STRUCT; }
+    f := ty_table[ret].fields;
+    while ty_fields[f].next != 0 { f = ty_fields[f].next; }
+    return ty_fields[f].ty == ty_bool && ty_table[ret].count <= 3;
 }
 
 // Reports error E0558 at node n and gives false.

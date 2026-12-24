@@ -231,6 +231,8 @@ A hash table from keys to values that keeps the order keys were added.
 | `remove` | Removes a key and says whether it was there. | `map.remove(*m, "a")` |
 | `reset` | Makes a map empty, keeping its memory. | `map.reset(*m)` |
 | `free_map` | Frees a map's memory. | `map.free_map(*m)` |
+| `operator for` | Goes over the entries of a map. | `for key, value in m { print("% %\n", key, value); }` |
+| `MapLoop` | The state of such a loop. | `s := map.MapLoop(string, s64){*m, 0};` |
 | `key_hash` (string) | Hashes a string key with FNV-1a. | `map.key_hash("x")` |
 | `key_hash` (other) | Hashes another key by its bytes with FNV-1a. | `map.key_hash(42)` |
 | `key_equal` (string) | Compares string keys by their bytes. | `map.key_equal("x", "x")` |
@@ -399,6 +401,8 @@ A set of items that keeps the order they were added.
 | `remove` | Removes an item and says whether it was there. | `set.remove(*s, "x")` |
 | `reset` | Makes a set empty, keeping its memory. | `set.reset(*s)` |
 | `free_set` | Frees a set's memory. | `set.free_set(*s)` |
+| `operator for` | Goes over the items of a set. | `for x in s { print("%\n", x); }` |
+| `SetLoop` | The state of such a loop. | `l := set.SetLoop(string){*s, 0};` |
 
 ## sort
 

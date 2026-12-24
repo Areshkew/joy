@@ -184,6 +184,31 @@ main :: () -> s64 {
 
 The operators you can declare are `+` `-` `*` `/` `==` `<` and `[]`. `!=`, `>`, `<=`, `>=`, `+=` and the like follow from them.
 
+`operator for` tells a `for` loop how to go over a struct. It gives the next value, and `false` at the end:
+
+```joy
+Down :: struct { n: s64; }
+
+operator for :: (d: *Down) -> s64, bool {
+    if d.n == 0 { return 0, false; }
+    d.n -= 1;
+    return d.n + 1, true;
+}
+
+main :: () -> s64 {
+    for x in (Down{3}) { print("%\n", x); }
+    return 0;
+}
+```
+
+```text
+3
+2
+1
+```
+
+`std/map` and `std/set` have one too: `for key, value in m` and `for x in s`.
+
 ## Arrays and slices
 
 ```joy
