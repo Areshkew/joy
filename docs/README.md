@@ -2,7 +2,7 @@
 
 Joy is an open-source (MIT) systems language like Jai. It compiles to small native programs, runs code at compile time, and its compiler is written in Joy.
 
-It builds programs for Windows x64, Linux x64 and WebAssembly (WASI and the browser). macOS arm64 is being tested now. The compiler runs on Windows and Linux. There is no release yet, and the language may still change.
+It builds programs for Windows x64, Linux x64, macOS arm64 and WebAssembly (WASI and the browser). The compiler runs on Windows, Linux and macOS. There is no release yet, and the language may still change.
 
 The website is https://joy.areshk.dev.
 
@@ -14,7 +14,11 @@ Clone the repository and run this in its folder, on Windows in Git Bash. It need
 bash .github/setup.sh
 ```
 
-The compiler is then `build/joyc/joyc.exe`, or `build/joyc/joyc` on Linux.
+The compiler is then `build/joyc/joyc.exe`, or `build/joyc/joyc` on Linux. A Mac gets its first compiler from one of these. Build it there with this command, and copy it to `build/joyc/joyc` in a clone on the Mac:
+
+```text
+build/joyc/joyc.exe build --target macos-arm64 -o joyc-mac
+```
 
 ## First program
 

@@ -40,12 +40,13 @@ The largest square is 81.
 
 | What | Joy |
 |---|---:|
-| Time to build a program of 100,000 lines | 0.14 s |
-| Memory that this build uses | 60 MB |
-| Size of the compiler with its library | 1.1 MB |
-| Size of a hello world program on Windows, without debug data | 12 KB |
+| Time to build a program of 100,000 lines | 0.17 s |
+| Memory that this build uses | 77 MB |
+| Time to build a program of a million lines | 1.4 s |
+| Size of the compiler with its library | 1.5 MB |
+| Size of a hello world program on Windows, without debug data | 13.5 KB |
 
-Measured on one Windows PC with Joy's [release check](../tests/release/check_release.joy). The [comparison](comparison.md) has the same numbers for nine other compilers.
+Measured on one PC on 24 December 2026, the million lines with Linux and the rest with Windows. The [comparison](comparison.md) has the same numbers for other compilers, and says how they were measured.
 
 ## Where it runs
 
@@ -54,13 +55,15 @@ Measured on one Windows PC with Joy's [release check](../tests/release/check_rel
 | Windows x64 | yes | yes |
 | Linux x64 | yes | yes |
 | WebAssembly | yes | no |
-| macOS arm64 | in testing | in testing |
+| macOS arm64 | yes | yes |
 
-Windows and Linux each build programs for every system in this table.
+Windows, Linux and macOS each build programs for every system in this table. One case is left out: a WebAssembly program with `#run` in it does not build on a Mac.
 
 There is no release yet, and the language may still change.
 
 ## News
 
-- **22 December 2026**: the compiler runs on a Mac for the first time. The last tests there are under way.
+- **24 December 2026**: a `for` loop can go over [your own structs](../docs/getting-started.md), and over a map or a set.
+- **24 December 2026**: the [comparison](comparison.md) has a program of a million lines. Joy builds it in 1.4 seconds.
+- **22 December 2026**: the compiler runs on a Mac. It builds itself there and passes every test that runs there.
 - **21 December 2026**: Joy builds programs for Linux and WebAssembly, and the compiler runs on Linux.

@@ -61,13 +61,15 @@ def rows():
 
     cmd: the build command. ext: the source file. install: what a user has to download and unpack.
     version: how to ask for the version. out: the output, if it is not <program>.exe.
+    check: the build whose output is run, if it is not cmd. The sums of big100k wrap, and a debug build of Joy stops there.
     """
     def src(p, ext):
         if (p, ext) == ("hello", "joy"):
             return str(JOY / "tests" / "bench" / "hello.joy")
         return str(SRC / p / f"{p}.{ext}")
     return {
-        "Joy": {"cmd": lambda p: [JOYC, "build", "--no-check", "overflow", "-o", f"{p}.exe", src(p, "joy")], "ext": "joy",
+        "Joy": {"cmd": lambda p: [JOYC, "build", "-o", f"{p}.exe", src(p, "joy")], "ext": "joy",
+                "check": lambda p: [JOYC, "build", "--no-check", "overflow", "-o", f"{p}.exe", src(p, "joy")],
                 "install": [JOYC.parent], "version": None},
         "tcc": {"cmd": lambda p: [TCC, "-g", src(p, "c"), "-o", f"{p}.exe"], "ext": "c",
                 "install": [TCC.parent], "version": [TCC, "-v"]},
@@ -227,8 +229,10 @@ def measure_row(name, row, prog, env):
     """All builds of one row in one session."""
     first, _ = measure(row["cmd"](prog), prepare(name, row, prog), env)
     d = WORK / "out" / name / prog
-    check_output(name, row, prog, d, env)
     size = (d / out_file(row, prog)).stat().st_size
+    if "check" in row:
+        measure(row["check"](prog), d, env)
+    check_output(name, row, prog, d, env)
     extra, count = (0, 5) if first > 1 else (2, 10)
     for _ in range(extra):
         measure(row["cmd"](prog), prepare(name, row, prog), env)
