@@ -240,6 +240,26 @@ main :: () -> s64 {
 the middle is [2, 3, 4]
 ```
 
+`array_remove(*list, i)` takes item `i` out. To remove some items in a loop, go on to the next index only when nothing was removed:
+
+```joy
+main :: () -> s64 {
+    list: [..]s64;
+    defer array_free(*list);
+    for i in 1..9 { array_add(*list, i); }
+    i := 0;
+    while i < list.count {
+        if list[i] % 3 == 0 { array_remove(*list, i); } else { i += 1; }
+    }
+    print("%\n", list);
+    return 0;
+}
+```
+
+```text
+[1, 2, 4, 5, 7, 8]
+```
+
 `defer` runs a statement at the end of its block, also when a `return` leaves it early. So you can write the clean-up next to what it cleans up.
 
 Joy checks every index. A wrong one stops the program and shows where it happened:
