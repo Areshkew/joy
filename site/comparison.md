@@ -1,6 +1,6 @@
 # Comparison
 
-Joy next to C with tcc and nine other languages. All of them build the same two programs on the same PC, on 24 December 2026. The rows are in order of the build time of the large program. A second test, with Go, Rust and Blood, builds a million lines.
+Joy next to C with tcc and nine other languages. All of them build the same two programs on the same PC, on 24 December 2026. The rows are in order of the build time of the large program. A second test, with Go, Rust and Blood, builds a million lines. Two more compare how fast programs run and how many requests a web server answers.
 
 ## Build a large program
 
@@ -71,7 +71,23 @@ Most projects are smaller. The same test with 35,600 lines takes Joy 0.05 s from
 
 ## How fast the programs run
 
-Joy has no optimizing build yet, so this table has only C next to it: tcc, which also does not optimize, and clang with `-O2`, which does. The times include the start of the program, about 4 ms.
+Ten small programs with the same algorithm in each language, on Linux on 24 December 2026. C, Rust, Go and Blood make an optimized program. **Joy has no optimizing build yet**, so its programs are the slowest in every row. The optimizing build is the next large part of the work.
+
+| Program | Joy | C | Rust | Go | Blood |
+|---|---:|---:|---:|---:|---:|
+| `nbody`: moves planets | **244 ms** | 152 ms | 126 ms | 187 ms | 154 ms |
+| `spectral`: multiplies vectors by a large matrix | **585 ms** | 93 ms | 93 ms | 95 ms | 103 ms |
+| `mandelbrot`: draws a fractal | **138 ms** | 50 ms | 46 ms | 48 ms | 47 ms |
+| `matrix`: multiplies two matrices | **1121 ms** | 121 ms | 114 ms | 387 ms | 116 ms |
+| `fannkuch`: turns parts of a small array around | **224 ms** | 150 ms | 105 ms | 150 ms | 101 ms |
+| `sort`: sorts 3 million numbers | **259 ms** | 169 ms | 175 ms | 181 ms | 175 ms |
+| `map`: fills and reads a hash map | **200 ms** | 137 ms | 150 ms | 179 ms | 172 ms |
+| `sha256`: computes a checksum | **1380 ms** | 411 ms | 392 ms | 481 ms | 420 ms |
+| `words`: counts the words of a text | **350 ms** | 263 ms | 261 ms | 289 ms | 291 ms |
+| `trees`: makes and frees many small blocks of memory | **403 ms** | 215 ms | 224 ms | 266 ms | 204 ms |
+| All ten, C = 1 | **2.43** | 1.00 | 0.95 | 1.24 | 0.99 |
+
+The three programs below show Joy next to C on Windows: tcc, which also does not optimize, and clang with `-O2`, which does. The times include the start of the program, about 4 ms.
 
 | Program | Joy | tcc | clang `-O2` |
 |---|---:|---:|---:|
@@ -81,12 +97,26 @@ Joy has no optimizing build yet, so this table has only C next to it: tcc, which
 
 A debug build of Joy looks for memory that is not freed, freed twice or used after it is freed. The C builds do not. That is why `real` is slow: with `--no-debug`, which leaves these checks out, it takes 5.3 ms.
 
+## A web server
+
+Each server answers a text of 13 bytes, or two parts of the address as JSON. The numbers are the requests that it answers in one second, on Linux on 24 December 2026.
+
+| Server | Text, 64 connections | JSON, 64 connections | Text, 512 connections | 99 of 100 answers within, 512 connections | Memory |
+|---|---:|---:|---:|---:|---:|
+| Blood, `http` | 600,243 | 624,690 | 660,219 | 2.2 ms | 4 MB |
+| **Joy**, `std/http` | **390,542** | **311,715** | **386,466** | **30.1 ms** | **9 MB** |
+| Rust, hyper | 311,526 | 306,879 | 563,912 | 2.2 ms | 10 MB |
+| Go, `net/http` | 174,779 | 156,090 | 183,390 | 20.0 ms | 30 MB |
+
+The server of Joy has a thread for each connection. The others share a few threads between all connections.
+
 ## Where the others are better
 
 - **tcc** builds more than twice as fast as Joy and uses a quarter of the memory.
 - **Rust and Go** build a million lines faster than Joy after a small change, and **Blood** checks them faster.
 - **tcc** and **Vox** make a smaller hello world. Without debug data Joy's is 13.5 KB, still larger than both.
-- **C3, D, Go, Odin, BL, Blood and Zig** have an optimizing build. Joy has none, and clang's programs above show the difference.
+- **C, Rust and Blood** need less than half the time of Joy for the ten programs above, and **Go** about half. C3, D, Odin, BL and Zig have an optimizing build too.
+- **Blood** has the fastest web server of the four. With 512 connections **Rust** is faster than Joy too, and the slowest answers of Joy take longest of all.
 - **Go and Zig** build programs for many more systems. Joy has [four](home.md).
 - **Go, D and Zig** have years of releases, large libraries and many users. Joy has no release yet.
 
@@ -135,6 +165,15 @@ The test with a million lines ran on the same PC, with Linux in WSL 2:
 | Blood | 0.0.22, with clang 23.1.8 | `blood build --dev app.main -o app.out` |
 | Rust | 1.100.1 | `cargo build --bin app` |
 
-The scripts are in the repository: [the comparison](../tests/bench/compare.py), [the programs](../tests/bench/gen_bench.py), [more programs](../tests/bench/gen_rivals.py), [the million lines](../tests/bench/compare_large.py) and [the run times](../tests/bench/run_speed3.joy). So is every single measurement of [the first test](../tests/bench/compare.json), with the SHA-256 of each compiler, and of [the million lines](../tests/bench/compare_large.json). A new release of Joy measures all of them again.
+The ten programs and the web servers ran on the same Linux, with the same versions of Go, Blood and Rust, clang 23.1.8 for C, and Joy at commit `5897227`:
+
+- **The processor level**: everything is made for each x86-64 processor, so with nothing newer than SSE2. The library that Blood adds to a program is made for newer ones (x86-64-v3), and there is no other.
+- **The commands**: `joy build --no-debug`, `clang -O2`, `rustc -C opt-level=3`, `go build` and `blood build --release`. The web server of Blood also has `--lto=thin`.
+- **The checks**: Joy, Rust, Go and Blood stop at an index out of range, and C does not. Blood also checks for overflow in this build.
+- **The ten programs**: 11 rounds in a different order. The numbers are the middle values, with the start of the program in them. The programs of one row must print the same.
+- **The web servers**: 7 rounds in a different order, each with 2 seconds for each column. The client is [wrk](https://github.com/wg/wrk) 4.1.0, which keeps its connections open. The server has 4 cores of the processor, and wrk the other 4.
+- **The server of Blood** is [the one that Blood made](https://github.com/anomalyco/blood-benchmarks/tree/0e90979cd3e180ba52350dc0aea21c9154237f90/benches/http) for its own numbers.
+
+The scripts are in the repository: [the comparison](../tests/bench/compare.py), [the programs](../tests/bench/gen_bench.py), [more programs](../tests/bench/gen_rivals.py), [the million lines](../tests/bench/compare_large.py), [the ten programs](../tests/bench/compare_run.py), [the web servers](../tests/bench/compare_http.py) and [the three programs](../tests/bench/run_speed3.joy). So is every single measurement of [the first test](../tests/bench/compare.json), with the SHA-256 of each compiler, of [the million lines](../tests/bench/compare_large.json), of [the ten programs](../tests/bench/compare_run.json) and of [the web servers](../tests/bench/compare_http.json). A new release of Joy measures all of them again.
 
 Is something wrong or unfair here? Please [open an issue](https://github.com/Areshkew/joy/issues).
