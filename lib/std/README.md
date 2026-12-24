@@ -243,7 +243,9 @@ A hash table from keys to values that keeps the order keys were added.
 
 ## math
 
-Integer helpers, bit operations, and exact float functions.
+Integer helpers, bit operations, and float functions.
+
+`trunc`, `floor`, `ceil`, `round` and `sqrt` are exact, or rounded to the nearest `f64`. `exp`, `log`, `pow`, `sin`, `cos`, `tan` and `atan2` give the same bits on every target and in `#run`. Their largest error is in the table, in ULP: 1 ULP is the distance between two neighboring `f64` at the exact result. The nearest `f64` is at most 0.5 ULP away. These limits are measured, not proven: 60 million results were compared with exact values.
 
 Constants: `PI`, `E`, `INF`, `NAN`, `SIGN_BIT`, `ABS_MASK`, `EXP_MASK`, `FRAC_MASK`.
 
@@ -268,6 +270,13 @@ Constants: `PI`, `E`, `INF`, `NAN`, `SIGN_BIT`, `ABS_MASK`, `EXP_MASK`, `FRAC_MA
 | `ceil` | Gives the smallest whole number not below an f64. | `math.ceil(1.2)` |
 | `round` | Rounds an f64 to the nearest whole number. | `math.round(1.5)` |
 | `sqrt` | Gives the square root of an f64, rounded to nearest. | `math.sqrt(2.0)` |
+| `exp` | Gives e to the power of an f64. Error: 0.52 ULP. | `math.exp(1.0)` |
+| `log` | Gives the natural logarithm of an f64. Error: 0.51 ULP. | `math.log(10.0)` |
+| `pow` | Gives x to the power of y. Error: 0.52 ULP. | `math.pow(2.0, 0.5)` |
+| `sin` | Gives the sine of an angle in radians. Error: 0.54 ULP. | `math.sin(1.0)` |
+| `cos` | Gives the cosine of an angle in radians. Error: 0.54 ULP. | `math.cos(1.0)` |
+| `tan` | Gives the tangent of an angle in radians. Error: 0.55 ULP. | `math.tan(1.0)` |
+| `atan2` | Gives the angle of the point (x, y), from -PI to PI. Error: 0.51 ULP. `math.atan2(v, 1.0)` is the arctangent of v. | `math.atan2(1.0, 2.0)` |
 
 ## net
 

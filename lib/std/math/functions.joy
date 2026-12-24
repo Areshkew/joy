@@ -1,0 +1,553 @@
+// functions: exp, log, pow, sin, cos, tan and atan2 on f64. A result has the same
+// bits on every target and in #run: the steps are + - * / and sqrt in a fixed order.
+// The largest errors are in lib/std/README.md, measured by tests/std/floats.py.
+//
+// Each procedure takes the value at a near point from a table, as a sum of two f64,
+// and adds a short series for the distance to that point. #run makes the tables.
+
+// e to the power of x.
+exp :: (x: f64) -> f64 {
+    if x > 710.0 { return INF; }
+    if x < -746.0 { return 0.0; }
+    if x != x { return NAN; }
+    return exp_sum(x, 0.0);
+}
+
+// The natural logarithm of x: -INF for 0, and NaN for x below 0.
+log :: (x: f64) -> f64 {
+    if !(x > 0.0) {
+        if x == 0.0 { return -INF; }
+        return NAN;
+    }
+    if x == INF { return x; }
+    near, near_low, r, r_low := log_parts(x);
+    r2 := r * r;
+    series := r2 * ((r * R3 - 0.5) + r2 * ((r * R5 - 0.25) + r2 * ((r * R7 - R6) - r2 * 0.125)));
+    sum := near + r;
+    return sum + (((near - sum) + r) + (near_low + r_low + series));
+}
+
+// x to the power of y. A negative x needs a whole number y, else the result is NaN.
+// pow(x, 0) and pow(1, y) are 1, also when the other one is NaN (IEEE 754).
+pow :: (x: f64, y: f64) -> f64 {
+    if x > 0.0 && x < INF && abs(y) < INF { return pow_positive(x, y); }
+    if y == 0.0 || x == 1.0 { return 1.0; }
+    if x != x || y != y { return NAN; }
+    size := abs(x);
+    if is_inf(y) {
+        if size == 1.0 { return 1.0; }
+        if (size > 1.0) == (y > 0.0) { return INF; }
+        return 0.0;
+    }
+    whole := trunc(y) == y;
+    sign := 1.0;
+    if whole && trunc(y * 0.5) != y * 0.5 && (to_bits(x) & SIGN_BIT) != 0 { sign = -1.0; }
+    if size == 0.0 || size == INF {
+        if (size == 0.0) == (y < 0.0) { return sign * INF; }
+        return sign * 0.0;
+    }
+    if !whole { return NAN; }
+    return sign * pow_positive(size, y);
+}
+
+// The sine of x, an angle in radians. NaN for an infinite x.
+sin :: (x: f64) -> f64 {
+    if x == 0.0 { return x; }       // -0 stays -0
+    if x - x != 0.0 { return NAN; }
+    quarter, y, y_low := reduce(x);
+    return sin_quarter(quarter, y, y_low);
+}
+
+// The cosine of x, an angle in radians. NaN for an infinite x.
+cos :: (x: f64) -> f64 {
+    if x - x != 0.0 { return NAN; }
+    quarter, y, y_low := reduce(x);
+    return sin_quarter(quarter + 1, y, y_low);
+}
+
+// The tangent of x, an angle in radians. NaN for an infinite x.
+tan :: (x: f64) -> f64 {
+    if x == 0.0 { return x; }       // -0 stays -0
+    if x - x != 0.0 { return NAN; }
+    quarter, y, y_low := reduce(x);
+    s, s_low := sin_parts(y, y_low);
+    c, c_low := cos_parts(y, y_low);
+    if (quarter & 1) != 0 {         // -cos / sin
+        t := s;
+        s = -c;
+        c = t;
+        t = s_low;
+        s_low = -c_low;
+        c_low = t;
+    }
+    top := s + s_low;
+    top_low := (s - top) + s_low;
+    under := c + c_low;
+    under_low := (c - under) + c_low;
+    q := top / under;
+    p := q * under;
+    left := (top - p) - product_error(q, under, p);
+    return q + ((left + top_low) - q * under_low) / under;
+}
+
+// The angle of the point (x, y) in radians, from -PI to PI: the arctangent of y / x,
+// in the quarter of the circle where the point is. atan2(v, 1.0) is the arctangent of v.
+atan2 :: (y: f64, x: f64) -> f64 {
+    if x != x || y != y { return NAN; }
+    a := abs(y);
+    b := abs(x);
+    left := (to_bits(x) & SIGN_BIT) != 0;
+    base := 0.0;                    // the result is base + sign * the arctangent of a / b
+    base_low := 0.0;
+    sign := 1.0;
+    if a > b {
+        a = b;
+        b = abs(y);
+        base = HALF_PI_HIGH;
+        base_low = HALF_PI_LOW;
+        if !left { sign = -1.0; }
+    } else if left {
+        base = PI_HIGH;
+        base_low = PI_LOW;
+        sign = -1.0;
+    }
+    if b == 0.0 {
+        b = 1.0;
+    } else if b == INF {
+        if a == INF { a = 1.0; } else { a = 0.0; }
+        b = 1.0;
+    }
+    r := 0.0;
+    if a < b * TINY {               // the arctangent of a / b is a / b
+        r = a / b;
+        if base != 0.0 { r = base + (base_low + sign * r); }
+    } else {
+        r = atan_sum(a, b, base, base_low, sign);
+    }
+    if (to_bits(y) & SIGN_BIT) != 0 { return -r; }
+    return r;
+}
+
+#private
+
+// Added to an f64 below 2^51 and taken away again, it rounds to a whole number, which
+// the low bits of the sum hold.
+SHIFT :: #run 6755399441055744.0;
+SHIFT_BITS :: 0x4338000000000000;
+
+// 1 / n for the series of log and atan2.
+R3 :: #run 1.0 / 3.0;
+R5 :: #run 1.0 / 5.0;
+R6 :: #run 1.0 / 6.0;
+R7 :: #run 1.0 / 7.0;
+R9 :: #run 1.0 / 9.0;
+
+// 1 / n! for the series of exp, sin and cos.
+F3 :: #run 1.0 / 6.0;
+F4 :: #run 1.0 / 24.0;
+F5 :: #run 1.0 / 120.0;
+F6 :: #run 1.0 / 720.0;
+F7 :: #run 1.0 / 5040.0;
+
+// x rounded to 26 of its 53 bits, for |x| below 2^990. The rest, x - cut(x), has 26 bits
+// too, and a product of two numbers of 26 bits is exact.
+cut :: (x: f64) -> f64 {
+    c := x * 134217729.0;           // 2^27 + 1
+    return c - (c - x);
+}
+
+// What p, the rounded product of a and b, lacks to the exact one.
+product_error :: (a: f64, b: f64, p: f64) -> f64 {
+    a_high := cut(a);
+    b_high := cut(b);
+    a_low := a - a_high;
+    b_low := b - b_high;
+    return ((a_high * b_high - p) + a_high * b_low + a_low * b_high) + a_low * b_low;
+}
+
+// --- exp ---
+
+STEPS :: #run from_bits(0x40571547652B82FE);        // 64 / ln 2
+STEP_HIGH :: #run from_bits(0x3F862E42FEFA0000);    // ln 2 / 64: a multiple of 2^-42,
+STEP_LOW :: #run from_bits(0x3D1CF79ABC9E3B3A);     // and the rest
+
+// e to the power of x + low, for x from -746 to 710 and a low far below x.
+exp_sum :: (x: f64, low: f64) -> f64 {
+    shifted := x * STEPS + SHIFT;
+    n := shifted - SHIFT;           // x = n * ln 2 / 64 + r
+    steps := cast(s64) to_bits(shifted) - SHIFT_BITS;
+    r := (x - n * STEP_HIGH) + (low - n * STEP_LOW);
+    r2 := r * r;
+    series := r + r2 * ((0.5 + r * F3) + r2 * ((F4 + r * F5) + r2 * F6));
+    near := EXP_TABLE.at[steps & 63];
+    add := near.low + near.high * series;
+    y := near.high + add;
+    e := steps >> 6;                // the result is y * 2^e
+    if e >= -1021 && e <= 1023 { return y * from_bits(cast(u64) (e + 1023) << 52); }
+    if e > 1023 { return y * 2.0 * from_bits(cast(u64) (e + 1022) << 52); }
+    if e == -1022 && y >= 1.0 { return y * from_bits(1 << 52); }
+    // It is below the normal numbers and has fewer bits. Added to c, y has the last bit
+    // where the result has its own, so it is rounded once, with what y lacks.
+    c := from_bits(cast(u64) (1 - e) << 52);
+    sum := c + y;
+    sum = sum + (((c - sum) + y) + ((near.high - y) + add));
+    return (sum - c) * from_bits(cast(u64) (e + 1087) << 52) * from_bits(cast(u64) (1023 - 64) << 52);
+}
+
+// 2 to the power of j / 64.
+EXP_TABLE :: #run make_exp_table();
+
+ExpTable :: struct { at: [64]Pair; }
+
+make_exp_table :: () -> ExpTable {
+    step := Pair{2.0, 0.0};
+    for _ in 0..<6 { step = pair_sqrt(step); }
+    table: ExpTable;
+    table.at[0] = Pair{1.0, 0.0};
+    for j in 1..63 { table.at[j] = pair_mul(table.at[j - 1], step); }
+    return table;
+}
+
+// --- log and pow ---
+
+LN2_HIGH :: #run from_bits(0x3FE62E42FEFA3800);     // ln 2: a multiple of 2^-42,
+LN2_LOW :: #run from_bits(0x3D2EF35793C76730);      // and the rest
+LOG_FROM :: 0x3FE6900000000000;                     // the bits of 361 / 512
+
+// log(x) = near + near_low + log(1 + r + r_low), for x above 0 and not infinite: x is
+// 2^k * m with m from 361 / 512 to 361 / 256, and r is m * c - 1 with a c near 1 / m from
+// the table. c has 10 bits, so near and r + r_low have no error.
+log_parts :: (x: f64) -> f64, f64, f64, f64 {
+    bits := cast(s64) to_bits(x);
+    k := 0;
+    if bits < 0x0010000000000000 {  // below the normal numbers
+        bits = cast(s64) to_bits(x * 18014398509481984.0);
+        k = -54;
+    }
+    above := bits - LOG_FROM;
+    k += above >> 52;
+    m := from_bits(cast(u64) (bits - (above >> 52) * 0x0010000000000000));
+    near := LOG_TABLE.at[above >> 45 & 127];
+    m_high := from_bits(to_bits(m) & 0xFFFFFFFF00000000);
+    r_high := m_high * near.c - 1.0;
+    r_rest := (m - m_high) * near.c;
+    r := r_high + r_rest;
+    n := cast(f64) k;
+    return n * LN2_HIGH + near.high, n * LN2_LOW + near.low, r, (r_high - r) + r_rest;
+}
+
+LogEntry :: struct { c: f64; high: f64; low: f64; }
+
+// For the 128 parts of the numbers from 361 / 512 to 361 / 256, by their bits: c is near
+// 1 / the middle of the part, and high + low is -log(c), high a multiple of 2^-42. 1 is
+// in the middle of part 75, so c is 1 there and the table adds no error near log(1) = 0.
+LOG_TABLE :: #run make_log_table();
+
+LogTable :: struct { at: [128]LogEntry; }
+
+make_log_table :: () -> LogTable {
+    table: LogTable;
+    for i in 0..127 {
+        middle := cast(f64) (181 + i) / 256.0;
+        if i > 75 { middle = cast(f64) (53 + i) / 128.0; }
+        n := cast(s64) round(512.0 / middle);
+        table.at[i].c = cast(f64) n / 512.0;
+        z := pair_div(Pair{cast(f64) (512 - n), 0.0}, Pair{cast(f64) (512 + n), 0.0});
+        v := pair_series(z, 1.0);
+        table.at[i].high = (2.0 * v.high + 1536.0) - 1536.0;    // 1.5 * 2^10, as SHIFT
+        table.at[i].low = (2.0 * v.high - table.at[i].high) + 2.0 * v.low;
+    }
+    return table;
+}
+
+// x to the power of y for x above 0, both not infinite: exp(y * log(x)), with log(x)
+// and the product as sums of two f64.
+pow_positive :: (x: f64, y: f64) -> f64 {
+    near, near_low, r, r_low := log_parts(x);
+    r_cut := cut(r);
+    half := 0.5 * r_cut * r_cut;    // r * r / 2 is half + half_low
+    half_low := 0.5 * (r - r_cut) * (r + r_cut);
+    a := near + r;
+    b := a - half;
+    r2 := r * r;
+    series := r * r2 * ((R3 - r * 0.25) + r2 * ((R5 - r * R6) + r2 * ((R7 - r * 0.125) + r2 * R9)));
+    low := (((near - a) + r) + ((a - b) - half)) + (near_low + (r_low - r * r_low) + (series - half_low));
+    power := b + low;               // log(x), and what it lacks
+    power_low := (b - power) + low;
+    p := y * power;
+    if p > 710.0 { return INF; }
+    if p < -746.0 { return 0.0; }
+    return exp_sum(p, product_error(y, power, p) + y * power_low);
+}
+
+// --- sin, cos and tan ---
+
+TWO_OVER_PI :: #run from_bits(0x3FE45F306DC9C883);
+HALF_PI_1 :: #run from_bits(0x3FF921FB54400000);    // PI / 2 as a sum: three parts of
+HALF_PI_2 :: #run from_bits(0x3DD0B4611A600000);    // 33 bits, and the rest
+HALF_PI_3 :: #run from_bits(0x3BA3198A2E000000);
+HALF_PI_4 :: #run from_bits(0x397B839A252049C1);
+
+// x = n * PI / 2 + y + y_low with y from -PI / 4 to PI / 4: gives n (only its lowest two
+// bits have a meaning), y and y_low.
+reduce :: (x: f64) -> s64, f64, f64 {
+    size := abs(x);
+    if size <= 0.7853981633974483 { return 0, x, 0.0; }
+    if size >= 1048576.0 { return reduce_large(x); }
+    shifted := x * TWO_OVER_PI + SHIFT;
+    n := shifted - SHIFT;           // below 2^20, so n * a part of 33 bits is exact
+    a := x - n * HALF_PI_1;
+    p := n * HALF_PI_2;
+    b := a - p;
+    back := b - a;
+    b_low := (a - (b - back)) - (p + back);
+    p = n * HALF_PI_3;
+    c := b - p;
+    back = c - b;
+    c_low := (b - (c - back)) - (p + back);
+    rest := (b_low + c_low) - n * HALF_PI_4;
+    y := c + rest;
+    return cast(s64) (to_bits(shifted) & 3), y, (c - y) + rest;
+}
+
+// The sine of quarter * PI / 2 + y + y_low.
+sin_quarter :: (quarter: s64, y: f64, y_low: f64) -> f64 {
+    r := 0.0;
+    if (quarter & 1) == 0 {
+        near, rest := sin_parts(y, y_low);
+        r = near + rest;
+    } else {
+        near, rest := cos_parts(y, y_low);
+        r = near + rest;
+    }
+    if (quarter & 2) != 0 { return -r; }
+    return r;
+}
+
+// reduce for a finite x with |x| of 2^20 or more. x is m * 2^e, m a whole number. The
+// bits of 2 / PI that give multiples of 4 in x * 2 / PI are left out; the 192 bits after
+// them are enough for every f64 (no f64 is nearer than 2^-62 to a multiple of PI / 2).
+reduce_large :: (x: f64) -> s64, f64, f64 {
+    bits := to_bits(x);
+    e := cast(s64) (bits >> 52 & 0x7FF);
+    m := bits & FRAC_MASK | 0x0010000000000000;
+    // q, words of 32 bits with the lowest first: m * the 192 bits, without what is above.
+    start := e - 1013;              // the first bit, in PI_BITS
+    q: [6]u64;
+    for i in 0..5 {
+        at := start + 32 * (5 - i);
+        two := PI_BITS.at[at / 32] << 32 | PI_BITS.at[at / 32 + 1];
+        word := two >> cast(u64) (32 - at % 32) & 0xFFFFFFFF;
+        q[i] += word * (m & 0xFFFFFFFF);
+        if i < 5 { q[i + 1] += (q[i] >> 32) + word * (m >> 32); }
+        q[i] = q[i] & 0xFFFFFFFF;
+    }
+    // The highest two bits of the 192 are the quarter, the rest is the fraction.
+    high := (q[5] & 0xFFFFFFFF) << 32 | q[4];
+    mid := q[3] << 32 | q[2];
+    last := q[1] << 32 | q[0];
+    quarter := cast(s64) (high >> 62);
+    high = high << 2 | mid >> 62;
+    mid = mid << 2 | last >> 62;
+    sign := 1.0;
+    if high >> 63 != 0 {            // above a half: 1 - the fraction, from the next quarter
+        quarter += 1;
+        high = ~high;
+        mid = ~mid;
+        sign = -1.0;
+    }
+    if (bits & SIGN_BIT) != 0 {
+        quarter = -quarter;
+        sign = -sign;
+    }
+    // f + f_low is the fraction, 53 bits each.
+    zeros := cast(u64) leading_zeros(high);
+    high = high << zeros | mid >> (64 - zeros);
+    mid = mid << zeros;
+    f := sign * cast(f64) (high >> 11) * from_bits((970 - zeros) << 52);
+    f_low := sign * cast(f64) ((high & 0x7FF) << 42 | mid >> 22) * from_bits((917 - zeros) << 52);
+    p := f * HALF_PI_HIGH;
+    p_low := product_error(f, HALF_PI_HIGH, p) + (f * HALF_PI_LOW + f_low * HALF_PI_HIGH);
+    y := p + p_low;
+    return quarter, y, (p - y) + p_low;
+}
+
+// 64 zero bits and the first 1,216 bits of 2 / PI after the point, 32 in each word.
+PI_BITS :: #run make_pi_bits();
+
+PiBits :: struct { at: [40]u64; }
+
+make_pi_bits :: () -> PiBits {
+    digits := "A2F9836E4E441529FC2757D1F534DDC0DB6295993C439041FE5163ABDEBBC561B7246E3A424DD2E006492EEA09D1921CFE1DEB1CB129A73EE88235F52EBB4484E99C7026B45F7E413991D639835339F49C845F8BBDF9283B1FF897FFDE05980FEF2F118B5A0A6D1F6D367ECF27CB09B74F463F669E5FEA2D7527BAC7EBE5F17B3D0739F78A5292EA6BFB5FB11F8D5D0856033046FC7B6BAB";
+    table: PiBits;
+    for i in 0..<digits.count {
+        d := cast(u64) digits[i] - #char "0";
+        if d > 9 { d -= 7; }
+        table.at[2 + i / 8] = table.at[2 + i / 8] << 4 | d;
+    }
+    return table;
+}
+
+// The sine of y + y_low as a sum of two, for y from -PI / 4 to PI / 4: from the sine and
+// the cosine of t, a multiple of 1 / 32, and the series for d = y + y_low - t. The part
+// d of cos(t) * d is added on its own, as it is as large as the result near 0.
+sin_parts :: (y: f64, y_low: f64) -> f64, f64 {
+    shifted := y * 32.0 + SHIFT;
+    near := ANGLE_TABLE.at[cast(s64) to_bits(shifted) - SHIFT_BITS + 26];
+    first := y - (shifted - SHIFT) * 0.03125;
+    d := first + y_low;
+    d2 := d * d;
+    sin_less := d * d2 * (d2 * (F5 - d2 * F7) - F3);            // sin(d) - d
+    cos_less := d2 * (d2 * (F4 - d2 * F6) - 0.5);               // cos(d) - 1
+    sum := near.sin + first;
+    rest := (near.sin_low + y_low) + (near.cos * sin_less + near.sin * cos_less - ((1.0 - near.cos) - near.cos_low) * d);
+    return sum, ((near.sin - sum) + first) + rest;
+}
+
+// The cosine of y + y_low as a sum of two, in the same way.
+cos_parts :: (y: f64, y_low: f64) -> f64, f64 {
+    shifted := y * 32.0 + SHIFT;
+    near := ANGLE_TABLE.at[cast(s64) to_bits(shifted) - SHIFT_BITS + 26];
+    d := (y - (shifted - SHIFT) * 0.03125) + y_low;
+    d2 := d * d;
+    sin_less := d * d2 * (d2 * (F5 - d2 * F7) - F3);
+    cos_less := d2 * (d2 * (F4 - d2 * F6) - 0.5);
+    return near.cos, near.cos_low + (near.cos * cos_less - near.sin * sin_less - near.sin * d);
+}
+
+Angle :: struct { sin: f64; sin_low: f64; cos: f64; cos_low: f64; }
+
+// The sine and the cosine of (i - 26) / 32.
+ANGLE_TABLE :: #run make_angle_table();
+
+AngleTable :: struct { at: [53]Angle; }
+
+make_angle_table :: () -> AngleTable {
+    table: AngleTable;
+    for j in 0..26 {
+        s: Pair;
+        c := Pair{1.0, 0.0};
+        term := c;                  // t^n / n!, and its sign in the series
+        for n in 1..28 {
+            t := cast(f64) j / 32.0;
+            if n % 2 == 0 { t = -t; }
+            term = pair_mul(term, pair_div(Pair{t, 0.0}, Pair{cast(f64) n, 0.0}));
+            if n % 2 == 0 { c = pair_add(c, term); } else { s = pair_add(s, term); }
+        }
+        table.at[26 + j] = Angle{s.high, s.low, c.high, c.low};
+        table.at[26 - j] = Angle{-s.high, -s.low, c.high, c.low};
+    }
+    return table;
+}
+
+// --- atan2 ---
+
+HALF_PI_HIGH :: #run from_bits(0x3FF921FB54442D18); // multiples of 2^-50, and the rest
+HALF_PI_LOW :: #run from_bits(0x3C91A62633145C07);
+PI_HIGH :: #run from_bits(0x400921FB54442D18);
+PI_LOW :: #run from_bits(0x3CA1A62633145C07);
+TINY :: #run from_bits(0x3C30000000000000);         // 2^-60
+
+// base + base_low + sign * the arctangent of a / b, for a from b * 2^-60 to b: that is the
+// arctangent of t, t = j / 64 near a / b, and that of z = (a - t * b) / (b + t * a).
+atan_sum :: (a_given: f64, b_given: f64, base: f64, base_low: f64, sign: f64) -> f64 {
+    a := a_given;
+    b := b_given;
+    if b > 1.0e200 || b < 1.0e-200 {    // no step may leave the normal numbers
+        scale := from_bits(cast(u64) (1023 + 700) << 52);
+        if b > 1.0 { scale = from_bits(cast(u64) (1023 - 700) << 52); }
+        a = a * scale;
+        b = b * scale;
+    }
+    shifted := a / b * 64.0 + SHIFT;
+    t := (shifted - SHIFT) * 0.015625;
+    // n + n_low is a - t * b, and d + d_low is b + t * a.
+    b_cut := cut(b);
+    c := a - t * b_cut;
+    p := t * (b - b_cut);
+    n := c - p;
+    back := n - c;
+    n_low := (c - (n - back)) - (p + back);
+    p = t * a;
+    d := b + p;
+    d_low := (b - d) + p;
+    z := n / d;
+    p = z * d;
+    z_low := ((((n - p) - product_error(z, d, p)) + n_low) - z * d_low) / d;
+    z2 := z * z;
+    series := z * z2 * ((z2 * R5 - R3) + z2 * z2 * (z2 * R9 - R7));
+    near := ATAN_TABLE.at[to_bits(shifted) & 127];
+    whole := base + sign * near.high;   // no error: both are multiples of 2^-50
+    sum := whole + sign * z;
+    return sum + (((whole - sum) + sign * z) + (base_low + sign * (near.low + (z_low + series))));
+}
+
+// The arctangent of j / 64, high a multiple of 2^-50.
+ATAN_TABLE :: #run make_atan_table();
+
+AtanTable :: struct { at: [65]Pair; }
+
+make_atan_table :: () -> AtanTable {
+    table: AtanTable;
+    sum: Pair;
+    for j in 1..64 {
+        // atan(j / 64) - atan((j - 1) / 64)
+        z := pair_div(Pair{64.0, 0.0}, Pair{cast(f64) (4096 + j * (j - 1)), 0.0});
+        sum = pair_add(sum, pair_series(z, -1.0));
+        high := (sum.high + 6.0) - 6.0;                         // 1.5 * 2^2, as SHIFT
+        table.at[j] = Pair{high, (sum.high - high) + sum.low};
+    }
+    return table;
+}
+
+// --- Sums of two f64, for the tables ---
+
+Pair :: struct { high: f64; low: f64; }
+
+pair_add :: (a: Pair, b: Pair) -> Pair {
+    s := a.high + b.high;
+    back := s - a.high;
+    low := ((a.high - (s - back)) + (b.high - back)) + (a.low + b.low);
+    high := s + low;
+    return Pair{high, (s - high) + low};
+}
+
+pair_mul :: (a: Pair, b: Pair) -> Pair {
+    p := a.high * b.high;
+    low := product_error(a.high, b.high, p) + (a.high * b.low + a.low * b.high);
+    high := p + low;
+    return Pair{high, (p - high) + low};
+}
+
+pair_div :: (a: Pair, b: Pair) -> Pair {
+    q := a.high / b.high;
+    p := q * b.high;
+    low := (((a.high - p) - product_error(q, b.high, p)) + (a.low - q * b.low)) / b.high;
+    high := q + low;
+    return Pair{high, (q - high) + low};
+}
+
+pair_sqrt :: (a: Pair) -> Pair {
+    s := sqrt(a.high);
+    p := s * s;
+    low := (((a.high - p) - product_error(s, s, p)) + a.low) / (2.0 * s);
+    high := s + low;
+    return Pair{high, (s - high) + low};
+}
+
+// z + sign * z^3 / 3 + z^5 / 5 + sign * z^7 / 7 ...: the arctangent of z for a sign of -1,
+// and that of the hyperbolic tangent, log((1 + z) / (1 - z)) / 2, for 1.
+pair_series :: (z: Pair, sign: f64) -> Pair {
+    z2 := pair_mul(z, z);
+    z2.high = sign * z2.high;
+    z2.low = sign * z2.low;
+    power := z;
+    sum := z;
+    n := 3.0;
+    while abs(power.high) > 1.0e-32 {
+        power = pair_mul(power, z2);
+        sum = pair_add(sum, pair_div(power, Pair{n, 0.0}));
+        n += 2.0;
+    }
+    return sum;
+}
