@@ -1,0 +1,69 @@
+// Signed packages. An author puts the public SSH keys that sign the package
+// into its joy.pkg ("key ssh-ed25519 AAAA...") and signs each version tag with
+// Git (git tag -s, with gpg.format=ssh).
+//
+// joy.lock keeps the keys. The first version that a project gets must have the
+// signature of a key of its own joy.pkg; each later one, that of a key in
+// joy.lock. So someone who can change the repository or a copy of it, but has
+// no key, cannot publish a version. A version signed with an old key can bring new
+// keys.
+
+// The keys for joy.lock of chosen version c, which old was before (if was).
+// Stops when the signature is missing or not right.
+check_signature :: (c: Choice, old: Locked, was: bool) -> [..]string {
+    locked_keys: [..]string;
+    if was && str.equal(old.url, c.url) { locked_keys = old.keys; }
+    if locked_keys.count > 0 && str.equal(old.commit, c.commit) && str.equal(old.version, c.version) { return locked_keys; }
+    repo := fetch(c.url);
+    own := manifest_at(repo, c.commit).keys;
+    if locked_keys.count == 0 && own.count == 0 { return own; }
+    if locked_keys.count == 0 {
+        check_tag(repo, c, own, "a key of its joy.pkg");
+    } else {
+        check_tag(repo, c, locked_keys, "a key that joy.lock has for it (without its 'key' lines there, joy get takes the keys of its joy.pkg)");
+    }
+    return own;
+}
+
+// Stops unless the tag of c in repo has a signature of one of keys, which what
+// describes.
+check_tag :: (repo: string, c: Choice, keys: []string, what: string) {
+    tag := fmt.sprint("refs/tags/%", c.version);
+    text, is_tag := git_try(repo, "cat-file", "tag", tag);
+    if !is_tag || !str.contains(text, "\n-----BEGIN SSH SIGNATURE-----\n") {
+        fail("% % is not signed by %", c.name, c.version, what);
+    }
+    // The signature covers this text. So the tag is not one of another
+    // version, or of another commit, under a new name.
+    if !str.starts_with(text, fmt.sprint("object %\ntype commit\ntag %\n", c.commit, c.version)) {
+        fail("% %: the signed tag is for something else", c.name, c.version);
+    }
+    b: str.Builder;
+    for k in keys { fmt.bprint(*b, "joy namespaces=\"git\" %\n", k); }
+    signers := fmt.sprint("%.signers", repo);
+    if !os.write_file(signers, str.to_string(*b)) { fail("cannot write %", signers); }
+    // No other kind of signature counts, whatever the user's Git settings are.
+    said, ok := git_try(repo, "-c", fmt.sprint("gpg.ssh.allowedSignersFile=%", full_path(signers)), "-c", "gpg.ssh.program=ssh-keygen",
+                        "-c", "gpg.program=joy-no-program", "-c", "gpg.openpgp.program=joy-no-program", "-c", "gpg.x509.program=joy-no-program",
+                        "verify-tag", tag);
+    if !ok { fail("% % is not signed by %: %", c.name, c.version, what, plain(said)); }
+}
+
+// Path p from the root of its drive, for a program that runs in another folder.
+full_path :: (p: string) -> string {
+    if p[0] == #char "/" || p[0] == #char "\\" || (p.count > 1 && p[1] == #char ":") { return p; }
+    return os.join(os.current_directory(), p);
+}
+
+// Whether type and key, two words of a "key" line, look like a public SSH key.
+// They go into a file for ssh-keygen, where other text could be an option.
+good_key :: (type: string, key: string) -> bool {
+    if type.count == 0 || type.count > 64 || key.count == 0 || key.count > 4096 { return false; }
+    for c in type { if !is_letter_or_digit(c) && c != #char "-" && c != #char "@" && c != #char "." { return false; } }
+    for c in key { if !is_letter_or_digit(c) && c != #char "+" && c != #char "/" && c != #char "=" { return false; } }
+    return true;
+}
+
+is_letter_or_digit :: (c: u8) -> bool {
+    return (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z") || (c >= #char "0" && c <= #char "9");
+}

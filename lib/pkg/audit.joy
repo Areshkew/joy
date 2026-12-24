@@ -1,0 +1,171 @@
+// Known-bad versions: joy audit, and what joy get and joy update do about
+// them.
+//
+// An advisory list is a Git repository with the file advisories.txt, in the
+// form of joy.pkg. An entry starts at its "advisory" line:
+//
+//     advisory <id>
+//     package <url>                   as in the require line of a project
+//     versions <first> [<fixed>]      from first on, but not from fixed on;
+//                                     one line for each such range
+//     procedure <name>                what is bad; without one, all of it is
+//     text <what is wrong ...>
+//
+// A project names its lists in joy.pkg. A version that its author retracted
+// has the known problem "retracted" without any list.
+//
+// joy.lock gets a line "bad" for each known problem of its packages, and joyc
+// (src/joyc/load.joy) looks whether the program has the procedures.
+
+Advisory :: struct {
+    id: string;
+    url: string;
+    ranges: [..]Require;        // version, and the fixed version or "" in url
+    procedures: [..]string;
+    text: string;
+}
+
+// A known problem of a package version.
+Bad :: struct {
+    package: string;
+    sha: string;
+    id: string;
+    procedures: string;         // with commas, or "*"
+    text: string;
+    fixed: string;              // the version without it, or ""; not in joy.lock
+}
+
+command_audit :: () -> s64 {
+    project := read_project();
+    lock := read_lock("joy.lock");
+    if lock.packages.count == 0 { fail("no joy.lock here; run joy get first"); }
+    find_bad(project, *lock);
+    write_lock("joy.lock", lock, project);
+    if project.advisories.count == 0 {
+        print("joy.pkg has no 'advisories' line: only versions that their authors retracted were looked for\n");
+    }
+    if lock.bads.count > 0 { return 1; }
+    print("no known problems in % packages\n", lock.packages.count);
+    return 0;
+}
+
+// Sets the known problems of the packages of lock, and prints them.
+find_bad :: (project: Manifest, lock: *Lock) {
+    lists := read_advisories(project);
+    lock.bads.count = 0;
+    for p in lock.packages {
+        for b in bad_of(project, lists, p) {
+            for a in project.accepts {
+                if str.equal(a.name, b.id) { print("% %: % is accepted in joy.pkg (%)\n", p.name, p.version, b.id, a.url); }
+            }
+            if accepted(project, b.id) { continue; }
+            print("% % has a known problem: %: %\n", p.name, p.version, b.id, b.text);
+            if b.fixed.count > 0 { print("    fixed in %\n", b.fixed); }
+            if !str.equal(b.procedures, "*") { print("    in %; joy build says whether the program calls it\n", b.procedures); }
+            array_add(*lock.bads, b);
+        }
+    }
+}
+
+accepted :: (project: Manifest, id: string) -> bool {
+    for a in project.accepts { if str.equal(a.name, id) { return true; } }
+    return false;
+}
+
+// The known problems of package version p, also the accepted ones.
+bad_of :: (project: Manifest, lists: []Advisory, p: Locked) -> [..]Bad {
+    out: [..]Bad;
+    b: Bad;
+    b.package = p.name;
+    b.sha = p.sha;
+    if !replaced(project, p.name) {
+        why, is := retracted(p.url, p.version);
+        if is {
+            b.id = "retracted";
+            b.procedures = "*";
+            b.text = plain(why);
+            array_add(*out, b);
+        }
+    }
+    for a in lists {
+        if !str.equal(same_url(a.url), same_url(p.url)) { continue; }
+        for r in a.ranges {
+            if version_less(p.version, r.version) || (r.url.count > 0 && !version_less(p.version, r.url)) { continue; }
+            b.id = a.id;
+            b.procedures = "*";
+            if a.procedures.count > 0 { b.procedures = str.join(a.procedures, ","); }
+            b.text = a.text;
+            b.fixed = r.url;
+            array_add(*out, b);
+            break;
+        }
+    }
+    return out;
+}
+
+// A URL in one form for all that lead to the same repository:
+// https://host/a/b, https://host/a/b.git and git@host:a/b give host/a/b.
+same_url :: (url: string) -> string {
+    u := str.replace(str.to_lower(url), "\\", "/");
+    scheme := str.find(u, "://");
+    if scheme >= 0 { u = u[scheme + 3..<u.count]; }
+    user := str.find(u, "@");
+    if user >= 0 && !str.contains(u[0..<user], "/") { u = u[user + 1..<u.count]; }
+    if scheme < 0 { u = str.replace(u, ":", "/"); }
+    if str.ends_with(u, "/") { u = u[0..<u.count - 1]; }
+    if str.ends_with(u, ".git") { u = u[0..<u.count - 4]; }
+    return u;
+}
+
+// The entries of all lists that joy.pkg names.
+read_advisories :: (project: Manifest) -> [..]Advisory {
+    out: [..]Advisory;
+    for url in project.advisories {
+        text := git(fetch(url), "show", "HEAD:advisories.txt");
+        parse_advisories(text, fmt.sprint("advisories.txt of %", url), *out);
+    }
+    return out;
+}
+
+// Adds the entries of a list to out. A line that a newer joy knows is left
+// out; one that this joy knows must be right.
+parse_advisories :: (text: string, where: string, out: *[..]Advisory) {
+    for line, n in str.split(text, "\n") {
+        w := words_of(line);
+        if w.count == 0 || w[0][0] == #char "#" { continue; }
+        key := w[0];
+        ok := true;
+        if str.equal(key, "advisory") {
+            ok = w.count == 2 && good_name(w[1]);
+            a: Advisory;
+            if ok { a.id = w[1]; }
+            array_add(out, a);
+        } else if out.count == 0 {
+            ok = false;
+        } else if str.equal(key, "package") {
+            out.data[out.count - 1].url = rest(line, 1);
+        } else if str.equal(key, "versions") {
+            ok = (w.count == 2 || w.count == 3) && is_version(w[1]) && (w.count == 2 || is_version(w[2]));
+            if ok {
+                fixed := "";
+                if w.count == 3 { fixed = w[2]; }
+                array_add(*out.data[out.count - 1].ranges, make_require("", w[1], fixed));
+            }
+        } else if str.equal(key, "procedure") {
+            ok = w.count == 2 && good_name(w[1]);
+            if ok { array_add(*out.data[out.count - 1].procedures, w[1]); }
+        } else if str.equal(key, "text") {
+            out.data[out.count - 1].text = plain(rest(line, 1));
+        }
+        if !ok { fail("%:%: not an advisory line: %", where, n + 1, plain(str.trim(line))); }
+    }
+}
+
+// Text from others, safe to print: a control character becomes '?'.
+plain :: (s: string) -> string {
+    b: str.Builder;
+    for c in s {
+        if c < 32 || c == 127 { str.append_byte(*b, #char "?"); } else { str.append_byte(*b, c); }
+    }
+    return str.to_string(*b);
+}

@@ -19,6 +19,12 @@
 //          version, a moved tag, a right that joy.lock does not grant, and
 //          a vendor/ copy that is not the version of joy.lock, and a package
 //          name that would leave vendor/
+//   PKG-7  joy audit finds a version of an advisory list, and joy build says
+//          whether the program calls the bad procedure, or stops
+//   PKG-8  a signed package: a version without the signature of a known key
+//          is refused
+//   limits a package with a path that is too long, too many files or too
+//          many bytes; a store with paths over 260 characters
 //
 // Usage: joy run tests/joyc/check_packages.joy [-- --joyc build/joyc/joyc.exe]
 
@@ -63,6 +69,10 @@ main :: () -> s64 {
     hostile_lock();
     pinned_retracted();
     library_name();
+    audit();
+    audit_updates();
+    signatures();
+    limits();
     print("check_packages: % checks, % failed\n", CHECKS, FAILED);
     if FAILED > 0 { return 1; }
     return 0;
@@ -425,6 +435,196 @@ library_name :: () {
     g := joy(app, kit.path(WORK, "store-l"), "get");
     check("a package named like a module of joy's library is refused", g.exit_code == 1 &&
           str.contains(text_of(g), "'test' is the name of a module of joy's library"), text_of(g));
+}
+
+// Does joy build of main.joy in dir work, and what does it say?
+build_main :: (dir: string, store: string) -> string, bool {
+    exe := kit.path(dir, "app.exe");
+    if os.exists(exe) { os.delete_file(exe); }
+    r := joy(dir, store, "build", "-o", "app.exe", "main.joy");
+    return text_of(r), r.exit_code == 0 && os.exists(exe);
+}
+
+audit :: () {
+    store := kit.path(WORK, "store-a");
+    png := new_repo("a-png");
+    decode := "decode :: (n: $T) -> s64 { return cast(s64) n; }\n";
+    release(png, 30, "v1.0.0", "joy.pkg", manifest("a-png", "v1.0.0"), "png.joy", kit.join(kit.words(source(1), decode), ""));
+    list := new_repo("a-list");
+    release(list, 5, "v0.0.1", "advisories.txt", kit.join(kit.words(
+            "# a test\n\nadvisory OTHER-1\npackage https://example.com/x\nversions v0.0.0\ntext not used\n",
+            "advisory JOY-1\npackage ", png, ".git/\nversions v0.1.0 v0.2.0\nversions v1.0.0 v1.1.0\nprocedure encode\nprocedure decode\n",
+            "new-line of a newer joy\ntext a damaged \x1b file writes outside its buffer\n"), ""));
+    pkg := kit.join(kit.words(require("a-png", "v1.0.0"), "advisories ", list, "\n"), "");
+    app := new_project("a-app", pkg, "a-png");
+    g := joy(app, store, "get");
+    a := joy(app, store, "audit");
+    said := text_of(a);
+    check("PKG-7 joy get and joy audit report a version of the list", g.exit_code == 0 && a.exit_code == 1 &&
+          str.contains(text_of(g), "a-png v1.0.0 has a known problem: JOY-1: a damaged ? file writes outside its buffer\n    fixed in v1.1.0\n    in encode,decode;") &&
+          str.contains(said, "a-png v1.0.0 has a known problem: JOY-1:") && !str.contains(said, "OTHER-1"), kit.join(kit.words(text_of(g), said), ""));
+    quiet, quiet_ok := build_main(app, store);
+    check("PKG-7 joy build says nothing when the program does not call it", quiet_ok && quiet.count == 0, quiet);
+    kit.write(kit.path(app, "main.joy"), "png :: #import \"a-png\";\nmain :: () -> s64 { return png.decode(cast(u8) 0); }\n");
+    warned, warned_ok := build_main(app, store);
+    check("PKG-7 joy build warns when the program calls it", warned_ok &&
+          str.equal(warned, "joy: warning: the program calls 'decode' of package 'a-png', which has a known problem: JOY-1: a damaged ? file writes outside its buffer\n"), warned);
+    kit.write(kit.path(app, "joy.pkg"), kit.join(kit.words(pkg, "audit stop\n"), ""));
+    joy(app, store, "audit");
+    stopped, stopped_ok := build_main(app, store);
+    check("PKG-7 the build stops if joy.pkg asks for it", !stopped_ok && str.contains(stopped, "joy: error: the program calls 'decode' of package 'a-png'") &&
+          !os.exists(kit.path(app, "app.exe")), stopped);
+    kit.write(kit.path(app, "joy.pkg"), kit.join(kit.words(pkg, "audit stop\naccept JOY-1 we read our own files only\n"), ""));
+    a = joy(app, store, "audit");
+    accepted, accepted_ok := build_main(app, store);
+    check("PKG-7 a problem that joy.pkg accepts is no longer one", a.exit_code == 0 && accepted_ok && accepted.count == 0 &&
+          str.contains(text_of(a), "JOY-1 is accepted in joy.pkg (we read our own files only)"), kit.join(kit.words(text_of(a), accepted), ""));
+}
+
+audit_updates :: () {
+    store := kit.path(WORK, "store-a");
+    png := kit.path(WORK, "a-png");
+    list := kit.path(WORK, "a-list");
+    release(png, 20, "v1.1.0", "joy.pkg", manifest("a-png", "v1.1.0"), "png.joy", source(2));
+    app := new_project("a-old", kit.join(kit.words(require("a-png", "v1.0.0"), "advisories ", list, "\n"), ""), "a-png");
+    joy(app, store, "get");
+    u := joy(app, store, "update");
+    check("PKG-7 joy update offers the version without the problem", u.exit_code == 0 && str.contains(text_of(u), "update a-png v1.0.0 -> v1.1.0"), text_of(u));
+    release(list, 4, "v0.0.2", "advisories.txt", fmt.sprint("advisory JOY-2\npackage %\nversions v1.1.0\ntext worse\n", png));
+    u = joy(app, store, "update");
+    check("PKG-7 joy update passes over a version of the list", u.exit_code == 0 &&
+          str.contains(text_of(u), "a-png v1.0.0: no newer version (v1.1.0 has a known problem (JOY-2))"), text_of(u));
+    release(png, 10, "v1.2.0", "joy.pkg", manifest("a-png", "v1.2.0", "retract v1.0.0 it is slow\n"), "png.joy", source(3));
+    a := joy(app, store, "audit");
+    whole, ok := build_main(app, store);
+    check("PKG-7 joy audit reports a version that its author retracted, for the whole package", a.exit_code == 1 && ok &&
+          str.contains(text_of(a), "a-png v1.0.0 has a known problem: retracted: it is slow") &&
+          str.equal(whole, "joy: warning: the program uses package 'a-png', which has a known problem: retracted: it is slow\n"), kit.join(kit.words(text_of(a), whole), ""));
+    release(list, 3, "v0.0.3", "advisories.txt", "advisory JOY-3\nversions one two\n");
+    a = joy(app, store, "audit");
+    check("PKG-7 a wrong line of a list is an error", a.exit_code == 1 && str.contains(text_of(a), ":2: not an advisory line: versions one two"), text_of(a));
+}
+
+// A new SSH key in folder keys; gives the path of the private one and the
+// words of the public one.
+new_key :: (keys: string, name: string) -> string, string {
+    path := kit.path(keys, name);
+    r := kit.run(kit.words("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", path));
+    if r.exit_code != 0 { check("ssh-keygen makes a key", false, text_of(r)); }
+    words := str.split(str.trim(kit.read(fmt.sprint("%.pub", path))), " ");
+    return path, fmt.sprint("% %", words[0], words[1]);
+}
+
+// Signs the last commit of dir as version with key.
+sign :: (dir: string, version: string, key: string) {
+    git(dir, "-c", "gpg.format=ssh", "-c", fmt.sprint("user.signingkey=%", kit.replace(key, "\\", "/")), "tag", "-f", "-s", "-m", version, version);
+}
+
+signatures :: () {
+    keys := kit.path(WORK, "keys");
+    // The files of a Windows drive in WSL have no owner, and ssh-keygen refuses such a key.
+    if TARGET_OS == .LINUX { keys = str.trim(kit.run(kit.words("mktemp", "-d")).output); }
+    kit.make_dirs(keys);
+    first, first_words := new_key(keys, "first");
+    second, second_words := new_key(keys, "second");
+    first_line := fmt.sprint("key % author@example.com\n", first_words);
+    store := kit.path(WORK, "store-k");
+    dir := new_repo("k-signed");
+    release(dir, 30, "v1.0.0", "joy.pkg", manifest("k-signed", "v1.0.0", first_line), "signed.joy", source(1));
+    early := new_project("k-early", require("k-signed", "v1.0.0"), "k-signed");
+    g := joy(early, store, "get");
+    check("PKG-8 a package with a key and no signature is refused", g.exit_code == 1 && !os.exists(kit.path(early, "joy.lock")) &&
+          str.contains(text_of(g), "k-signed v1.0.0 is not signed by a key of its joy.pkg"), text_of(g));
+    sign(dir, "v1.0.0", first);
+    app := new_project("k-app", require("k-signed", "v1.0.0"), "k-signed");
+    g = joy(app, store, "get");
+    lock := kit.read(kit.path(app, "joy.lock"));
+    check("PKG-8 a signed version is taken, and joy.lock keeps its key", g.exit_code == 0 && str.contains(text_of(g), "(new, signed)") &&
+          str.contains(lock, fmt.sprint("key k-signed %\n", first_words)) && str.equal(run_main(app, store), "1"), text_of(g));
+
+    release(dir, 25, "v1.1.0", "joy.pkg", manifest("k-signed", "v1.1.0"), "signed.joy", source(666));
+    refused("a later version with no signature", app, store, "v1.1.0", "is not signed by a key that joy.lock has for it", lock);
+    release(dir, 24, "v1.2.0", "joy.pkg", manifest("k-signed", "v1.2.0", fmt.sprint("key %\n", second_words)), "signed.joy", source(666));
+    sign(dir, "v1.2.0", second);
+    refused("a later version signed by another key", app, store, "v1.2.0", "is not signed by a key that joy.lock has for it", lock);
+    git(dir, "update-ref", "refs/tags/v1.3.0", "refs/tags/v1.0.0");
+    refused("the signed tag of another version", app, store, "v1.3.0", "the signed tag is for something else", lock);
+
+    release(dir, 23, "v1.4.0", "joy.pkg", manifest("k-signed", "v1.4.0", fmt.sprint("%key %\n", first_line, second_words)), "signed.joy", source(4));
+    sign(dir, "v1.4.0", first);
+    release(dir, 22, "v1.5.0", "joy.pkg", manifest("k-signed", "v1.5.0", fmt.sprint("key %\n", second_words)), "signed.joy", source(5));
+    sign(dir, "v1.5.0", second);
+    kit.write(kit.path(app, "joy.pkg"), require("k-signed", "v1.4.0"));
+    g = joy(app, store, "get");
+    u := joy(app, store, "update", "--accept");
+    lock = kit.read(kit.path(app, "joy.lock"));
+    check("PKG-8 a signed version brings a new key, and the old one can go", g.exit_code == 0 && u.exit_code == 0 &&
+          str.contains(lock, " v1.5.0 ") && str.contains(lock, second_words) && !str.contains(lock, first_words) && str.equal(run_main(app, store), "5"),
+          kit.join(kit.words(text_of(g), text_of(u), lock), ""));
+    release(dir, 21, "v1.6.0", "joy.pkg", manifest("k-signed", "v1.6.0", "key ssh-ed25519\n"), "signed.joy", source(6));
+    sign(dir, "v1.6.0", second);
+    refused("a wrong key line", app, store, "v1.6.0", "not a public SSH key: ssh-ed25519", lock);
+    if TARGET_OS == .LINUX { kit.remove_tree(keys); }
+}
+
+// Checks that joy get does not take version of k-signed, and says why.
+refused :: (what: string, app: string, store: string, version: string, why: string, lock: string) {
+    kit.write(kit.path(app, "joy.pkg"), require("k-signed", version));
+    g := joy(app, store, "get");
+    check(fmt.sprint("PKG-8 % is refused", what), g.exit_code == 1 && str.contains(text_of(g), why) &&
+          str.equal(kit.read(kit.path(app, "joy.lock")), lock), text_of(g));
+}
+
+// n times s.
+repeat :: (s: string, n: s64) -> string {
+    b: str.Builder;
+    for i in 0..<n { str.append(*b, s); }
+    return str.to_string(*b);
+}
+
+// Commits n files of the content text at the paths <prefix><i>.joy, without writing them
+// to the folder, where a long path is a problem for Git.
+release_paths :: (dir: string, version: string, text: string, prefix: string, n: s64) {
+    blob := str.trim(kit.run(kit.words("git", "hash-object", "-w", "--stdin"), dir, text).output);
+    b: str.Builder;
+    for i in 0..<n {
+        fmt.bprint(*b, "100644 %\t%", blob, prefix);
+        fmt.bprint(*b, "%.joy\n", i);
+    }
+    kit.run(kit.words("git", "update-index", "--index-info"), dir, str.to_string(*b));
+    git(dir, "commit", "-q", "-m", version);
+    git(dir, "tag", version);
+}
+
+limits :: () {
+    store := kit.path(WORK, "store-n");
+    long := repeat("a-long-name/", 16);        // 192 bytes
+    dir := new_repo("n-long");
+    release_paths(dir, "v1.0.0", "", kit.join(kit.words(long, "seven-more"), ""), 1);
+    too_big("a path that is too long", "n-long", store, "a path of more than 200 bytes");
+    dir = new_repo("n-many");
+    release_paths(dir, "v1.0.0", "", "f", 20001);
+    too_big("too many files", "n-many", store, "more than 20000 files");
+    dir = new_repo("n-bytes");
+    release_paths(dir, "v1.0.0", repeat("0123456789abcdef", 65536), "f", 257);
+    too_big("too many bytes", "n-bytes", store, "more than 256 MB of files");
+
+    dir = new_repo("n-deep");
+    release(dir, 30, "v0.1.0", "joy.pkg", manifest("n-deep", "v0.1.0"), "deep.joy", fmt.sprint("#load \"%d0.joy\";\n", long));
+    release_paths(dir, "v1.0.0", source(8), kit.join(kit.words(long, "d"), ""), 1);
+    app := new_project("n-app", require("n-deep", "v1.0.0"), "n-deep");
+    g := joy(app, store, "get");
+    v := joy(app, store, "vendor");
+    check("a package with paths over 260 characters in the store and in vendor/", g.exit_code == 0 && v.exit_code == 0 &&
+          str.equal(run_main(app, store), "8") && str.equal(run_main(app, kit.path(WORK, "no-store")), "8"), kit.join(kit.words(text_of(g), text_of(v)), ""));
+}
+
+// Checks that joy get refuses v1.0.0 of package name, and says why.
+too_big :: (what: string, name: string, store: string, why: string) {
+    app := new_project(fmt.sprint("%-app", name), require(name, "v1.0.0"));
+    g := joy(app, store, "get");
+    check(fmt.sprint("a package with % is refused", what), g.exit_code == 1 && str.contains(text_of(g), why) &&
+          !os.exists(kit.path(app, "joy.lock")), text_of(g));
 }
 
 vendor :: () {

@@ -16,10 +16,20 @@
 //                                             of a package, also a retracted
 //                                             one (only the project's counts)
 //     grant <package> <action> <what>         the project grants a right
+//     key <type> <key> [<comment>]            a public SSH key that signs the
+//                                             package's versions (sign.joy)
+//     advisories <url>                        a list of known-bad versions,
+//                                             for joy audit (audit.joy)
+//     accept <id> <reason ...>                the project knows this problem
+//                                             of that list, and goes on
+//     audit stop                              a build stops for a known
+//                                             problem; without it, it warns
 //
-// joy.lock, written by joy get and joy update, read by joyc:
+// joy.lock, written by joy get, joy update and joy audit, read by joyc:
 //     package <name> <version> <commit> <sha256> <url>
+//     key <package> <type> <key>
 //     grant <package> <action> <what> <sha256 of that package's content>
+//     bad <package> <sha256> <warn or stop> <id> <procedures or *> <text ...>
 
 Require :: struct {
     name: string;
@@ -42,6 +52,10 @@ Manifest :: struct {
     needs: [..]string;          // "<action> <what>"
     replaces: [..]Require;
     grants: [..]Grant;
+    keys: [..]string;           // "<type> <key>"
+    advisories: [..]string;
+    accepts: [..]Require;       // the id in name, and the reason in url
+    stop: bool;
 }
 
 Locked :: struct {
@@ -50,10 +64,12 @@ Locked :: struct {
     commit: string;
     sha: string;
     url: string;
+    keys: [..]string;
 }
 
 Lock :: struct {
     packages: [..]Locked;
+    bads: [..]Bad;              // found again by each command, not read
 }
 
 // The project's joy.pkg; stops when there is none.
@@ -95,6 +111,19 @@ parse_manifest :: (text: string, where: string, strict: bool = true) -> Manifest
             g.action = w[2];
             g.what = w[3];
             array_add(*m.grants, g);
+        } else if str.equal(key, "key") {
+            // Left out, a wrong one would make a signed package an unsigned one.
+            if w.count < 3 || !good_key(w[1], w[2]) { fail("%:%: not a public SSH key: %", where, n + 1, plain(rest(line, 1))); }
+            array_add(*m.keys, fmt.sprint("% %", w[1], w[2]));
+        } else if str.equal(key, "advisories") && w.count >= 2 {
+            array_add(*m.advisories, rest(line, 1));
+        } else if str.equal(key, "accept") && w.count >= 3 {
+            a: Require;
+            a.name = w[1];
+            a.url = rest(line, 2);
+            array_add(*m.accepts, a);
+        } else if str.equal(key, "audit") && w.count == 2 && str.equal(w[1], "stop") {
+            m.stop = true;
         } else if strict {
             fail("%:%: not a joy.pkg line: %", where, n + 1, str.trim(line));
         }
@@ -121,7 +150,11 @@ read_lock :: (path: string) -> Lock {
     if !ok { return lock; }
     for line, n in str.split(text, "\n") {
         w := words_of(line);
-        if w.count == 0 || w[0][0] == #char "#" || str.equal(w[0], "grant") { continue; }
+        if w.count == 0 || w[0][0] == #char "#" || str.equal(w[0], "grant") || str.equal(w[0], "bad") { continue; }
+        if str.equal(w[0], "key") && w.count == 4 && good_key(w[2], w[3]) {
+            for *p in lock.packages { if str.equal(p.name, w[1]) { array_add(*p.keys, fmt.sprint("% %", w[2], w[3])); } }
+            continue;
+        }
         if !str.equal(w[0], "package") || w.count < 6 { fail("%:%: not a joy.lock line", path, n + 1); }
         if !good_name(w[1]) || !is_version(w[2]) || !is_hex(w[3], 40) || !is_hex(w[4], 64) {
             fail("%:%: not a joy.lock line; run joy get after removing it", path, n + 1);
@@ -137,16 +170,20 @@ read_lock :: (path: string) -> Lock {
     return lock;
 }
 
-// Writes joy.lock: the packages by name, then the grants of the project
-// for them, each with the content hash it was given for.
+// Writes joy.lock: the packages by name, then their keys, the grants of the
+// project for them, each with the content hash it was given for, and their known problems.
 write_lock :: (path: string, lock: Lock, project: Manifest) {
     b: str.Builder;
-    str.append(*b, "# joy.lock: the exact packages of this project, written by joy get and joy update.\n");
+    str.append(*b, "# joy.lock: the exact packages of this project, written by joy get, joy update and joy audit.\n");
     for p in lock.packages { fmt.bprint(*b, "package % % % % %\n", p.name, p.version, p.commit, p.sha, p.url); }
+    for p in lock.packages { for k in p.keys { fmt.bprint(*b, "key % %\n", p.name, k); } }
     for g in project.grants {
         p, found := locked(lock, g.package);
         if found { fmt.bprint(*b, "grant % % % %\n", g.package, g.action, g.what, p.sha); }
     }
+    action := "warn";
+    if project.stop { action = "stop"; }
+    for x in lock.bads { fmt.bprint(*b, "bad % % % % % %\n", x.package, x.sha, action, x.id, x.procedures, x.text); }
     if !os.write_file(path, str.to_string(*b)) { fail("cannot write %", path); }
 }
 

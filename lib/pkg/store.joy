@@ -3,7 +3,8 @@
 // The store is one folder per machine (JOY_STORE, or
 // %LOCALAPPDATA%\joy\store, or ~/.local/share/joy/store on Linux):
 // <sha256>/ holds the files of one package version, read-only, and
-// <sha256>.ok says it is complete; git/<key>/ holds a bare copy of each
+// <sha256>.ok says it is complete; <commit>.sha holds the SHA-256 of a
+// commit that is there; git/<key>/ holds a bare copy of each
 // package's Git repository. The SHA-256 of a
 // package's content: the SHA-256 of the lines "<SHA-256 of the file>  <path>"
 // of its files, by path, with "/" between folders.
@@ -15,7 +16,14 @@ Choice :: struct {
     url: string;
     commit: string;
     sha: string;
+    signed: bool;
 }
+
+// What a package may have, so that a bad one does not fill the disk or the
+// memory. The history of its repository, which Git downloads, has no limit.
+MAX_PACKAGE_FILES :: 20000;
+MAX_PACKAGE_BYTES :: 268435456;     // 256 MB
+MAX_PACKAGE_PATH :: 200;
 
 store_dir :: () -> string {
     s, ok := os.get_env("JOY_STORE");
@@ -204,16 +212,19 @@ by_name :: (a: Require, b: Require) -> bool { return str.compare(a.name, b.name)
 
 // Puts every chosen version into the store and gives the lock for them.
 // A version that joy.lock has must still be the same commit (a moved tag
-// stops it), with the content joy.lock says.
+// stops it), with the content joy.lock says. A signed package must have the
+// right signature, which is checked before its files are stored.
 store_all :: (project: Manifest, chosen: []Choice, lock: Lock) -> Lock {
     out: Lock;
     for *c in chosen {
-        c.sha = store_version(c.url, c.commit);
         old, was := locked(lock, c.name);
         if was && str.equal(old.version, c.version) && !str.equal(old.commit, c.commit) {
             fail("% %: the tag now names commit %, but joy.lock has %; the package changed under the same version", c.name, c.version,
                  c.commit[0..<12], old.commit[0..<12]);
         }
+        keys := check_signature(c.*, old, was);
+        c.signed = keys.count > 0;
+        c.sha = store_version(c.url, c.commit);
         if was && str.equal(old.commit, c.commit) && !str.equal(old.sha, c.sha) {
             fail("the content of % % changed: % in joy.lock, % now", c.name, c.version, old.sha[0..<16], c.sha[0..<16]);
         }
@@ -223,6 +234,7 @@ store_all :: (project: Manifest, chosen: []Choice, lock: Lock) -> Lock {
         p.commit = c.commit;
         p.sha = c.sha;
         p.url = c.url;
+        p.keys = keys;
         array_add(*out.packages, p);
     }
     return out;
@@ -240,11 +252,20 @@ Entry :: struct {
 // they are there; gives the SHA-256 of the content.
 store_version :: (url: string, commit: string) -> string {
     repo := fetch(url);
+    known := os.join(store_dir(), fmt.sprint("%.sha", commit));
+    text, has := os.read_file(known);
+    if has && is_hex(text, 64) && os.exists(os.join(store_dir(), fmt.sprint("%.ok", text))) { return text; }
     entries := files_at(repo, commit);
     sha := content_hash(entries);
     dir := os.join(store_dir(), sha);
     done := fmt.sprint("%.ok", dir);
-    if os.exists(done) { return sha; }
+    if !os.exists(done) { store_files(dir, entries, fmt.sprint("% %\n", commit, url)); }
+    if !os.write_file(known, sha) { fail("cannot write %", known); }
+    return sha;
+}
+
+// Writes the files of a version to folder dir, then <dir>.ok with mark.
+store_files :: (dir: string, entries: []Entry, mark: string) {
     remove_tree(dir);
     for e in entries {
         p := os.join(dir, e.path);
@@ -252,27 +273,33 @@ store_version :: (url: string, commit: string) -> string {
         if !os.write_file(p, e.data) { fail("cannot write %", p); }
         os.make_read_only(p);
     }
-    if !os.write_file(done, fmt.sprint("% %\n", commit, url)) { fail("cannot write %", done); }
-    return sha;
+    if !os.write_file(fmt.sprint("%.ok", dir), mark) { fail("cannot write %.ok", dir); }
 }
 
 // The files of commit, as Git stores them: listed by ls-tree and read by
 // cat-file, which apply no .gitattributes and start no filter, so the
 // bytes and their hash depend on the commit alone. A link, a submodule,
-// or a path that leaves the folder stops it.
+// a path that leaves the folder, or more than a package may have, stops it.
 files_at :: (repo: string, commit: string) -> [..]Entry {
     out: [..]Entry;
     ids: str.Builder;
-    for item in str.split(git(repo, "ls-tree", "-r", "-z", "--full-tree", commit), "\0") {
+    total := 0;
+    for item in str.split(git(repo, "ls-tree", "-r", "-l", "-z", "--full-tree", commit), "\0") {
         if item.count == 0 { continue; }
         tab := str.find(item, "\t");
         if tab < 0 { fail("cannot read git ls-tree: %", item); }
-        head := str.split(item[0..<tab], " ");
+        head := words_of(item[0..<tab]);        // mode, type, id, size
         name := item[tab + 1..<item.count];
-        if head.count != 3 || !str.equal(head[1], "blob") || !(str.equal(head[0], "100644") || str.equal(head[0], "100755")) {
+        if head.count != 4 || !str.equal(head[1], "blob") || !(str.equal(head[0], "100644") || str.equal(head[0], "100755")) {
             fail("the package holds a link, a submodule or a special file: %", name);
         }
         if !safe_path(name) { fail("the package holds a path outside its folder: %", name); }
+        if name.count > MAX_PACKAGE_PATH { fail("the package holds a path of more than % bytes: %", MAX_PACKAGE_PATH, name); }
+        size, size_ok := str.to_int(head[3]);
+        if !size_ok { fail("cannot read git ls-tree: %", item); }
+        total += size;
+        if total > MAX_PACKAGE_BYTES { fail("the package has more than % MB of files", MAX_PACKAGE_BYTES / 1048576); }
+        if out.count == MAX_PACKAGE_FILES { fail("the package has more than % files", MAX_PACKAGE_FILES); }
         e: Entry;
         e.path = name;
         array_add(*out, e);

@@ -8,13 +8,18 @@
 //         the versions joy.lock already has, fetches each with Git into
 //         the store, keyed by the SHA-256 of its content, and writes
 //         joy.lock. A pinned version whose content changed, or one that
-//         its author retracted, stops it, unless joy.pkg replaces it.
+//         its author retracted, stops it, unless joy.pkg replaces it. So
+//         does one without the signature that it must have (sign.joy).
 //     joy update [--accept] [--min-age <days>] [<package> ...]
 //         for each package of joy.lock (or the ones named), the newest
-//         version that is not retracted and at least 7 days old (--min-age
+//         version with no known problem and at least 7 days old (--min-age
 //         sets the days for the packages named, or all): shows the source
 //         diff, its new dependencies and the new rights it needs. Writes
 //         joy.lock only with --accept.
+//     joy audit
+//         looks for known problems of the packages of joy.lock in the lists
+//         that joy.pkg names (audit.joy), prints them and writes them to
+//         joy.lock, so that a build warns or stops. Exit code 1 if there are some.
 //     joy vendor
 //         copies each package of joy.lock into vendor/<name>/, checking
 //         its content against joy.lock, and writes its SHA-256 to
@@ -43,6 +48,10 @@ main :: () -> s64 {
     if str.equal(command, "get") {
         if words.count != 2 { usage(); }
         return command_get();
+    }
+    if str.equal(command, "audit") {
+        if words.count != 2 { usage(); }
+        return command_audit();
     }
     if str.equal(command, "vendor") {
         if words.count != 2 { usage(); }
@@ -76,7 +85,7 @@ main :: () -> s64 {
 }
 
 usage :: () {
-    print("usage: joy get\n       joy update [--accept] [--min-age <days>] [<package> ...]\n       joy vendor\n");
+    print("usage: joy get\n       joy update [--accept] [--min-age <days>] [<package> ...]\n       joy audit\n       joy vendor\n");
     os.exit(2);
 }
 
@@ -96,6 +105,7 @@ command_get :: () -> s64 {
     check_retracted(project, chosen);
     new_lock := store_all(project, chosen, lock);
     report(chosen, lock, project);
+    find_bad(project, *new_lock);
     write_lock("joy.lock", new_lock, project);
     return 0;
 }
@@ -108,6 +118,8 @@ report :: (chosen: []Choice, lock: Lock, project: Manifest) {
         state := "new";
         if was && str.equal(old.version, c.version) && str.equal(old.commit, c.commit) { state = "locked"; }
         if was && !str.equal(old.version, c.version) { state = fmt.sprint("was %", old.version); }
+        if c.signed { state = fmt.sprint("%, signed", state); }
+        if was && old.keys.count > 0 && !c.signed { state = fmt.sprint("%, no longer signed", state); }
         print("% % % % (%)\n", c.name, c.version, c.commit[0..<12], c.sha[0..<16], state);
     }
     for r in project.replaces { print("replace % %: from joy.pkg\n", r.name, r.version); }
@@ -134,12 +146,13 @@ command_update :: (accept: bool, min_age: s64, names: []string) -> s64 {
         if !was { fail("% is not in joy.lock", n); }
     }
     now := time.now_ns() / 1000000000;
+    lists := read_advisories(project);
     minimums: [..]Require;
     for old in lock.packages {
         if names.count > 0 && !contains(names, old.name) { continue; }
         days := DEFAULT_MIN_AGE_DAYS;
         if min_age >= 0 { days = min_age; }
-        next, found, note := newest_version(old, days, now);
+        next, found, note := newest_version(old, days, now, project, lists);
         if !found {
             print("% %: no newer version%\n", old.name, old.version, note);
             continue;
@@ -160,15 +173,16 @@ command_update :: (accept: bool, min_age: s64, names: []string) -> s64 {
     check_retracted(project, chosen);
     new_lock := store_all(project, chosen, lock);
     report(chosen, lock, project);
+    find_bad(project, *new_lock);
     write_lock("joy.lock", new_lock, project);
     print("joy.lock written\n");
     return 0;
 }
 
 // The newest version of the package of old that is newer than old, not
-// retracted, and at least days days old; or false, with a note on the
-// versions it passed over.
-newest_version :: (old: Locked, days: s64, now: s64) -> string, bool, string {
+// retracted, with no known problem, and at least days days old; or false,
+// with a note on the versions it passed over.
+newest_version :: (old: Locked, days: s64, now: s64, project: Manifest, lists: []Advisory) -> string, bool, string {
     repo := fetch(old.url);
     notes: [..]string;
     for v in versions(repo) {
@@ -176,6 +190,14 @@ newest_version :: (old: Locked, days: s64, now: s64) -> string, bool, string {
         why, is := retracted(old.url, v);
         if is {
             array_add(*notes, fmt.sprint("% is retracted (%)", v, why));
+            continue;
+        }
+        p := old;
+        p.version = v;
+        bad := "";
+        for b in bad_of(project, lists, p) { if !accepted(project, b.id) { bad = b.id; } }
+        if bad.count > 0 {
+            array_add(*notes, fmt.sprint("% has a known problem (%)", v, bad));
             continue;
         }
         age := now - commit_time(repo, commit_of(repo, v));
@@ -197,10 +219,16 @@ newest_version :: (old: Locked, days: s64, now: s64) -> string, bool, string {
 }
 
 // Shows what an update brings: its age, the source diff, the new
-// dependencies and the new rights it needs at compile time.
+// dependencies, the new rights it needs at compile time and its new keys.
 show_update :: (old: Locked, next: string, now: s64) {
     repo := fetch(old.url);
     commit := commit_of(repo, next);
+    c: Choice;
+    c.name = old.name;
+    c.version = next;
+    c.url = old.url;
+    c.commit = commit;
+    check_signature(c, old, true);
     print("update % % -> % (published % days ago)\n", old.name, old.version, next, (now - commit_time(repo, commit)) / 86400);
     print("%", git(repo, "diff", "--stat", "--patch", old.commit, commit));
     before := manifest_at(repo, old.commit);
@@ -210,6 +238,9 @@ show_update :: (old: Locked, next: string, now: s64) {
     }
     for n in after.needs {
         if !contains(before.needs, n) { print("new right needed at compile time: % (joy.pkg must grant it)\n", n); }
+    }
+    for k in after.keys {
+        if !contains(before.keys, k) { print("new signing key: %\n", k); }
     }
 }
 

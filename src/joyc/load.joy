@@ -187,6 +187,11 @@ import_dir :: (path: *u8, name: *u8) -> *u8 {
 // it is complete. A package's joy.pkg may
 // say "needs <action> <what>"; each must have a line "grant <name> <action>
 // <what> <sha256>" in joy.lock for that content, or the build stops.
+//
+// "joy audit" adds a line "bad <name> <sha256> <warn or stop> <id> <procedures>
+// <text>" for a package with a known problem (pkg_report_bad). The procedures
+// have commas between them, or "*" stands for the whole package. A line "key
+// <name> <type> <key>" is for "joy get" alone.
 
 MAX_PACKAGES :: 256;
 pkg_read_done: bool;
@@ -256,10 +261,12 @@ pkg_read_lock :: () {
 
 // Reads the line of joy.lock that starts at word i: a package line adds
 // a package. Gives false for a line that is not a package line with a
-// good name and a SHA-256, nor a grant line, or for too many packages.
+// good name and a SHA-256, nor one of the others, or for too many packages.
 pkg_lock_line :: (i: s64) -> bool {
     w := pkg_lock_words;
     if same_cstr(w[i], "grant") { return pkg_line_has(w, i, 5) && pkg_good_name(w[i + 1]) && pkg_is_sha(w[i + 4]); }
+    if same_cstr(w[i], "bad") { return pkg_line_has(w, i, 6) && pkg_good_name(w[i + 1]) && pkg_is_sha(w[i + 2]); }
+    if same_cstr(w[i], "key") { return pkg_line_has(w, i, 4) && pkg_good_name(w[i + 1]); }
     if !same_cstr(w[i], "package") || !pkg_line_has(w, i, 6) { return false; }
     if !pkg_good_name(w[i + 1]) || !pkg_is_sha(w[i + 4]) || pkg_count == MAX_PACKAGES { return false; }
     pkg_names[pkg_count] = w[i + 1];
@@ -378,12 +385,91 @@ pkg_line_has :: (words: **u8, i: s64, n: s64) -> bool {
     return true;
 }
 
+// Says which packages with a known problem are in the program, which has all
+// its procedures in cg_queue. False when joy.lock asks to stop for one.
+pkg_report_bad :: () -> bool {
+    go_on := true;
+    w := pkg_lock_words;
+    i := 0;
+    while i < pkg_lock_count {
+        if w[i] != null && same_cstr(w[i], "bad") {
+            used := pkg_bad_use(w[i + 1], w[i + 2], w[i + 5]);
+            stop := same_cstr(w[i + 3], "stop");
+            if used != null && stop { go_on = false; }
+            if used != null { pkg_say_bad(i, used, stop); }
+        }
+        while i < pkg_lock_count && w[i] != null { i += 1; }
+        i += 1;
+    }
+    return go_on;
+}
+
+// Prints the "bad" line that starts at word i of joy.lock. used is the
+// procedure that the program has, empty for the whole package.
+pkg_say_bad :: (i: s64, used: *u8, stop: bool) {
+    w := pkg_lock_words;
+    if stop { write_error("joy: error: the program "); } else { write_error("joy: warning: the program "); }
+    if used[0] != 0 { write_error(pkg_cat(pkg_cat("calls '", used), "' of ")); } else { write_error("uses "); }
+    write_error(pkg_cat(pkg_cat(pkg_cat("package '", w[i + 1]), "', which has a known problem: "), w[i + 4]));
+    k := i + 6;
+    if w[k] != null { write_error(":"); }
+    while w[k] != null {
+        write_error(pkg_cat(" ", w[k]));
+        k += 1;
+    }
+    write_error("\n");
+}
+
+// What the program has of package name with content sha: the first of its
+// procedures that is in list, "" if list is "*", or null for nothing.
+pkg_bad_use :: (name: *u8, sha: *u8, list: *u8) -> *u8 {
+    p := 0;
+    while p < pkg_count && !(pkg_full_dirs[p] != null && same_cstr(pkg_names[p], name) && same_cstr(pkg_shas[p], sha)) { p += 1; }
+    if p == pkg_count { return null; }
+    if same_cstr(list, "*") { return ""; }
+    for k in 0..<cg_nqueue {
+        d := ck_decls[cg_queue[k]];
+        if d.node == 0 || !pkg_in_list(names[d.name], list) { continue; }
+        of, rest := pkg_of(src_files[token_file(ck_tok(d.node))].path);
+        if of != p { continue; }
+        text := arena_alloc(*misc, cast(s64) names[d.name].len + 1);
+        for c in 0..<cast(s64) names[d.name].len { text[c] = names[d.name].text[c]; }
+        text[cast(s64) names[d.name].len] = 0;
+        return text;
+    }
+    return null;
+}
+
+// Is the name nm in list, which has commas between its names?
+pkg_in_list :: (nm: Name, list: *u8) -> bool {
+    n := cast(s64) nm.len;
+    start := 0;
+    k := 0;
+    while true {
+        if list[k] == #char "," || list[k] == 0 {
+            if k - start == n && n > 0 && pkg_same_bytes(*list[start], nm.text, n) { return true; }
+            if list[k] == 0 { return false; }
+            start = k + 1;
+        }
+        k += 1;
+    }
+    return false;
+}
+
 // The name of a package's file in the program's output (dbg_path):
 // "packages\<name>\<path in the package>", the same wherever the store or
 // vendor/ is (PKG-2); or null for a file of no package.
 pkg_display :: (path: *u8) -> *u8 {
+    p, rest := pkg_of(path);
+    if p < 0 { return null; }
+    return pkg_cat(pkg_cat(pkg_cat("packages\\", pkg_names[p]), "\\"), rest);
+}
+
+// The package that file path is in, and its path there, or -1 for a file of
+// no package.
+pkg_of :: (path: *u8) -> s64, *u8 {
     full := path_full(path);
-    if full == null { return null; }
+    if full == null { return -1, null; }
     for i in 0..<pkg_count {
         dir := pkg_full_dirs[i];
         if dir == null { continue; }
@@ -393,9 +479,9 @@ pkg_display :: (path: *u8) -> *u8 {
         for k in 0..<n {
             if dbg_fold(full[k]) != dbg_fold(dir[k]) { same = false; }
         }
-        if same { return pkg_cat(pkg_cat(pkg_cat("packages\\", pkg_names[i]), "\\"), *full[n + 1]); }
+        if same { return i, *full[n + 1]; }
     }
-    return null;
+    return -1, null;
 }
 
 // Whether the first n bytes of a and b are the same.
