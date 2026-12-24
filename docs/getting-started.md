@@ -699,6 +699,7 @@ main :: () -> s64 {
 
 ```text
 joy build --target linux-x64 hello.joy         writes hello, for Linux
+joy build --target linux-arm64 hello.joy       writes hello, for Linux on arm64
 joy build --target windows-x64 hello.joy       writes hello.exe, for Windows
 joy build --target wasm32-wasi hello.joy       writes hello.wasm, for WebAssembly
 ```

@@ -12,7 +12,7 @@
 //   undefined), then each #export procedure (global, in .text)
 //   relocations: R_X86_64_PC32 for a rip-relative field to data,
 //   R_X86_64_GOTPCREL for one to the slot of an import, which the linker
-//   makes, and R_X86_64_64 for an address
+//   makes, and R_X86_64_64 for an address; on arm64 those of elf_obj_arm64
 //
 // Joy's own procedures and data are reached through the section symbols,
 // so only the exports can collide with a C name.
@@ -41,7 +41,9 @@ elf_write_obj :: (path: *u8, start: s64) -> bool {
     arena_init(*init);
     arena_init(*init_rela);
     obj_append(*init, 0, 8);
-    elf_obj_rela(*init_rela, 0, SECT_TEXT, 1, obj_labels()[start].pos);
+    address := 1;                               // R_X86_64_64, or R_AARCH64_ABS64
+    if target_arch == TARGET_ARM64 { address = 257; }
+    elf_obj_rela(*init_rela, 0, SECT_TEXT, address, obj_labels()[start].pos);
     elf_obj_section(".init_array", 14, 3, *init);
     elf_section_table(14, 0, 0, 8, 8);
     // Four .rela sections, .note.GNU-stack, then .symtab at 11.
@@ -99,7 +101,9 @@ elf_obj_relocate :: () -> bool {
             write_error("joy: elf: a relocation to a label that is not placed\n");
             return false;
         }
-        if l.sect == SECT_NONE {
+        if target_arch == TARGET_ARM64 {
+            elf_obj_arm64(a, r, import_symbol[r.label]);
+        } else if l.sect == SECT_NONE {
             elf_obj_rela(a, r.pos, import_symbol[r.label], 9, r.addend);        // GOTPCREL
         } else if r.kind == RELOC_ABS64 {
             elf_obj_rela(a, r.pos, l.sect, 1, l.pos + r.addend);
@@ -110,6 +114,35 @@ elf_obj_relocate :: () -> bool {
         }
     }
     return true;
+}
+
+// Relocation r of arm64 code or data, in the relocations a of its section: to
+// the slot of import symbol, which the linker makes, or when that is 0 to the
+// place of its label. A jump stays in .text, so it is filled in.
+elf_obj_arm64 :: (a: *Arena, r: *ObjReloc, import_symbol: s64) {
+    l := *obj_labels()[r.label];
+    if r.kind == RELOC_BRANCH26 {
+        a64_relocate(r.kind, r.pos, r.pos, l.pos + r.addend);
+        return;
+    }
+    if import_symbol != 0 {
+        type := 311;                            // ADR_GOT_PAGE
+        if r.kind == RELOC_PAGEOFF12 { type = 312; }        // LD64_GOT_LO12_NC
+        elf_obj_rela(a, r.pos, import_symbol, type, r.addend);
+        return;
+    }
+    type := 257;                                // ABS64
+    if r.kind == RELOC_PAGE21 { type = 275; }   // ADR_PREL_PG_HI21
+    if r.kind == RELOC_PAGEOFF12 {
+        // ADD_ABS_LO12_NC, or the LDST<bits>_ABS_LO12_NC of its size.
+        v := cast(s64) (cast(*u32) *obj_code.base[r.pos]).*;
+        shift := a64_low_shift(v);
+        type = 283 + shift;
+        if shift == 0 { type = 278; }
+        if shift == 4 { type = 299; }
+        if (v & 0x1F000000) == 0x11000000 { type = 277; }
+    }
+    elf_obj_rela(a, r.pos, l.sect, type, l.pos + r.addend);
 }
 
 // The symbols, with their names in texts.

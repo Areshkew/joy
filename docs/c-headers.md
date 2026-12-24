@@ -52,7 +52,7 @@ When something is wrong with the library, `joyc` says it with an error from E100
 | `--lib <name>` | The name of the library, as `#library` takes it: that of a DLL, or the file of a static library. Without it, that is the name of the header. |
 | `-I <folder>` | A folder with files that the header includes. It may be given more than once. |
 | `-D <name>[=<value>]` | Defines a macro, as a C compiler does with this option. |
-| `--target <target>` | `windows-x64`, `linux-x64` or `macos-arm64`. Without it, that is this machine. |
+| `--target <target>` | `windows-x64`, `linux-x64`, `linux-arm64` or `macos-arm64`. Without it, that is this machine. |
 
 Some C types have another size on another system, such as `long`. So make one file for each system that you build for, and name them `<name>_windows.joy`, `<name>_linux.joy` and `<name>_macos.joy`: a build takes only the one for its target.
 

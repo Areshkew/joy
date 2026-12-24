@@ -4,8 +4,11 @@
 // is Joy-1: joy1 builds joyc-a from it in the chain on Linux, with
 // bootstrap/joyc_linux.joy for what it uses of lib/runtime.
 
+// ir_host_linux.joy, or that file, has what differs on arm64: HOST_ARCH,
+// SYS_PAGE, SYS_O_DIRECTORY, SYS_STAT_MODE, and the four calls sys_chmod,
+// sys_readlink, sys_access and sys_fork.
+
 HOST_OS :: 1;                   // where joyc runs: TARGET_LINUX (main.joy)
-HOST_ARCH :: 0;                 // TARGET_X64
 PATH_SEPARATOR: *u8 = "/";      // what joyc puts between folders of the host
 
 linux :: #library "linux";
@@ -15,9 +18,7 @@ sys_read :: (fd: *u8, bytes: *u8, n: s64) -> s64 #foreign linux "read";
 sys_openat :: (folder: s64, path: *u8, flags: s64, mode: s64) -> s64 #foreign linux "openat";
 sys_close :: (fd: *u8) -> s64 #foreign linux "close";
 sys_fstat :: (fd: *u8, stat: *u64) -> s64 #foreign linux "fstat";
-sys_chmod :: (path: *u8, mode: s64) -> s64 #foreign linux "chmod";
 sys_getdents :: (fd: *u8, entries: *u8, n: s64) -> s64 #foreign linux "getdents64";
-sys_readlink :: (path: *u8, to: *u8, n: s64) -> s64 #foreign linux "readlink";
 sys_getcwd :: (path: *u8, n: s64) -> s64 #foreign linux "getcwd";
 sys_mmap :: (p: *u8, size: s64, protect: s64, flags: s64, fd: s64, offset: s64) -> s64 #foreign linux "mmap";
 sys_munmap :: (p: *u8, size: s64) -> s64 #foreign linux "munmap";
@@ -26,8 +27,6 @@ sys_madvise :: (p: *u8, size: s64, advice: s64) -> s64 #foreign linux "madvise";
 sys_clock_gettime :: (clock: s64, time: *s64) -> s64 #foreign linux "clock_gettime";
 sys_getrlimit :: (what: s64, limit: *u64) -> s64 #foreign linux "getrlimit";
 sys_setrlimit :: (what: s64, limit: *u64) -> s64 #foreign linux "setrlimit";
-sys_access :: (path: *u8, mode: s64) -> s64 #foreign linux "access";
-sys_fork :: () -> s64 #foreign linux "fork";
 sys_execve :: (path: *u8, words: **u8, environment: **u8) -> s64 #foreign linux "execve";
 sys_wait4 :: (pid: s64, status: *u32, options: s64, usage: *u8) -> s64 #foreign linux "wait4";
 sys_exit :: (code: u32) #foreign linux "exit_group";
@@ -96,7 +95,7 @@ CreateFileA :: (path: *u8, access: u32, share: u32, sec: *u8, disposition: u32, 
 file_mode :: (fd: *u8) -> u32 {
     stat: [18]u64;
     sys_fstat(fd, *stat[0]);
-    return cast(u32) (stat[3] & 0xFFFFFFFF);
+    return cast(u32) (stat[SYS_STAT_MODE] & 0xFFFFFFFF);
 }
 
 // Closes the file h.
@@ -124,14 +123,25 @@ file_final_path :: (h: *u8) -> *u8 {
 VirtualAlloc :: (addr: *u8, size: s64, kind: u32, protect: u32) -> *u8 {
     if addr != null {
         if size >= HUGE_PAGE { sys_madvise(addr, size, SYS_MADV_HUGEPAGE); }
-        start := cast(s64) addr & ~4095;
-        if sys_mprotect(cast(*u8) start, ((cast(s64) addr + size + 4095) & ~4095) - start, SYS_READ_WRITE) < 0 { return null; }
+        start := cast(s64) addr & ~(SYS_PAGE - 1);
+        if sys_mprotect(cast(*u8) start, round_up(cast(s64) addr + size, SYS_PAGE) - start, SYS_READ_WRITE) < 0 { return null; }
         return addr;
     }
     use: s64 = 0;
     if (kind & MEM_COMMIT) != 0 { use = SYS_READ_WRITE; }
     p := sys_mmap(null, size, use, SYS_PRIVATE_ANONYMOUS, -1, 0);
-    if p < 0 && p >= -4095 { return null; }
+    if p >= 0 && p % SYS_PAGE != 0 {
+        // The system's pages are smaller: a part of a larger piece.
+        sys_munmap(cast(*u8) p, size);
+        low := sys_mmap(null, size + SYS_PAGE, use, SYS_PRIVATE_ANONYMOUS, -1, 0);
+        p = low;
+        if low >= 0 {
+            p = round_up(low, SYS_PAGE);
+            sys_munmap(cast(*u8) low, p - low);
+            sys_munmap(cast(*u8) round_up(p + size, 4096), low + SYS_PAGE - p);
+        }
+    }
+    if p < 0 { return null; }
     return cast(*u8) p;
 }
 
@@ -152,12 +162,21 @@ arena_step :: (committed: s64) -> s64 {
     return 0x40000;
 }
 
-// Takes the pages at addr away (MEM_DECOMMIT).
+// Takes the pages of 4 KB at addr away (MEM_DECOMMIT). Where the system's are
+// larger, whole ones go, and the rest is zero when it is used again.
 VirtualFree :: (addr: *u8, size: s64, kind: u32) -> s32 {
     start := cast(s64) addr & ~4095;
-    bytes := ((cast(s64) addr + size + 4095) & ~4095) - start;
-    sys_madvise(cast(*u8) start, bytes, SYS_MADV_DONTNEED);
-    return cast(s32) (sys_mprotect(cast(*u8) start, bytes, 0) >= 0);
+    end := round_up(cast(s64) addr + size, 4096);
+    first := round_up(start, SYS_PAGE);
+    last := end & ~(SYS_PAGE - 1);
+    if first >= last {
+        rt_zero(cast(*u8) start, end - start);
+        return 1;
+    }
+    rt_zero(cast(*u8) start, first - start);
+    rt_zero(cast(*u8) last, end - last);
+    sys_madvise(cast(*u8) first, last - first, SYS_MADV_DONTNEED);
+    return cast(s32) (sys_mprotect(cast(*u8) first, last - first, 0) >= 0);
 }
 
 // Gives the whole reservation of size bytes at addr back.
@@ -302,7 +321,7 @@ DIRENT_DIRECTORY :: 4;
 // The names of the files of folder dir, in any order, and their count; the
 // count is -1 if the folder cannot be read.
 folder_files :: (dir: *u8) -> **u8, s64 {
-    fd := cast(*u8) sys_openat(SYS_AT_FDCWD, dir, SYS_O_CLOEXEC | 0x10000, 0);      // O_DIRECTORY
+    fd := cast(*u8) sys_openat(SYS_AT_FDCWD, dir, SYS_O_CLOEXEC | SYS_O_DIRECTORY, 0);
     if cast(s64) fd < 0 { return null, -1; }
     files := cast(**u8) arena_alloc(*misc, MAX_FOLDER_FILES * 8);
     count := 0;

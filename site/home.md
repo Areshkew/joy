@@ -54,6 +54,7 @@ Measured on one PC on 24 December 2026, the million lines with Linux and the res
 |---|---|---|
 | Windows x64 | yes | yes |
 | Linux x64 | yes | yes |
+| Linux arm64 | yes | yes |
 | WebAssembly | yes | no |
 | macOS arm64 | yes | yes |
 
@@ -63,6 +64,7 @@ There is no release yet, and the language may still change.
 
 ## News
 
+- **24 December 2026**: Joy builds programs for Linux on arm64, and the compiler runs there.
 - **24 December 2026**: a `for` loop can go over [your own structs](../docs/getting-started.md), and over a map or a set.
 - **24 December 2026**: the [comparison](comparison.md) has a program of a million lines. Joy builds it in 1.4 seconds.
 - **22 December 2026**: the compiler runs on a Mac. It builds itself there and passes every test that runs there.

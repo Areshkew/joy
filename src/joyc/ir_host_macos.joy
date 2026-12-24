@@ -1,6 +1,6 @@
 // ir_host_macos.joy: how joyc run (ir_run.joy) calls foreign procedures on
 // macOS, in place of ir_host_windows.joy: a C procedure is found with dlopen
-// and dlsym and called by Apple's rules (apple64.joy).
+// and dlsym and called by the rules of arm64_c.joy.
 
 ir_dlopen :: (name: *u8, flags: s32) -> *u8 #foreign apple_c "dlopen";
 ir_dlsym :: (library: *u8, name: *u8) -> *u8 #foreign apple_c "dlsym";
@@ -8,18 +8,10 @@ ir_sigaction :: (signal: s32, action: *RtSigaction, old: *u8) -> s32 #foreign ap
 ir_raise :: (signal: s32) -> s32 #foreign apple_c "raise";
 ir_icache :: (code: *u8, size: u64) #foreign apple_c "sys_icache_invalidate";
 
-// joyc's own (apple_joy_call): calls the C procedure at address with the
-// arguments of block, and puts x0, x1 and v0 to v3 in ints and floats.
+// joyc's own (a64_joy_call): calls the C procedure at address with the
+// arguments of block, and puts the result registers in it.
 apple_own :: #library "macos";
-ir_joy_call :: (address: u64, block: *IrCallBlock) #foreign apple_own "joy_call";
-
-IrCallBlock :: struct {
-    ints: [8]u64;               // for x0 to x7
-    floats: [8]u64;             // for v0 to v7
-    result: u64;                // for x8: where a large result goes
-    stack: *u8;                 // the stack arguments
-    size: s64;                  // their size, a multiple of 16
-}
+ir_joy_call :: (address: u64, block: *A64_CallBlock) #foreign apple_own "joy_call";
 
 IR_CRASH_ACCESS :: 11;          // the signals of faults (ir_crash)
 IR_CRASH_DIVIDE :: 5;
@@ -50,7 +42,7 @@ ir_host_call :: (d: u32, v: *u64) -> u64 {
         return old;
     }
     if ir_fkind[d] == IR_HOST_SIGACTION { return ir_host_sigaction(v); }
-    if ir_fkind[d] == IR_HOST_JOY_CALL { ir_joy_call(v[0], cast(*IrCallBlock) cast(s64) v[1]); }
+    if ir_fkind[d] == IR_HOST_JOY_CALL { ir_joy_call(v[0], cast(*A64_CallBlock) cast(s64) v[1]); }
     return 0;
 }
 
@@ -174,48 +166,13 @@ ir_crash :: (signal: u32) {
     ir_raise(cast(s32) signal);
 }
 
-// Does call c of the machine procedure at addr with the arguments v, by
-// Apple's rules. apple_args made the list: values for the registers, and
-// the address of all stack arguments.
+// Does call c of the machine procedure at addr with the arguments v
+// (arm64_c.joy).
 ir_ffi :: (addr: u64, v: *u64, c: *IrCode) -> u64 {
-    n := cast(s64) (c.aux & IR_CALL_COUNT);
-    how := *ir_rargs[cast(s64) c.b + n];
-    aux := cast(s64) c.aux >> IR_CALL_PAIR;
-    if (aux & IR_PAIR) != 0 { n -= 1; }
-    b: IrCallBlock;
-    first := 0;
-    if (aux & IR_AUX_RESULT) != 0 {
-        b.result = v[0];
-        first = 1;
-    }
-    ints := 0;
-    floats := 0;
-    for k in first..<n {
-        if how[k] == 1 {
-            b.floats[floats] = v[k];
-            floats += 1;
-        } else if how[k] == 0 {
-            b.ints[ints] = v[k];
-            ints += 1;
-        } else {
-            b.stack = cast(*u8) cast(s64) v[k];
-            b.size = round_up(cast(s64) how[k], 16);
-        }
-    }
+    b: A64_CallBlock;
+    a64_ffi_start(v, c, *b);
     t := ir_turn_give();
     ir_joy_call(addr, *b);
     ir_turn_take(t);
-    if (aux & IR_PAIR) == 0 {
-        if c.ty == .F32 || c.ty == .F64 { return b.floats[0]; }
-        return b.ints[0];
-    }
-    place := cast(*u8) cast(s64) v[n];
-    size := apple_pair_size(aux);
-    if (aux & ~cast(s64) IR_PAIR) == 0 {
-        RtlMoveMemory(place, cast(*u8) *b.ints[0], size);
-        return v[n];
-    }
-    part := size / (((aux >> 1) & 3) + 1);
-    for k in 0..<size / part { RtlMoveMemory(*place[k * part], cast(*u8) *b.floats[k], part); }
-    return v[n];
+    return a64_ffi_end(v, c, *b);
 }

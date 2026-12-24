@@ -1,6 +1,7 @@
 // link_elf.joy: the object files of Linux for link.joy (docs/specs/elf.md): an
 // .o of gcc or clang, compiled for a program that loads anywhere (-fPIE, the
-// default of most compilers, or -fPIC).
+// default of most compilers, or -fPIC). lne_relocate_arm64 has the relocations
+// of arm64.
 //
 // What a file says about itself is checked before it is used: a damaged file
 // is an error, not a crash.
@@ -84,9 +85,15 @@ lne_scan :: (fi: s64) {
         ln_file_error(fi, 1002, "is made for optimization at link time (-flto): compile it without");
         return;
     }
-    // "\x7FELF", 64 bits, little endian; an object file for x64.
-    if f.size < 64 || ln_get(d, 4) != 0x464C457F || ln_get(*d[4], 2) != 0x0102 || ln_get(*d[16], 4) != 0x003E0001 {
-        ln_file_error(fi, 1002, "is not object code for linux-x64");
+    // "\x7FELF", 64 bits, little endian; an object file for the processor.
+    machine := 0x003E0001;
+    what: *u8 = "is not object code for linux-x64";
+    if target_arch == TARGET_ARM64 {
+        machine = 0x00B70001;
+        what = "is not object code for linux-arm64";
+    }
+    if f.size < 64 || ln_get(d, 4) != 0x464C457F || ln_get(*d[4], 2) != 0x0102 || ln_get(*d[16], 4) != machine {
+        ln_file_error(fi, 1002, what);
         return;
     }
     c: LnElf;
@@ -208,12 +215,14 @@ lne_relocate :: (si: s64) {
         addend := ln_get(*r[16], 8);
         if kind == 0 { continue; }
         size := 4;
-        if kind == 1 { size = 8; }
+        if kind == 1 || kind == 257 { size = 8; }
         if sym >= nsyms || pos < 0 || pos + size > s.size {
             ln_damaged(s.file);
             return;
         }
-        if !lne_relocate_one(s, s.pos + pos, kind, sym, addend) { return; }
+        ok := false;
+        if target_arch == TARGET_ARM64 { ok = lne_relocate_arm64(s, s.pos + pos, kind, sym, addend); } else { ok = lne_relocate_one(s, s.pos + pos, kind, sym, addend); }
+        if !ok { return; }
     }
 }
 
@@ -227,18 +236,14 @@ lne_relocate_one :: (s: *LnSect, pos: s64, kind: s64, sym: s64, addend: s64) -> 
         return true;
     }
     absolute := kind == 1 && s.sect != SECT_TEXT;
-    if !absolute && kind != 2 && kind != 4 {
-        ln_file_error(s.file, 1005, "has code for a fixed address: compile it with -fPIC");
-        return false;
-    }
+    if !absolute && kind != 2 && kind != 4 { return lne_no_pic(s.file); }
     label, more := ln_sym_address(s.file, sym);
     if label < 0 && kind == 4 { label = ln_no_procedure(s.file, sym); }
     if label < 0 {
         // A name that may be missing, in data: 0.
         n := ln_sym_at(s.file, sym).name;
         if absolute && n != 0 && ln_name_at(n - 1).optional { return true; }
-        ln_file_error(s.file, 1005, "needs the address of something that is not in the program");
-        return false;
+        return lne_no_address(s.file);
     }
     if absolute {
         obj_reloc(s.sect, pos, RELOC_ABS64, label, more + addend);
@@ -246,4 +251,52 @@ lne_relocate_one :: (s: *LnSect, pos: s64, kind: s64, sym: s64, addend: s64) -> 
         obj_reloc(s.sect, pos, RELOC_PC32, label, more + addend);
     }
     return true;
+}
+
+// The same for arm64 (AAELF64, "Relocation types").
+lne_relocate_arm64 :: (s: *LnSect, pos: s64, kind: s64, sym: s64, addend: s64) -> bool {
+    if kind == 257 || kind == 261 {
+        // ABS64, and PREL32, in data.
+        if kind == 257 && s.sect == SECT_TEXT { return lne_no_pic(s.file); }
+        model := RELOC_ABS64;
+        if kind == 261 { model = RELOC_PC32; }
+        label, more := ln_sym_address(s.file, sym);
+        if label < 0 {
+            n := ln_sym_at(s.file, sym).name;
+            if kind == 257 && n != 0 && ln_name_at(n - 1).optional { return true; }
+            return lne_no_address(s.file);
+        }
+        obj_reloc(s.sect, pos, model, label, more + addend);
+        return true;
+    }
+    got := kind == 311 || kind == 312;          // ADR_GOT_PAGE and LD64_GOT_LO12_NC
+    page := kind == 275 || kind == 276 || kind == 311;      // ADR_PREL_PG_HI21 and its _NC
+    low := kind == 277 || kind == 278 || kind == 299 || (kind >= 284 && kind <= 286) || kind == 312;
+    model := RELOC_PAGEOFF12;
+    if page { model = RELOC_PAGE21; }
+    if kind == 282 || kind == 283 { model = RELOC_BRANCH26; } else if !page && !low { return lne_no_pic(s.file); }
+    label := -1;
+    more := 0;
+    if got { label = ln_sym_slot(s.file, sym); } else { label, more = ln_sym_address(s.file, sym); }
+    if label < 0 && model == RELOC_BRANCH26 { label = ln_no_procedure(s.file, sym); }
+    if label < 0 { return lne_no_address(s.file); }
+    // Every section starts at a multiple of 16, the most that a field needs.
+    if s.sect != SECT_TEXT || pos & 3 != 0 || (got && addend != 0) || !a64_field_fits(model, pos, got, obj_labels()[label].pos + more + addend) {
+        ln_damaged(s.file);
+        return false;
+    }
+    obj_reloc(SECT_TEXT, pos, model, label, more + addend);
+    return true;
+}
+
+// Reports code of file f that cannot be loaded at any address. Gives false.
+lne_no_pic :: (f: s64) -> bool {
+    ln_file_error(f, 1005, "has code for a fixed address: compile it with -fPIC");
+    return false;
+}
+
+// Reports a use in file f of an address that nothing has. Gives false.
+lne_no_address :: (f: s64) -> bool {
+    ln_file_error(f, 1005, "needs the address of something that is not in the program");
+    return false;
 }

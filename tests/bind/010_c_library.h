@@ -1,4 +1,4 @@
-// lib: windows=msvcrt linux=libc.so.6 macos=System
+// lib: windows=msvcrt linux=libc.so.6 arm64=libc.so.6 macos=System
 // Calls of the C library through what bind makes; the program is
 // 010_c_library.use.joy.
 #include <stddef.h>

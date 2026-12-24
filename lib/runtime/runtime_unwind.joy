@@ -1,0 +1,180 @@
+// runtime_unwind.joy: how a program of macOS or Linux walks its own stack, for
+// the stack traces (docs/plan/joyc-abi-debug.md). On arm64 the frames are a
+// chain. On x64 they are not, so a Linux program has a table (joyc's elf.joy);
+// Windows has one of its own (runtime_windows.joy).
+
+#if TARGET_ARCH == .ARM64 {
+    // From the frame at fp.* to that of its caller; gives the return address,
+    // or 0 at the end. Every procedure, of Joy and of C, keeps the address of
+    // its caller's frame at the address in x29, and its return address after it.
+    rt_unwind :: (fp: *u64) -> u64 {
+        at := cast(*u64) cast(s64) fp.*;
+        if at == null { return 0; }
+        pc := at[1];
+        // The frames go up in memory; anything else is not a frame.
+        if at.* <= fp.* || at.* % 16 != 0 { fp.* = 0; } else { fp.* = at.*; }
+        return pc;
+    }
+
+    // Puts in frames the return addresses from the caller of rt_track_do's
+    // caller (runtime_track_proc), or from the frame above it, 0 for none.
+    rt_track_stack :: (frames: *u64) {
+        fp := cast(u64) cast(s64) rt_stack();
+        if runtime_trace == null { fp = 0; }
+        rt_unwind(*fp);
+        rt_unwind(*fp);
+        for f in 0..<RT_TRACK_FRAMES { frames[f] = rt_unwind(*fp); }
+    }
+
+    // Walks the stack from code address pc0, whose procedure has its frame at
+    // fp0. fault: pc0 is the instruction that faulted, not a return address.
+    rt_trace_walk :: (pc0: u64, fp0: u64, fault: bool) #wrap {
+        pc := pc0;
+        fp := fp0;
+        if !fault { pc -= 1; }
+        shown := 0;
+        while pc != 0 {
+            if rt_trace_frame(pc, shown < RT_TRACE_MAX) {
+                if shown == RT_TRACE_MAX {
+                    runtime_write_text("  ...\n");
+                    return;
+                }
+                shown += 1;
+            }
+            pc = rt_unwind(*fp);
+            if pc != 0 { pc -= 1; }
+        }
+    }
+
+    // Is code address pc in the routines at the start of the code, before the
+    // first procedure of the program?
+    rt_in_probe :: (pc: u64) -> bool {
+        code := (cast(*u64) *runtime_trace[16]).*;
+        return pc >= code && pc < code + 512;
+    }
+}
+
+#if TARGET_OS == .LINUX && TARGET_ARCH == .X64 {
+    RT_STACK_MAX :: 0x4000000;      // the stack of the first thread is not larger, and other stacks are farther away
+
+    // An entry of the frame table (joyc's elf.joy): the code from begin to
+    // end, the bytes its prologue takes with sub rsp after its pushes, the
+    // registers it pushes (bit r for register r) and the prologue's size.
+    RtFrame :: struct {
+        begin: u32;
+        end: u32;
+        size: u32;
+        pushed: u16;
+        prologue: u16;
+    }
+
+    // The frame entry of the code offset off, or null. The entries are in code
+    // order and leave no gap but in front of the first.
+    rt_frame_at :: (off: u64) -> *RtFrame {
+        t := runtime_trace;
+        frames := cast(*RtFrame) *t[cast(s64) (cast(*u32) *t[28]).*];
+        lo := 0;
+        hi := cast(s64) (cast(*u32) *t[24]).*;
+        while lo < hi {
+            mid := (lo + hi) / 2;
+            if cast(u64) frames[mid].begin <= off { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo == 0 || off >= cast(u64) frames[lo - 1].end { return null; }
+        return *frames[lo - 1];
+    }
+
+    // From code address pc.* with stack pointer sp.* to the caller: its
+    // return address and the stack pointer after the return. False in the
+    // start code, or in C code that rt_unwind_c cannot pass.
+    rt_unwind :: (pc: *u64, sp: *u64) -> bool {
+        code := (cast(*u64) *runtime_trace[16]).*;
+        f: *RtFrame = null;
+        if pc.* >= code { f = rt_frame_at(pc.* - code); }
+        if f == null { return rt_unwind_c(code, pc, sp); }
+        if f.begin == 0 { return false; }
+        // In the prologue, only the instructions before pc have run.
+        done := cast(s64) (pc.* - code) - cast(s64) f.begin;
+        at := 0;
+        for r in 0..<16 {
+            if (cast(s64) f.pushed >> r) & 1 != 0 {
+                at += 1;
+                if r >= 8 { at += 1; }
+                if at <= done { sp.* += 8; }
+            }
+        }
+        if done >= cast(s64) f.prologue { sp.* += cast(u64) f.size; }
+        pc.* = (cast(*u64) cast(s64) sp.*).*;
+        sp.* += 8;
+        return true;
+    }
+
+    // The same for a pc.* in C code, for which there is no table: the next address
+    // on the stack that is in a procedure of the program, but not at its start or
+    // after a call of another one. A call that has ended may have left one there,
+    // so the trace can have a line too many. Only the first thread's stack has a
+    // known end.
+    rt_unwind_c :: (code: u64, pc: *u64, sp: *u64) -> bool {
+        end := cast(u64) cast(s64) runtime_start_stack;
+        if sp.* >= end || end - sp.* > RT_STACK_MAX { return false; }
+        at := (sp.* + 7) & ~cast(u64) 7;
+        while at < end {
+            r := (cast(*u64) cast(s64) at).*;
+            at += 8;
+            if r <= code { continue; }
+            f := rt_frame_at(r - code);
+            if f == null || f.begin == 0 || r - code < cast(u64) f.begin + 5 { continue; }
+            // E8 is a call: 4 bytes say how far from r it goes.
+            call := cast(*u8) cast(s64) (r - 5);
+            to := cast(s64) (r - code) + cast(s64) (cast(*s32) *call[1]).*;
+            if call[0] == 0xE8 && to >= 0 && rt_frame_at(cast(u64) to) != null { continue; }
+            pc.* = r;
+            sp.* = at;
+            return true;
+        }
+        return false;
+    }
+
+    // Puts in frames the return addresses from the caller of rt_track_do's
+    // caller (runtime_track_proc), or from the frame above it, 0 for none.
+    rt_track_stack :: (frames: *u64) {
+        for f in 0..<RT_TRACK_FRAMES { frames[f] = 0; }
+        if runtime_trace == null { return; }
+        at := rt_stack();
+        pc := at.*;
+        sp := cast(u64) cast(s64) at + 8;
+        for f in 0..<RT_TRACK_FRAMES + 3 {
+            if f >= 3 { frames[f - 3] = pc; }
+            if !rt_unwind(*pc, *sp) { return; }
+        }
+    }
+
+    // Walks the stack from code address pc0 with stack pointer sp0. fault:
+    // pc0 is the instruction that faulted, not a return address.
+    rt_trace_walk :: (pc0: u64, sp0: u64, fault: bool) #wrap {
+        pc := pc0;
+        sp := sp0;
+        first := fault;
+        if fault && pc == 0 {
+            // A call through a null procedure value: the return address is at
+            // sp, in the frame of the caller.
+            pc = (cast(*u64) cast(s64) sp).*;
+            sp += 8;
+            first = false;
+        }
+        shown := 0;
+        while true {
+            if pc == 0 { return; }          // the first procedure of a thread
+            at := pc - 1;
+            if first { at = pc; }
+            if rt_trace_frame(at, shown < RT_TRACE_MAX) {
+                if shown == RT_TRACE_MAX {
+                    runtime_write_text("  ...\n");
+                    return;
+                }
+                shown += 1;
+            }
+            first = false;
+            if !rt_unwind(*pc, *sp) { return; }
+        }
+    }
+}

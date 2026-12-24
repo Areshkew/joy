@@ -1,0 +1,204 @@
+// linux_arm64.joy: Linux arm64 for joyc's code generator: the start code and
+// the system calls (docs/specs/elf.md). arm64_cg.joy has the instructions,
+// arm64_c.joy the rules of C procedures, and sysv64.joy what is the same on
+// every processor: the names of C libraries, and which procedures are system
+// calls.
+
+// The start code, as sysv64_start_code: the kernel starts it with argc at
+// [sp], then the addresses of the arguments and the environment. The zeros in
+// x29 and x30 end the chain of frames.
+linux_arm_start :: () {
+    cg_start_label = obj_label();
+    obj_place(cg_start_label);
+    if out_kind != OUT_EXE {
+        a64_b(cg_proc_label(cast(s64) ck_rt_decl("runtime_library_setup", .PROC)));
+        return;
+    }
+    elf_self_label = obj_label();
+    linux_arm_no_caller();
+    a64_add_ri(8, 19, A64_SP, 0, false);
+    a64_lea(0, A64_Mem{A64_LABEL, 0, elf_self_label});
+    a64_bl(cg_proc_label(cast(s64) ck_rt_decl("runtime_relocate", .PROC)));
+    a64_bl(cg_proc_label(cast(s64) ck_rt_init));
+    a64_mov(8, 0, 19);
+    a64_bl(cg_proc_label(cast(s64) ck_rt_crash_setup));
+    a64_start_main();
+    linux_arm_kernel(94);
+}
+
+// Zero in x29 and x30.
+linux_arm_no_caller :: () {
+    a64_mov_ri(8, A64_FP, 0);
+    a64_mov_ri(8, A64_LR, 0);
+}
+
+// The start code of a program that calls C libraries, as sysv64_c_start. The
+// dynamic linker gives the procedure to run at the end in x0:
+// __libc_start_main(main, argc, argv, null, null, x0, sp).
+linux_arm_c_start :: () {
+    start_main := obj_import("libc.so.6", "__libc_start_main");
+    c_main := obj_label();
+    cg_start_label = obj_label();
+    obj_place(cg_start_label);
+    linux_arm_no_caller();
+    a64_mov(8, 5, 0);
+    a64_ls(true, 8, 1, A64_SP, 0);
+    a64_add_ri(8, 2, A64_SP, 8, false);
+    a64_lea(0, A64_Mem{A64_LABEL, 0, c_main});
+    a64_mov_ri(8, 3, 0);
+    a64_mov_ri(8, 4, 0);
+    a64_add_ri(8, 6, A64_SP, 0, false);
+    a64_ls_mem(true, 8, A64_PHI, A64_Mem{A64_LABEL, 0, start_main});
+    a64_blr(A64_PHI);
+    a64_brk(A64_AFTER_FAIL);
+
+    obj_place(c_main);
+    a64_lsp(false, 8, A64_FP, A64_LR, A64_SP, -32, A64_PRE);
+    a64_add_ri(8, A64_FP, A64_SP, 0, false);
+    a64_ls(false, 8, 1, A64_SP, 16);
+    a64_bl(cg_proc_label(cast(s64) ck_rt_init));
+    a64_ls(true, 8, 0, A64_SP, 16);
+    a64_add_ri(8, 0, 0, -8, false);
+    a64_bl(cg_proc_label(cast(s64) ck_rt_crash_setup));
+    a64_start_main();
+    a64_lsp(true, 8, A64_FP, A64_LR, A64_SP, 32, A64_POST);
+    a64_ret();
+}
+
+// mov x8, number; svc 0. The kernel changes x0 only.
+linux_arm_kernel :: (number: s64) {
+    a64_mov_ri(8, 8, number);
+    a64_word(0xD4000001);
+}
+
+// The code of system call name, or of joyc's own procedure of that name (see
+// sysv64_syscall), up to its ret (a64_routine).
+linux_arm_call :: (name: *u8) {
+    if same_cstr(name, "joy_syscall") {
+        // x0 has the address of the number and the six arguments.
+        a64_mov(8, 9, 0);
+        a64_ls(true, 8, 8, 9, 0);
+        for k in 0..<3 { a64_lsp(true, 8, 2 * k, 2 * k + 1, 9, 8 + 16 * k, A64_AT); }
+        a64_word(0xD4000001);       // svc 0
+    } else if same_cstr(name, "joy_clone") {
+        linux_arm_clone();
+    } else if same_cstr(name, "joy_flush") {
+        linux_arm_flush();
+    } else {
+        linux_arm_kernel(sysv64_number(name));
+    }
+}
+
+// The code of joy_clone(stack, id, start, data), as sysv64_clone. The kernel
+// takes the last two arguments of clone in the other order here.
+linux_arm_clone :: () {
+    a64_lsp(false, 8, 2, 3, 0, -16, A64_PRE);
+    a64_mov(8, 2, 1);
+    a64_mov(8, 4, 1);
+    a64_mov(8, 1, 0);
+    a64_mov_ri(8, 3, 0);
+    a64_mov_ri(8, 0, 0x350F00);
+    linux_arm_kernel(220);
+    parent := obj_label();
+    a64_cmp_ri(8, 0, 0);
+    a64_bcc(A64_CC_NE, parent);
+    linux_arm_no_caller();
+    a64_lsp(true, 8, 1, 0, A64_SP, 16, A64_POST);
+    a64_blr(1);
+    a64_mov_ri(8, 0, 0);
+    linux_arm_kernel(93);
+    obj_place(parent);
+}
+
+// The code of joy_flush(code, size): the processor reads the size bytes at code,
+// which joyc wrote, as instructions from now on. A cache line has 16 bytes or
+// more. No system call does this.
+linux_arm_flush :: () {
+    for pass in 0..<2 {
+        a64_mov(8, 2, 0);
+        a64_mov(8, 3, 1);
+        again := obj_label();
+        obj_place(again);
+        if pass == 0 { a64_word(0xD50B7B22); } else { a64_word(0xD50B7522); }       // dc cvau, x2; ic ivau, x2
+        a64_add_ri(8, 2, 2, 16, false);
+        a64_add_ri(8, 3, 3, -16, false);
+        a64_cmp_ri(8, 3, 0);
+        a64_bcc(A64_CC_GT, again);
+        a64_word(0xD5033B9F);       // dsb ish
+    }
+    a64_word(0xD5033FDF);           // isb
+}
+
+// The label of new code for name, one of the atomic operations that gcc and
+// clang call on arm64, or -1. Only the static part of gcc's library has them:
+// __aarch64_<operation><bytes>_<order>. swp, ldadd, ldclr, ldeor and ldset take
+// a value and the address, and cas takes the value to expect, the new one and
+// the address (16 bytes are in two registers); all give what was there. Those
+// of joyc have the strictest order.
+linux_arm_atomic :: (name: string) -> s64 {
+    if name.count < 16 || !same_text([]u8{name.data, 10}, "__aarch64_") { return -1; }
+    pos := 10;
+    while pos < name.count && name[pos] > #char "9" { pos += 1; }
+    what := []u8{*name.data[10], pos - 10};
+    size := 0;
+    while pos < name.count && size < 100 && name[pos] <= #char "9" {
+        size = size * 10 + cast(s64) name[pos] - #char "0";
+        pos += 1;
+    }
+    if size != 1 && size != 2 && size != 4 && size != 8 && !(size == 16 && same_text(what, "cas")) { return -1; }
+    op := -1;
+    if same_text(what, "swp") || same_text(what, "cas") { op = 0; }
+    if same_text(what, "ldadd") { op = A64_ADD; }
+    if same_text(what, "ldclr") { op = A64_AND; }
+    if same_text(what, "ldeor") { op = A64_EOR; }
+    if same_text(what, "ldset") { op = A64_ORR; }
+    if op < 0 { return -1; }
+    label := ln_own_code("");
+    again := obj_label();
+    done := obj_label();
+    if same_text(what, "cas") {
+        linux_arm_cas(size, again, done);
+    } else {
+        a64_mov(8, 16, 0);
+        if op == A64_AND { a64_mvn(8, 16, 16); }
+        obj_place(again);
+        a64_ldaxr(size, 0, 1);
+        if op == 0 { a64_mov(8, 17, 16); } else { a64_rrr(op, 8, 17, 0, 16); }
+        a64_stlxr(size, 15, 17, 1);
+        a64_cmp_ri(4, 15, 0);
+        a64_bcc(A64_CC_NE, again);
+    }
+    obj_place(done);
+    a64_word(0xD5033BBF);           // dmb ish
+    a64_ret();
+    return label;
+}
+
+// The code of cas up to the label done, with the label again in it.
+linux_arm_cas :: (size: s64, again: s64, done: s64) {
+    if size < 4 { a64_extend(16, 0, size, false); } else { a64_mov(8, 16, 0); }
+    if size == 16 { a64_mov(8, 17, 1); }
+    obj_place(again);
+    if size == 16 {
+        a64_word(0xC87F8480);       // ldaxp x0, x1, [x4]
+        a64_rrr(A64_SUBS, 8, A64_ZR, 1, 17);
+        a64_bcc(A64_CC_NE, done);
+        a64_rrr(A64_SUBS, 8, A64_ZR, 0, 16);
+        a64_bcc(A64_CC_NE, done);
+        a64_word(0xC82F8C82);       // stlxp w15, x2, x3, [x4]
+    } else {
+        a64_ldaxr(size, 0, 2);
+        wide := 4;
+        if size == 8 { wide = 8; }
+        a64_rrr(A64_SUBS, wide, A64_ZR, 0, 16);
+        a64_bcc(A64_CC_NE, done);
+        a64_stlxr(size, 15, 1, 2);
+    }
+    a64_cmp_ri(4, 15, 0);
+    a64_bcc(A64_CC_NE, again);
+}
+
+// The numbers of the system calls (include/uapi/asm-generic/unistd.h of
+// Linux), as in sysv64_number. arm64 does not have the older calls that take a
+// path without a folder, nor fork, dup2 and poll.
+LINUX_ARM_CALLS: *u8 = "read 63 write 64 close 57 fstat 80 lseek 62 mmap 222 mprotect 226 munmap 215 rt_sigaction 134 rt_sigreturn 139 pread64 67 sched_yield 124 futex 98 sched_getaffinity 123 pipe2 59 madvise 233 dup3 24 nanosleep 101 getpid 172 clone 220 execve 221 exit 93 wait4 260 kill 129 fcntl 25 fsync 82 ftruncate 46 getcwd 17 chdir 49 renameat 38 mkdirat 34 unlinkat 35 readlinkat 78 getrlimit 163 setrlimit 164 sigaltstack 132 getdents64 61 clock_gettime 113 exit_group 94 openat 56 newfstatat 79 ppoll 73 faccessat 48 fchmodat 53 setpgid 154 prctl 167 waitid 95 getrandom 278 memfd_create 279 socket 198 connect 203 sendto 206 recvfrom 207 shutdown 210 bind 200 listen 201 getsockname 204 getpeername 205 setsockopt 208 getsockopt 209 accept4 242 ";

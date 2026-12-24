@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Makes a clean clone ready for tests/run_all.joy, on Windows (Git Bash) and
 # on Linux: the tools the suites need, the generated programs, and the
-# compiler, built from the seed. On macOS it makes only the generated
-# programs: its compiler comes from another system.
+# compiler, built from the seed. On macOS and on Linux arm64 it makes only the
+# generated programs: their compiler comes from another system.
 #
 # The tools go to joy-tools next to the project folder. Each download has a
 # pinned SHA-256: bootstrap/fasm.sha256 and tests/wasm/tools.sha256. A tool
@@ -24,7 +24,7 @@ esac
 $python tests/bench/gen_bench.py --name big10k --functions 670 > /dev/null
 $python tests/bench/gen_bench.py --name big100k --functions 6700 > /dev/null
 $python tests/bench/gen_real.py > /dev/null
-if [ "$(uname)" = Darwin ]; then exit; fi
+case $(uname)-$(uname -m) in Darwin-* | Linux-aarch64) exit ;; esac
 
 # get <url> <file>: downloads url as file, unless it is there. Python does it,
 # because flatassembler.net refuses the TLS of curl on Windows Server.

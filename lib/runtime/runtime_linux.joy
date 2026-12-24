@@ -1,7 +1,7 @@
-// runtime_linux.joy: what the runtime (runtime.joy) needs of Linux x64:
+// runtime_linux.joy: what the runtime (runtime.joy) needs of Linux:
 // system calls. A #foreign procedure of the library "linux" is the system
-// call of that name (joyc's sysv64.joy); an error is a result from -4095
-// to -1.
+// call of that name (joyc's sysv64.joy and linux_arm64.joy); an error is a
+// result from -4095 to -1.
 
 rt_linux :: #library "linux";
 rt_exit :: (code: u32) #foreign rt_linux "exit_group";
@@ -14,14 +14,15 @@ rt_sigaction :: (signal: s64, action: *RtSigaction, old: *u8, mask_size: s64) ->
 rt_sigreturn :: () #foreign rt_linux "rt_sigreturn";
 rt_sigaltstack :: (stack: *RtSigstack, old: *u8) -> s64 #foreign rt_linux "sigaltstack";
 rt_sched_yield :: () -> s64 #foreign rt_linux "sched_yield";
-rt_stack :: () -> *u64 #foreign rt_linux "joy_stack";    // the address of its own return address
+rt_stack :: () -> *u64 #foreign rt_linux "joy_stack";    // the address of its own return address; on arm64 the frame of its caller
 rt_swap :: (p: **u8, value: s64) -> s64 #foreign rt_linux "joy_swap";    // atomic: value to p, and gives what was there
 // joyc's own, for compile-time code (joyc's ct_syscall.joy): its heap, and
 // what the kernel would put on the stack.
 rt_run_heap :: (mode: s64, size: s64, old_memory: *u8) -> *u8 #foreign rt_linux "joy_heap";
 rt_run_start :: () -> *u64 #foreign rt_linux "joy_start";
 
-RT_PAGE :: 4096;
+// Pages of arm64 have 4, 16 or 64 KB: the system decides.
+#if TARGET_ARCH == .ARM64 { RT_PAGE :: 65536; } else { RT_PAGE :: 4096; }
 RT_PROT_READ_WRITE :: 3;
 RT_MAP_PRIVATE_ANONYMOUS :: 0x22;
 RT_MADV_DONTNEED :: 4;
@@ -81,141 +82,7 @@ rt_lock :: (lock: **u8) {
 
 rt_unlock :: (lock: **u8) { lock.* = null; }
 
-// --- Stack traces and crashes (docs/plan/joyc-abi-debug.md) ---
-
-RT_STACK_MAX :: 0x4000000;      // the stack of the first thread is not larger, and other stacks are farther away
-
-// An entry of the frame table (joyc's elf.joy): the code from begin to
-// end, the bytes its prologue takes with sub rsp after its pushes, the
-// registers it pushes (bit r for register r) and the prologue's size.
-RtFrame :: struct {
-    begin: u32;
-    end: u32;
-    size: u32;
-    pushed: u16;
-    prologue: u16;
-}
-
-// The frame entry of the code offset off, or null. The entries are in code
-// order and leave no gap but in front of the first.
-rt_frame_at :: (off: u64) -> *RtFrame {
-    t := runtime_trace;
-    frames := cast(*RtFrame) *t[cast(s64) (cast(*u32) *t[28]).*];
-    lo := 0;
-    hi := cast(s64) (cast(*u32) *t[24]).*;
-    while lo < hi {
-        mid := (lo + hi) / 2;
-        if cast(u64) frames[mid].begin <= off { lo = mid + 1; } else { hi = mid; }
-    }
-    if lo == 0 || off >= cast(u64) frames[lo - 1].end { return null; }
-    return *frames[lo - 1];
-}
-
-// From code address pc.* with stack pointer sp.* to the caller: its
-// return address and the stack pointer after the return. False in the
-// start code, or in C code that rt_unwind_c cannot pass.
-rt_unwind :: (pc: *u64, sp: *u64) -> bool {
-    code := (cast(*u64) *runtime_trace[16]).*;
-    f: *RtFrame = null;
-    if pc.* >= code { f = rt_frame_at(pc.* - code); }
-    if f == null { return rt_unwind_c(code, pc, sp); }
-    if f.begin == 0 { return false; }
-    // In the prologue, only the instructions before pc have run.
-    done := cast(s64) (pc.* - code) - cast(s64) f.begin;
-    at := 0;
-    for r in 0..<16 {
-        if (cast(s64) f.pushed >> r) & 1 != 0 {
-            at += 1;
-            if r >= 8 { at += 1; }
-            if at <= done { sp.* += 8; }
-        }
-    }
-    if done >= cast(s64) f.prologue { sp.* += cast(u64) f.size; }
-    pc.* = (cast(*u64) cast(s64) sp.*).*;
-    sp.* += 8;
-    return true;
-}
-
-// The same for a pc.* in C code, for which there is no table: the next address
-// on the stack that is in a procedure of the program, but not at its start or
-// after a call of another one. A call that has ended may have left one there,
-// so the trace can have a line too many. Only the first thread's stack has a
-// known end.
-rt_unwind_c :: (code: u64, pc: *u64, sp: *u64) -> bool {
-    end := cast(u64) cast(s64) runtime_start_stack;
-    if sp.* >= end || end - sp.* > RT_STACK_MAX { return false; }
-    at := (sp.* + 7) & ~cast(u64) 7;
-    while at < end {
-        r := (cast(*u64) cast(s64) at).*;
-        at += 8;
-        if r <= code { continue; }
-        f := rt_frame_at(r - code);
-        if f == null || f.begin == 0 || r - code < cast(u64) f.begin + 5 { continue; }
-        // E8 is a call: 4 bytes say how far from r it goes.
-        call := cast(*u8) cast(s64) (r - 5);
-        to := cast(s64) (r - code) + cast(s64) (cast(*s32) *call[1]).*;
-        if call[0] == 0xE8 && to >= 0 && rt_frame_at(cast(u64) to) != null { continue; }
-        pc.* = r;
-        sp.* = at;
-        return true;
-    }
-    return false;
-}
-
-// Puts in frames the return addresses from the caller of rt_track_do's
-// caller (runtime_track_proc), or from the frame above it, 0 for none.
-rt_track_stack :: (frames: *u64) {
-    for f in 0..<RT_TRACK_FRAMES { frames[f] = 0; }
-    if runtime_trace == null { return; }
-    at := rt_stack();
-    pc := at.*;
-    sp := cast(u64) cast(s64) at + 8;
-    for f in 0..<RT_TRACK_FRAMES + 3 {
-        if f >= 3 { frames[f - 3] = pc; }
-        if !rt_unwind(*pc, *sp) { return; }
-    }
-}
-
-// Writes the stack trace from the caller on standard error: a line
-// "  <file>:<line>: <procedure>" for each frame of a procedure of the
-// program, innermost first, at most RT_TRACE_MAX of them and then "  ..."
-// if there are more. joy run prints the interpreter's own trace in place
-// of this one, by the same rules.
-runtime_trace_print :: () {
-    if runtime_trace == null { return; }
-    at := rt_stack();
-    rt_trace_walk(at.*, cast(u64) cast(s64) at + 8, false);
-}
-
-// Walks the stack from code address pc0 with stack pointer sp0. fault:
-// pc0 is the instruction that faulted, not a return address.
-rt_trace_walk :: (pc0: u64, sp0: u64, fault: bool) #wrap {
-    pc := pc0;
-    sp := sp0;
-    first := fault;
-    if fault && pc == 0 {
-        // A call through a null procedure value: the return address is at
-        // sp, in the frame of the caller.
-        pc = (cast(*u64) cast(s64) sp).*;
-        sp += 8;
-        first = false;
-    }
-    shown := 0;
-    while true {
-        if pc == 0 { return; }          // the first procedure of a thread
-        at := pc - 1;
-        if first { at = pc; }
-        if rt_trace_frame(at, shown < RT_TRACE_MAX) {
-            if shown == RT_TRACE_MAX {
-                runtime_write_text("  ...\n");
-                return;
-            }
-            shown += 1;
-        }
-        first = false;
-        if !rt_unwind(*pc, *sp) { return; }
-    }
-}
+// --- Crashes (docs/plan/joyc-abi-debug.md) ---
 
 RtSigaction :: struct {
     handler: (s32, *u8, *u8) #c_abi;
@@ -251,6 +118,23 @@ runtime_relocate :: (table: *u32) #c_abi {
     rt_mprotect(cast(*u8) cast(s64) (image + cast(u64) table[1]), cast(s64) table[2], 1);
 }
 
+// Writes the stack trace from the caller on standard error: a line
+// "  <file>:<line>: <procedure>" for each frame of a procedure of the
+// program, innermost first, at most RT_TRACE_MAX of them and then "  ..."
+// if there are more. joy run prints the interpreter's own trace in place
+// of this one, by the same rules. runtime_unwind.joy walks the stack.
+runtime_trace_print :: () {
+    if runtime_trace == null { return; }
+    #if TARGET_ARCH == .ARM64 {
+        fp := cast(u64) cast(s64) rt_stack();
+        pc := rt_unwind(*fp);
+        rt_trace_walk(pc, fp, false);
+    } else {
+        at := rt_stack();
+        rt_trace_walk(at.*, cast(u64) cast(s64) at + 8, false);
+    }
+}
+
 // Run by the start code of a program after runtime_init, with the address
 // of what the kernel put on the stack: a signal of a fault that nothing
 // handles prints its name and the stack trace.
@@ -265,6 +149,7 @@ runtime_crash_setup :: (stack: *u64) #c_abi {
     a.flags = RT_SA_FLAGS;
     a.restorer = rt_sigreturn;
     rt_sigaction(4, *a, null, 8);       // SIGILL
+    #if TARGET_ARCH == .ARM64 { rt_sigaction(5, *a, null, 8); }     // SIGTRAP
     rt_sigaction(7, *a, null, 8);       // SIGBUS
     rt_sigaction(8, *a, null, 8);       // SIGFPE
     rt_sigaction(11, *a, null, 8);      // SIGSEGV
@@ -281,9 +166,21 @@ runtime_crash :: (signal: s32, info: *u8, registers: *u8) #c_abi {
     what := "access violation";
     if signal == 4 { what = "illegal instruction"; }
     if signal == 8 { what = "integer division by zero"; }
-    // rsp and rip in the ucontext_t.
-    sp := (cast(*u64) *registers[160]).*;
-    pc := (cast(*u64) *registers[168]).*;
+    #if TARGET_ARCH == .ARM64 {
+        // x0 in the ucontext_t, then the others, sp and pc.
+        x := cast(*u64) *registers[184];
+        sp := x[31];
+        pc := x[32];
+        // The brk that joyc makes for a division by zero (arm64_cg.joy).
+        if signal == 5 {
+            what = "breakpoint";
+            if (cast(*u32) cast(s64) pc).* == 0xD4294000 { what = "integer division by zero"; }
+        }
+    } else {
+        // rsp and rip in the ucontext_t.
+        sp := (cast(*u64) *registers[160]).*;
+        pc := (cast(*u64) *registers[168]).*;
+    }
     // The address that faulted, near the stack pointer: the stack is full.
     at := (cast(*u64) *info[16]).*;
     if signal == 11 && at < sp + 4096 && at + 0x10000 > sp { what = "stack overflow"; }
@@ -291,5 +188,12 @@ runtime_crash :: (signal: s32, info: *u8, registers: *u8) #c_abi {
     runtime_write_text(" (signal ");
     runtime_write_number(cast(u64) signal, 10);
     runtime_write_text(")\n");
-    if runtime_trace != null { rt_trace_walk(pc, sp, true); }
+    if runtime_trace == null { return; }
+    #if TARGET_ARCH == .ARM64 {
+        // A call through a null procedure value, or the stack probe, which has
+        // no frame of its own: the caller is in x30.
+        if pc == 0 || rt_in_probe(pc) { rt_trace_walk(x[30], x[29], false); } else { rt_trace_walk(pc, x[29], true); }
+    } else {
+        rt_trace_walk(pc, sp, true);
+    }
 }

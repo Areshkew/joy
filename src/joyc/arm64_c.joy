@@ -1,0 +1,353 @@
+// arm64_c.joy: the rules of C procedures on arm64 for joyc's code generator
+// (docs/specs/macos.md), and the call of one from the interpreter. Linux has
+// the rules of Arm (AAPCS64); macOS has Apple's, which differ in three things:
+//   - an argument on the stack takes its own size, not whole values of 8 bytes
+//   - the arguments for C varargs are all on the stack, 8 bytes each, not
+//     placed as others are
+//   - a result of less than 32 bits is widened to 32
+//
+// In the IR the stack arguments of a call are one ALLOC with aux
+// IR_AUX_STACK, made at the first of them, and those of a procedure one PARAM
+// with that aux at the same place in the list. So arm64_cg.joy only sees
+// values that go in registers, and that block.
+
+A64_C_REGS :: 8;            // the integer and the float argument registers
+a64_c_stack: s64;           // the bytes of the stack arguments placed so far
+a64_c_area: u32;            // the ALLOC or PARAM for them, or 0
+
+// The float type that aggregate t is made of, and nothing else: a
+// homogeneous float aggregate; .NONE when it is not.
+a64_c_floats :: (t: u32) -> IrTy {
+    x := *ty_table[t];
+    if x.kind == .FLOAT { return ir_ty_of(t); }
+    if x.kind == .ARRAY && x.count > 0 { return a64_c_floats(x.elem); }
+    if x.kind != .STRUCT { return .NONE; }
+    all: IrTy = .NONE;
+    f := x.fields;
+    while f != 0 {
+        one := a64_c_floats(ty_fields[f].ty);
+        if one == .NONE || (all != .NONE && one != all) { return .NONE; }
+        all = one;
+        f = ty_fields[f].next;
+    }
+    return all;
+}
+
+// The number of registers that aggregate t takes, and their type: up to 4
+// floats, else at most 16 bytes as integers. 0 for one that is passed as
+// the address of a copy, and returned at the address in x8.
+a64_c_parts :: (t: u32) -> s64, IrTy {
+    size := ty_table[t].size;
+    if size == 0 || ty_table[t].kind == .TUPLE { return 0, .NONE; }
+    f := a64_c_floats(t);
+    if f != .NONE && size <= 4 * ir_size_of_ty(f) { return size / ir_size_of_ty(f), f; }
+    if size > 16 { return 0, .NONE; }
+    return (size + 7) / 8, .I64;
+}
+
+// How a parameter of type t is passed: the number of registers and their
+// type, and its size and alignment on the stack.
+a64_c_shape :: (t: u32) -> s64, IrTy, s64, s64 {
+    size := ty_table[t].size;
+    n := 1;
+    part := ir_ty_of(t);
+    align := size;
+    if is_aggregate(t) {
+        n, part = a64_c_parts(t);
+        if n == 0 { return 1, .PTR, 8, 8; }
+        align = ir_size_of_ty(part);
+        if part == .I64 { size = n * 8; }
+    }
+    if target_os != TARGET_MACOS { return n, part, round_up(size, 8), 8; }
+    return n, part, size, align;
+}
+
+// Starts a list of parameters or arguments.
+a64_c_list_start :: () {
+    ir_c_start(IR_RET_NONE);
+    a64_c_stack = 0;
+    a64_c_area = 0;
+}
+
+// Takes n registers for type t. When there are too few it takes none, and
+// neither does any later value of that kind.
+a64_c_take :: (t: IrTy, n: s64) -> bool {
+    float := t == .F32 || t == .F64;
+    used := ir_c_ints + n;
+    if float { used = ir_c_floats + n; }
+    ok := used <= A64_C_REGS;
+    if !ok { used = A64_C_REGS; }
+    if float { ir_c_floats = used; } else { ir_c_ints = used; }
+    return ok;
+}
+
+// The address of the next size bytes of the stack arguments.
+a64_c_room :: (size: s64, align: s64) -> u32 {
+    start := round_up(a64_c_stack, align);
+    a64_c_stack = start + size;
+    return ir_ptr_add(a64_c_area, start);
+}
+
+// Places the arguments on ir_stk from base up for a call of a procedure of
+// type pt, as ir_c_args does for x64. varargs: its last parameter stands
+// for C varargs.
+a64_c_args :: (base: s64, pt: u32, varargs: bool) {
+    a64_c_list_start();
+    top := ir_nstk;
+    first := base;
+    if ir_ret_mode(pt) == IR_RET_HIDDEN { first += 1; }
+    f := ty_table[pt].fields;
+    for i in first..<top {
+        t: u32 = 0;
+        if f != 0 && !(varargs && ty_fields[f].next == 0) {
+            t = ty_fields[f].ty;
+            f = ty_fields[f].next;
+        }
+        a64_c_arg(ir_stk[i], t);
+    }
+    if a64_c_area != 0 { ir_ins[a64_c_area].a = cast(u32) round_up(a64_c_stack, 8); }
+    for i in top..<ir_nstk { ir_stk[first + i - top] = ir_stk[i]; }
+    ir_nstk = first + ir_nstk - top;
+}
+
+// Places argument v, for a parameter of type t, or among the C varargs when
+// t is 0: pushes what goes in registers, and stores the rest.
+a64_c_arg :: (v: u32, t: u32) {
+    x := *ir_ins[v];
+    n := 1;
+    part := x.ty;
+    size := 8;
+    align := 8;
+    whole := x.op == .ALLOC && x.aux == IR_AUX_C;
+    if whole {
+        n, part, size, align = a64_c_shape(x.c);
+        x.c = 0;
+        x.aux = 0;
+        if part == .PTR {
+            x.aux = IR_AUX_COPY;
+            whole = false;
+        }
+    } else if t != 0 {
+        n, part, size, align = a64_c_shape(t);
+    }
+    if (t != 0 || target_os != TARGET_MACOS) && a64_c_take(part, n) {
+        if !whole {
+            ir_stk_push(v);
+            return;
+        }
+        for k in 0..<n { ir_stk_push(ir_load(part, ir_ptr_add(v, k * ir_size_of_ty(part)))); }
+        return;
+    }
+    if a64_c_area == 0 {
+        a64_c_area = ir_emit_in(1, .ALLOC, .PTR, 0, 8, 0);
+        ir_ins[a64_c_area].aux = IR_AUX_STACK;
+        ir_stk_push(a64_c_area);
+    }
+    if t == 0 { align = 8; }
+    place := a64_c_room(size, align);
+    if whole {
+        ir_emit(.COPY, .NONE, place, v, cast(u32) size);
+        return;
+    }
+    value := v;
+    // It was widened for a register (ir_c_widen).
+    if t != 0 && x.ty != part { value = ir_emit(.TRUNC, part, v, 0, 0); }
+    ir_store(place, value);
+}
+
+// Parameter index of type t: its value, or the address of its bytes for an
+// aggregate, and the index of the next one.
+a64_c_param :: (t: u32, index: u32) -> u32, u32 {
+    n, part, size, align := a64_c_shape(t);
+    whole := is_aggregate(t) && part != .PTR;
+    if !a64_c_take(part, n) {
+        after := index;
+        if a64_c_area == 0 {
+            a64_c_area = ir_emit_in(1, .PARAM, .PTR, index, 0, 0);
+            ir_ins[a64_c_area].aux = IR_AUX_STACK;
+            after += 1;
+        }
+        place := a64_c_room(size, align);
+        if whole { return place, after; }
+        return ir_load(part, place), after;
+    }
+    if !whole { return ir_emit_in(1, .PARAM, part, index, 0, 0), index + 1; }
+    m := ir_c_temp(t);
+    for k in 0..<n {
+        ir_store(ir_ptr_add(m, k * ir_size_of_ty(part)), ir_emit_in(1, .PARAM, part, index + cast(u32) k, 0, 0));
+    }
+    return m, index + cast(u32) n;
+}
+
+// The aux of a call that returns aggregate t in more than one register:
+// IR_PAIR, the number of floats less 1 from bit 1 up (0 for two integers),
+// and bit 3 for floats of 8 bytes.
+a64_c_pair_aux :: (t: u32) -> u16 {
+    n, part := a64_c_parts(t);
+    if part == .I64 { return IR_PAIR; }
+    aux := IR_PAIR + (n - 1) * 2;
+    if part == .F64 { aux += 8; }
+    return cast(u16) aux;
+}
+
+// The bytes of a result with that aux.
+a64_c_pair_size :: (aux: s64) -> s64 {
+    n := ((aux >> 1) & 3) + 1;
+    if n == 1 { return 16; }
+    if (aux & 8) != 0 { return n * 8; }
+    return n * 4;
+}
+
+// Apple's C code reads 32 bits of a result of type t in x0 that has less.
+a64_c_result :: (t: u32) {
+    if target_os != TARGET_MACOS || is_aggregate(t) || ty_table[t].size >= 4 { return; }
+    kind := ty_table[t].kind;
+    bits := ty_table[t].size * 8;
+    if kind != .INT && kind != .ENUM && kind != .BOOL { return; }
+    if ty_table[t].signed { a64_bits(A64_SBFM, 4, 0, 0, 0, bits - 1); } else { a64_bits(A64_UBFM, 4, 0, 0, 0, bits - 1); }
+}
+
+// Checks the arguments from first up to stop of call i (ir_verify.joy):
+// at most as many as there are registers, and one block of stack arguments.
+a64_c_verify :: (i: u32, first: s64, stop: s64) {
+    a64_c_list_start();
+    for j in first..<stop {
+        x := *ir_ins[ir_args[j]];
+        if x.op == .ALLOC && x.aux == IR_AUX_STACK && a64_c_area == 0 {
+            a64_c_area = ir_args[j];
+        } else if !a64_c_take(x.ty, 1) {
+            ir_vfail("call with too many arguments for the registers", i);
+        }
+    }
+}
+
+// --- joyc's own procedures, and the interpreter ---
+
+// The code of procedure d of the library "macos" or "linux", which is called
+// as a procedure. "joy_stack" gives x29, the frame of its caller, where a stack
+// trace starts. "joy_swap" is an atomic exchange: it puts its second argument
+// at the address in the first, and gives what was there. "joy_call" is for the
+// interpreter. "joy_heap" and "joy_start" are for compile-time code
+// (ct_syscall.joy): no program gets to a call of them. The others are Linux's
+// (linux_arm64.joy); those of sysv64_libc_name wait for sysv64_threads.
+a64_routine :: (d: s64) {
+    dll, name := ir_foreign_names(cast(u32) d);
+    if target_os == TARGET_LINUX && sysv64_libc_name(name) >= 0 {
+        sysv64_libc_procs[sysv64_libc_name(name)] = d;
+        return;
+    }
+    start := obj_pos();
+    dbg_proc_start();
+    obj_place(cg_proc_label(d));
+    if same_cstr(name, "joy_stack") {
+        a64_mov(8, 0, A64_FP);
+    } else if same_cstr(name, "joy_swap") {
+        again := obj_label();
+        obj_place(again);
+        a64_ldaxr(8, 2, 0);
+        a64_stlxr(8, 3, 1, 0);
+        a64_cmp_ri(4, 3, 0);
+        a64_bcc(A64_CC_NE, again);
+        a64_mov(8, 0, 2);
+    } else if same_cstr(name, "joy_call") {
+        a64_joy_call();
+    } else if target_os == TARGET_MACOS || same_cstr(name, "joy_heap") || same_cstr(name, "joy_start") {
+        a64_mov_ri(4, 0, 0);
+    } else {
+        linux_arm_call(name);
+    }
+    a64_ret();
+    dbg_proc_done(cast(u32) d, start, obj_pos());
+}
+
+// What the interpreter calls a C procedure with.
+A64_CallBlock :: struct {
+    ints: [8]u64;               // for x0 to x7
+    floats: [8]u64;             // for v0 to v7
+    result: u64;                // for x8: where a large result goes
+    stack: *u8;                 // the stack arguments
+    size: s64;                  // their size, a multiple of 16
+}
+
+// The code of "joy_call" up to its ret: calls the C procedure at x0 with
+// the arguments of the A64_CallBlock at x1, and puts the result registers,
+// x0, x1 and v0 to v3, in the block.
+a64_joy_call :: () {
+    a64_lsp(false, 8, A64_FP, A64_LR, A64_SP, -16, A64_PRE);
+    a64_add_ri(8, A64_FP, A64_SP, 0, false);
+    a64_add_ri(8, A64_SP, A64_SP, -16, false);
+    a64_ls(false, 8, 19, A64_SP, 0);
+    a64_mov(8, 19, 1);
+    a64_mov(8, A64_TMP, 0);
+    a64_ls(true, 8, 3, 19, 136);            // the stack arguments
+    a64_ls(true, 8, 2, 19, 144);
+    a64_sub_sp(2);
+    again := obj_label();
+    done := obj_label();
+    obj_place(again);
+    a64_cmp_ri(8, 2, 0);
+    a64_bcc(A64_CC_EQ, done);
+    a64_add_ri(8, 2, 2, -8, false);
+    a64_ls_index(true, 8, 4, 3, 2);
+    a64_ls_index(false, 8, 4, A64_SP, 2);
+    a64_b(again);
+    obj_place(done);
+    for k in 0..<4 { a64_lsp(true, 8, 32 + 2 * k, 33 + 2 * k, 19, 64 + 16 * k, A64_AT); }
+    a64_ls(true, 8, 8, 19, 128);
+    for k in 0..<4 { a64_lsp(true, 8, 2 * k, 2 * k + 1, 19, 16 * k, A64_AT); }
+    a64_blr(A64_TMP);
+    a64_lsp(false, 8, 0, 1, 19, 0, A64_AT);
+    a64_lsp(false, 8, 32, 33, 19, 64, A64_AT);
+    a64_lsp(false, 8, 34, 35, 19, 80, A64_AT);
+    a64_ls(true, 8, 19, A64_FP, -16);
+    a64_add_ri(8, A64_SP, A64_FP, 0, false);
+    a64_lsp(true, 8, A64_FP, A64_LR, A64_SP, 16, A64_POST);
+}
+
+// Fills block b for call c with the arguments v. a64_c_args made the list:
+// values for the registers, and the address of all stack arguments.
+a64_ffi_start :: (v: *u64, c: *IrCode, b: *A64_CallBlock) {
+    n := cast(s64) (c.aux & IR_CALL_COUNT);
+    how := *ir_rargs[cast(s64) c.b + n];
+    aux := cast(s64) c.aux >> IR_CALL_PAIR;
+    if (aux & IR_PAIR) != 0 { n -= 1; }
+    first := 0;
+    if (aux & IR_AUX_RESULT) != 0 {
+        b.result = v[0];
+        first = 1;
+    }
+    ints := 0;
+    floats := 0;
+    for k in first..<n {
+        if how[k] == 1 {
+            b.floats[floats] = v[k];
+            floats += 1;
+        } else if how[k] == 0 {
+            b.ints[ints] = v[k];
+            ints += 1;
+        } else {
+            b.stack = cast(*u8) cast(s64) v[k];
+            b.size = round_up(cast(s64) how[k], 16);
+        }
+    }
+}
+
+// The result of that call, after it: one of several registers goes to its
+// place, which is the last argument.
+a64_ffi_end :: (v: *u64, c: *IrCode, b: *A64_CallBlock) -> u64 {
+    aux := cast(s64) c.aux >> IR_CALL_PAIR;
+    if (aux & IR_PAIR) == 0 {
+        if c.ty == .F32 || c.ty == .F64 { return b.floats[0]; }
+        return b.ints[0];
+    }
+    n := cast(s64) (c.aux & IR_CALL_COUNT) - 1;
+    place := cast(*u8) cast(s64) v[n];
+    size := a64_c_pair_size(aux);
+    if (aux & ~cast(s64) IR_PAIR) == 0 {
+        RtlMoveMemory(place, cast(*u8) *b.ints[0], size);
+        return v[n];
+    }
+    part := size / (((aux >> 1) & 3) + 1);
+    for k in 0..<size / part { RtlMoveMemory(*place[k * part], cast(*u8) *b.floats[k], part); }
+    return v[n];
+}
