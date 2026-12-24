@@ -67,7 +67,7 @@ def rows():
             return str(JOY / "tests" / "bench" / "hello.joy")
         return str(SRC / p / f"{p}.{ext}")
     return {
-        "Joy": {"cmd": lambda p: [JOYC, "build", "-o", f"{p}.exe", src(p, "joy")], "ext": "joy",
+        "Joy": {"cmd": lambda p: [JOYC, "build", "--no-check", "overflow", "-o", f"{p}.exe", src(p, "joy")], "ext": "joy",
                 "install": [JOYC.parent], "version": None},
         "tcc": {"cmd": lambda p: [TCC, "-g", src(p, "c"), "-o", f"{p}.exe"], "ext": "c",
                 "install": [TCC.parent], "version": [TCC, "-v"]},

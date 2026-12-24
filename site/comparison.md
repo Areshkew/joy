@@ -1,6 +1,6 @@
 # Comparison
 
-Joy next to C with tcc and eight other languages. All of them build the same two programs on the same PC, on 22 December 2026. The rows are in order of the build time of the large program.
+Joy next to C with tcc and eight other languages. All of them build the same two programs on the same PC, on 22 December 2026. The rows are in order of the build time of the large program. A second test, with Go, Rust and Blood, builds a million lines.
 
 ## Build a large program
 
@@ -20,6 +20,29 @@ The program has 6,700 small functions, about 100,000 lines. Each compiler makes 
 | [Zig](https://ziglang.org) | 5.444 s | 1,423 MB |
 
 Memory is the most that all processes of the build had reserved at one time.
+
+## Build a million lines
+
+This project has 50 packages in a chain, 4,500 files and 1.04 million lines. It is the one for which [Blood](https://blood-lang.org) publishes [its own numbers](https://github.com/anomalyco/blood-benchmarks/blob/0e90979cd3e180ba52350dc0aea21c9154237f90/benches/compile-scale/BUILD.md), with a Joy version added. Each compiler makes a debug build on Linux, on 24 December 2026.
+
+| Compiler | From zero | After a change in the last package | After a change in the middle package | Memory |
+|---|---:|---:|---:|---:|
+| **Joy** | **1.42 s** | **1.45 s** | **1.51 s** | **563 MB** |
+| Go | 12.26 s | 0.85 s | 1.06 s | 321 MB |
+| Blood | 18.06 s | 5.39 s | 5.46 s | 3,075 MB |
+| Rust | 30.78 s | 0.46 s | 3.95 s | 426 MB |
+
+Each change is one number in one line. Joy uses one thread and keeps nothing between builds, so it always builds everything. The others use all 16 threads of the processor and keep the parts that did not change.
+
+A compiler can also only look for errors. Go has no command for this.
+
+| Compiler | Check after a change in the last package | Check after a change in the middle package |
+|---|---:|---:|
+| Blood | 0.08 s | 0.07 s |
+| Rust | 0.30 s | 3.98 s |
+| **Joy** | **0.69 s** | **0.66 s** |
+
+Most projects are smaller. The same test with 35,600 lines takes Joy 0.06 s from zero. After a change of one line Rust needs 0.12 s to 0.26 s, Go 0.15 s to 0.19 s, and Blood 0.35 s to 0.36 s.
 
 ## Hello world and the install
 
@@ -56,6 +79,7 @@ A debug build of Joy looks for memory that is not freed, freed twice or used aft
 ## Where the others are better
 
 - **tcc** builds twice as fast as Joy and uses less than a quarter of the memory.
+- **Rust and Go** build a million lines faster than Joy after a small change, and **Blood** checks them faster.
 - **tcc** and **Vox** make a smaller hello world. Without debug data Joy's is 11.5 KB, still larger than both.
 - **C3, D, Go, Odin, BL and Zig** have an optimizing build. Joy has none, and clang's programs above show the difference.
 - **Go and Zig** build programs for many more systems. Joy has [four](home.md), and macOS is still in testing.
@@ -88,6 +112,21 @@ A debug build of Joy looks for memory that is not freed, freed twice or used aft
 | BL | 0.14.0 | `blc big100k.bl --output=big100k` |
 | Zig | 0.17.1 | `zig build-exe big100k.zig -femit-bin=big100k.exe` |
 
-The scripts are in the repository: [the comparison](../tests/bench/compare.py), [the programs](../tests/bench/gen_bench.py), [more programs](../tests/bench/gen_rivals.py) and [the run times](../tests/bench/run_speed3.joy). So is [every single measurement](../tests/bench/compare.json), with the SHA-256 of each compiler. A new release of Joy measures all of them again.
+The test with a million lines ran on the same PC, with Linux in WSL 2:
+
+- **The programs**: [a script of Blood](https://github.com/anomalyco/blood-benchmarks/blob/0e90979cd3e180ba52350dc0aea21c9154237f90/benches/compile-scale/gen_matrix.py) writes them for Blood, Go and Rust, and ours writes the same for Joy. The four must print the same number after every build.
+- **The runs**: three sessions in a different order. The numbers are the middle values of 3 to 6 builds.
+- **From zero** means that nothing of the program is kept. The standard library of each language is already built.
+- **Memory** is the most that one process of the build from zero used. Go and Rust start several at a time, so they need more than the table shows.
+- **Debug data**: the programs of Go, Joy and Rust have it, and that of Blood has none.
+
+| Compiler | Version | Command |
+|---|---|---|
+| Joy | commit `1cd56cc` | `joy build -o app app.joy` |
+| Go | 1.27.5 | `go build "-gcflags=all=-N -l" -o app ./cmd/app` |
+| Blood | 0.0.22, with clang 23.1.8 | `blood build --dev app.main -o app.out` |
+| Rust | 1.100.1 | `cargo build --bin app` |
+
+The scripts are in the repository: [the comparison](../tests/bench/compare.py), [the programs](../tests/bench/gen_bench.py), [more programs](../tests/bench/gen_rivals.py), [the million lines](../tests/bench/compare_large.py) and [the run times](../tests/bench/run_speed3.joy). So is every single measurement of [the first test](../tests/bench/compare.json), with the SHA-256 of each compiler, and of [the million lines](../tests/bench/compare_large.json). A new release of Joy measures all of them again.
 
 Is something wrong or unfair here? Please [open an issue](https://github.com/Areshkew/joy/issues).
