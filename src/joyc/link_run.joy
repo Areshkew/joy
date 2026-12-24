@@ -1,0 +1,88 @@
+// link_run.joy: static libraries in joy run (ir_run.joy). link.joy links the C
+// code that the program can call, as for a program of its own, and here it
+// goes into memory, where the interpreter calls it.
+
+LNR_PAGE :: 0x4000;     // the largest page of a system
+
+lnr_on: bool;           // joy run links
+lnr_memory: *u8;        // the code, then the data
+lnr_at: [6]s64;         // where each SECT_* starts there
+
+// Procedure d of the program that is built calls or names #foreign procedure
+// x: one of a static library must be linked.
+lnr_note :: (x: s64) {
+    if !ln_is_static(x) { return; }
+    if !lnr_on {
+        lnr_on = true;
+        obj_init();
+        x64_unwind_init();
+        tg_init_regs();
+        cg_init_labels();
+    }
+    ln_proc_label(x);
+}
+
+// Links the procedures noted and puts them into memory. False after an error.
+lnr_load :: () -> bool {
+    if !lnr_on { return true; }
+    if !ln_link() { return false; }
+    // What the program gets from the system when it starts.
+    imports := cast(*ObjImport) obj_import_arena.base;
+    obj_align(SECT_DATA, 8);
+    for i in 0..<obj_import_count {
+        l := *obj_labels()[imports[i].label];
+        l.sect = SECT_DATA;
+        l.pos = obj_data.used;
+        obj_int(SECT_DATA, cast(s64) lnr_system(imports[i].lib, imports[i].name), 8);
+    }
+    lnr_at[SECT_RDATA] = obj_align_up(obj_code.used, LNR_PAGE);
+    lnr_at[SECT_DATA] = obj_align_up(lnr_at[SECT_RDATA] + obj_rdata.used, LNR_PAGE);
+    lnr_at[SECT_BSS] = obj_align_up(lnr_at[SECT_DATA] + obj_data.used, LNR_PAGE);
+    lnr_memory = VirtualAlloc(null, obj_align_up(lnr_at[SECT_BSS] + obj_bss_size + 1, LNR_PAGE), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if lnr_memory == null { out_of_memory(); }
+    if !obj_relocate("run", *lnr_at[0], cast(s64) lnr_memory) { return false; }
+    RtlMoveMemory(lnr_memory, obj_code.base, obj_code.used);
+    RtlMoveMemory(*lnr_memory[lnr_at[SECT_RDATA]], obj_rdata.base, obj_rdata.used);
+    RtlMoveMemory(*lnr_memory[lnr_at[SECT_DATA]], obj_data.base, obj_data.used);
+    copies := cast(*LnCopy) ln_copies.base;
+    for i in 0..<ln_ncopies {
+        place := lnr_at[SECT_BSS] + obj_labels()[copies[i].label].pos;
+        RtlMoveMemory(*lnr_memory[place], lnr_system(copies[i].lib, copies[i].name), copies[i].size);
+    }
+    ir_host_seal(lnr_memory, obj_code.used);
+    return true;
+}
+
+// The address of name of library number lib. One that is not there ends joyc.
+lnr_system :: (lib: s64, name: string) -> *u8 {
+    libs := cast(*ObjLib) obj_lib_arena.base;
+    library := lnr_cstr(libs[lib].name);
+    p := ir_host_symbol(library, lnr_cstr(name));
+    if p == null { ir_no_foreign(lnr_cstr(name), library); }
+    return p;
+}
+
+// s with a 0 after it.
+lnr_cstr :: (s: string) -> *u8 {
+    p := arena_alloc(*misc, s.count + 1);
+    RtlMoveMemory(p, s.data, s.count);
+    p[s.count] = 0;
+    return p;
+}
+
+// The address of #foreign procedure d of a static library, or null if the
+// library does not have it.
+lnr_symbol :: (d: s64) -> *u8 {
+    l := obj_labels()[ln_proc_label(d)];
+    if l.sect == SECT_NONE { return null; }
+    return *lnr_memory[lnr_at[l.sect] + l.pos];
+}
+
+// Is name text that of an #export procedure of the program?
+lnr_is_export :: (text: string) -> bool {
+    for i in 0..<ck_nexports {
+        nm := names[ck_decls[node_ref[ck_exports[i]]].name];
+        if same_text([]u8{nm.text, cast(s64) nm.len}, text) { return true; }
+    }
+    return false;
+}

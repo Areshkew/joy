@@ -83,6 +83,8 @@ rt_unlock :: (lock: **u8) { lock.* = null; }
 
 // --- Stack traces and crashes (docs/plan/joyc-abi-debug.md) ---
 
+RT_STACK_MAX :: 0x4000000;      // the stack of the first thread is not larger, and other stacks are farther away
+
 // An entry of the frame table (joyc's elf.joy): the code from begin to
 // end, the bytes its prologue takes with sub rsp after its pushes, the
 // registers it pushes (bit r for register r) and the prologue's size.
@@ -111,12 +113,13 @@ rt_frame_at :: (off: u64) -> *RtFrame {
 
 // From code address pc.* with stack pointer sp.* to the caller: its
 // return address and the stack pointer after the return. False in the
-// start code, or outside the program's code.
+// start code, or in C code that rt_unwind_c cannot pass.
 rt_unwind :: (pc: *u64, sp: *u64) -> bool {
     code := (cast(*u64) *runtime_trace[16]).*;
-    if pc.* < code { return false; }
-    f := rt_frame_at(pc.* - code);
-    if f == null || f.begin == 0 { return false; }
+    f: *RtFrame = null;
+    if pc.* >= code { f = rt_frame_at(pc.* - code); }
+    if f == null { return rt_unwind_c(code, pc, sp); }
+    if f.begin == 0 { return false; }
     // In the prologue, only the instructions before pc have run.
     done := cast(s64) (pc.* - code) - cast(s64) f.begin;
     at := 0;
@@ -131,6 +134,32 @@ rt_unwind :: (pc: *u64, sp: *u64) -> bool {
     pc.* = (cast(*u64) cast(s64) sp.*).*;
     sp.* += 8;
     return true;
+}
+
+// The same for a pc.* in C code, for which there is no table: the next address
+// on the stack that is in a procedure of the program, but not at its start or
+// after a call of another one. A call that has ended may have left one there,
+// so the trace can have a line too many. Only the first thread's stack has a
+// known end.
+rt_unwind_c :: (code: u64, pc: *u64, sp: *u64) -> bool {
+    end := cast(u64) cast(s64) runtime_start_stack;
+    if sp.* >= end || end - sp.* > RT_STACK_MAX { return false; }
+    at := (sp.* + 7) & ~cast(u64) 7;
+    while at < end {
+        r := (cast(*u64) cast(s64) at).*;
+        at += 8;
+        if r <= code { continue; }
+        f := rt_frame_at(r - code);
+        if f == null || f.begin == 0 || r - code < cast(u64) f.begin + 5 { continue; }
+        // E8 is a call: 4 bytes say how far from r it goes.
+        call := cast(*u8) cast(s64) (r - 5);
+        to := cast(s64) (r - code) + cast(s64) (cast(*s32) *call[1]).*;
+        if call[0] == 0xE8 && to >= 0 && rt_frame_at(cast(u64) to) != null { continue; }
+        pc.* = r;
+        sp.* = at;
+        return true;
+    }
+    return false;
 }
 
 // Puts in frames the return addresses from the caller of rt_track_do's

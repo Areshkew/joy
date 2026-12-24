@@ -1,0 +1,324 @@
+// Tests of static C libraries (src/joyc/link.joy). The C files of this folder
+// become the libraries "parts.a" and "more.a", once for each compiler and set of
+// options that is here, and main.joy is built with them:
+//
+//   - main.joy must write main.out: as a debug build, a release build and one
+//     with --debugger;
+//   - run.joy must write run.out, with "joy run" too when it is for this system;
+//   - crash.joy must write a stack trace that goes through the C code;
+//   - use.joy must write use.out: it calls the shared library of dll.joy, which
+//     has the C code in it;
+//   - each program of ERRORS must give its message;
+//   - with bytes of the library changed at random, joyc must build the program or
+//     give an error of its own (E10xx), and never crash.
+//
+// Usage: joy run tests/link/run_link.joy [--joyc build/joyc/joyc.exe] [--target linux-x64 or macos-arm64]
+//        [--damaged 300] [--seed 1]
+// Work files go to tests/work/link/, link-linux/ or link-macos/. It needs LLVM and
+// the Visual Studio C++ build tools, or for Linux gcc (in WSL).
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+random :: #import "std/random";
+
+LLVM :: "C:\\Program Files\\LLVM\\bin";
+
+// A C compiler with options, and the program that makes a library.
+Compiler :: struct {
+    name: string;
+    words: [..]string;      // before the file
+    output: string;         // the option for the name of the object file, before it
+    archiver: [..]string;   // before the name of the library, which goes after the last word
+}
+
+system: kit.System;
+joyc: string;
+here: string;
+work: string;
+failed: s64;
+
+// Reports what went wrong with name.
+bad :: (name: string, what: string) {
+    failed += 1;
+    shown := what;
+    if shown.count > 1500 { shown = shown[0..<1500]; }
+    print("FAIL %: %\n", name, shown);
+}
+
+// The words of a compiler of this list, with options after them.
+compiler :: (name: string, first: []string, options: ..string) -> Compiler {
+    c: Compiler;
+    c.name = name;
+    c.output = "-o";
+    for w in first { array_add(*c.words, w); }
+    for w in options { array_add(*c.words, w); }
+    if system == .WINDOWS {
+        c.archiver = kit.words(kit.path(LLVM, "llvm-lib.exe"), "/nologo", "/out:");
+    } else if system == .LINUX {
+        c.archiver = kit.wsl(kit.words("ar", "rcs"));
+    } else if kit.on_windows() {
+        c.archiver = kit.words(kit.path(LLVM, "llvm-ar.exe"), "--format=darwin", "rcs");
+    } else {
+        c.archiver = kit.words("ar", "rcs");
+    }
+    return c;
+}
+
+// The compilers for the system. The first makes the libraries of the errors.
+compilers :: () -> [..]Compiler {
+    list: [..]Compiler;
+    if system != .WINDOWS {
+        cc := kit.c_compiler(system);
+        array_add(*list, compiler("O2", cc, "-w", "-O2", "-fcommon", "-c"));
+        array_add(*list, compiler("O0", cc, "-w", "-O0", "-g", "-fcommon", "-c"));
+        array_add(*list, compiler("sections", cc, "-w", "-O3", "-fPIC", "-fcommon", "-ffunction-sections", "-fdata-sections", "-c"));
+        return list;
+    }
+    clang := kit.words(kit.path(LLVM, "clang.exe"), "--target=x86_64-pc-windows-msvc", "-w", "-fcommon");
+    array_add(*list, compiler("clang O2", clang, "-O2", "-c"));
+    array_add(*list, compiler("clang O0", clang, "-O0", "-g", "-c"));
+    env := kit.msvc_env();
+    kit.apply_env(env);
+    cl := kit.words(kit.tool(env, "cl"), "/nologo", "/c");
+    array_add(*list, compiler("cl O2", cl, "/O2", "/Gy", "/guard:cf"));
+    array_add(*list, compiler("cl Od", cl, "/Od", "/Z7", "/MD"));
+    array_add(*list, compiler("cl bigobj", cl, "/O1", "/GS", "/bigobj"));
+    for i in 2..4 {
+        list[i].output = "/Fo:";
+        list[i].archiver = kit.words(kit.tool(env, "lib"), "/nologo", "/out:");
+    }
+    return list;
+}
+
+// Runs words in directory. False, after a report, if they fail.
+step :: (name: string, words: []string, directory: string) -> bool {
+    r := kit.run(words, directory);
+    if r.exit_code == 0 { return true; }
+    bad(name, fmt.sprint("% gives exit code %\n% %", words[0], r.exit_code, r.output, r.errors));
+    return false;
+}
+
+// Compiles C file source of directory to object.
+compile :: (c: Compiler, source: string, object: string, directory: string) -> bool {
+    w: [..]string;
+    for x in c.words { array_add(*w, x); }
+    array_add(*w, source);
+    if str.equal(c.output, "-o") {
+        array_add(*w, "-o");
+        array_add(*w, object);
+    } else {
+        array_add(*w, kit.join(kit.words(c.output, object), ""));
+    }
+    return step(c.name, w, directory);
+}
+
+// Makes library output of the object files in directory.
+archive :: (c: Compiler, output: string, directory: string, objects: ..string) -> bool {
+    w: [..]string;
+    for x in c.archiver { array_add(*w, x); }
+    last := w[w.count - 1];
+    if str.starts_with(last, "/out:") { w[w.count - 1] = kit.join(kit.words(last, output), ""); } else { array_add(*w, output); }
+    for x in objects { array_add(*w, x); }
+    return step(c.name, w, directory);
+}
+
+// Makes the two libraries in directory, with a copy of the Joy files.
+make_libraries :: (c: Compiler, directory: string) -> bool {
+    kit.make_dirs(directory);
+    for f in kit.words("main.joy", "run.joy", "crash.joy", "crash.c", "dll.joy", "use.joy", "parts.c", "other.c", "back.c", "weak.c", "unused.c") {
+        kit.copy_file(kit.path(here, f), kit.path(directory, f));
+    }
+    for f in kit.words("parts", "other", "back", "crash", "weak", "unused") {
+        if !compile(c, fmt.sprint("%.c", f), fmt.sprint("%.o", f), directory) { return false; }
+    }
+    return archive(c, "parts.a", directory, "unused.o", "parts.o", "other.o", "back.o", "crash.o") && archive(c, "more.a", directory, "weak.o");
+}
+
+// Builds file with options and runs it: it must write the text of file expected.
+check_program :: (name: string, directory: string, file: string, expected: string, options: ..string) {
+    exe := "program";
+    if system == .WINDOWS { exe = "program.exe"; }
+    w := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe);
+    for o in options { array_add(*w, o); }
+    array_add(*w, file);
+    if !step(name, w, directory) { return; }
+    check_output(name, kit.run(kit.program(kit.path(directory, exe), system), directory, "", 60000), expected);
+}
+
+// The stack traces of crash.joy.
+check_crash :: (name: string, directory: string) {
+    exe := "crash";
+    if system == .WINDOWS { exe = "crash.exe"; }
+    if !step(name, kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe, "crash.joy"), directory) { return; }
+    w := kit.program(kit.path(directory, exe), system);
+    r := kit.run(w, directory, "", 60000);
+    if !str.contains(kit.unix_lines(r.errors), "\n  crash.joy:14: called_back\n  crash.joy:19: inner\n  crash.joy:23: main\n") { bad(name, r.errors); }
+    array_add(*w, "read");
+    r = kit.run(w, directory, "", 60000);
+    if !str.contains(kit.unix_lines(r.errors), "\n  crash.joy:18: inner\n  crash.joy:23: main\n") { bad(name, r.errors); }
+}
+
+// The run r must have written the text of file expected.
+check_output :: (name: string, r: os.ProcessResult, expected: string) {
+    want := kit.unix_lines(kit.read(kit.path(here, expected)));
+    if r.exit_code != 0 || !str.equal(kit.unix_lines(r.output), want) {
+        bad(name, fmt.sprint("exit code %\n% %", r.exit_code, r.output, r.errors));
+    }
+}
+
+// The programs with this compiler.
+check_compiler :: (c: Compiler) {
+    directory := kit.path(work, kit.replace(c.name, " ", "_"));
+    if !make_libraries(c, directory) { return; }
+    check_program(c.name, directory, "main.joy", "main.out");
+    check_program(fmt.sprint("%, --no-debug", c.name), directory, "main.joy", "main.out", "--no-debug");
+    check_program(fmt.sprint("%, --debugger", c.name), directory, "main.joy", "main.out", "--debugger");
+    check_crash(c.name, directory);
+    check_program(fmt.sprint("%, run.joy", c.name), directory, "run.joy", "run.out");
+    if system == kit.host() {
+        r := kit.run(kit.words(joyc, "run", "run.joy"), directory);
+        check_output(fmt.sprint("%, joy run", c.name), r, "run.out");
+        r = kit.run(kit.words(joyc, "run", "main.joy"), directory);
+        if r.exit_code != 1 || !str.contains(r.errors, "calls a procedure of the program, which joy run cannot do") { bad(c.name, r.errors); }
+    }
+    library := kit.library_name("linkdll", system);
+    if !step(c.name, kit.words(joyc, "build", "--dll", "--target", kit.target_name(system), "-o", library, "dll.joy"), directory) { return; }
+    check_program(fmt.sprint("%, --dll", c.name), directory, "use.joy", "use.out");
+}
+
+// Appends the values as big endian numbers of 4 bytes.
+big :: (b: *str.Builder, values: ..s64) {
+    for v in values {
+        for < i in 0..<4 { str.append_byte(b, cast(u8) (v >> (8 * i))); }
+    }
+}
+
+// A library with the code for two processors, as macOS has: the first is x64.
+check_fat :: (c: Compiler) {
+    directory := kit.path(work, "fat");
+    if !make_libraries(c, directory) { return; }
+    path := kit.path(directory, "parts.a");
+    body := kit.read(path);
+    b: str.Builder;
+    big(*b, 0xCAFEBABE, 2);
+    big(*b, 0x01000007, 3, 48, 16, 4);
+    big(*b, 0x0100000C, 0, 64, body.count, 4);
+    str.append(*b, "not for this one");
+    str.append(*b, body);
+    kit.write(path, str.to_string(*b));
+    check_program("fat", directory, "main.joy", "main.out");
+}
+
+// A program with an error in its library.
+Bad :: struct {
+    name: string;
+    c_code: string;         // of the library "bad.a"; "" for none
+    option: string;         // for the C compiler
+    use: string;            // the #foreign procedure that the program calls
+    message: string;        // what comes after "main.joy:<line>:"
+}
+
+// Builds the program of e, which must give its message.
+check_error :: (c: Compiler, e: Bad) {
+    directory := kit.path(work, "errors", e.name);
+    kit.make_dirs(directory);
+    if e.c_code.count > 0 {
+        kit.write(kit.path(directory, "bad.c"), e.c_code);
+        with: Compiler = c;
+        with.words = kit.words();
+        for w in c.words { array_add(*with.words, w); }
+        if e.option.count > 0 { array_add(*with.words, e.option); }
+        if !compile(with, "bad.c", "bad.o", directory) || !archive(c, "bad.a", directory, "bad.o") { return; }
+    }
+    kit.write(kit.path(directory, "main.joy"), fmt.sprint("c :: #library \"bad.a\";\n% :: () -> s32 #foreign c;\nmain :: () -> s64 { return cast(s64) %(); }\n", e.use, e.use));
+    r := kit.run(kit.words(joyc, "build", "--target", kit.target_name(system), "main.joy"), directory);
+    text := kit.unix_lines(r.errors);
+    if r.exit_code != 1 || !str.contains(text, e.message) || !str.starts_with(text, "main.joy:") {
+        bad(e.name, fmt.sprint("exit code %, not the error \"%\"\n%", r.exit_code, e.message, text));
+    }
+}
+
+check_errors :: (c: Compiler) -> s64 {
+    list: [..]Bad;
+    array_add(*list, Bad{"no_file", "", "", "f", "error E1001: cannot read library '"});
+    array_add(*list, Bad{"no_name", "int g(void) { return 1; }", "", "f", "error E1003: 'bad.a' has no 'f'"});
+    array_add(*list, Bad{"missing", "int g(void); int h(void); int f(void) { return g() + h(); }", "", "f",
+        "error E1004: 'bad.a' needs 'g', 'h', but no #library and no part of the system has them"});
+    array_add(*list, Bad{"thread", "__thread int t; int f(void) { return ++t; }", "", "f", "(bad.o) has thread-local variables, which joyc cannot link"});
+    array_add(*list, Bad{"start", "int v; __attribute__((constructor)) void s(void) { v = 3; } int f(void) { return v; }", "", "f",
+        "(bad.o) has code that runs before main, as C++ does, which joyc cannot link"});
+    array_add(*list, Bad{"flto", "int f(void) { return 1; }", "-flto", "f", "(bad.o) is made for optimization at link time (-flto): compile it without"});
+    if system == .LINUX {
+        array_add(*list, Bad{"fixed", "int v[9]; int f(void) { return v[f()]; }", "-fno-pie", "f", "(bad.o) has code for a fixed address: compile it with -fPIC"});
+    }
+    for e in list { check_error(c, e); }
+    // joy run knows that a name is missing when it is called.
+    if system == kit.host() {
+        run := kit.run(kit.words(joyc, "run", "main.joy"), kit.path(work, "errors", "no_name"));
+        if run.exit_code != 3 || !str.contains(run.errors, "unknown foreign procedure f in bad.a") { bad("no_name, joy run", run.errors); }
+    }
+    // A file that is no library.
+    directory := kit.path(work, "errors", "no_file");
+    kit.write(kit.path(directory, "bad.a"), "This is a text and not a library.");
+    r := kit.run(kit.words(joyc, "build", "--target", kit.target_name(system), "main.joy"), directory);
+    message := fmt.sprint("error E1002: 'bad.a' is not object code for %", kit.target_name(system));
+    if r.exit_code != 1 || !str.contains(r.errors, message) { bad("text", r.errors); }
+    return list.count + 1;
+}
+
+// Builds main.joy with count damaged copies of the libraries that compiler c
+// has made.
+check_damaged :: (c: Compiler, count: s64, seed: s64) {
+    from := kit.path(work, kit.replace(c.name, " ", "_"));
+    good := kit.read(kit.path(from, "parts.a"));
+    if good.count == 0 { return; }
+    r := random.make(seed);
+    commands: [..]os.Command;
+    for i in 0..<count {
+        directory := kit.path(work, "damaged", str.from_int(i));
+        kit.make_dirs(directory);
+        kit.copy_file(kit.path(here, "main.joy"), kit.path(directory, "main.joy"));
+        kit.copy_file(kit.path(from, "more.a"), kit.path(directory, "more.a"));
+        size := good.count;
+        if i % 10 == 0 { size = random.below(*r, good.count); }
+        b: str.Builder;
+        str.append(*b, good[0..<size]);
+        for k in 0..<1 + random.below(*r, 8) {
+            if size > 0 { b.bytes.data[random.below(*r, size)] = cast(u8) random.below(*r, 256); }
+        }
+        kit.write(kit.path(directory, "parts.a"), str.to_string(*b));
+        command: os.Command;
+        command.words = kit.words(joyc, "build", "--target", kit.target_name(system), "-o", "program", "main.joy");
+        command.directory = directory;
+        command.timeout_ms = 60000;
+        array_add(*commands, command);
+    }
+    built := 0;
+    for p, i in os.run_processes(commands, 8) {
+        if p.exit_code == 0 { built += 1; }
+        if p.exit_code == 0 || (p.exit_code == 1 && str.starts_with(p.errors, "main.joy:") && str.contains(p.errors, " error E10")) { continue; }
+        bad(fmt.sprint("damaged %", i), fmt.sprint("exit code %\n%", p.exit_code, p.errors));
+    }
+    print("% damaged libraries: % programs built, % errors\n", count, built, count - built);
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    system = kit.target_option(*o);
+    joyc = kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
+    damaged := kit.int_option(*o, "--damaged", 300);
+    seed := kit.int_option(*o, "--seed", 1);
+    here = kit.path(kit.root(), "tests", "link");
+    work = kit.path(kit.root(), "tests", "work", fmt.sprint("link%", kit.target_suffix(system)));
+    kit.remove_tree(work);
+    list := compilers();
+    for c in list { check_compiler(c); }
+    if system == .MACOS { check_fat(list[0]); }
+    errors := check_errors(list[0]);
+    check_damaged(list[0], damaged, seed);
+    print("run_link: % compilers, % errors, % problems\n", list.count, errors, failed);
+    if failed > 0 { return 1; }
+    return 0;
+}

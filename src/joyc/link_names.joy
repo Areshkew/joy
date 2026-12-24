@@ -1,0 +1,147 @@
+// link_names.joy: the names that a static library (link.joy) may need and no
+// library has: those of the C library and the system, from a list, and a few
+// that a C compiler expects of its linker, which joyc makes itself.
+
+// --- The system ---
+
+ln_system_read: bool;
+
+// Reads the list of the system's names, once: lib/runtime/c_<system>.txt. A
+// line "[<dll>]" comes before the names of that DLL. A line is a name, or
+// "<name>=<name in the DLL>"; a variable has ":<size>" at the end.
+ln_system_names :: () {
+    if ln_system_read { return; }
+    ln_system_read = true;
+    file: *u8 = "/c_windows.txt";
+    if target_os == TARGET_LINUX { file = "/c_linux.txt"; }
+    if target_os == TARGET_MACOS { file = "/c_macos.txt"; }
+    path := pkg_cat(lib_find("runtime"), file);
+    data, size := file_read(path);
+    if data == null {
+        write_error("joy: error: cannot read ");
+        write_error(path);
+        write_error("\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    dll := []u8{data, 0};
+    pos := 0;
+    while pos < size {
+        stop := pos;
+        while stop < size && data[stop] != 10 { stop += 1; }
+        if data[pos] == #char "[" {
+            dll = []u8{*data[pos + 1], stop - pos - 2};
+        } else if stop > pos && data[pos] != #char "#" {
+            ln_system_line([]u8{*data[pos], stop - pos}, dll);
+        }
+        pos = stop + 1;
+    }
+}
+
+// A line of the list with a name, for dll. The first line with a name counts.
+ln_system_line :: (line: string, dll: string) {
+    text := line;
+    size := 0;
+    equals := -1;
+    for c, i in line {
+        if c == #char "=" { equals = i; }
+        if c == #char ":" {
+            size = ln_decimal(*line.data[i + 1], line.count - i - 1);
+            text = []u8{line.data, i};
+        }
+    }
+    dll_name := text;
+    if equals >= 0 {
+        dll_name = []u8{*text.data[equals + 1], text.count - equals - 1};
+        text = []u8{text.data, equals};
+    }
+    nm := ln_name_at(ln_name(text));
+    if nm.dll.count > 0 { return; }
+    nm.dll = dll;
+    nm.dll_name = dll_name;
+    nm.dll_size = size;
+}
+
+// --- joyc's own ---
+
+ln_cookie: s64;         // the label + 1 of __security_cookie
+
+// The label of what joyc has for name text, or -1.
+ln_own_label :: (text: string) -> s64 {
+    if target_os == TARGET_LINUX { return ln_own_linux(text); }
+    if target_os == TARGET_MACOS {
+        // The start of the program or the .dylib.
+        if same_text(text, "__dso_handle") || same_text(text, "_mh_execute_header") { return obj_label_at(SECT_IMAGE, 0); }
+        return -1;
+    }
+    if same_text(text, "__ImageBase") { return obj_label_at(SECT_IMAGE, 0); }
+    if same_text(text, "__security_cookie") { return ln_cookie_label(); }
+    if same_text(text, "__security_check_cookie") {
+        cookie := ln_cookie_label();
+        label := ln_own_code("\x48\x3B\x0D");               // cmp rcx, [rip + cookie]
+        x64_rip_field(cookie, 0, 0);
+        // jne over the ret; ret; mov ecx, 2; int 29h: a buffer was written past its end
+        ln_own_bytes("\x75\x01\xC3\xB9\x02\x00\x00\x00\xCD\x29");
+        return label;
+    }
+    // The handler of a procedure with a cookie, when an exception passes it: go on.
+    if same_text(text, "__GSHandlerCheck") { return ln_own_code("\xB8\x01\x00\x00\x00\xC3"); }
+    if same_text(text, "__report_rangecheckfailure") { return ln_own_code("\xB9\x08\x00\x00\x00\xCD\x29"); }
+    if same_text(text, "__report_gsfailure") { return ln_own_code("\xB9\x02\x00\x00\x00\xCD\x29"); }
+    if same_text(text, "_fltused") { return ln_own_number(4, 0x9875); }
+    // Code of cl that asks which instructions there are: SSE2.
+    if same_text(text, "__isa_available") { return ln_own_number(4, 1); }
+    // Control Flow Guard: a call through a pointer, which is not checked.
+    if same_text(text, "__guard_check_icall_fptr") { return ln_own_pointer("\xC3"); }
+    if same_text(text, "__guard_dispatch_icall_fptr") { return ln_own_pointer("\xFF\xE0"); }
+    return -1;
+}
+
+// The same for Linux: what the C library has outside of its .so.
+ln_own_linux :: (text: string) -> s64 {
+    if same_text(text, "__dso_handle") { return ln_own_number(8, 0); }
+    if same_text(text, "atexit") {
+        // __cxa_atexit(the procedure, 0, 0)
+        slot := obj_import("libc.so.6", "__cxa_atexit");
+        label := ln_own_code("\x31\xF6\x31\xD2");              // xor esi, esi; xor edx, edx
+        x64_jmp_m(x64_mem_rip(slot, 0));
+        return label;
+    }
+    return -1;
+}
+
+// The number against which code of cl checks its stack. Windows puts a random
+// one there at the start (pe_load_config).
+ln_cookie_label :: () -> s64 {
+    if ln_cookie == 0 { ln_cookie = ln_own_number(8, 0x2B992DDFA232) + 1; }
+    return ln_cookie - 1;
+}
+
+// New code with these bytes, and its label.
+ln_own_code :: (code: string) -> s64 {
+    while obj_code.used % 16 != 0 { obj_byte(0xCC); }
+    label := obj_label_at(SECT_TEXT, obj_code.used);
+    ln_own_bytes(code);
+    return label;
+}
+
+// Adds these bytes to the code.
+ln_own_bytes :: (code: string) {
+    for b in code { obj_byte(cast(s64) b); }
+}
+
+// A variable of n bytes with value v, and its label.
+ln_own_number :: (n: s64, v: s64) -> s64 {
+    obj_align(SECT_DATA, 8);
+    label := obj_data_label(SECT_DATA);
+    obj_int(SECT_DATA, v, n);
+    return label;
+}
+
+// A variable with the address of new code with these bytes, and its label.
+ln_own_pointer :: (code: string) -> s64 {
+    target := ln_own_code(code);
+    obj_align(SECT_DATA, 8);
+    label := obj_data_label(SECT_DATA);
+    obj_addr(SECT_DATA, target);
+    return label;
+}

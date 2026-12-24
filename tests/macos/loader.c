@@ -1935,6 +1935,7 @@ static void sh_freeaddrinfo(struct a_addrinfo *a) { while (a) { struct a_addrinf
 
 // args: result, ':', arguments. i int, x hex, n 64-bit number, p address, s text, f double, v nothing, N does not return,
 // V the first variadic slot
+static uint64_t sh_stdoutp[1] = { 1 }, sh_guard[1] = { 0x1122334455667700 };
 static const struct shim { const char *name; void *fn; const char *args; } shims[] = {
 #define SH(n, a) { "_" #n, sh_##n, a }
 #define AS(n, f, a) { "_" #n, f, a }
@@ -1976,12 +1977,16 @@ static const struct shim { const char *name; void *fn; const char *args; } shims
   SH(getaddrinfo, "i:sspp"), SH(freeaddrinfo, "v:p"), SH(pthread_detach, "i:p"),
   SH(shutdown, "i:ii"), SH(getsockname, "i:ipp"), SH(getpeername, "i:ipp"), SH(setsockopt, "i:ixxpi"), SH(getsockopt, "i:ixxpp"),
   AS(sys_icache_invalidate, sh_icache, "v:pn"), { "dyld_stub_binder", sh_stub_binder, "v:" },
+  AS(__stack_chk_fail, abort, "N:"),
+  // variables
+  { "___stdoutp", sh_stdoutp, 0 }, { "___stack_chk_guard", sh_guard, 0 },
 };
 enum { NSHIMS = sizeof shims / sizeof *shims };
 static uint32_t *stubs; // trace stubs, 8 words for each shim
 
 static uint64_t shim_address(const char *symbol) {
-  for (int i = 0; i < NSHIMS; i++) if (!strcmp(shims[i].name, symbol)) return trace ? (uint64_t)(stubs + 8 * i) : (uint64_t)shims[i].fn;
+  for (int i = 0; i < NSHIMS; i++)
+    if (!strcmp(shims[i].name, symbol)) return trace && shims[i].args ? (uint64_t)(stubs + 8 * i) : (uint64_t)shims[i].fn;
   return 0;
 }
 static const char *shim_name(uint64_t a) {

@@ -1,0 +1,810 @@
+// link.joy: static libraries (docs/plan/phase3.md, 3.12): the C code of a
+// #library whose name ends in .lib, .a, .obj or .o. The parts of it that the
+// program can reach go into the object model of obj.joy, after the program's own
+// code, so that the writers of the .exe, the ELF file and the Mach-O file treat
+// them as such.
+//
+// ln_link does it once every procedure of the program is built:
+//   1. It reads each library and puts the names its object files define in
+//      one table (ln_scan). The first file that defines a name has it; a weak
+//      name gives way to one that is not.
+//   2. From the procedures that the program calls it follows the relocations
+//      from section to section (ln_reach). A name that no library defines is an
+//      #export procedure of the program, one of joyc's own (link_names.joy)
+//      or one of the system.
+//   3. It copies the sections reached (ln_place) and turns their relocations
+//      into those of the model (ln_relocate).
+//
+// link_coff.joy reads the object files of Windows, link_elf.joy those of Linux
+// and link_macho.joy those of macOS.
+
+// A library, or one object file.
+LnLib :: struct {
+    decl: u32;          // its #library
+    path: *u8;
+}
+
+// An object file, on its own or in a library.
+LnFile :: struct {
+    lib: s64;
+    name: string;       // in its library; empty for one on its own
+    data: *u8;
+    size: s64;
+    sects: s64;         // its first LnSect + 1, 0 before ln_open
+    nsects: s64;
+    syms: s64;          // its first LnSym; they have the numbers of the file
+    nsyms: s64;
+}
+
+// A section of an object file.
+LnSect :: struct {
+    file: s64;
+    data: *u8;          // its bytes, null for zeros
+    size: s64;
+    align: s64;
+    sect: s64;          // where it goes: SECT_*, or SECT_NONE if it is left out
+    relocs: *u8;        // its relocations, as in the file
+    nrelocs: s64;
+    special: s64;       // LN_UNWIND, LN_THREAD, LN_START or LN_OBJC
+    reached: bool;
+    pos: s64;           // where it is in the model
+    label: s64;
+}
+
+LN_UNWIND :: 1;         // .pdata
+LN_THREAD :: 2;         // thread-local variables
+LN_START :: 3;          // procedures to run before main
+LN_OBJC :: 4;           // Objective-C
+
+// A symbol of an object file.
+LnSym :: struct {
+    name: s64;          // its LnName + 1, 0 for one of the file alone
+    sect: s64;          // its LnSect + 1, 0: not in the file
+    value: s64;         // its place there
+    other: s64;         // for a weak one that is not in the file: the symbol to take in its place + 1
+    optional: bool;     // the file can do without it: its address is then 0
+}
+
+// A name that an object file defines or needs.
+LnName :: struct {
+    text: string;
+    next: s64;          // the next one + 1 with the same hash
+    kind: s64;          // LN_*
+    file: s64;          // LN_HERE: the file and the symbol that define it
+    sym: s64;
+    size: s64;          // LN_COMMON: its size and alignment
+    align: s64;
+    dll: string;        // the system's DLL and the name there; empty if it has none
+    dll_name: string;
+    dll_size: s64;      // for a variable of the system, its size
+    optional: bool;     // nothing has it, but a file can do without it
+    reached: bool;
+    label: s64;         // where it is, + 1; 0 before it has a place
+    slot: s64;          // the label + 1 of 8 bytes with its address
+}
+
+LN_NONE :: 0;           // nothing defines it yet
+LN_WEAK :: 1;           // in a file, as a weak name
+LN_COMMON :: 2;         // a C variable that several files may declare
+LN_HERE :: 3;           // in a file
+LN_IMPORT :: 4;         // in a DLL
+LN_MADE :: 5;           // its label is known: joyc's own, or the program's
+
+LN_BUCKETS :: 0x10000;
+
+ln_on: bool;            // the program calls a static library
+ln_procs: Arena;        // the #foreign procedures it calls, an s64 each
+ln_nprocs: s64;
+ln_lib_arena: Arena;    // LnLib array
+ln_nlibs: s64;
+ln_file_arena: Arena;   // LnFile array
+ln_nfiles: s64;
+ln_sect_arena: Arena;   // LnSect array
+ln_nsects: s64;
+ln_sym_arena: Arena;    // LnSym array
+ln_nsyms: s64;
+ln_name_arena: Arena;   // LnName array
+ln_nnames: s64;
+ln_heads: *s64;         // the first name + 1 of each hash
+ln_queue: Arena;        // the sections reached whose relocations are not followed yet
+ln_nqueue: s64;
+ln_missing: Arena;      // the names that nothing defines
+ln_nmissing: s64;
+ln_stop: s64;           // the label + 1 of ln_no_procedure
+ln_unwind: Arena;       // LnUnwind array
+ln_nunwind: s64;
+
+// --- The program's side ---
+
+// Is #foreign procedure d one of a static library? In an .obj or .o the C side's
+// linker finds it.
+ln_is_static :: (d: s64) -> bool {
+    if out_kind == OUT_OBJ { return false; }
+    dll, name := ir_foreign_names(cast(u32) d);
+    return ln_is_file(dll);
+}
+
+// Does the name in a #library stand for a file with object code?
+ln_is_file :: (name: *u8) -> bool {
+    return ends_in(name, ".lib") || ends_in(name, ".a") || ends_in(name, ".obj") || ends_in(name, ".o");
+}
+
+// The label of the code of #foreign procedure d of a static library.
+// ln_link places it.
+ln_proc_label :: (d: s64) -> s64 {
+    if cg_import_labels[d] == 0 {
+        if !ln_on { ln_init(); }
+        cg_import_labels[d] = obj_label() + 1;
+        (cast(*s64) arena_alloc(*ln_procs, 8)).* = d;
+        ln_nprocs += 1;
+    }
+    return cg_import_labels[d] - 1;
+}
+
+// Empties the tables.
+ln_init :: () {
+    ln_on = true;
+    arena_init(*ln_procs);
+    arena_init(*ln_lib_arena);
+    arena_init(*ln_file_arena);
+    arena_init(*ln_sect_arena);
+    arena_init(*ln_sym_arena);
+    arena_init(*ln_name_arena);
+    arena_init(*ln_queue);
+    arena_init(*ln_missing);
+    arena_init(*ln_unwind);
+    arena_init(*ln_copies);
+    ln_ncopies = 0;
+    ln_nprocs = 0;
+    ln_nlibs = 0;
+    ln_nfiles = 0;
+    ln_nsects = 0;
+    ln_nsyms = 0;
+    ln_nnames = 0;
+    ln_nqueue = 0;
+    ln_nmissing = 0;
+    ln_nunwind = 0;
+    ln_heads = cast(*s64) arena_alloc(*misc, LN_BUCKETS * 8);
+}
+
+// Links the static libraries. False after an error.
+ln_link :: () -> bool {
+    if !ln_on { return true; }
+    if target_arch == TARGET_WASM32 {
+        d := (cast(*s64) ln_procs.base).*;
+        dll, name := ir_foreign_names(cast(u32) d);
+        ln_begin(ck_tok(ck_decls[d].node), 1005, dll);
+        err_text(" is a static library, which joyc cannot link for wasm32-wasi");
+        err_finish();
+        return false;
+    }
+    for d in 1..<ck_decl_count {
+        if ck_decls[d].kind == .LIBRARY { ln_read_library(cast(u32) d); }
+    }
+    if error_count > 0 { return false; }
+    procs := cast(*s64) ln_procs.base;
+    for i in 0..<ln_nprocs {
+        dll, name := ir_foreign_names(cast(u32) procs[i]);
+        n := ln_name(obj_copy_string(cstr_slice(name)));
+        if ln_name_at(n).kind == LN_NONE {
+            if lnr_on { continue; }             // an error when it is called
+            ln_begin(ck_tok(ck_decls[procs[i]].node), 1003, dll);
+            err_text(" has no '");
+            err_text(name);
+            err_text("'");
+            err_finish();
+        } else {
+            ln_reach_name(n, 0, false);
+        }
+    }
+    if error_count > 0 { return false; }
+    ln_reach();
+    if ln_nmissing > 0 { ln_report_missing(); }
+    if error_count > 0 { return false; }
+    ln_place();
+    ln_relocate();
+    for i in 0..<ln_nprocs {
+        dll, name := ir_foreign_names(cast(u32) procs[i]);
+        n := ln_name(cstr_slice(name));
+        if ln_name_at(n).kind == LN_NONE { continue; }
+        label, addend := ln_name_address(n);
+        if label < 0 {
+            ln_damaged(ln_name_at(n).file);
+            return false;
+        }
+        l := *obj_labels()[cg_import_labels[procs[i]] - 1];
+        l.sect = obj_labels()[label].sect;
+        l.pos = obj_labels()[label].pos + addend;
+    }
+    return error_count == 0;
+}
+
+// --- Errors ---
+
+// Starts error code at token t with the name of the library.
+ln_begin :: (t: s64, code: s64, library: *u8) {
+    err_begin(t, code);
+    err_text("'");
+    err_text(library);
+    err_text("'");
+}
+
+// Error code for object file f, at its #library: the names of the library and
+// of the file, then what.
+ln_file_error :: (f: s64, code: s64, what: *u8) {
+    file := ln_file_at(f);
+    lib := *(cast(*LnLib) ln_lib_arena.base)[file.lib];
+    n := ck_decls[lib.decl].node;
+    ln_begin(ck_tok(n), code, strings[tokens[nodes[n].tok + 3].val].data);
+    if file.name.count > 0 {
+        err_text(" (");
+        err_bytes(file.name);
+        err_text(")");
+    }
+    err_text(" ");
+    err_text(what);
+    err_finish();
+}
+
+// The error for a file with parts outside of it.
+ln_damaged :: (f: s64) { ln_file_error(f, 1002, "is damaged"); }
+
+// The error for the names that nothing defines, at the #library of the first
+// file that needs one.
+ln_report_missing :: () {
+    list := cast(*s64) ln_missing.base;
+    file := ln_file_at(list[1]);
+    lib := *(cast(*LnLib) ln_lib_arena.base)[file.lib];
+    n := ck_decls[lib.decl].node;
+    ln_begin(ck_tok(n), 1004, strings[tokens[nodes[n].tok + 3].val].data);
+    err_text(" needs");
+    shown := ln_nmissing;
+    if shown > 20 { shown = 20; }
+    for i in 0..<shown {
+        if i > 0 { err_text(","); }
+        err_text(" '");
+        err_bytes(ln_name_at(list[2 * i]).text);
+        err_text("'");
+    }
+    if shown < ln_nmissing {
+        err_text(" and more");
+    }
+    if ln_nmissing == 1 {
+        err_text(", but no #library and no part of the system has it");
+    } else {
+        err_text(", but no #library and no part of the system has them");
+    }
+    err_finish();
+}
+
+// --- The tables ---
+
+// Object file number f.
+ln_file_at :: (f: s64) -> *LnFile { return *(cast(*LnFile) ln_file_arena.base)[f]; }
+
+// Section number s.
+ln_sect_at :: (s: s64) -> *LnSect { return *(cast(*LnSect) ln_sect_arena.base)[s]; }
+
+// Name number n.
+ln_name_at :: (n: s64) -> *LnName { return *(cast(*LnName) ln_name_arena.base)[n]; }
+
+// Symbol number i of file f.
+ln_sym_at :: (f: s64, i: s64) -> *LnSym { return *(cast(*LnSym) ln_sym_arena.base)[ln_file_at(f).syms + i]; }
+
+// The number of the name with this text, which must stay where it is.
+ln_name :: (text: string) -> s64 {
+    h: u32 = 0x811C9DC5;
+    for c in text { h = (h ^ cast(u32) c) * 0x01000193; }
+    head := *ln_heads[(h ^ (h >> 16)) & (LN_BUCKETS - 1)];
+    n := head.*;
+    while n != 0 {
+        nm := ln_name_at(n - 1);
+        if same_text(nm.text, text) { return n - 1; }
+        n = nm.next;
+    }
+    nm := cast(*LnName) arena_alloc(*ln_name_arena, size_of(LnName));
+    nm.text = text;
+    nm.next = head.*;
+    ln_nnames += 1;
+    head.* = ln_nnames;
+    return ln_nnames - 1;
+}
+
+// Symbol sym of file f defines a name: kind is LN_WEAK, LN_HERE or LN_COMMON.
+// A variable of the last kind has the largest size and alignment (0: not known)
+// of all files.
+ln_define :: (text: string, kind: s64, f: s64, sym: s64, size: s64, align: s64) {
+    nm := ln_name_at(ln_name(text));
+    if kind == LN_COMMON {
+        if size > nm.size { nm.size = size; }
+        if align > nm.align { nm.align = align; }
+    }
+    if kind <= nm.kind { return; }
+    nm.kind = kind;
+    nm.file = f;
+    nm.sym = sym;
+}
+
+// A new section of file f. The caller fills it in.
+ln_new_sect :: (f: s64) -> *LnSect {
+    s := cast(*LnSect) arena_alloc(*ln_sect_arena, size_of(LnSect));
+    s.file = f;
+    s.align = 1;
+    ln_nsects += 1;
+    return s;
+}
+
+// --- Reading ---
+
+// The n bytes of a number at p, little endian.
+ln_get :: (p: *u8, n: s64) -> s64 {
+    v: s64 = 0;
+    for i in 0..<n { v = v | (cast(s64) p[i] << (8 * i)); }
+    return v;
+}
+
+// The same for a signed number of 4 bytes.
+ln_get_s32 :: (p: *u8) -> s64 { return cast(s64) cast(s32) cast(u32) ln_get(p, 4); }
+
+// Does text start with the zero-ended start?
+ln_starts :: (text: string, start: *u8) -> bool {
+    n := cstr_len(start);
+    return text.count >= n && same_text([]u8{text.data, n}, []u8{start, n});
+}
+
+// Reads the library of declaration d, if it is a static one.
+ln_read_library :: (d: u32) {
+    n := ck_decls[d].node;
+    name := strings[tokens[nodes[n].tok + 3].val].data;
+    if !ln_is_file(name) { return; }
+    path := path_join(src_files[token_file(ck_tok(n))].path, name);
+    libs := cast(*LnLib) ln_lib_arena.base;
+    for i in 0..<ln_nlibs {
+        if same_cstr(libs[i].path, path) { return; }
+    }
+    lib := cast(*LnLib) arena_alloc(*ln_lib_arena, size_of(LnLib));
+    lib.decl = d;
+    lib.path = path;
+    ln_nlibs += 1;
+    data, size := file_read(path);
+    if data == null {
+        err_begin(ck_tok(n), 1001);
+        err_text("cannot read library '");
+        err_text(path);
+        err_text("'");
+        err_finish();
+        return;
+    }
+    if target_os == TARGET_MACOS { data, size = lnm_slice(data, size); }
+    if size >= 8 && same_text([]u8{data, 8}, "!<arch>\n") {
+        ln_read_archive(data, size);
+    } else {
+        ln_add_file(cg_cstring(""), data, size);
+    }
+}
+
+// Reads the object files of a library: a header of 60 bytes before each, with
+// its name, and its size as text (docs/specs/pe-coff.md, "Archives").
+ln_read_archive :: (data: *u8, size: s64) {
+    longnames := 0;                 // where the text of the long names starts
+    pos := 8;
+    while pos + 60 <= size {
+        n := ln_decimal(*data[pos + 48], 10);
+        body := pos + 60;
+        if n < 0 || data[pos + 58] != 0x60 || body + n > size {
+            ln_add_file(cg_cstring(""), data, 0);
+            return;
+        }
+        c := data[pos];
+        if c == #char "/" && data[pos + 1] == #char "/" {
+            longnames = body;
+        } else if c != #char "/" || (data[pos + 1] >= #char "0" && data[pos + 1] <= #char "9") {
+            name := ln_member_name(data, pos, longnames, size);
+            skip := 0;
+            if ln_starts([]u8{*data[pos], 16}, "#1/") {
+                // The name is at the start of the file.
+                skip = ln_decimal(*data[pos + 3], 13);
+                if skip < 0 || skip > n { skip = n; }
+                name = []u8{*data[body], skip};
+                while name.count > 0 && name[name.count - 1] == 0 { name.count -= 1; }
+            }
+            if !ln_starts(name, "__.SYMDEF") { ln_add_file(name, *data[body + skip], n - skip); }
+        }
+        pos = body + n + (n & 1);
+    }
+}
+
+// The number in the n digits and spaces at p, or -1 if it is not one.
+ln_decimal :: (p: *u8, n: s64) -> s64 {
+    v := 0;
+    for i in 0..<n {
+        if p[i] == #char " " { return v; }
+        if p[i] < #char "0" || p[i] > #char "9" { return -1; }
+        v = v * 10 + cast(s64) p[i] - #char "0";
+    }
+    return v;
+}
+
+// The name of the object file whose header is at pos: up to a slash, there or
+// at the place among the long names that it gives.
+ln_member_name :: (data: *u8, pos: s64, longnames: s64, size: s64) -> string {
+    start := pos;
+    stop := pos + 16;
+    if data[pos] == #char "/" {
+        start = longnames + ln_decimal(*data[pos + 1], 15);
+        stop = size;
+        if longnames == 0 || start > size { return cg_cstring("?"); }
+    }
+    k := start;
+    while k < stop && data[k] != 0 && data[k] != 10 && data[k] != #char " " { k += 1; }
+    if k > start && data[k - 1] == #char "/" { k -= 1; }
+    // Without its folders.
+    for i in start..<k {
+        if data[i] == #char "/" || data[i] == #char "\\" { start = i + 1; }
+    }
+    return []u8{*data[start], k - start};
+}
+
+// Adds an object file of the last library, and its names to the table.
+ln_add_file :: (name: string, data: *u8, size: s64) {
+    f := cast(*LnFile) arena_alloc(*ln_file_arena, size_of(LnFile));
+    f.lib = ln_nlibs - 1;
+    f.name = name;
+    f.data = data;
+    f.size = size;
+    ln_nfiles += 1;
+    ln_scan(ln_nfiles - 1);
+}
+
+// --- What the program can reach ---
+
+// Name n is needed, by file f. optional: f can do without it.
+ln_reach_name :: (n: s64, f: s64, optional: bool) {
+    nm := ln_name_at(n);
+    if nm.reached { return; }
+    nm.reached = true;
+    if nm.kind == LN_WEAK || nm.kind == LN_HERE {
+        ln_reach_sym(nm.file, nm.sym, true);
+        return;
+    }
+    if nm.kind != LN_NONE { return; }
+    // A pointer to a procedure of a DLL has a name of its own.
+    if target_os == TARGET_WINDOWS && nm.text.count > 6 && same_text([]u8{nm.text.data, 6}, "__imp_") {
+        nm.kind = LN_MADE;
+        ln_reach_name(ln_name([]u8{*nm.text.data[6], nm.text.count - 6}), f, false);
+        return;
+    }
+    label := ln_program_label(nm.text);
+    if label < 0 { label = ln_own_label(nm.text); }
+    if label >= 0 {
+        nm.kind = LN_MADE;
+        nm.label = label + 1;
+        return;
+    }
+    ln_system_names();
+    if nm.dll.count > 0 {
+        nm.kind = LN_IMPORT;
+        return;
+    }
+    nm.slot = ln_program_import(nm.text) + 1;
+    if nm.slot > 0 {
+        nm.kind = LN_IMPORT;
+        return;
+    }
+    if optional {
+        // Another file may need it.
+        nm.reached = false;
+        nm.optional = true;
+        return;
+    }
+    if lnr_on && lnr_is_export(nm.text) {
+        ln_file_error(f, 1005, "calls a procedure of the program, which joy run cannot do: use joy build");
+        return;
+    }
+    p := cast(*s64) arena_alloc(*ln_missing, 16);
+    p[0] = n;
+    p[1] = f;
+    ln_nmissing += 1;
+}
+
+// The code label of the #export procedure of the program with this name, or -1.
+ln_program_label :: (text: string) -> s64 {
+    exports := cast(*ObjExport) obj_export_arena.base;
+    for i in 0..<obj_export_count {
+        if same_text(exports[i].name, text) { return exports[i].label; }
+    }
+    return -1;
+}
+
+// The slot of the #foreign procedure of a DLL with this name, which the program
+// declares, or -1: so a program says where to find what its library needs.
+ln_program_import :: (text: string) -> s64 {
+    for d in 1..<ck_decl_count {
+        if ck_decls[d].kind != .FOREIGN || node_ref[nodes[ck_decls[d].node].c] == 0 || tg_is_syscall(d) { continue; }
+        dll, name := ir_foreign_names(cast(u32) d);
+        if !ln_is_file(dll) && same_text(cg_cstring(name), text) { return cg_import_of(d); }
+    }
+    return -1;
+}
+
+// Symbol sym of file f is needed: its section, or its name. itself: the symbol,
+// and not another one with its name.
+ln_reach_sym :: (f: s64, sym: s64, itself: bool) {
+    if ln_file_at(f).sects == 0 { ln_open(f); }
+    if sym >= ln_file_at(f).nsyms { return; }
+    s := ln_sym_at(f, sym);
+    if s.name != 0 && !itself {
+        ln_reach_name(s.name - 1, f, s.optional);
+    } else if s.sect > 0 {
+        ln_reach_sect(s.sect - 1);
+    } else if s.other != 0 {
+        ln_reach_sym(f, s.other - 1, false);
+    }
+}
+
+// Section s is needed.
+ln_reach_sect :: (s: s64) {
+    t := ln_sect_at(s);
+    if t.reached { return; }
+    t.reached = true;
+    if t.special == LN_THREAD { ln_file_error(t.file, 1005, "has thread-local variables, which joyc cannot link"); }
+    if t.sect == SECT_NONE { return; }
+    (cast(*s64) arena_alloc(*ln_queue, 8)).* = s;
+    ln_nqueue += 1;
+}
+
+// Follows the relocations of every section needed.
+ln_reach :: () {
+    k := 0;
+    while true {
+        while k < ln_nqueue {
+            ln_follow((cast(*s64) ln_queue.base)[k]);
+            k += 1;
+        }
+        // The unwind data of the procedures reached may reach more.
+        ln_reach_unwind();
+        if k == ln_nqueue { break; }
+    }
+    for s in 0..<ln_nsects {
+        t := ln_sect_at(s);
+        if t.special == LN_START && t.size > 0 {
+            ln_file_error(t.file, 1005, "has code that runs before main, as C++ does, which joyc cannot link");
+            return;
+        }
+        if t.special == LN_OBJC {
+            ln_file_error(t.file, 1005, "has Objective-C code, which joyc cannot link");
+            return;
+        }
+    }
+}
+
+// --- Into the model ---
+
+// Copies the sections that are needed into the model, in the order of the
+// files, and gives each a label.
+ln_place :: () {
+    for i in 0..<ln_nsects {
+        s := ln_sect_at(i);
+        if !s.reached || s.sect == SECT_NONE { continue; }
+        s.pos = ln_append(s.sect, s.data, s.size, s.align);
+        s.label = obj_label_at(s.sect, s.pos);
+    }
+    for n in 0..<ln_nnames {
+        nm := ln_name_at(n);
+        if nm.reached && nm.kind == LN_COMMON {
+            align := nm.align;
+            if align == 0 { align = 16; }
+            if nm.size > 16 && align < 32 { align = 32; }
+            nm.label = obj_label_at(SECT_BSS, ln_append(SECT_BSS, null, nm.size, align)) + 1;
+        }
+    }
+}
+
+// Adds size bytes to section sect of the model, zeros if data is null, at a
+// multiple of align. Returns where they are.
+ln_append :: (sect: s64, data: *u8, size: s64, align: s64) -> s64 {
+    if align > obj_max_align[sect] { obj_max_align[sect] = align; }
+    if sect == SECT_BSS {
+        obj_bss_size = obj_align_up(obj_bss_size, align);
+        obj_bss_size += size;
+        return obj_bss_size - size;
+    }
+    a := *obj_code;
+    if sect != SECT_TEXT { a = obj_arena(sect); }
+    pos := obj_align_up(a.used, align);
+    arena_commit(a, pos + size);
+    if sect == SECT_TEXT {
+        for i in a.used..<pos { a.base[i] = 0xCC; }
+    }
+    if data != null { RtlMoveMemory(*a.base[pos], data, size); }
+    a.used = pos + size;
+    return pos;
+}
+
+// Turns the relocations of the sections placed into those of the model.
+ln_relocate :: () {
+    for s in 0..<ln_nsects {
+        t := ln_sect_at(s);
+        if t.reached && t.label > 0 { ln_relocate_sect(s); }
+    }
+    ln_place_unwind();
+}
+
+// The address of symbol sym of file f: a label and what to add to it.
+ln_sym_address :: (f: s64, sym: s64) -> s64, s64 {
+    s := ln_sym_at(f, sym);
+    if s.name != 0 {
+        label, addend := ln_name_address(s.name - 1);
+        return label, addend;
+    }
+    if s.sect > 0 {
+        label, addend := ln_place_in(s.sect - 1, s.value);
+        return label, addend;
+    }
+    return -1, 0;
+}
+
+// The address of offset value of section s: label -1 for one that is not in
+// memory.
+ln_place_in :: (s: s64, value: s64) -> s64, s64 {
+    t := ln_sect_at(s);
+    if t.label == 0 { return -1, 0; }
+    return t.label, value;
+}
+
+// The address of name n. A procedure of a DLL is a jump there.
+ln_name_address :: (n: s64) -> s64, s64 {
+    nm := ln_name_at(n);
+    if nm.kind == LN_HERE || nm.kind == LN_WEAK {
+        s := ln_sym_at(nm.file, nm.sym);
+        if s.sect > 0 {
+            label, addend := ln_place_in(s.sect - 1, s.value);
+            return label, addend;
+        }
+        if s.other != 0 {
+            label, addend := ln_sym_address(nm.file, s.other - 1);
+            return label, addend;
+        }
+        return -1, 0;
+    }
+    if nm.label != 0 { return nm.label - 1, 0; }
+    if nm.kind == LN_IMPORT && nm.dll_size > 0 {
+        nm.label = ln_copy(nm) + 1;
+        return nm.label - 1, 0;
+    }
+    if nm.kind == LN_IMPORT {
+        nm.label = obj_label_at(SECT_TEXT, obj_code.used) + 1;
+        tg_import_jump(ln_slot(n));
+        return nm.label - 1, 0;
+    }
+    if nm.kind == LN_MADE {
+        // "__imp_<name>": the 8 bytes with the address of the name.
+        slot := ln_slot(ln_name([]u8{*nm.text.data[6], nm.text.count - 6}));
+        return slot, 0;
+    }
+    return -1, 0;
+}
+
+// The label of code that stops the program, for a call of symbol sym of file f,
+// a name that nothing has and that the file can do without: it asks first. Else
+// -1.
+ln_no_procedure :: (f: s64, sym: s64) -> s64 {
+    n := ln_sym_at(f, sym).name;
+    if n == 0 || !ln_name_at(n - 1).optional { return -1; }
+    if ln_stop == 0 {
+        if target_os == TARGET_MACOS { ln_stop = ln_own_code("\x20\x00\x20\xD4") + 1; }        // brk 1
+        else { ln_stop = ln_own_code("\xCC") + 1; }
+    }
+    return ln_stop - 1;
+}
+
+// The label of 8 bytes that hold the address of name n: for one of a DLL those
+// that the system fills in, else some in .data.
+ln_slot :: (n: s64) -> s64 {
+    nm := ln_name_at(n);
+    if nm.slot == 0 {
+        if nm.kind == LN_IMPORT {
+            nm.slot = obj_import(nm.dll, nm.dll_name) + 1;
+        } else {
+            label, addend := ln_name_address(n);
+            nm.slot = ln_new_slot(label, addend) + 1;
+        }
+    }
+    return nm.slot - 1;
+}
+
+// The label of 8 new bytes in .data with the address label + addend, or 0 when
+// label is -1.
+ln_new_slot :: (label: s64, addend: s64) -> s64 {
+    obj_align(SECT_DATA, 8);
+    slot := obj_data_label(SECT_DATA);
+    if label >= 0 { obj_reloc(SECT_DATA, obj_data.used, RELOC_ABS64, label, addend); }
+    obj_int(SECT_DATA, 0, 8);
+    return slot;
+}
+
+// The same for symbol sym of file f.
+ln_sym_slot :: (f: s64, sym: s64) -> s64 {
+    s := ln_sym_at(f, sym);
+    if s.name != 0 { return ln_slot(s.name - 1); }
+    label, addend := ln_sym_address(f, sym);
+    return ln_new_slot(label, addend);
+}
+
+// --- Variables of the system ---
+
+// A variable of the system, such as stdout, that C code uses as one of the
+// program: it is in the program, and the dynamic linker copies its first value
+// there and tells the system's library.
+LnCopy :: struct {
+    name: string;       // the name in the system's library, and that in the C code
+    other: string;
+    lib: s64;           // the number of the library
+    size: s64;
+    label: s64;
+}
+
+ln_copies: Arena;       // LnCopy array
+ln_ncopies: s64;
+
+// The label of the copy of variable nm.
+ln_copy :: (nm: *LnName) -> s64 {
+    list := cast(*LnCopy) ln_copies.base;
+    for i in 0..<ln_ncopies {
+        if same_text(list[i].name, nm.dll_name) {
+            // A third name does not happen: __environ, environ and _environ.
+            if same_text(list[i].other, list[i].name) { list[i].other = nm.text; }
+            return list[i].label;
+        }
+    }
+    c := cast(*LnCopy) arena_alloc(*ln_copies, size_of(LnCopy));
+    c.name = nm.dll_name;
+    c.other = nm.text;
+    c.size = nm.dll_size;
+    c.label = obj_label_at(SECT_BSS, ln_append(SECT_BSS, null, c.size, 16));
+    ln_ncopies += 1;
+    // Its library must be loaded, also when the program calls no procedure of it.
+    c.lib = obj_lib(nm.dll);
+    return c.label;
+}
+
+// --- By target ---
+
+// Puts the names that object file f defines in the table.
+ln_scan :: (f: s64) {
+    if target_os == TARGET_LINUX { lne_scan(f); } else if target_os == TARGET_MACOS { lnm_scan(f); } else { lnc_scan(f); }
+}
+
+// Makes the sections and symbols of object file f.
+ln_open :: (f: s64) {
+    if target_os == TARGET_LINUX { lne_open(f); } else if target_os == TARGET_MACOS { lnm_open(f); } else { lnc_open(f); }
+    for i in 0..<ln_file_at(f).nsyms {
+        s := ln_sym_at(f, i);
+        if s.sect == 0 { continue; }
+        t := ln_sect_at(s.sect - 1);
+        if t.sect != SECT_NONE && (s.value < 0 || s.value > t.size) {
+            ln_damaged(f);
+            return;
+        }
+    }
+}
+
+// Follows the relocations of section s.
+ln_follow :: (s: s64) {
+    if target_os == TARGET_LINUX { lne_follow(s); } else if target_os == TARGET_MACOS { lnm_follow(s); } else { lnc_follow(s); }
+}
+
+// Turns the relocations of section s into those of the model.
+ln_relocate_sect :: (s: s64) {
+    if target_os == TARGET_LINUX { lne_relocate(s); } else if target_os == TARGET_MACOS { lnm_relocate(s); } else { lnc_relocate(s); }
+}
+
+// Reaches what the unwind data of the procedures reached needs.
+ln_reach_unwind :: () {
+    if target_os == TARGET_WINDOWS { lnc_reach_unwind(); }
+}
+
+// Makes the list of the unwind data of the procedures placed.
+ln_place_unwind :: () {
+    if target_os == TARGET_WINDOWS { lnc_place_unwind(); }
+}

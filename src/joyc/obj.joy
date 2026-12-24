@@ -21,6 +21,8 @@ SECT_TEXT :: 1;
 SECT_RDATA :: 2;
 SECT_DATA :: 3;
 SECT_BSS :: 4;      // the zero tail of .data
+SECT_IMAGE :: 5;    // the start of the image (Windows)
+SECT_COUNT :: 6;
 
 ObjLabel :: struct {
     sect: s64;          // SECT_*
@@ -39,7 +41,9 @@ ObjJump :: struct {
 // with RELOC_ABS64 the 8 bytes address(label) + addend. In arm64 code,
 // with RELOC_PAGE21 the adrp there gets the page of address(label) + addend
 // less that of the field, and with RELOC_PAGEOFF12 the add, ldr or str there
-// gets the low 12 bits of address(label) + addend.
+// gets the low 12 bits of address(label) + addend; with RELOC_BRANCH26 the b or
+// bl there goes to address(label) + addend. With RELOC_RVA32 the 4 bytes are
+// address(label) + addend from the start of the image.
 ObjReloc :: struct {
     sect: s64;
     pos: s64;
@@ -52,6 +56,8 @@ RELOC_PC32 :: 1;
 RELOC_ABS64 :: 2;
 RELOC_PAGE21 :: 3;
 RELOC_PAGEOFF12 :: 4;
+RELOC_RVA32 :: 5;
+RELOC_BRANCH26 :: 6;
 
 // A jump field, for code that moves (cg_close_gap): the jump waiting
 // for label, or -1 if the label was placed; op is the length of the
@@ -100,6 +106,7 @@ obj_rel_count: s64;
 obj_rdata: Arena;               // .rdata bytes: base[0 ..< used]
 obj_data: Arena;                // .data bytes
 obj_bss_size: s64;              // size of the zero tail
+obj_max_align: [6]s64;          // per section, the largest alignment of what is in it, at least 16
 obj_lib_arena: Arena;           // ObjLib array
 obj_lib_count: s64;
 obj_import_arena: Arena;        // ObjImport array
@@ -125,6 +132,7 @@ obj_init :: () {
     obj_jump_free = -1;
     obj_reloc_count = 0;
     obj_bss_size = 0;
+    for i in 0..<SECT_COUNT { obj_max_align[i] = 16; }
     obj_lib_count = 0;
     obj_import_count = 0;
     obj_export_count = 0;
@@ -326,7 +334,9 @@ obj_relocate :: (who: *u8, addrs: *s64, base: s64) -> bool {
             return false;
         }
         target := addrs[rl.sect] + rl.pos + r.addend;
-        if r.kind >= RELOC_PAGE21 {
+        if r.kind == RELOC_RVA32 {
+            obj_set(obj_sect_base(r.sect), r.pos, target, 4);
+        } else if r.kind >= RELOC_PAGE21 {
             tg_relocate(r.kind, r.pos, base + addrs[r.sect] + r.pos, base + target);
         } else if r.kind == RELOC_PC32 {
             obj_set(obj_sect_base(r.sect), r.pos, target - (addrs[r.sect] + r.pos), 4);
@@ -403,8 +413,7 @@ obj_copy_string :: (s: string) -> string {
     return []u8{p, s.count};
 }
 
-// Do a and b name the same library or procedure? On Windows case does not
-// matter.
+// Do a and b name the same library? On Windows case does not matter.
 obj_same_name :: (a: string, b: string) -> bool {
     if a.count != b.count { return false; }
     for c, i in a {
@@ -419,20 +428,25 @@ obj_same_name :: (a: string, b: string) -> bool {
     return true;
 }
 
+// The number of library lib, which is new if no import has named it.
+obj_lib :: (lib: string) -> s64 {
+    libs := cast(*ObjLib) obj_lib_arena.base;
+    for d in 0..<obj_lib_count {
+        if obj_same_name(libs[d].name, lib) { return d; }
+    }
+    new_lib := cast(*ObjLib) arena_alloc(*obj_lib_arena, size_of(ObjLib));
+    new_lib.name = obj_copy_string(lib);
+    obj_lib_count += 1;
+    return obj_lib_count - 1;
+}
+
 // The label of the slot that holds the address of procedure name of
 // library lib. Asking again for the same procedure gives the same label.
 obj_import :: (lib: string, name: string) -> s64 {
-    libs := cast(*ObjLib) obj_lib_arena.base;
-    d := 0;
-    while d < obj_lib_count && !obj_same_name(libs[d].name, lib) { d += 1; }
-    if d == obj_lib_count {
-        new_lib := cast(*ObjLib) arena_alloc(*obj_lib_arena, size_of(ObjLib));
-        new_lib.name = obj_copy_string(lib);
-        obj_lib_count += 1;
-    }
+    d := obj_lib(lib);
     imports := cast(*ObjImport) obj_import_arena.base;
     for i in 0..<obj_import_count {
-        if imports[i].lib == d && obj_same_name(imports[i].name, name) { return imports[i].label; }
+        if imports[i].lib == d && same_text(imports[i].name, name) { return imports[i].label; }
     }
     p := cast(*ObjImport) arena_alloc(*obj_import_arena, size_of(ObjImport));
     p.lib = d;

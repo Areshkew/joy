@@ -1,0 +1,249 @@
+// link_elf.joy: the object files of Linux for link.joy (docs/specs/elf.md): an
+// .o of gcc or clang, compiled for a program that loads anywhere (-fPIE, the
+// default of most compilers, or -fPIC).
+//
+// What a file says about itself is checked before it is used: a damaged file
+// is an error, not a crash.
+
+LNE_SECTION :: 64;              // the size of a section header
+LNE_SYMBOL :: 24;
+LNE_RELOC :: 24;
+
+// Where the parts of an object file are.
+LnElf :: struct {
+    data: *u8;
+    size: s64;
+    sects: s64;                 // the section headers
+    nsects: s64;
+    sect_names: s64;            // the header of the section with their names
+    syms: s64;                  // the symbols
+    nsyms: s64;
+    strs: s64;                  // the header of the section with their names
+}
+
+// The 8-byte number at p, or -1 for one that is no place in a file.
+lne_get64 :: (p: *u8) -> s64 {
+    if ln_get(*p[4], 4) != 0 { return -1; }
+    return ln_get(p, 4);
+}
+
+// The place and size of the bytes of the section whose header is at h; size -1
+// if they are not in the file.
+lne_bytes :: (c: *LnElf, h: s64) -> s64, s64 {
+    pos := lne_get64(*c.data[h + 24]);
+    size := lne_get64(*c.data[h + 32]);
+    if pos < 0 || size < 0 || pos + size > c.size { return 0, -1; }
+    return pos, size;
+}
+
+// Finds the parts of object file f. False if it is damaged.
+lne_parts :: (f: *LnFile, c: *LnElf) -> bool {
+    d := f.data;
+    c.data = d;
+    c.size = f.size;
+    c.nsyms = 0;
+    c.syms = 0;
+    if f.size < 64 { return false; }
+    c.sects = lne_get64(*d[40]);
+    if c.sects < 0 || c.sects + LNE_SECTION > f.size || ln_get(*d[58], 2) != LNE_SECTION { return false; }
+    c.nsects = ln_get(*d[60], 2);
+    texts := ln_get(*d[62], 2);
+    // More than fit in 2 bytes: section 0 has the numbers.
+    if c.nsects == 0 { c.nsects = lne_get64(*d[c.sects + 32]); }
+    if texts == 0xFFFF { texts = ln_get(*d[c.sects + 40], 4); }
+    if c.nsects <= 0 || c.sects + c.nsects * LNE_SECTION > f.size || texts >= c.nsects { return false; }
+    c.sect_names = c.sects + texts * LNE_SECTION;
+    for i in 0..<c.nsects {
+        h := c.sects + i * LNE_SECTION;
+        if ln_get(*d[h + 4], 4) == 2 {
+            pos, size := lne_bytes(c, h);
+            strs := ln_get(*d[h + 40], 4);
+            if size < 0 || strs >= c.nsects { return false; }
+            c.syms = pos;
+            c.nsyms = size / LNE_SYMBOL;
+            c.strs = c.sects + strs * LNE_SECTION;
+        }
+    }
+    return true;
+}
+
+// The text at offset start of the section with names whose header is at h.
+lne_text :: (c: *LnElf, h: s64, start: s64) -> string {
+    pos, size := lne_bytes(c, h);
+    if start >= size { return cg_cstring("?"); }
+    k := start;
+    while k < size && c.data[pos + k] != 0 { k += 1; }
+    return []u8{*c.data[pos + start], k - start};
+}
+
+// Puts the names that object file fi defines in the table.
+lne_scan :: (fi: s64) {
+    f := ln_file_at(fi);
+    d := f.data;
+    if f.size >= 4 && ln_get(d, 4) == 0xDEC04342 {
+        ln_file_error(fi, 1002, "is made for optimization at link time (-flto): compile it without");
+        return;
+    }
+    // "\x7FELF", 64 bits, little endian; an object file for x64.
+    if f.size < 64 || ln_get(d, 4) != 0x464C457F || ln_get(*d[4], 2) != 0x0102 || ln_get(*d[16], 4) != 0x003E0001 {
+        ln_file_error(fi, 1002, "is not object code for linux-x64");
+        return;
+    }
+    c: LnElf;
+    if !lne_parts(f, *c) {
+        ln_damaged(fi);
+        return;
+    }
+    f.nsyms = c.nsyms;
+    for i in 1..<c.nsyms {
+        p := *d[c.syms + i * LNE_SYMBOL];
+        bind := cast(s64) p[4] >> 4;
+        sect := ln_get(*p[6], 2);
+        if bind == 0 || sect == 0 { continue; }
+        name := lne_text(*c, c.strs, ln_get(p, 4));
+        kind := LN_HERE;
+        size := 0;
+        align := 0;
+        if bind == 2 { kind = LN_WEAK; }
+        if sect == 0xFFF2 {
+            kind = LN_COMMON;
+            size = ln_get(*p[16], 4);
+            align = ln_get(*p[8], 4);
+            if same_text(name, "__gnu_lto_slim") {
+                ln_file_error(fi, 1002, "is made for optimization at link time (-flto): compile it without");
+                return;
+            }
+        }
+        ln_define(name, kind, fi, i, size, align);
+    }
+}
+
+// Makes the sections and symbols of object file fi.
+lne_open :: (fi: s64) {
+    f := ln_file_at(fi);
+    c: LnElf;
+    ok := lne_parts(f, *c);
+    f.sects = ln_nsects + 1;
+    f.nsects = c.nsects;
+    for i in 0..<c.nsects {
+        if !lne_open_sect(fi, *c, c.sects + i * LNE_SECTION) { ok = false; }
+    }
+    // The relocations of a section are a section of their own.
+    for i in 0..<c.nsects {
+        h := c.sects + i * LNE_SECTION;
+        if ln_get(*f.data[h + 4], 4) != 4 { continue; }
+        pos, size := lne_bytes(*c, h);
+        to := ln_get(*f.data[h + 44], 4);
+        if size < 0 || to >= c.nsects {
+            ok = false;
+            continue;
+        }
+        s := ln_sect_at(f.sects - 1 + to);
+        s.relocs = *f.data[pos];
+        s.nrelocs = size / LNE_RELOC;
+    }
+    f.syms = ln_nsyms;
+    f.nsyms = c.nsyms;
+    ln_nsyms += c.nsyms;
+    syms := cast(*LnSym) arena_alloc(*ln_sym_arena, c.nsyms * size_of(LnSym));
+    for i in 0..<c.nsyms {
+        p := *f.data[c.syms + i * LNE_SYMBOL];
+        s := *syms[i];
+        sect := ln_get(*p[6], 2);
+        s.value = lne_get64(*p[8]);
+        if sect > 0 && sect < c.nsects { s.sect = f.sects + sect; } else if sect > 0 && sect < 0xFF00 { ok = false; }
+        if p[4] >> 4 != 0 { s.name = ln_name(lne_text(*c, c.strs, ln_get(p, 4))) + 1; }
+        // One that may be missing: its address is then 0.
+        s.optional = p[4] >> 4 == 2 && sect == 0;
+    }
+    if !ok { ln_damaged(fi); }
+}
+
+// Makes the section of file fi whose header is at h. False if it is damaged.
+lne_open_sect :: (fi: s64, c: *LnElf, h: s64) -> bool {
+    s := ln_new_sect(fi);
+    d := c.data;
+    kind := ln_get(*d[h + 4], 4);
+    flags := ln_get(*d[h + 8], 4);
+    // Only what is in memory (SHF_ALLOC).
+    if flags & 2 == 0 { return true; }
+    s.size = lne_get64(*d[h + 32]);
+    s.align = lne_get64(*d[h + 48]);
+    if s.align == 0 { s.align = 1; }
+    if s.size < 0 || s.align < 0 || s.align > 4096 || s.align & (s.align - 1) != 0 { return false; }
+    if flags & 4 != 0 { s.sect = SECT_TEXT; }
+    else if kind == 8 { s.sect = SECT_BSS; }
+    else if flags & 1 != 0 { s.sect = SECT_DATA; }
+    else { s.sect = SECT_RDATA; }
+    // .rodata has addresses that are filled in before it is made read only.
+    if ln_starts(lne_text(c, c.sect_names, ln_get(*d[h], 4)), ".data.rel.ro") { s.sect = SECT_RDATA; }
+    if flags & 0x400 != 0 { s.special = LN_THREAD; }
+    if kind == 14 || kind == 16 { s.special = LN_START; }
+    if kind != 8 {
+        pos, size := lne_bytes(c, h);
+        if size < 0 { return false; }
+        s.data = *d[pos];
+    } else if s.size > 0x40000000 {
+        return false;
+    }
+    return true;
+}
+
+// Follows the relocations of section si.
+lne_follow :: (si: s64) {
+    s := ln_sect_at(si);
+    for i in 0..<s.nrelocs { ln_reach_sym(s.file, ln_get(*s.relocs[i * LNE_RELOC + 12], 4), false); }
+}
+
+// Turns the relocations of section si into those of the model.
+lne_relocate :: (si: s64) {
+    s := ln_sect_at(si);
+    if s.sect == SECT_BSS { return; }
+    nsyms := ln_file_at(s.file).nsyms;
+    for i in 0..<s.nrelocs {
+        r := *s.relocs[i * LNE_RELOC];
+        pos := lne_get64(r);
+        kind := ln_get(*r[8], 4);
+        sym := ln_get(*r[12], 4);
+        addend := ln_get(*r[16], 8);
+        if kind == 0 { continue; }
+        size := 4;
+        if kind == 1 { size = 8; }
+        if sym >= nsyms || pos < 0 || pos + size > s.size {
+            ln_damaged(s.file);
+            return;
+        }
+        if !lne_relocate_one(s, s.pos + pos, kind, sym, addend) { return; }
+    }
+}
+
+// The relocation of this kind (psABI, "Relocation Types") at pos of the
+// model's section, to symbol sym + addend. False after an error.
+lne_relocate_one :: (s: *LnSect, pos: s64, kind: s64, sym: s64, addend: s64) -> bool {
+    if kind == 9 || kind == 41 || kind == 42 {
+        // GOTPCREL and its forms: 8 bytes with the address.
+        slot := ln_sym_slot(s.file, sym);
+        obj_reloc(s.sect, pos, RELOC_PC32, slot, addend);
+        return true;
+    }
+    absolute := kind == 1 && s.sect != SECT_TEXT;
+    if !absolute && kind != 2 && kind != 4 {
+        ln_file_error(s.file, 1005, "has code for a fixed address: compile it with -fPIC");
+        return false;
+    }
+    label, more := ln_sym_address(s.file, sym);
+    if label < 0 && kind == 4 { label = ln_no_procedure(s.file, sym); }
+    if label < 0 {
+        // A name that may be missing, in data: 0.
+        n := ln_sym_at(s.file, sym).name;
+        if absolute && n != 0 && ln_name_at(n - 1).optional { return true; }
+        ln_file_error(s.file, 1005, "needs the address of something that is not in the program");
+        return false;
+    }
+    if absolute {
+        obj_reloc(s.sect, pos, RELOC_ABS64, label, more + addend);
+    } else {
+        obj_reloc(s.sect, pos, RELOC_PC32, label, more + addend);
+    }
+    return true;
+}

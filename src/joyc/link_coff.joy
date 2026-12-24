@@ -1,0 +1,394 @@
+// link_coff.joy: the object files of Windows for link.joy (docs/specs/
+// pe-coff.md): an .obj of cl, clang or gcc, the same with more than 65,279
+// sections (/bigobj), and the short form of an import library's members.
+//
+// What a file says about itself is checked before it is used: a damaged file
+// is an error, not a crash.
+
+LNC_AMD64 :: 0x8664;
+LNC_SECTION :: 40;              // the size of a section header
+
+LNC_EXTERNAL :: 2;              // storage classes of a symbol
+LNC_WEAK_EXTERNAL :: 105;
+
+// Where the parts of an object file are.
+LnCoff :: struct {
+    data: *u8;
+    sects: s64;                 // the section headers
+    nsects: s64;
+    syms: s64;                  // the symbols
+    nsyms: s64;
+    sym_size: s64;              // 18, or 20 with /bigobj
+    strs: s64;                  // the long names
+    strs_size: s64;
+}
+
+// An entry of .pdata of a procedure placed: where the procedure starts and
+// ends, and its unwind data. Each is a label and what to add to it.
+LnUnwind :: struct {
+    begin: s64;
+    begin_add: s64;
+    end_add: s64;               // from begin's label
+    info: s64;
+    info_add: s64;
+}
+
+// Finds the parts of object file f. False if it is damaged.
+lnc_parts :: (f: *LnFile, c: *LnCoff) -> bool {
+    d := f.data;
+    c.data = d;
+    head := 20;
+    if f.size < 20 { return false; }
+    c.nsects = ln_get(*d[2], 2);
+    c.syms = ln_get(*d[8], 4);
+    c.nsyms = ln_get(*d[12], 4);
+    c.sym_size = 18;
+    if ln_get(d, 4) == 0xFFFF0000 {
+        if f.size < 56 { return false; }
+        head = 56;
+        c.nsects = ln_get(*d[44], 4);
+        c.syms = ln_get(*d[48], 4);
+        c.nsyms = ln_get(*d[52], 4);
+        c.sym_size = 20;
+    } else {
+        head += ln_get(*d[16], 2);
+    }
+    c.sects = head;
+    if head + c.nsects * LNC_SECTION > f.size { return false; }
+    c.strs = c.syms + c.nsyms * c.sym_size;
+    c.strs_size = 0;
+    if c.nsyms == 0 { return true; }
+    if c.strs + 4 > f.size { return false; }
+    c.strs_size = ln_get(*d[c.strs], 4);
+    return c.strs + c.strs_size <= f.size;
+}
+
+// The name at offset pos of the long names.
+lnc_long_name :: (c: *LnCoff, pos: s64) -> string {
+    k := pos;
+    while k < c.strs_size && c.data[c.strs + k] != 0 { k += 1; }
+    if pos < 4 || pos >= c.strs_size { return cg_cstring("?"); }
+    return []u8{*c.data[c.strs + pos], k - pos};
+}
+
+// The name in the 8 bytes at p: zeros, then its place among the long names.
+lnc_name :: (c: *LnCoff, p: *u8) -> string {
+    if ln_get(p, 4) == 0 { return lnc_long_name(c, ln_get(*p[4], 4)); }
+    k := 0;
+    while k < 8 && p[k] != 0 { k += 1; }
+    return []u8{p, k};
+}
+
+// The name of the section whose header is at h: a long one is "/<place>".
+lnc_sect_name :: (c: *LnCoff, h: *u8) -> string {
+    if h[0] == #char "/" && h[1] >= #char "0" && h[1] <= #char "9" {
+        n := 1;
+        while n < 8 && h[n] != 0 { n += 1; }
+        return lnc_long_name(c, ln_decimal(*h[1], n - 1));
+    }
+    return lnc_name(c, h);
+}
+
+// The section number of the symbol at p, from 1: 0 is none, -1 a number that
+// is no address.
+lnc_sym_sect :: (c: *LnCoff, p: *u8) -> s64 {
+    if c.sym_size == 20 { return ln_get_s32(*p[12]); }
+    v := ln_get(*p[12], 2);
+    if v >= 0x8000 { v -= 0x10000; }
+    return v;
+}
+
+// Puts the names that object file fi defines in the table.
+lnc_scan :: (fi: s64) {
+    f := ln_file_at(fi);
+    d := f.data;
+    if f.size >= 20 && ln_get(d, 4) == 0xFFFF0000 {
+        if ln_get(*d[4], 2) == 0 {
+            lnc_scan_import(fi);
+            return;
+        }
+        // Version 2 with this class is /bigobj.
+        if ln_get(*d[4], 2) < 2 || ln_get(*d[12], 4) != 0xD1BAA1C7 {
+            ln_file_error(fi, 1002, "is made for optimization at link time (/GL): compile it without");
+            return;
+        }
+    } else if f.size >= 4 && ln_get(d, 4) == 0xDEC04342 {
+        ln_file_error(fi, 1002, "is made for optimization at link time (-flto): compile it without");
+        return;
+    }
+    machine := 0;
+    if f.size >= 20 { machine = ln_get(d, 2); }
+    if machine == 0 && f.size >= 56 { machine = ln_get(*d[6], 2); }
+    if machine != LNC_AMD64 {
+        ln_file_error(fi, 1002, "is not object code for windows-x64");
+        return;
+    }
+    c: LnCoff;
+    if !lnc_parts(f, *c) {
+        ln_damaged(fi);
+        return;
+    }
+    // The long form of an import library's member: the list of the system's names
+    // has what it would give.
+    for i in 0..<c.nsects {
+        if ln_starts(lnc_sect_name(*c, *d[c.sects + i * LNC_SECTION]), ".idata$") { return; }
+    }
+    f.nsyms = c.nsyms;
+    i := 0;
+    while i < c.nsyms {
+        p := *d[c.syms + i * c.sym_size];
+        lnc_scan_sym(fi, *c, p, i);
+        i += 1 + cast(s64) p[c.sym_size - 1];
+    }
+}
+
+// Puts symbol number i of file fi, which is at p, in the table if it defines a
+// name for other files.
+lnc_scan_sym :: (fi: s64, c: *LnCoff, p: *u8, i: s64) {
+    class := cast(s64) p[c.sym_size - 2];
+    sect := lnc_sym_sect(c, p);
+    value := ln_get(*p[8], 4);
+    if class == LNC_WEAK_EXTERNAL {
+        ln_define(lnc_name(c, p), LN_WEAK, fi, i, 0, 0);
+    } else if class == LNC_EXTERNAL && sect > 0 {
+        ln_define(lnc_name(c, p), LN_HERE, fi, i, 0, 0);
+    } else if class == LNC_EXTERNAL && sect == 0 && value > 0 {
+        ln_define(lnc_name(c, p), LN_COMMON, fi, i, value, 0);
+    }
+}
+
+// The short form of an import library's member: the name for the C side and
+// the DLL, and a number that says what the DLL calls it.
+lnc_scan_import :: (fi: s64) {
+    f := ln_file_at(fi);
+    n := 0;
+    while 20 + n < f.size && f.data[20 + n] != 0 { n += 1; }
+    text := []u8{*f.data[20], n};
+    k := 21 + n;
+    m := 0;
+    while k + m < f.size && f.data[k + m] != 0 { m += 1; }
+    if k + m >= f.size {
+        ln_damaged(fi);
+        return;
+    }
+    how := (ln_get(*f.data[18], 2) >> 2) & 7;
+    nm := ln_name_at(ln_name(text));
+    if nm.kind != LN_NONE || how == 0 { return; }
+    nm.kind = LN_IMPORT;
+    nm.dll = []u8{*f.data[k], m};
+    if how >= 2 && n > 0 && (text[0] == #char "?" || text[0] == #char "@" || text[0] == #char "_") {
+        text = []u8{*text.data[1], n - 1};
+    }
+    if how == 3 {
+        for i in 0..<text.count {
+            if text[i] == #char "@" {
+                text = []u8{text.data, i};
+                break;
+            }
+        }
+    }
+    nm.dll_name = text;
+}
+
+// Makes the sections and symbols of object file fi.
+lnc_open :: (fi: s64) {
+    f := ln_file_at(fi);
+    c: LnCoff;
+    ok := lnc_parts(f, *c);
+    f.sects = ln_nsects + 1;
+    f.nsects = c.nsects;
+    for i in 0..<c.nsects {
+        if !lnc_open_sect(fi, *c, *f.data[c.sects + i * LNC_SECTION]) { ok = false; }
+    }
+    f.syms = ln_nsyms;
+    f.nsyms = c.nsyms;
+    ln_nsyms += c.nsyms;
+    syms := cast(*LnSym) arena_alloc(*ln_sym_arena, c.nsyms * size_of(LnSym));
+    i := 0;
+    while i < c.nsyms {
+        p := *f.data[c.syms + i * c.sym_size];
+        s := *syms[i];
+        class := cast(s64) p[c.sym_size - 2];
+        sect := lnc_sym_sect(*c, p);
+        s.value = ln_get(*p[8], 4);
+        if sect > c.nsects { ok = false; } else if sect > 0 { s.sect = f.sects + sect - 1; }
+        if class == LNC_EXTERNAL || class == LNC_WEAK_EXTERNAL { s.name = ln_name(lnc_name(*c, p)) + 1; }
+        if class == LNC_WEAK_EXTERNAL && p[c.sym_size - 1] > 0 && i + 1 < c.nsyms {
+            s.other = ln_get(*p[c.sym_size], 4) + 1;
+            if s.other > c.nsyms || s.other == i + 1 { s.other = 0; }
+        }
+        i += 1 + cast(s64) p[c.sym_size - 1];
+    }
+    if !ok { ln_damaged(fi); }
+}
+
+// Makes the section of file fi whose header is at h. False if it is damaged.
+lnc_open_sect :: (fi: s64, c: *LnCoff, h: *u8) -> bool {
+    f := ln_file_at(fi);
+    s := ln_new_sect(fi);
+    flags := ln_get(*h[36], 4);
+    size := ln_get(*h[16], 4);
+    pos := ln_get(*h[20], 4);
+    s.size = size;
+    s.align = 16;
+    if (flags >> 20) & 15 != 0 { s.align = 1 << (((flags >> 20) & 15) - 1); }
+    if s.align > 4096 { return false; }
+    // Notes for the linker, and what is not in memory.
+    if flags & 0x02000A00 != 0 { return true; }
+    if flags & 0x20 != 0 { s.sect = SECT_TEXT; }
+    else if flags & 0x80 != 0 { s.sect = SECT_BSS; }
+    else if flags & 0x80000000 != 0 { s.sect = SECT_DATA; }
+    else { s.sect = SECT_RDATA; }
+    if s.sect != SECT_BSS {
+        if pos + size > f.size { return false; }
+        s.data = *f.data[pos];
+    }
+    name := lnc_sect_name(c, h);
+    if ln_starts(name, ".pdata") {
+        if s.data == null { return false; }
+        s.special = LN_UNWIND;
+        s.sect = SECT_NONE;
+    } else if ln_starts(name, ".tls") {
+        s.special = LN_THREAD;
+    } else if ln_starts(name, ".CRT$X") || ln_starts(name, ".ctors") {
+        s.special = LN_START;
+    }
+    relocs := ln_get(*h[24], 4);
+    count := ln_get(*h[32], 2);
+    if count == 0xFFFF && flags & 0x01000000 != 0 {
+        // More than fit in 2 bytes: the first one has their number.
+        if relocs + 10 > f.size { return false; }
+        count = ln_get(*f.data[relocs], 4) - 1;
+        relocs += 10;
+    }
+    if count < 0 || relocs + count * 10 > f.size { return false; }
+    s.relocs = *f.data[relocs];
+    s.nrelocs = count;
+    return true;
+}
+
+// Follows the relocations of section si.
+lnc_follow :: (si: s64) {
+    s := ln_sect_at(si);
+    for i in 0..<s.nrelocs { ln_reach_sym(s.file, ln_get(*s.relocs[i * 10 + 4], 4), false); }
+}
+
+// --- Relocations ---
+
+// Turns the relocations of section si into those of the model.
+lnc_relocate :: (si: s64) {
+    s := ln_sect_at(si);
+    if s.sect == SECT_BSS { return; }
+    nsyms := ln_file_at(s.file).nsyms;
+    for i in 0..<s.nrelocs {
+        r := *s.relocs[i * 10];
+        pos := ln_get(r, 4);
+        sym := ln_get(*r[4], 4);
+        kind := ln_get(*r[8], 2);
+        if kind == 0 { continue; }
+        size := 4;
+        if kind == 1 { size = 8; }
+        if sym >= nsyms || pos + size > s.size {
+            ln_damaged(s.file);
+            return;
+        }
+        if kind > 9 || kind == 2 {
+            ln_file_error(s.file, 1005, "has addresses of 4 bytes, which joyc cannot link");
+            return;
+        }
+        label, addend := ln_sym_address(s.file, sym);
+        if label < 0 {
+            ln_file_error(s.file, 1005, "needs the address of something that is not in the program");
+            return;
+        }
+        if kind == 1 {
+            obj_reloc(s.sect, s.pos + pos, RELOC_ABS64, label, addend + ln_get(*s.data[pos], 8));
+        } else if kind == 3 {
+            obj_reloc(s.sect, s.pos + pos, RELOC_RVA32, label, addend + ln_get_s32(*s.data[pos]));
+        } else {
+            // Relative to the end of the field, or up to 5 bytes after it.
+            obj_reloc(s.sect, s.pos + pos, RELOC_PC32, label, addend + ln_get_s32(*s.data[pos]) - 4 - (kind - 4));
+        }
+    }
+}
+
+// --- Unwind data ---
+
+// The symbol of the relocation of section s at offset pos, near number i of
+// its relocations, or -1.
+lnc_reloc_at :: (s: *LnSect, pos: s64, i: s64) -> s64 {
+    if i < s.nrelocs && ln_get(*s.relocs[i * 10], 4) == pos { return ln_get(*s.relocs[i * 10 + 4], 4); }
+    for k in 0..<s.nrelocs {
+        if ln_get(*s.relocs[k * 10], 4) == pos { return ln_get(*s.relocs[k * 10 + 4], 4); }
+    }
+    return -1;
+}
+
+// The unwind data of every procedure that is reached is needed too, and what
+// it names: the procedures that handle exceptions.
+lnc_reach_unwind :: () {
+    for si in 0..<ln_nsects {
+        s := ln_sect_at(si);
+        if s.special != LN_UNWIND { continue; }
+        for e in 0..<s.size / 12 {
+            begin := lnc_reloc_at(s, 12 * e, 3 * e);
+            info := lnc_reloc_at(s, 12 * e + 8, 3 * e + 2);
+            if begin >= 0 && info >= 0 && lnc_is_reached(s.file, begin) { ln_reach_sym(s.file, info, true); }
+        }
+    }
+}
+
+// Is the section of symbol sym of file f in the program?
+lnc_is_reached :: (f: s64, sym: s64) -> bool {
+    if sym >= ln_file_at(f).nsyms { return false; }
+    s := ln_sym_at(f, sym);
+    return s.sect > 0 && ln_sect_at(s.sect - 1).reached;
+}
+
+// Makes the list of the unwind data (ln_unwind) of the procedures placed, in
+// the order of their code.
+lnc_place_unwind :: () {
+    for si in 0..<ln_nsects {
+        s := ln_sect_at(si);
+        if s.special != LN_UNWIND { continue; }
+        for e in 0..<s.size / 12 {
+            begin := lnc_reloc_at(s, 12 * e, 3 * e);
+            info := lnc_reloc_at(s, 12 * e + 8, 3 * e + 2);
+            if begin < 0 || info < 0 || !lnc_is_reached(s.file, begin) || !lnc_is_reached(s.file, info) { continue; }
+            code := ln_sym_at(s.file, begin);
+            data := ln_sym_at(s.file, info);
+            u := cast(*LnUnwind) arena_alloc(*ln_unwind, size_of(LnUnwind));
+            u.begin = ln_sect_at(code.sect - 1).label;
+            u.begin_add = code.value + ln_get(*s.data[12 * e], 4);
+            u.end_add = code.value + ln_get(*s.data[12 * e + 4], 4);
+            u.info = ln_sect_at(data.sect - 1).label;
+            u.info_add = data.value + ln_get(*s.data[12 * e + 8], 4);
+            ln_nunwind += 1;
+        }
+    }
+    list := cast(*LnUnwind) ln_unwind.base;
+    for i in 1..<ln_nunwind {
+        u := list[i];
+        k := i;
+        while k > 0 && lnc_code_pos(*list[k - 1]) > lnc_code_pos(*u) {
+            list[k] = list[k - 1];
+            k -= 1;
+        }
+        list[k] = u;
+    }
+}
+
+// Where the code of u starts in .text.
+lnc_code_pos :: (u: *LnUnwind) -> s64 { return obj_labels()[u.begin].pos + u.begin_add; }
+
+// Adds the list to .pdata, in out, for .text and .rdata at these addresses.
+lnc_write_unwind :: (text_rva: s64, rdata_rva: s64, out: *Arena) {
+    list := cast(*LnUnwind) ln_unwind.base;
+    for i in 0..<ln_nunwind {
+        u := *list[i];
+        code := text_rva + obj_labels()[u.begin].pos;
+        obj_append(out, code + u.begin_add, 4);
+        obj_append(out, code + u.end_add, 4);
+        obj_append(out, rdata_rva + obj_labels()[u.info].pos + u.info_add, 4);
+    }
+}

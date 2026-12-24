@@ -1,0 +1,388 @@
+// link_macho.joy: the object files of macOS for link.joy (docs/specs/macos.md):
+// an .o of clang for arm64, alone or in a file with the code for several
+// processors.
+//
+// In a Mach-O file a C name has an underscore before it. The table of link.joy
+// has the C name. What a file says about itself is checked before it is used:
+// a damaged file is an error, not a crash.
+
+LNM_SECTION :: 80;              // the size of a section header
+LNM_SYMBOL :: 16;
+LNM_RELOC :: 8;
+
+// Kinds of relocations (Apple, <mach-o/arm64/reloc.h>).
+LNM_UNSIGNED :: 0;              // an address
+LNM_SUBTRACTOR :: 1;            // less that of a symbol; LNM_UNSIGNED follows
+LNM_BRANCH26 :: 2;
+LNM_PAGE21 :: 3;
+LNM_PAGEOFF12 :: 4;
+LNM_GOT_PAGE21 :: 5;            // the same for 8 bytes with the address
+LNM_GOT_PAGEOFF12 :: 6;
+LNM_ADDEND :: 10;               // what to add in the relocation that follows
+
+// Where the parts of an object file are.
+LnMach :: struct {
+    data: *u8;
+    size: s64;
+    sects: s64;                 // the section headers
+    nsects: s64;
+    syms: s64;                  // the symbols
+    nsyms: s64;
+    strs: s64;                  // their names
+    strs_size: s64;
+}
+
+// A relocation.
+LnMachReloc :: struct {
+    pos: s64;                   // in its section
+    kind: s64;                  // LNM_*
+    size: s64;                  // of its field: 1, 2, 4 or 8
+    symbol: bool;               // num is a symbol, else a section from 1 on
+    num: s64;
+}
+
+// The big endian number of 4 bytes at p.
+lnm_big :: (p: *u8) -> s64 {
+    return cast(s64) p[0] << 24 | cast(s64) p[1] << 16 | cast(s64) p[2] << 8 | cast(s64) p[3];
+}
+
+// The part for arm64 of a file with the code for several processors, or the
+// whole file if it is none; size 0 if there is no such part.
+lnm_slice :: (data: *u8, size: s64) -> *u8, s64 {
+    if size < 8 { return data, size; }
+    magic := lnm_big(data);
+    if magic != 0xCAFEBABE && magic != 0xCAFEBABF { return data, size; }
+    entry := 20;
+    if magic == 0xCAFEBABF { entry = 32; }
+    for i in 0..<lnm_big(*data[4]) {
+        p := 8 + i * entry;
+        if p + entry > size { break; }
+        // CPU_TYPE_ARM64, and not arm64e, which signs its pointers.
+        if lnm_big(*data[p]) != 0x0100000C || data[p + 7] == 2 { continue; }
+        pos := lnm_big(*data[p + 8]);
+        n := lnm_big(*data[p + 12]);
+        if entry == 32 {
+            pos = pos << 32 | n;
+            n = lnm_big(*data[p + 16]) << 32 | lnm_big(*data[p + 20]);
+        }
+        if pos < 0 || n < 0 || pos > size || n > size - pos { break; }
+        return *data[pos], n;
+    }
+    return data, 0;
+}
+
+// Finds the parts of object file f. False if it is damaged.
+lnm_parts :: (f: *LnFile, c: *LnMach) -> bool {
+    d := f.data;
+    zero: LnMach;
+    c.* = zero;
+    c.data = d;
+    c.size = f.size;
+    pos := 32;
+    for i in 0..<ln_get(*d[16], 4) {
+        if pos + 8 > f.size { return false; }
+        kind := ln_get(*d[pos], 4);
+        size := ln_get(*d[pos + 4], 4);
+        if size < 8 || pos + size > f.size { return false; }
+        if kind == 0x19 && c.sects == 0 {           // LC_SEGMENT_64
+            if size < 72 { return false; }
+            c.sects = pos + 72;
+            c.nsects = ln_get(*d[pos + 64], 4);
+            if 72 + c.nsects * LNM_SECTION > size { return false; }
+        } else if kind == 2 {                       // LC_SYMTAB
+            if size < 24 { return false; }
+            c.syms = ln_get(*d[pos + 8], 4);
+            c.nsyms = ln_get(*d[pos + 12], 4);
+            c.strs = ln_get(*d[pos + 16], 4);
+            c.strs_size = ln_get(*d[pos + 20], 4);
+            if c.syms + c.nsyms * LNM_SYMBOL > f.size || c.strs + c.strs_size > f.size { return false; }
+        }
+        pos += size;
+    }
+    return true;
+}
+
+// The C name of the symbol at p. One without an underscore, which only
+// assembly can have, is "asm <name>".
+lnm_symbol_name :: (c: *LnMach, p: *u8) -> string {
+    start := ln_get(p, 4);
+    if start >= c.strs_size { return cg_cstring("?"); }
+    k := start;
+    while k < c.strs_size && c.data[c.strs + k] != 0 { k += 1; }
+    if k > start && c.data[c.strs + start] == #char "_" { return []u8{*c.data[c.strs + start + 1], k - start - 1}; }
+    b := arena_alloc(*misc, k - start + 4);
+    RtlMoveMemory(b, "asm ".data, 4);
+    RtlMoveMemory(*b[4], *c.data[c.strs + start], k - start);
+    return []u8{b, k - start + 4};
+}
+
+// Puts the names that object file fi defines in the table.
+lnm_scan :: (fi: s64) {
+    f := ln_file_at(fi);
+    d := f.data;
+    if f.size >= 4 && (ln_get(d, 4) == 0xDEC04342 || ln_get(d, 4) == 0x0B17C0DE) {
+        ln_file_error(fi, 1002, "is made for optimization at link time (-flto): compile it without");
+        return;
+    }
+    // MH_MAGIC_64, CPU_TYPE_ARM64 and MH_OBJECT.
+    if f.size < 32 || ln_get(d, 4) != 0xFEEDFACF || ln_get(*d[4], 4) != 0x0100000C || ln_get(*d[12], 4) != 1 {
+        ln_file_error(fi, 1002, "is not object code for macos-arm64");
+        return;
+    }
+    c: LnMach;
+    if !lnm_parts(f, *c) {
+        ln_damaged(fi);
+        return;
+    }
+    f.nsyms = c.nsyms;
+    for i in 0..<c.nsyms {
+        p := *d[c.syms + i * LNM_SYMBOL];
+        // N_EXT, and none for a debugger (N_STAB).
+        if p[4] & 1 == 0 || p[4] & 0xE0 != 0 { continue; }
+        kind := LN_HERE;
+        size := 0;
+        align := 0;
+        if p[4] & 0x0E == 0 {
+            // Undefined, or with a size a common variable.
+            size = ln_get(*p[8], 4);
+            if size == 0 { continue; }
+            kind = LN_COMMON;
+            align = 1 << (cast(s64) p[7] & 15);
+        } else if ln_get(*p[6], 2) & 0x80 != 0 {
+            kind = LN_WEAK;                         // N_WEAK_DEF
+        }
+        ln_define(lnm_symbol_name(*c, p), kind, fi, i, size, align);
+    }
+}
+
+// Makes the sections and symbols of object file fi.
+lnm_open :: (fi: s64) {
+    f := ln_file_at(fi);
+    c: LnMach;
+    ok := lnm_parts(f, *c);
+    f.sects = ln_nsects + 1;
+    f.nsects = c.nsects;
+    for i in 0..<c.nsects {
+        if !lnm_open_sect(fi, *c, c.sects + i * LNM_SECTION) { ok = false; }
+    }
+    f.syms = ln_nsyms;
+    f.nsyms = c.nsyms;
+    ln_nsyms += c.nsyms;
+    syms := cast(*LnSym) arena_alloc(*ln_sym_arena, c.nsyms * size_of(LnSym));
+    for i in 0..<c.nsyms {
+        p := *f.data[c.syms + i * LNM_SYMBOL];
+        s := *syms[i];
+        if p[4] & 0xE0 != 0 { continue; }
+        kind := cast(s64) p[4] & 0x0E;
+        sect := cast(s64) p[5];
+        if kind == 0x0E {                           // N_SECT
+            if sect == 0 || sect > c.nsects {
+                ok = false;
+                continue;
+            }
+            s.sect = f.sects + sect - 1;
+            // A symbol has an address, as the section has.
+            s.value = ln_get(*p[8], 4) - ln_get(*c.data[c.sects + (sect - 1) * LNM_SECTION + 32], 4);
+        }
+        if p[4] & 1 != 0 { s.name = ln_name(lnm_symbol_name(*c, p)) + 1; }
+        // N_WEAK_REF: one that may be missing, whose address is then 0.
+        s.optional = kind == 0 && ln_get(*p[6], 2) & 0x40 != 0;
+    }
+    if !ok { ln_damaged(fi); }
+}
+
+// Makes the section of file fi whose header is at h. False if it is damaged.
+lnm_open_sect :: (fi: s64, c: *LnMach, h: s64) -> bool {
+    s := ln_new_sect(fi);
+    d := c.data;
+    name := lnm_text16(*d[h]);
+    segment := lnm_text16(*d[h + 16]);
+    flags := ln_get(*d[h + 64], 4);
+    kind := flags & 0xFF;
+    s.size = ln_get(*d[h + 40], 4);
+    exponent := ln_get(*d[h + 52], 4);
+    if exponent > 12 { return false; }
+    s.align = 1 << exponent;
+    // What is only for a linker or a debugger. C code needs no unwind data here.
+    if flags & 0x02000000 != 0 || same_text(segment, "__LD") || same_text(segment, "__LLVM") || same_text(name, "__eh_frame") { return true; }
+    zeros := kind == 1 || kind == 0x0C || kind == 0x12;
+    if zeros { s.sect = SECT_BSS; }
+    else if flags & 0x80000400 != 0 { s.sect = SECT_TEXT; }
+    else if same_text(segment, "__TEXT") || same_text(segment, "__DATA_CONST") || same_text(name, "__const") { s.sect = SECT_RDATA; }
+    else { s.sect = SECT_DATA; }
+    if kind >= 0x11 && kind <= 0x15 { s.special = LN_THREAD; }
+    if kind == 9 { s.special = LN_START; }
+    if ln_starts(name, "__objc_") { s.special = LN_OBJC; }
+    if zeros { return ln_get(*d[h + 44], 4) == 0 && s.size <= 0x40000000; }
+    pos := ln_get(*d[h + 48], 4);
+    relocs := ln_get(*d[h + 56], 4);
+    s.nrelocs = ln_get(*d[h + 60], 4);
+    if ln_get(*d[h + 44], 4) != 0 || pos + s.size > c.size || relocs + s.nrelocs * LNM_RELOC > c.size {
+        s.size = 0;
+        s.nrelocs = 0;
+        return false;
+    }
+    s.data = *d[pos];
+    s.relocs = *d[relocs];
+    return true;
+}
+
+// The text in the 16 bytes at p.
+lnm_text16 :: (p: *u8) -> string {
+    n := 0;
+    while n < 16 && p[n] != 0 { n += 1; }
+    return []u8{p, n};
+}
+
+// Relocation i of section s.
+lnm_reloc :: (s: *LnSect, i: s64) -> LnMachReloc {
+    p := *s.relocs[i * LNM_RELOC];
+    word := ln_get(*p[4], 4);
+    r: LnMachReloc;
+    r.pos = ln_get(p, 4);
+    r.kind = word >> 28;
+    r.size = 1 << ((word >> 25) & 3);
+    r.symbol = (word >> 27) & 1 != 0;
+    r.num = word & 0xFFFFFF;
+    return r;
+}
+
+// Follows the relocations of section si. In the file the last one comes first.
+lnm_follow :: (si: s64) {
+    s := ln_sect_at(si);
+    f := ln_file_at(s.file);
+    for i in 0..<s.nrelocs {
+        r := lnm_reloc(s, s.nrelocs - 1 - i);
+        if r.kind == LNM_ADDEND { continue; }
+        if r.symbol {
+            ln_reach_sym(s.file, r.num, false);
+        } else if r.num >= 1 && r.num <= f.nsects {
+            ln_reach_sect(f.sects + r.num - 2);
+        }
+    }
+}
+
+// Turns the relocations of section si into those of the model.
+lnm_relocate :: (si: s64) {
+    s := ln_sect_at(si);
+    if s.sect == SECT_BSS { return; }
+    f := ln_file_at(s.file);
+    addend := 0;                // of the LNM_ADDEND before
+    minus: LnMachReloc;         // the LNM_SUBTRACTOR before, if its size is not 0
+    for i in 0..<s.nrelocs {
+        r := lnm_reloc(s, i);
+        if r.kind == LNM_ADDEND {
+            addend = (r.num ^ 0x800000) - 0x800000;
+            continue;
+        }
+        bad := r.pos + r.size > s.size;
+        if r.symbol { bad = bad || r.num >= f.nsyms; } else { bad = bad || r.num < 1 || r.num > f.nsects; }
+        if minus.size != 0 && (r.kind != LNM_UNSIGNED || r.pos != minus.pos || r.size != minus.size) { bad = true; }
+        if bad {
+            ln_damaged(s.file);
+            return;
+        }
+        if r.kind == LNM_SUBTRACTOR {
+            minus = r;
+            continue;
+        }
+        ok := false;
+        if r.kind == LNM_UNSIGNED { ok = lnm_relocate_data(s, *r, *minus); } else { ok = lnm_relocate_code(s, *r, addend); }
+        if !ok { return; }
+        addend = 0;
+        minus.size = 0;
+    }
+}
+
+// Relocation r in an instruction, to its symbol + addend. False after an error.
+lnm_relocate_code :: (s: *LnSect, r: *LnMachReloc, addend: s64) -> bool {
+    if s.sect != SECT_TEXT || r.size != 4 || r.pos & 3 != 0 || !r.symbol {
+        ln_damaged(s.file);
+        return false;
+    }
+    pos := s.pos + r.pos;
+    v := ln_get(*obj_code.base[pos], 4);
+    got := r.kind == LNM_GOT_PAGE21 || r.kind == LNM_GOT_PAGEOFF12;
+    // The instruction must be one that has such a field: b or bl, adrp, and
+    // add, ldr or str; ldr x for an address.
+    kind := RELOC_PAGEOFF12;
+    fits := (v & 0x7FC00000) == 0x11000000 || (v & 0x3B000000) == 0x39000000;
+    if r.kind == LNM_BRANCH26 {
+        kind = RELOC_BRANCH26;
+        fits = (v & 0x7C000000) == 0x14000000;
+    } else if r.kind == LNM_PAGE21 || r.kind == LNM_GOT_PAGE21 {
+        kind = RELOC_PAGE21;
+        fits = (v & 0x9F000000) == 0x90000000;
+    } else if r.kind == LNM_GOT_PAGEOFF12 {
+        fits = (v & 0xFFC00000) == 0xF9400000 && addend == 0;
+    } else if r.kind != LNM_PAGEOFF12 {
+        ln_file_error(s.file, 1005, "has a kind of address that joyc cannot link");
+        return false;
+    }
+    label := -1;
+    more := 0;
+    if got { label = ln_sym_slot(s.file, r.num); } else { label, more = ln_sym_address(s.file, r.num); }
+    if label < 0 && kind == RELOC_BRANCH26 { label = ln_no_procedure(s.file, r.num); }
+    if label < 0 {
+        lnm_no_address(s.file);
+        return false;
+    }
+    // Every section starts at a multiple of 16, the most that a field needs.
+    if kind == RELOC_PAGEOFF12 && !got { fits = fits && a64_low_fits(v, obj_labels()[label].pos + more + addend); }
+    if !fits {
+        ln_damaged(s.file);
+        return false;
+    }
+    obj_reloc(SECT_TEXT, pos, kind, label, more + addend);
+    return true;
+}
+
+// Relocation r in data: the address of its symbol or section, or with minus
+// the difference to that of another. False after an error.
+lnm_relocate_data :: (s: *LnSect, r: *LnMachReloc, minus: *LnMachReloc) -> bool {
+    pos := s.pos + r.pos;
+    addend := ln_get(*obj_sect_base(s.sect)[pos], r.size);
+    if r.size == 4 { addend = cast(s64) cast(s32) cast(u32) addend; }
+    label, more := lnm_target(s.file, r);
+    if label < 0 {
+        // A name that may be missing: 0.
+        n := 0;
+        if r.symbol { n = ln_sym_at(s.file, r.num).name; }
+        if minus.size == 0 && r.size == 8 && n != 0 && ln_name_at(n - 1).optional { return true; }
+        lnm_no_address(s.file);
+        return false;
+    }
+    if minus.size == 0 {
+        if r.size != 8 || s.sect == SECT_TEXT {
+            ln_file_error(s.file, 1005, "has a kind of address that joyc cannot link");
+            return false;
+        }
+        obj_reloc(s.sect, pos, RELOC_ABS64, label, more + addend);
+        return true;
+    }
+    // The other is in this section: how far it is from the field is known.
+    other, place := lnm_target(s.file, minus);
+    if r.size != 4 || other != s.label {
+        ln_file_error(s.file, 1005, "has a kind of address that joyc cannot link");
+        return false;
+    }
+    obj_reloc(s.sect, pos, RELOC_PC32, label, more + addend + r.pos - place);
+    return true;
+}
+
+// The address that relocation r of file f names: a label and what to add. That
+// of a section is the start of the file: what the field has counts from there.
+lnm_target :: (f: s64, r: *LnMachReloc) -> s64, s64 {
+    if r.symbol {
+        label, more := ln_sym_address(f, r.num);
+        return label, more;
+    }
+    c: LnMach;
+    lnm_parts(ln_file_at(f), *c);
+    t := ln_sect_at(ln_file_at(f).sects + r.num - 2);
+    if t.label == 0 { return -1, 0; }
+    return t.label, -ln_get(*c.data[c.sects + (r.num - 1) * LNM_SECTION + 32], 4);
+}
+
+// The error for an address that is not known.
+lnm_no_address :: (f: s64) { ln_file_error(f, 1005, "needs the address of something that is not in the program"); }

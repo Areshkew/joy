@@ -109,11 +109,12 @@ pe_write_relocs :: (out: *Arena, rvas: *s64) {
     relocs := obj_relocs();
     page := -1;
     block := 0;
-    // .data comes before .rdata, and the addresses of each section are in
-    // the order they were added, so the rvas go up.
-    for pass in 0..<2 {
-        sect := SECT_DATA;
-        if pass == 1 { sect = SECT_RDATA; }
+    // The addresses of a section are in the order they were added, so the rvas
+    // go up but for those of static libraries, which may start a page again.
+    for pass in 0..<3 {
+        sect := SECT_TEXT;
+        if pass == 1 { sect = SECT_DATA; }
+        if pass == 2 { sect = SECT_RDATA; }
         for i in 0..<obj_reloc_count {
             if relocs[i].kind == RELOC_ABS64 && relocs[i].sect == sect {
                 rva := rvas[sect] + relocs[i].pos;
@@ -288,6 +289,23 @@ pe_write_exports :: (rdata_rva: s64, path: *u8) -> s64, s64 {
     return dir_pos, obj_rdata.used - dir_pos;
 }
 
+// --- Load configuration ---
+
+PE_CONFIG_SIZE :: 0x70;
+
+// The load configuration, at the end of .rdata: only its size and the address
+// of the cookie of static libraries (ln_cookie), where Windows puts a random
+// number when it loads the image. Returns its offset.
+pe_load_config :: () -> s64 {
+    obj_align(SECT_RDATA, 8);
+    pos := obj_rdata.used;
+    obj_int(SECT_RDATA, PE_CONFIG_SIZE, 4);
+    obj_int(SECT_RDATA, 0, 0x54);
+    obj_addr(SECT_RDATA, ln_cookie - 1);
+    obj_int(SECT_RDATA, 0, 16);
+    return pos;
+}
+
 // --- Debug entry ---
 
 // The path of the PDB: path with .pdb in place of its ending.
@@ -362,7 +380,7 @@ pe_section_header :: (p: *u8, pos: s64, name: string, vsize: s64, rva: s64, raw_
 // memory (rva) and in the file, and the tables in .rdata.
 PE_Layout :: struct {
     base: s64;              // the image base
-    rvas: [5]s64;           // the rva of each X64_SECT_*
+    rvas: [6]s64;           // the rva of each SECT_*
     text_size: s64;
     text_raw: s64;
     data_rva: s64;
@@ -387,6 +405,7 @@ PE_Layout :: struct {
     reloc_pos: s64;
     reloc_size: s64;
     debug_pos: s64;
+    config_pos: s64;        // 0 without a load configuration
     resource_pos: s64;
     resource_size: s64;
     pdb_path: *u8;          // null without debug info
@@ -433,7 +452,7 @@ pe_layout :: (l: *PE_Layout, path: *u8, pdata: *Arena) {
     l.text_size = obj_code.used;
     l.text_raw = obj_align_up(l.text_size, PE_FILE_ALIGN);
     l.data_rva = PE_TEXT_RVA + obj_align_up(l.text_size, PE_SECTION_ALIGN);
-    l.bss_pos = obj_align_up(obj_data.used, 16);
+    l.bss_pos = obj_align_up(obj_data.used, obj_max_align[SECT_BSS]);
     l.data_vsize = l.bss_pos + obj_bss_size;
     if obj_bss_size == 0 { l.data_vsize = obj_data.used; }
     l.data_raw = obj_align_up(obj_data.used, PE_FILE_ALIGN);
@@ -457,6 +476,8 @@ pe_layout :: (l: *PE_Layout, path: *u8, pdata: *Arena) {
         l.debug_pos = pe_debug_entry(l.rdata_rva, l.rdata_file, l.pdb_path);
     }
     if x64_unwind_count > 0 { pe_write_unwind(PE_TEXT_RVA, l.rdata_rva, pdata); }
+    lnc_write_unwind(PE_TEXT_RVA, l.rdata_rva, pdata);
+    if ln_cookie != 0 { l.config_pos = pe_load_config(); }
     resource_pos, resource_size := rs_write(l.rdata_rva);
     l.resource_pos = resource_pos;
     l.resource_size = resource_size;
@@ -547,7 +568,8 @@ pe_headers :: (p: *u8, l: *PE_Layout, entry: s64) {
 }
 
 // The data directories of the optional header: exports, imports, resources,
-// .pdata, base relocations, the debug entry and the import address table.
+// .pdata, base relocations, the debug entry, the load configuration and the
+// import address table.
 pe_directories :: (p: *u8, l: *PE_Layout) {
     d := PE_OPTIONAL + 112;
     if l.export_size > 0 {
@@ -571,6 +593,10 @@ pe_directories :: (p: *u8, l: *PE_Layout) {
     if l.reloc_size > 0 {
         obj_set(p, d + 8 * 5, l.rdata_rva + l.reloc_pos, 4);
         obj_set(p, d + 8 * 5 + 4, l.reloc_size, 4);
+    }
+    if l.config_pos != 0 {
+        obj_set(p, d + 8 * 10, l.rdata_rva + l.config_pos, 4);
+        obj_set(p, d + 8 * 10 + 4, PE_CONFIG_SIZE, 4);
     }
     if l.pdb_path != null {
         obj_set(p, d + 8 * 6, l.rdata_rva + l.debug_pos, 4);

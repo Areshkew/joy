@@ -26,12 +26,30 @@ main :: () -> s64 {
 }
 ```
 
+## The library in the program
+
+With `sqlite3.dll` the program needs that file next to it. A static library goes into the program itself, so there is nothing else to ship. Give its name to `--lib`:
+
+```text
+> joy bind sqlite3.h --lib sqlite3.lib -o sqlite3/sqlite3.joy
+```
+
+`joy build` then reads `sqlite3/sqlite3.lib` and puts the C code that the program uses into the program. It needs no other linker. A static library is a `.lib` or `.a` file; one object file of a C compiler (`.obj` or `.o`) is right too. This makes one from the C file of SQLite:
+
+| System | Command |
+|---|---|
+| Windows | `cl /O2 /c sqlite3.c` makes `sqlite3.obj` |
+| Linux | `gcc -O2 -c sqlite3.c` makes `sqlite3.o` |
+| macOS | `cc -O2 -c sqlite3.c` makes `sqlite3.o` |
+
+When something is wrong with the library, `joyc` says it with an error from E1001 to E1005.
+
 ## Options
 
 | Option | What it does |
 |---|---|
 | `-o <file.joy>` | The file to write. Without it, that is the header's name with `.joy`, in the current folder. A file that `joy bind` did not make is never replaced. |
-| `--lib <name>` | The name of the library, as `#library` takes it. Without it, that is the name of the header. |
+| `--lib <name>` | The name of the library, as `#library` takes it: that of a DLL, or the file of a static library. Without it, that is the name of the header. |
 | `-I <folder>` | A folder with files that the header includes. It may be given more than once. |
 | `-D <name>[=<value>]` | Defines a macro, as a C compiler does with this option. |
 | `--target <target>` | `windows-x64`, `linux-x64` or `macos-arm64`. Without it, that is this machine. |
