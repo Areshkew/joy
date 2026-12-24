@@ -1,0 +1,346 @@
+// c_lex: the text of a C file as tokens (C11 6.4). Names are numbered, so
+// that later steps compare numbers and not text.
+
+TokenKind :: enum u8 { END; LINE_END; NAME; NUMBER; STRING; CHAR; PUNCT; OTHER; }
+
+Token :: struct {
+    kind: TokenKind;
+    space: bool;        // white space before it
+    line_start: bool;   // the first of its line
+    no_expand: bool;    // the name of a macro that was off when it was read
+    pack: u8;           // what #pragma pack said here, 0 for nothing
+    param: s16;         // in the body of a macro: 1 + the parameter it names
+    file: s32;          // an index of files
+    line: s32;
+    id: s32;            // of a NAME an index of names; of a PUNCT its bytes, the last one lowest
+    text: string;       // its bytes, in the text of the file
+}
+
+// The words of C, with the spellings of compilers under one name each.
+Word :: enum u8 {
+    NONE;
+    TYPEDEF; EXTERN; STATIC; INLINE; IGNORED;
+    STRUCT; UNION; ENUM;
+    VOID; CHAR; SHORT; INT; LONG; FLOAT; DOUBLE; SIGNED; UNSIGNED; BOOL;
+    INT8; INT16; INT32; INT64;
+    ATTRIBUTE; DECLSPEC; PRAGMA; ALIGNAS; ASM; STATIC_ASSERT; SIZEOF; ALIGNOF; DEFINED; UNKNOWN_TYPE;
+}
+
+Name :: struct {
+    text: string;
+    word: Word;
+    macro: s32;         // 1 + an index of macros, 0 when it is not one now
+    type: s32;          // of a typedef name its type, else 0
+    constant: s32;      // 1 + an index of constants, for a value of an enum
+    tag: s32;           // the struct, union or enum with this tag, else 0
+    is_proc: bool;      // a procedure of C with this name was read
+}
+
+names: [..]Name;
+name_index: map.Map(string, s32);
+
+OP_HASH :: 0x23;
+OP_HASHES :: 0x2323;
+OP_OPEN :: 0x28;
+OP_CLOSE :: 0x29;
+OP_STAR :: 0x2A;
+OP_PLUS :: 0x2B;
+OP_COMMA :: 0x2C;
+OP_MINUS :: 0x2D;
+OP_DOT :: 0x2E;
+OP_SLASH :: 0x2F;
+OP_PERCENT :: 0x25;
+OP_AND :: 0x26;
+OP_COLON :: 0x3A;
+OP_SEMICOLON :: 0x3B;
+OP_LESS :: 0x3C;
+OP_ASSIGN :: 0x3D;
+OP_GREATER :: 0x3E;
+OP_QUESTION :: 0x3F;
+OP_OPEN_INDEX :: 0x5B;
+OP_CLOSE_INDEX :: 0x5D;
+OP_XOR :: 0x5E;
+OP_OPEN_BLOCK :: 0x7B;
+OP_OR :: 0x7C;
+OP_CLOSE_BLOCK :: 0x7D;
+OP_TILDE :: 0x7E;
+OP_NOT :: 0x21;
+OP_DOTS :: 0x2E2E2E;
+OP_BOTH :: 0x2626;
+OP_EITHER :: 0x7C7C;
+OP_EQUAL :: 0x3D3D;
+OP_NOT_EQUAL :: 0x213D;
+OP_AT_MOST :: 0x3C3D;
+OP_AT_LEAST :: 0x3E3D;
+OP_LEFT :: 0x3C3C;
+OP_RIGHT :: 0x3E3E;
+
+// The index of the name text.
+name_of :: (text: string) -> s32 {
+    known, found := map.get(*name_index, text);
+    if found { return known; }
+    n: Name;
+    n.text = text;
+    array_add(*names, n);
+    index := cast(s32) (names.count - 1);
+    map.put(*name_index, text, index);
+    return index;
+}
+
+// Makes each name of the list, separated by spaces, spell word.
+add_words :: (word: Word, list: string) {
+    for part in str.split(list, " ") { names[name_of(part)].word = word; }
+}
+
+lex_init :: () {
+    name_of("");        // index 0 is no name
+    add_words(.TYPEDEF, "typedef");
+    add_words(.EXTERN, "extern");
+    add_words(.STATIC, "static");
+    add_words(.INLINE, "inline __inline __inline__ __forceinline");
+    add_words(.IGNORED, "const __const __const__ volatile __volatile __volatile__ restrict __restrict __restrict__ register auto _Noreturn noreturn __extension__ _Thread_local __thread __cdecl _cdecl __stdcall _stdcall __fastcall __unaligned __ptr64 __w64 _Nullable _Nonnull _Null_unspecified __nullable __nonnull");
+    add_words(.STRUCT, "struct");
+    add_words(.UNION, "union");
+    add_words(.ENUM, "enum");
+    add_words(.VOID, "void");
+    add_words(.CHAR, "char");
+    add_words(.SHORT, "short");
+    add_words(.INT, "int");
+    add_words(.LONG, "long");
+    add_words(.FLOAT, "float");
+    add_words(.DOUBLE, "double");
+    add_words(.SIGNED, "signed __signed __signed__");
+    add_words(.UNSIGNED, "unsigned");
+    add_words(.BOOL, "_Bool bool");
+    add_words(.INT8, "__int8");
+    add_words(.INT16, "__int16");
+    add_words(.INT32, "__int32");
+    add_words(.INT64, "__int64");
+    add_words(.ATTRIBUTE, "__attribute__ __attribute");
+    add_words(.DECLSPEC, "__declspec _declspec");
+    add_words(.PRAGMA, "__pragma _Pragma");
+    add_words(.ALIGNAS, "_Alignas alignas");
+    add_words(.ASM, "__asm__ __asm asm");
+    add_words(.STATIC_ASSERT, "_Static_assert static_assert");
+    add_words(.SIZEOF, "sizeof");
+    add_words(.ALIGNOF, "_Alignof alignof __alignof__ __alignof");
+    add_words(.DEFINED, "defined");
+    add_words(.UNKNOWN_TYPE, "_Complex __complex__ __int128 __int128_t __uint128_t __float128 _Float128 _Float16 _Atomic __m64 __m128 __m128i __m128d __m256 __m256i __m256d __m512 __m512i __m512d typeof __typeof__");
+}
+
+// The text of a file with a \ and a line end taken out, and two zero bytes
+// at its end. The lines after a joined one keep their numbers.
+join_lines :: (raw: string) -> string {
+    p := alloc(raw.count + 3);
+    from := raw.data;
+    n := 0;             // bytes in p
+    done := 0;          // bytes of raw that were looked at
+    joined := 0;
+    while done < raw.count {
+        i := done;
+        if joined == 0 { i = skip_without(from, i, raw.count, 0x5C5C5C5C5C5C5C5C, 0x5C5C5C5C5C5C5C5C); }
+        while i < raw.count && from[i] != #char "\\" && (from[i] != 10 || joined == 0) { i += 1; }
+        copy_bytes(*p[n], *from[done], i - done);
+        n += i - done;
+        done = i;
+        if i >= raw.count { break; }
+        after := i + 1;
+        if from[i] == 10 {
+            while joined >= 0 {
+                p[n] = 10;
+                n += 1;
+                joined -= 1;
+            }
+            joined = 0;
+        } else {
+            if after < raw.count && from[after] == 13 { after += 1; }
+            if after < raw.count && from[after] == 10 {
+                after += 1;
+                joined += 1;
+            } else {
+                after = i + 1;
+                p[n] = from[i];
+                n += 1;
+            }
+        }
+        done = after;
+    }
+    p[n] = 10;
+    p[n + 1] = 0;
+    p[n + 2] = 0;
+    return string{p, n + 1};
+}
+
+// Goes on from i in steps of 8 bytes while none of them, before end, is
+// the byte that a or b repeats 8 times.
+skip_without :: (p: *u8, start: s64, end: s64, a: u64, b: u64) -> s64 #wrap {
+    i := start;
+    while i + 8 <= end {
+        w := (cast(*u64) *p[i]).*;
+        x := w ^ a;
+        y := w ^ b;
+        if (((x - 0x0101010101010101) & ~x) | ((y - 0x0101010101010101) & ~y)) & 0x8080808080808080 != 0 { break; }
+        i += 8;
+    }
+    return i;
+}
+
+// Copies n bytes, in few steps of the interpreter.
+copy_bytes :: (to: *u8, from: *u8, n: s64) {
+    i := 0;
+    while i + 256 <= n {
+        (cast(*[256]u8) *to[i]).* = (cast(*[256]u8) *from[i]).*;
+        i += 256;
+    }
+    while i < n {
+        to[i] = from[i];
+        i += 1;
+    }
+}
+
+is_name_byte :: (c: u8) -> bool {
+    return (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z") || is_digit(c) || c == #char "_" || c == #char "$";
+}
+
+is_digit :: (c: u8) -> bool { return c >= #char "0" && c <= #char "9"; }
+
+// Where the text of a file is read.
+Reader :: struct {
+    text: string;       // from join_lines
+    pos: s64;
+    line: s32;
+    file: s32;
+    fresh: bool;        // no token of this line was read yet
+}
+
+// The next token of r. A line end is a token only inside a directive.
+lex :: (r: *Reader, in_directive: bool) -> Token {
+    t: Token;
+    p := r.text.data;
+    i := r.pos;
+    while true {
+        c := p[i];
+        if c == 10 {
+            if in_directive {
+                r.pos = i;
+                t.kind = .LINE_END;
+                return t;
+            }
+            if i + 1 >= r.text.count { break; }
+            r.line += 1;
+            r.fresh = true;
+        } else if c == #char "/" && p[i + 1] == #char "/" {
+            while p[i] != 10 { i += 1; }
+            t.space = true;
+            continue;
+        } else if c == #char "/" && p[i + 1] == #char "*" {
+            i = skip_comment(r, i);
+            t.space = true;
+            continue;
+        } else if c != 32 && c != 9 && c != 13 && c != 11 && c != 12 {
+            break;
+        }
+        t.space = true;
+        i += 1;
+    }
+    t.line = r.line;
+    t.file = r.file;
+    t.line_start = r.fresh;
+    if i + 1 >= r.text.count {
+        r.pos = i;
+        t.kind = .END;
+        return t;
+    }
+    r.fresh = false;
+    end := lex_word(*t, p, i);
+    t.text = string{*p[i], end - i};
+    if t.kind == .NAME { t.id = name_of(t.text); }
+    r.pos = end;
+    return t;
+}
+
+// The end of the /* comment at i; its lines are counted.
+skip_comment :: (r: *Reader, i: s64) -> s64 {
+    p := r.text.data;
+    j := i + 2;
+    while true {
+        c := p[j];
+        if c == #char "*" && p[j + 1] == #char "/" { return j + 2; }
+        if c == 10 {
+            r.line += 1;
+            r.fresh = true;
+            j = skip_without(p, j + 1, r.text.count, 0x2A2A2A2A2A2A2A2A, 0x0A0A0A0A0A0A0A0A);
+            continue;
+        }
+        if c == 0 && j >= r.text.count { return r.text.count - 1; }
+        j += 1;
+    }
+    return j;
+}
+
+// The kind of the token at i, and of a PUNCT its id. The result is its end.
+lex_word :: (t: *Token, p: *u8, i: s64) -> s64 {
+    c := p[i];
+    j := i;
+    if is_digit(c) || (c == #char "." && is_digit(p[i + 1])) {
+        t.kind = .NUMBER;
+        while is_name_byte(p[j]) || p[j] == #char "." || ((p[j] == #char "+" || p[j] == #char "-") && is_exponent(p[j - 1], p[i + 1])) { j += 1; }
+        return j;
+    }
+    if is_name_byte(c) {
+        t.kind = .NAME;
+        while is_name_byte(p[j]) { j += 1; }
+        if (p[j] != #char "\"" && p[j] != #char "'") || j - i > 2 || !is_prefix(string{*p[i], j - i}) { return j; }
+    }
+    if p[j] == #char "\"" || p[j] == #char "'" {
+        t.kind = .CHAR;
+        if p[j] == #char "\"" { t.kind = .STRING; }
+        quote := p[j];
+        j += 1;
+        while p[j] != quote && p[j] != 10 {
+            if p[j] == #char "\\" && p[j + 1] != 10 { j += 1; }
+            j += 1;
+        }
+        if p[j] == 10 {     // not closed, as the ' of a word in an #error
+            t.kind = .OTHER;
+            return j;
+        }
+        return j + 1;
+    }
+    t.kind = .PUNCT;
+    n := punct_length(p, i);
+    if n == 0 {
+        t.kind = .OTHER;
+        return i + 1;
+    }
+    for k in 0..<n { t.id = t.id * 256 + cast(s32) p[i + k]; }
+    return i + n;
+}
+
+// Is before the letter of an exponent, in a number with this second byte?
+is_exponent :: (before: u8, second: u8) -> bool {
+    if before == #char "p" || before == #char "P" { return true; }
+    return (before == #char "e" || before == #char "E") && second != #char "x" && second != #char "X";
+}
+
+// May text stand before the quote of a string?
+is_prefix :: (text: string) -> bool {
+    return str.equal(text, "L") || str.equal(text, "u") || str.equal(text, "U") || str.equal(text, "u8");
+}
+
+// The bytes of the punctuation at i, 0 when there is none.
+punct_length :: (p: *u8, i: s64) -> s64 {
+    a := p[i];
+    b := p[i + 1];
+    c := p[i + 2];
+    if a == #char "." && b == #char "." && c == #char "." { return 3; }
+    if (a == #char "<" || a == #char ">") && b == a {
+        if c == #char "=" { return 3; }
+        return 2;
+    }
+    if b == a && (a == #char "#" || a == #char "&" || a == #char "|" || a == #char "+" || a == #char "-") { return 2; }
+    if a == #char "-" && b == #char ">" { return 2; }
+    if b == #char "=" && str.find_byte("=!<>+-*/%&|^", a) >= 0 { return 2; }
+    if str.find_byte("#()[]{}*+,-./%&:;<=>?^|~!", a) >= 0 { return 1; }
+    return 0;
+}

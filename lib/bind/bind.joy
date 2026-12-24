@@ -1,0 +1,138 @@
+// bind: makes Joy declarations from a C header (docs/c-headers.md). joy.exe
+// runs it in its interpreter for this command:
+//
+//     joy bind <header.h> [-o <file.joy>] [--lib <name>] [-I <folder>]
+//             [-D <name>[=<value>]] [--target <target>]
+//
+// The steps: c_pre and c_direct run the preprocessor of C over the header
+// and what it includes, c_parse reads the declarations, and write puts
+// them in the output. bind needs no C compiler: c_known has the parts of
+// the C library's headers that other headers use.
+
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+map :: #import "std/map";
+
+EXIT_HEADER :: 1;       // the header has an error
+EXIT_USAGE :: 2;        // the command line is wrong, or a file cannot be read or written
+
+MARK :: "// Made by joy bind from ";
+
+main :: () -> s64 {
+    words := os.args();
+    header := "";
+    output := "";
+    library := "";
+    target := "";
+    defines: str.Builder;
+    i := 2;
+    while i < words.count {
+        w := words[i];
+        value := "";
+        if str.starts_with(w, "-") {
+            if (str.starts_with(w, "-D") || str.starts_with(w, "-I")) && w.count > 2 {
+                value = w[2..<w.count];
+                w = w[0..<2];
+            } else {
+                i += 1;
+                if i >= words.count { return usage(); }
+                value = words[i];
+            }
+            if str.equal(w, "-o") { output = value; }
+            else if str.equal(w, "--lib") { library = value; }
+            else if str.equal(w, "--target") { target = value; }
+            else if str.equal(w, "-I") { array_add(*folders, value); }
+            else if str.equal(w, "-D") { add_define(*defines, value); }
+            else { return usage(); }
+        } else {
+            if header.count > 0 { return usage(); }
+            header = w;
+        }
+        i += 1;
+    }
+    if header.count == 0 || !set_target(target, *defines) { return usage(); }
+    stem := os.base_name(header);
+    if str.find_last(stem, ".") > 0 { stem = stem[0..<str.find_last(stem, ".")]; }
+    if output.count == 0 { output = fmt.sprint("%.joy", stem); }
+    if library.count == 0 { library = stem; }
+    old, exists := os.read_file(output);
+    if exists && !str.starts_with(old, MARK) {
+        fmt.eprint("joy bind: error: % is there and joy bind did not make it; name another file with -o\n", output);
+        return EXIT_USAGE;
+    }
+
+    lex_init();
+    types_init();
+    if !preprocess(header, str.to_string(*defines)) {
+        fmt.eprint("joy bind: error: cannot read %\n", header);
+        return EXIT_USAGE;
+    }
+    if stop_text.count > 0 {
+        fmt.eprint("%\n", stop_text);
+        return EXIT_HEADER;
+    }
+    parse_all();
+    text := write_all(os.base_name(header), library);
+    if !os.write_file(output, text) {
+        fmt.eprint("joy bind: error: cannot write %\n", output);
+        return EXIT_USAGE;
+    }
+    summary(output);
+    return 0;
+}
+
+usage :: () -> s64 {
+    fmt.eprint("usage: joy bind <header.h> [-o <file.joy>] [--lib <name>] [-I <folder>] [-D <name>[=<value>]] [--target <target>]\n");
+    return EXIT_USAGE;
+}
+
+// -D NAME=value as a line of C.
+add_define :: (b: *str.Builder, text: string) {
+    equals := str.find_byte(text, #char "=");
+    if equals < 0 {
+        fmt.bprint(b, "#define % 1\n", text);
+    } else {
+        fmt.bprint(b, "#define % %\n", text[0..<equals], text[equals + 1..<text.count]);
+    }
+}
+
+target_name: string;
+
+// Sets the sizes of the target's types and adds the macros that its C
+// compilers define. False for a target that has no C libraries.
+set_target :: (name: string, b: *str.Builder) -> bool {
+    target_name = name;
+    if name.count == 0 {
+        target_name = "windows-x64";
+        #if TARGET_OS == .LINUX { target_name = "linux-x64"; }
+        #if TARGET_OS == .MACOS { target_name = "macos-arm64"; }
+    }
+    str.append(b, "#define __STDC__ 1\n#define __STDC_VERSION__ 201112L\n#define __STDC_HOSTED__ 1\n#define __CHAR_BIT__ 8\n");
+    str.append(b, "#define __ORDER_LITTLE_ENDIAN__ 1234\n#define __ORDER_BIG_ENDIAN__ 4321\n#define __BYTE_ORDER__ 1234\n#define __SIZEOF_POINTER__ 8\n");
+    if str.equal(target_name, "windows-x64") {
+        long_size = 4;
+        wide_size = 2;
+        windows_layout = true;
+        str.append(b, "#define _WIN32 1\n#define _WIN64 1\n#define _M_X64 100\n#define _M_AMD64 100\n#define WIDE unsigned short\n");
+        return true;
+    }
+    str.append(b, "#define __LP64__ 1\n#define _LP64 1\n#define LONG64 1\n#define WIDE int\n");
+    if str.equal(target_name, "linux-x64") {
+        long_double_size = 16;
+        str.append(b, "#define __linux__ 1\n#define __linux 1\n#define __gnu_linux__ 1\n#define __unix__ 1\n#define __unix 1\n#define __x86_64__ 1\n#define __x86_64 1\n#define __amd64__ 1\n#define __ELF__ 1\n");
+        return true;
+    }
+    if str.equal(target_name, "macos-arm64") {
+        str.append(b, "#define __APPLE__ 1\n#define __MACH__ 1\n#define __aarch64__ 1\n#define __arm64__ 1\n#define __arm64 1\n");
+        return true;
+    }
+    return false;
+}
+
+// Says what was made, on standard output.
+summary :: (output: string) {
+    print("%: % procedures, % types, % constants\n", output, written_procs, written_types, written_constants);
+    if left.count > 0 { print("% declarations and % macros are not in it; they are listed at its end\n", left.count, left_macros); }
+    for i in 0..<missing.count { print("not found: %; name its folder with -I if something is missing\n", missing[i]); }
+}

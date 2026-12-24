@@ -46,6 +46,7 @@ The other targets are `windows-x64`, `wasm32-wasi` and `macos-arm64`.
 | [language/spec.md](language/spec.md) | The rules of the language, as numbered clauses, each with the tests that check it |
 | [../lib/std/README.md](../lib/std/README.md) | The standard library: every module and procedure, with examples |
 | [packages.md](packages.md) | How to use packages |
+| [c-headers.md](c-headers.md) | How to use a C library: Joy declarations from its header |
 | [errors/](errors/) | One page per compile error, with a wrong and a fixed example |
 | [../editors/vscode/README.md](../editors/vscode/README.md) | The VS Code extension |
 | [licences.md](licences.md) | Files and tools from other projects, with their licences |

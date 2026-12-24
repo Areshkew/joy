@@ -1,0 +1,389 @@
+// c_pre: the preprocessor of C (C11 6.10): #include, #if, #define and the
+// use of macros. preprocess() puts the tokens that are left in tokens.
+
+File :: struct {
+    path: string;       // as it is opened
+    name: string;       // as messages show it
+    text: string;       // from join_lines
+    own: bool;          // the header to translate, or a file of its folder
+    known: bool;        // the text comes from c_known.joy
+    placed: bool;       // own is worked out
+    once: bool;         // it has #pragma once
+    guard: s32;         // the name of an #ifndef around all of it, else 0
+}
+
+Macro :: struct {
+    name: s32;
+    body: []Token;
+    params: s32;        // how many; the last one takes the rest when it is variadic
+    has_params: bool;
+    variadic: bool;
+    off: bool;          // its own expansion is being read
+    own: bool;          // defined in an own file
+    line: s32;
+    order: s64;         // the count of tokens before its definition
+}
+
+// What tokens are read from: a file, or a list of tokens.
+Source :: struct {
+    is_file: bool;
+    started: bool;      // a token of the file was read
+    wall: bool;         // reading stops at the end of the list
+    macro: s32;         // 1 + the macro that is off while the list is read
+    list: []Token;
+    pos: s64;
+    reader: Reader;
+}
+
+Condition :: struct {
+    taken: bool;        // one of its groups was used
+    source: s64;        // how many sources were open at the #if
+    guard: s32;         // the name of an #ifndef that starts the file, else 0
+}
+
+files: [..]File;
+file_index: map.Map(string, s32);
+macros: [..]Macro;
+sources: [..]Source;
+conditions: [..]Condition;
+folders: [..]string;            // of -I
+tokens: [..]Token;
+missing: [..]string;            // files of #include that were not found
+pack_now: u8;
+packs: [..]u8;
+stop_text: string;              // why the header cannot be read, "" while it can
+
+MAX_SOURCES :: 4000;
+
+// Reads the file at path as the header to translate, after the lines of
+// defines. False when it cannot be read.
+preprocess :: (path: string, defines: string) -> bool {
+    index := open_file(path);
+    if index < 0 { return false; }
+    files[index].own = true;
+    files[index].placed = true;
+    push_file(index);
+    push_file(add_known("<command line>", defines));
+    while stop_text.count == 0 {
+        t := next_token();
+        if t.kind == .END { break; }
+        if t.kind == .NAME && names[t.id].word == .PRAGMA {
+            read_pragma();
+            continue;
+        }
+        t.pack = pack_now;
+        array_add(*tokens, t);
+    }
+    end: Token;
+    end.file = cast(s32) index;
+    array_add(*tokens, end);
+    return true;
+}
+
+// The "( ... )" after __pragma or _Pragma.
+read_pragma :: () {
+    list: [..]Token;
+    depth := 0;
+    while true {
+        t := next_token();
+        if t.kind == .END { return; }
+        if is_punct(t, OP_OPEN) { depth += 1; }
+        if is_punct(t, OP_CLOSE) { depth -= 1; }
+        if depth <= 0 { break; }
+        array_add(*list, t);
+    }
+    if list.count > 2 && str.equal(list[1].text, "pack") { pragma_pack(list[2..<list.count]); }
+}
+
+// Stops the reading of the header.
+stop :: (t: Token, message: string) {
+    if stop_text.count > 0 { return; }
+    stop_text = fmt.sprint("%:%: %", files[t.file].name, t.line, message);
+}
+
+// The index of the file at path, -1 when it cannot be read.
+open_file :: (path: string) -> s64 {
+    known, found := map.get(*file_index, path);
+    if found { return cast(s64) known; }
+    raw, ok := os.read_file(path);
+    if !ok { return -1; }
+    f: File;
+    f.path = path;
+    f.name = path;
+    f.text = join_lines(raw);
+    return add_file(f);
+}
+
+add_file :: (f: File) -> s64 {
+    array_add(*files, f);
+    index := files.count - 1;
+    map.put(*file_index, f.path, cast(s32) index);
+    return index;
+}
+
+push_file :: (index: s64) {
+    s: Source;
+    s.is_file = true;
+    s.reader.text = files[index].text;
+    s.reader.file = cast(s32) index;
+    s.reader.line = 1;
+    s.reader.fresh = true;
+    array_add(*sources, s);
+}
+
+push_list :: (list: []Token, wall: bool, macro: s32) {
+    s: Source;
+    s.list = list;
+    s.wall = wall;
+    s.macro = macro;
+    array_add(*sources, s);
+}
+
+pop_source :: () {
+    s := *sources[sources.count - 1];
+    if s.macro > 0 { macros[s.macro - 1].off = false; }
+    array_remove(*sources, sources.count - 1);
+}
+
+// The next token with no macro used. The directives before it are done.
+take_token :: () -> Token {
+    end: Token;
+    while sources.count > 0 && stop_text.count == 0 {
+        s := *sources[sources.count - 1];
+        if !s.is_file {
+            if s.pos < s.list.count {
+                s.pos += 1;
+                return s.list[s.pos - 1];
+            }
+            if s.wall { return end; }
+            pop_source();
+            continue;
+        }
+        t := lex(*s.reader, false);
+        if t.kind == .END {
+            while conditions.count > 0 && conditions[conditions.count - 1].source == sources.count {
+                array_remove(*conditions, conditions.count - 1);
+            }
+            end = t;
+            pop_source();
+            continue;
+        }
+        if t.line_start && t.kind == .PUNCT && t.id == OP_HASH {
+            first := !s.started;
+            s.started = true;
+            directive(t, first);
+            continue;
+        }
+        s.started = true;
+        return t;
+    }
+    return end;
+}
+
+// The next token after the use of macros.
+next_token :: () -> Token {
+    while true {
+        t := take_token();
+        if t.kind != .NAME || t.no_expand { return t; }
+        index := cast(s64) names[t.id].macro - 1;
+        if index < 0 {
+            if str.equal(t.text, "__LINE__") { return number_token(t, t.line); }
+            if str.equal(t.text, "__FILE__") {
+                t.kind = .STRING;
+                t.text = "\"\"";
+            }
+            return t;
+        }
+        if macros[index].off {
+            t.no_expand = true;
+            return t;
+        }
+        if sources.count > MAX_SOURCES {
+            stop(t, "the macros are nested too deep");
+            return t;
+        }
+        if !expand(t, index) { return t; }
+    }
+    none: Token;
+    return none;
+}
+
+number_token :: (place: Token, value: s32) -> Token {
+    t := place;
+    t.kind = .NUMBER;
+    t.id = 0;
+    t.text = str.from_int(cast(s64) value);
+    return t;
+}
+
+// Puts the expansion of macro index, used at t, in front of what is read
+// next. False when a macro with parameters has no "(" after its name.
+expand :: (t: Token, index: s64) -> bool {
+    m := macros[index];
+    args: [..][]Token;
+    if m.has_params {
+        next := take_token();
+        if next.kind != .PUNCT || next.id != OP_OPEN {
+            if next.kind != .END {
+                one: [..]Token;
+                array_add(*one, next);
+                push_list(one, false, 0);
+            }
+            return false;
+        }
+        if !read_arguments(*args, m, t) { return true; }
+    }
+    list := substitute(m, args);
+    for i in 0..<list.count {
+        list[i].file = t.file;
+        list[i].line = t.line;
+        list[i].line_start = false;
+    }
+    if list.count > 0 { list[0].space = t.space; }
+    macros[index].off = true;
+    push_list(list, false, cast(s32) index + 1);
+    return true;
+}
+
+// The arguments of a use of m, after its "(". False when they do not end.
+read_arguments :: (args: *[..][]Token, m: Macro, t: Token) -> bool {
+    one: [..]Token;
+    depth := 0;
+    while true {
+        a := take_token();
+        if a.kind == .END {
+            stop(t, "the arguments of a macro have no end");
+            return false;
+        }
+        if a.kind == .PUNCT {
+            if a.id == OP_OPEN { depth += 1; }
+            if a.id == OP_CLOSE {
+                if depth == 0 { break; }
+                depth -= 1;
+            }
+            rest := m.variadic && args.count == cast(s64) m.params - 1;
+            if a.id == OP_COMMA && depth == 0 && !rest {
+                array_add(args, one);
+                empty: [..]Token;
+                one = empty;
+                continue;
+            }
+        }
+        array_add(*one, a);
+    }
+    array_add(args, one);
+    while args.count < cast(s64) m.params {
+        none: []Token;
+        array_add(args, none);
+    }
+    return true;
+}
+
+// The tokens of list after the use of macros.
+expand_list :: (list: []Token) -> []Token {
+    result: [..]Token;
+    push_list(list, true, 0);
+    while true {
+        t := next_token();
+        if t.kind == .END { break; }
+        array_add(*result, t);
+    }
+    if sources.count > 0 { pop_source(); }
+    return result;
+}
+
+// The body of m with its arguments in it (C11 6.10.3).
+substitute :: (m: Macro, args: [][]Token) -> []Token {
+    result: [..]Token;
+    i := 0;
+    while i < m.body.count {
+        t := m.body[i];
+        joins := i + 1 < m.body.count && is_punct(m.body[i + 1], OP_HASHES);
+        if m.has_params && is_punct(t, OP_HASH) && i + 1 < m.body.count && m.body[i + 1].param > 0 {
+            array_add(*result, text_of_argument(t, args[m.body[i + 1].param - 1]));
+            i += 2;
+            continue;
+        }
+        if is_punct(t, OP_HASHES) && result.count > 0 && i + 1 < m.body.count {
+            i += 1;
+            paste(*result, m, args, m.body[i]);
+            i += 1;
+            continue;
+        }
+        if t.param > 0 {
+            list := args[t.param - 1];
+            if !joins { list = expand_list(list); }
+            for k in 0..<list.count { array_add(*result, list[k]); }
+            if joins && list.count == 0 {       // nothing ## x is x
+                nothing: Token;
+                nothing.kind = .OTHER;
+                array_add(*result, nothing);
+            }
+        } else {
+            array_add(*result, t);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < result.count {        // the places of empty arguments
+        if result[i].kind == .OTHER && result[i].text.count == 0 { array_remove(*result, i); } else { i += 1; }
+    }
+    return result;
+}
+
+is_punct :: (t: Token, id: s32) -> bool { return t.kind == .PUNCT && t.id == id; }
+
+// Joins the last token of result and token t of the body, after a ##.
+paste :: (result: *[..]Token, m: Macro, args: [][]Token, t: Token) {
+    last := result.data[result.count - 1];
+    right: []Token;
+    one: [..]Token;
+    if t.param > 0 {
+        right = args[t.param - 1];
+        // GNU C: ", ## rest" drops the comma when rest is empty.
+        if is_punct(last, OP_COMMA) && m.variadic && cast(s32) t.param == m.params {
+            if right.count == 0 { array_remove(result, result.count - 1); }
+            right = expand_list(right);
+            for k in 0..<right.count { array_add(result, right[k]); }
+            return;
+        }
+    } else {
+        array_add(*one, t);
+        right = one;
+    }
+    if right.count == 0 { return; }
+    r: Reader;
+    r.text = join_lines(both(last.text, right[0].text));
+    joined := lex(*r, false);
+    joined.space = last.space;
+    result.data[result.count - 1] = joined;
+    for k in 1..<right.count { array_add(result, right[k]); }
+}
+
+// a and b as one text.
+both :: (a: string, b: string) -> string {
+    s: str.Builder;
+    str.append(*s, a);
+    str.append(*s, b);
+    return str.to_string(*s);
+}
+
+// The argument list as the text of a string, for "#".
+text_of_argument :: (t: Token, list: []Token) -> Token {
+    b: str.Builder;
+    str.append(*b, "\"");
+    for i in 0..<list.count {
+        if i > 0 && list[i].space { str.append(*b, " "); }
+        quoted := list[i].kind == .STRING || list[i].kind == .CHAR;
+        for k in 0..<list[i].text.count {
+            c := list[i].text[k];
+            if quoted && (c == #char "\"" || c == #char "\\") { str.append(*b, "\\"); }
+            str.append_byte(*b, c);
+        }
+    }
+    str.append(*b, "\"");
+    s := t;
+    s.kind = .STRING;
+    s.text = str.to_string(*b);
+    return s;
+}

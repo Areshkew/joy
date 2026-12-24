@@ -1,0 +1,442 @@
+// write: the output of bind, in the order of the header.
+
+out: str.Builder;
+taken: map.Map(string, bool);   // the names of the output
+written_procs: s64;
+written_types: s64;
+written_constants: s64;
+left_macros: s64;
+macro_names: str.Builder;       // the macros that the output does not have
+macro_line: s64;                // bytes in its last line
+last_group: s64;                // what was written last, to put empty lines between groups
+
+GROUP_CONSTANTS :: 1;
+GROUP_PROCS :: 2;
+GROUP_ALIASES :: 3;
+GROUP_BLOCK :: 4;
+
+// Words of Joy that C allows as names.
+JOY_WORDS :: "if else while break continue return struct cast size_of type_of align_of true false null enum switch case defer for in with_context union enum_flags using cast_checked s8 s16 s32 s64 u8 u16 u32 u64 f32 f64 bool string main";
+
+joy_words: map.Map(string, bool);
+
+// The name text as Joy can have it.
+joy_name :: (text: string) -> string {
+    if map.has(*joy_words, text) { return fmt.sprint("%_", text); }
+    return str.replace(text, "$", "_");
+}
+
+write_all :: (header: string, library: string) -> string {
+    fmt.bprint(*out, "% for %.\n// Another run of it writes this file again: put your own code elsewhere.\n\n", both(MARK, header), target_name);
+    for word in str.split(JOY_WORDS, " ") { map.put(*joy_words, word, true); }
+    for i in 0..<items.count {
+        item := items[i];
+        if item.kind == .PROC { map.put(*taken, joy_name(names[item.name].text), true); }
+        if item.kind == .ENUM {
+            for k in item.first..<item.first + item.count { map.put(*taken, joy_name(names[constants[k].name].text), true); }
+        }
+    }
+    for i in 0..<names.count {
+        if names[i].type != 0 { map.put(*taken, joy_name(names[i].text), true); }
+    }
+    lib_name := "c_lib";
+    while map.has(*taken, lib_name) { lib_name = fmt.sprint("%_", lib_name); }
+    map.put(*taken, lib_name, true);
+    fmt.bprint(*out, "% :: #library \"%\";\n", lib_name, library);
+
+    m := 0;
+    for i in 0..<items.count {
+        while m < macros.count && macros[m].order <= items[i].order {
+            write_macro(m);
+            m += 1;
+        }
+        item := items[i];
+        if item.kind == .PROC { write_proc(item, lib_name); }
+        else if types[item.type].own && types[item.type].item == i { write_type(item.type); }
+    }
+    while m < macros.count {
+        write_macro(m);
+        m += 1;
+    }
+    write_needed();
+    write_left();
+    return str.to_string(*out);
+}
+
+// The types of other headers that the output names.
+write_needed :: () {
+    started := false;
+    again := true;
+    while again {
+        again = false;
+        for i in 0..<types.count {
+            if !types[i].needed || types[i].written { continue; }
+            if !started { str.append(*out, "\n// From other headers\n"); last_group = 0; }
+            started = true;
+            again = true;
+            write_type(cast(s32) i);
+        }
+    }
+}
+
+// Starts a new group with an empty line when the last one was another.
+group :: (g: s64) {
+    if g != last_group || g == GROUP_BLOCK { str.append(*out, "\n"); }
+    last_group = g;
+}
+
+// The name of struct, union or enum type in the output.
+title_of :: (type: s32) -> string {
+    t := types[type];
+    if t.title.count > 0 { return t.title; }
+    title := "";
+    if t.name != 0 {
+        title = joy_name(names[t.name].text);
+    } else if t.tag != 0 {
+        title = joy_name(names[t.tag].text);
+        if map.has(*taken, title) { title = fmt.sprint("struct_%", names[t.tag].text); }
+    } else if t.parent != 0 {
+        m := members[t.parent_member];
+        if m.name != 0 {
+            title = fmt.sprint("%_%", title_of(t.parent), names[m.name].text);
+        } else {
+            title = fmt.sprint("%_anon%", title_of(t.parent), nameless_before(types[t.parent].first, t.parent_member) + 1);
+        }
+    } else {
+        title = "unnamed";
+    }
+    while t.name == 0 && map.has(*taken, title) { title = fmt.sprint("%_", title); }
+    map.put(*taken, title, true);
+    types[type].title = title;
+    return title;
+}
+
+// How many members from first up to end are structs with no name.
+nameless_before :: (first: s64, end: s64) -> s64 {
+    n := 0;
+    for i in first..<end {
+        if members[i].name == 0 && members[i].bits < 0 { n += 1; }
+    }
+    return n;
+}
+
+// Adds type as Joy writes it.
+type_text :: (b: *str.Builder, type: s32) {
+    t := types[type];
+    switch t.kind {
+    case .VOID: str.append(b, "u8");
+    case .BOOL: str.append(b, "bool");
+    case .INT:
+        int_text(b, t);
+    case .FLOAT: fmt.bprint(b, "f%", t.size * 8);
+    case .OTHER: fmt.bprint(b, "[%]u8", t.size);
+    case .POINTER:
+        if types[resolved(t.to)].kind == .PROC {
+            type_text(b, t.to);
+            return;
+        }
+        str.append(b, "*");
+        if types[resolved(t.to)].kind == .VOID { str.append(b, "u8"); } else { type_text(b, t.to); }
+    case .ARRAY:
+        if t.count == 0 { type_text(b, t.to); return; }
+        fmt.bprint(b, "[%]", t.count);
+        type_text(b, t.to);
+    case .PROC:
+        if t.variadic || proc_problem(type).count > 0 { str.append(b, "*u8"); return; }
+        str.append(b, "(");
+        for i in 0..<t.members {
+            if i > 0 { str.append(b, ", "); }
+            type_text(b, members[t.first + i].type);
+        }
+        str.append(b, ")");
+        result_text(b, t.to);
+        str.append(b, " #c_abi");
+    case .NAMED:
+        if t.known && !is_struct(types[resolved(type)].kind) { type_text(b, t.to); return; }
+        types[type].needed = true;
+        str.append(b, joy_name(names[t.name].text));
+    case .ENUM:
+        if t.name == 0 && t.tag == 0 {
+            int_text(b, t);
+            return;
+        }
+        types[type].needed = true;
+        str.append(b, title_of(type));
+    case .STRUCT:
+        types[type].needed = true;
+        str.append(b, title_of(type));
+    case .UNION:
+        types[type].needed = true;
+        str.append(b, title_of(type));
+    }
+}
+
+// Adds the Joy type of an INT or ENUM.
+int_text :: (b: *str.Builder, t: CType) {
+    if t.signed { str.append(b, "s"); } else { str.append(b, "u"); }
+    str.append_int(b, t.size * 8);
+}
+
+// Adds "-> T", or nothing for void.
+result_text :: (b: *str.Builder, type: s32) {
+    kind := types[resolved(type)].kind;
+    if kind == .VOID { return; }
+    str.append(b, " -> ");
+    type_text(b, type);
+}
+
+// Why Joy cannot call a procedure of this type, "" when it can.
+proc_problem :: (type: s32) -> string {
+    t := types[type];
+    for i in 0..t.members {
+        value := t.to;
+        if i < t.members { value = members[t.first + i].type; }
+        kind := types[resolved(value)].kind;
+        if kind == .OTHER { return "Joy has no long double of 16 bytes"; }
+        if !is_struct(kind) { continue; }
+        size, align := size_of_type(value);
+        if size == 0 { return "it takes or gives a struct whose members are not known"; }
+        if is_inexact(value) { return "it takes or gives a struct that Joy cannot pass as C does"; }
+    }
+    return "";
+}
+
+write_proc :: (item: Item, lib_name: string) {
+    text := names[item.name].text;
+    problem := proc_problem(item.type);
+    if problem.count > 0 {
+        l: Left;
+        l.name = text;
+        l.why = problem;
+        array_add(*left, l);
+        return;
+    }
+    group(GROUP_PROCS);
+    t := types[item.type];
+    fmt.bprint(*out, "% :: (", joy_name(text));
+    for i in 0..<t.members {
+        m := members[t.first + i];
+        if i > 0 { str.append(*out, ", "); }
+        if m.name == 0 { fmt.bprint(*out, "p%: ", i + 1); } else { fmt.bprint(*out, "%: ", joy_name(names[m.name].text)); }
+        type_text(*out, m.type);
+    }
+    if t.variadic {
+        if t.members > 0 { str.append(*out, ", "); }
+        str.append(*out, "args: ..Any");
+    }
+    str.append(*out, ")");
+    result_text(*out, t.to);
+    fmt.bprint(*out, " #foreign %", lib_name);
+    if !str.equal(joy_name(text), text) { fmt.bprint(*out, " \"%\"", text); }
+    str.append(*out, ";\n");
+    written_procs += 1;
+}
+
+// Writes the declaration of a typedef, struct, union or enum.
+write_type :: (type: s32) {
+    if types[type].written { return; }
+    types[type].written = true;
+    t := types[type];
+    if is_struct(t.kind) && !t.complete && t.name == 0 && t.tag == 0 { return; }    // one with an error
+    if t.kind == .NAMED {
+        if types[resolved(type)].kind == .VOID { return; }
+        group(GROUP_ALIASES);
+        fmt.bprint(*out, "% :: ", joy_name(names[t.name].text));
+        type_text(*out, t.to);
+        str.append(*out, ";\n");
+        written_types += 1;
+        return;
+    }
+    if t.kind == .ENUM {
+        write_enum(type);
+        return;
+    }
+    written_types += 1;
+    if !t.complete || t.shown == 0 {
+        group(GROUP_ALIASES);
+        fmt.bprint(*out, "% :: struct { opaque: u8; }   // use it only through a pointer\n", title_of(type));
+        return;
+    }
+    group(GROUP_BLOCK);
+    word := "struct";
+    if t.kind == .UNION { word = "union"; }
+    fmt.bprint(*out, "% :: % {\n", title_of(type), word);
+    for i in t.first_shown..<t.first_shown + t.shown { write_shown(shown[i]); }
+    str.append(*out, "}\n");
+}
+
+write_shown :: (s: Shown) {
+    label := s.label;
+    if label.count == 0 { label = joy_name(names[s.name].text); }
+    if s.type == 0 && s.bytes == 0 {
+        fmt.bprint(*out, "    // %: %\n", label, s.note);
+        return;
+    }
+    str.append(*out, "    ");
+    if s.is_using { str.append(*out, "using "); }
+    fmt.bprint(*out, "%: ", label);
+    if s.is_bits { fmt.bprint(*out, "u%", s.bytes * 8); }
+    else if s.type == 0 { fmt.bprint(*out, "[%]u8", s.bytes); }
+    else { type_text(*out, s.type); }
+    str.append(*out, ";");
+    if s.note.count > 0 { fmt.bprint(*out, "   // %", s.note); }
+    str.append(*out, "\n");
+}
+
+// An enum is its integer type, and its values are constants, as in C.
+write_enum :: (type: s32) {
+    t := types[type];
+    if t.name != 0 || t.tag != 0 {
+        group(GROUP_BLOCK);
+        fmt.bprint(*out, "% :: ", title_of(type));
+        int_text(*out, t);
+        str.append(*out, ";\n");
+        written_types += 1;
+    } else {
+        group(GROUP_BLOCK);
+    }
+    item := items[t.item];
+    if item.kind != .ENUM { return; }
+    for i in item.first..<item.first + item.count { write_constant(names[constants[i].name].text, constants[i].value); }
+    last_group = GROUP_BLOCK;
+}
+
+// Writes NAME :: value;
+write_constant :: (name: string, v: Value) {
+    fmt.bprint(*out, "% :: ", joy_name(name));
+    if v.kind == .INT {
+        if v.hex && (v.i >= 0 || v.unsigned) {
+            str.append(*out, "0x");
+            str.append(*out, str.to_upper(str.from_u64(cast(u64) v.i, 16)));
+        } else if v.unsigned {
+            str.append_u64(*out, cast(u64) v.i);
+        } else if v.i == -0x7FFFFFFFFFFFFFFF - 1 {
+            str.append(*out, "-0x7FFFFFFFFFFFFFFF - 1");
+        } else {
+            str.append_int(*out, v.i);
+        }
+    } else if v.kind == .FLOAT {
+        if v.size == 4 { str.append(*out, "#run cast(f32) "); }
+        if v.text.count > 0 { str.append(*out, v.text); } else { write_float(v.f); }
+    } else if v.kind == .STRING {
+        write_string(v.text);
+    } else {
+        str.append(*out, v.text);
+    }
+    str.append(*out, ";");
+    if v.type != 0 && v.kind == .INT {
+        str.append(*out, "   // in C: ");
+        type_text(*out, v.type);
+    }
+    str.append(*out, "\n");
+    written_constants += 1;
+}
+
+// A float as Joy writes one: with a point, also before an exponent.
+write_float :: (f: f64) {
+    text := str.from_f64(f);
+    e := str.find_byte(text, #char "e");
+    if e >= 0 && str.find_byte(text, #char ".") < 0 {
+        fmt.bprint(*out, "%.0%", text[0..<e], text[e..<text.count]);
+        return;
+    }
+    str.append(*out, text);
+}
+
+write_string :: (text: string) {
+    str.append(*out, "\"");
+    for i in 0..<text.count {
+        c := text[i];
+        if c == #char "\"" || c == #char "\\" { str.append(*out, "\\"); str.append_byte(*out, c); }
+        else if c == 10 { str.append(*out, "\\n"); }
+        else if c < 32 || c >= 127 {
+            str.append(*out, "\\x");
+            str.append_byte(*out, str.digit_char(cast(s64) c / 16));
+            str.append_byte(*out, str.digit_char(cast(s64) c % 16));
+        }
+        else { str.append_byte(*out, c); }
+    }
+    str.append(*out, "\"");
+}
+
+// Writes macro m when it is a constant of an own file.
+write_macro :: (m: s64) {
+    macro := macros[m];
+    if !macro.own || names[macro.name].macro != cast(s32) m + 1 || macro.body.count == 0 { return; }
+    text := names[macro.name].text;
+    if map.has(*taken, joy_name(text)) { return; }
+    if !macro.has_params {
+        macros[m].off = true;       // its own name in its body stays
+        list := expand_list(macro.body);
+        macros[m].off = false;
+        broken := stop_text.count > 0;
+        stop_text = "";
+        if list.count == 0 { return; }
+        v := constant_of(list, false);
+        if !broken && v.kind != .BAD && (v.kind != .FLOAT || (v.f - v.f == 0.0)) {
+            group(GROUP_CONSTANTS);
+            map.put(*taken, joy_name(text), true);
+            write_constant(text, v);
+            return;
+        }
+    }
+    left_macros += 1;
+    if macro_line > 0 && macro_line + text.count > 90 {
+        str.append(*macro_names, ",\n//    ");
+        macro_line = 0;
+    } else if macro_line > 0 {
+        str.append(*macro_names, ",");
+    }
+    fmt.bprint(*macro_names, " %", text);
+    macro_line += text.count + 2;
+}
+
+// The text of a struct literal of C, "{" at at, when all its values are
+// numbers.
+struct_value :: (type: s32) -> Value {
+    if !is_struct(types[resolved(type)].kind) { return bad(); }
+    b: str.Builder;
+    str.append(*b, "#run ");
+    type_text(*b, type);
+    str.append(*b, "{");
+    at += 1;
+    count := 0;
+    while !next_is(OP_CLOSE_BLOCK) {
+        if count > 0 { str.append(*b, ", "); }
+        if next_is(OP_DOT) && tokens[at + 1].kind == .NAME && is_punct(tokens[at + 2], OP_ASSIGN) {
+            fmt.bprint(*b, "% = ", joy_name(tokens[at + 1].text));
+            at += 3;
+        }
+        v := conditional();
+        if v.kind == .INT { str.append_int(*b, v.i); }
+        else if v.kind == .FLOAT { str.append(*b, str.from_f64(v.f)); }
+        else { return bad(); }
+        count += 1;
+        if !next_is(OP_COMMA) { break; }
+        at += 1;
+    }
+    if !next_is(OP_CLOSE_BLOCK) { return bad(); }
+    at += 1;
+    str.append(*b, "}");
+    v: Value;
+    v.kind = .STRUCT;
+    v.text = str.to_string(*b);
+    return v;
+}
+
+// The list of what the header has and the output does not.
+write_left :: () {
+    if left.count > 0 {
+        str.append(*out, "\n// Not in this file:\n");
+        for i in 0..<left.count {
+            l := left[i];
+            if l.line > 0 { fmt.bprint(*out, "//     % (%:%): %\n", l.name, os.base_name(files[l.file].name), l.line, l.why); }
+            else { fmt.bprint(*out, "//     %: %\n", l.name, l.why); }
+        }
+    }
+    if left_macros > 0 {
+        str.append(*out, "\n// Macros that are no constants, and so are not in this file:\n//    ");
+        str.append(*out, str.to_string(*macro_names));
+        str.append(*out, "\n");
+    }
+}

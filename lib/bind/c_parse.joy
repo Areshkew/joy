@@ -1,0 +1,597 @@
+// c_parse: the declarations of C (C11 6.7) in tokens, as items for the
+// output. A declaration that bind cannot translate is left out and listed.
+
+ItemKind :: enum u8 { TYPE; ENUM; PROC; }
+
+Item :: struct {
+    kind: ItemKind;
+    name: s32;
+    type: s32;
+    first: s64;         // of an ENUM its constants
+    count: s64;
+    order: s64;         // the count of tokens before it
+}
+
+Constant :: struct {
+    name: s32;
+    value: Value;
+}
+
+// Something of an own file that the output does not have.
+Left :: struct {
+    name: string;
+    line: s32;
+    file: s32;
+    why: string;
+}
+
+Specifiers :: struct {
+    type: s32;
+    is_typedef: bool;
+    is_static: bool;
+    attributes: Attributes;
+}
+
+Attributes :: struct {
+    packed: bool;
+    align: s64;         // 0 for none
+}
+
+items: [..]Item;
+constants: [..]Constant;
+left: [..]Left;
+at: s64;                // the token that is read next
+fail_text: string;      // why the declaration that is read cannot be translated
+in_params: s64;
+
+// Ends the declaration that is read.
+fail :: (message: string) {
+    if fail_text.count == 0 { fail_text = message; }
+}
+
+failed :: () -> bool { return fail_text.count > 0; }
+
+next_is :: (id: s32) -> bool { return tokens[at].kind == .PUNCT && tokens[at].id == id; }
+
+next_word :: () -> Word {
+    if tokens[at].kind != .NAME { return .NONE; }
+    return names[tokens[at].id].word;
+}
+
+expect :: (id: s32, what: string) {
+    if !next_is(id) {
+        fail(fmt.sprint("expected '%' before '%'", what, tokens[at].text));
+        return;
+    }
+    at += 1;
+}
+
+is_own :: (t: Token) -> bool { return files[t.file].own; }
+
+leave_out :: (name: string, t: Token, why: string) {
+    if !is_own(t) { return; }
+    l: Left;
+    l.name = name;
+    l.line = t.line;
+    l.file = t.file;
+    l.why = why;
+    array_add(*left, l);
+}
+
+parse_all :: () {
+    at = 0;
+    while tokens[at].kind != .END {
+        start := at;
+        fail_text = "";
+        external();
+        if failed() {
+            why := fail_text;
+            fail_text = "";
+            at = start;
+            skip_external();
+            leave_out(declared_name(start, at), tokens[start], why);
+        }
+        if at == start { at += 1; }
+    }
+    fail_text = "";
+}
+
+// The name that tokens start up to end declare, as far as one can tell: one
+// after "(*", or the last one before the first "(" or "[", or at the end.
+declared_name :: (start: s64, end: s64) -> string {
+    name := "";
+    depth := 0;
+    for i in start..<end {
+        t := tokens[i];
+        if is_punct(t, OP_OPEN_BLOCK) { depth += 1; }
+        if is_punct(t, OP_CLOSE_BLOCK) { depth -= 1; }
+        if depth > 0 { continue; }
+        if is_punct(t, OP_OPEN) && is_punct(tokens[i + 1], OP_STAR) && tokens[i + 2].kind == .NAME { return tokens[i + 2].text; }
+        if (is_punct(t, OP_OPEN) || is_punct(t, OP_OPEN_INDEX)) && i > start && name.count > 0 && names[tokens[i - 1].id].word == .NONE { break; }
+        if t.kind == .NAME && names[t.id].word == .NONE { name = t.text; }
+    }
+    return name;
+}
+
+// Goes after the declaration at at: its ";", or the "}" of a body.
+skip_external :: () {
+    depth := 0;
+    body := false;
+    while tokens[at].kind != .END {
+        t := tokens[at];
+        at += 1;
+        if t.kind != .PUNCT { continue; }
+        if t.id == OP_OPEN_BLOCK && depth == 0 { body = is_punct(tokens[at - 2], OP_CLOSE); }
+        if t.id == OP_OPEN || t.id == OP_OPEN_BLOCK || t.id == OP_OPEN_INDEX { depth += 1; }
+        if t.id == OP_CLOSE || t.id == OP_CLOSE_BLOCK || t.id == OP_CLOSE_INDEX { depth -= 1; }
+        if depth <= 0 && (t.id == OP_SEMICOLON || (t.id == OP_CLOSE_BLOCK && body)) { return; }
+    }
+}
+
+// Goes after the bracket that closes the one at at.
+skip_brackets :: () {
+    depth := 0;
+    while tokens[at].kind != .END {
+        t := tokens[at];
+        at += 1;
+        if t.kind != .PUNCT { continue; }
+        if t.id == OP_OPEN || t.id == OP_OPEN_BLOCK || t.id == OP_OPEN_INDEX { depth += 1; }
+        if t.id == OP_CLOSE || t.id == OP_CLOSE_BLOCK || t.id == OP_CLOSE_INDEX { depth -= 1; }
+        if depth == 0 { return; }
+    }
+}
+
+// One declaration outside of procedures.
+external :: () {
+    if next_is(OP_SEMICOLON) { at += 1; return; }
+    if next_word() == .STATIC_ASSERT { skip_external(); return; }
+    start := at;
+    s := specifiers();
+    if failed() { return; }
+    if next_is(OP_SEMICOLON) { at += 1; return; }
+    while !failed() {
+        name: s32 = 0;
+        type := declarator(s.type, *name);
+        a: Attributes;
+        skip_attributes(*a);
+        if failed() { return; }
+        if name == 0 { fail("expected a name"); return; }
+        if s.is_typedef {
+            declare_typedef(name, type);
+        } else if types[resolved(type)].kind == .PROC {
+            if next_is(OP_OPEN_BLOCK) {
+                skip_brackets();
+                leave_out(names[name].text, tokens[start], "its code is in the header");
+                return;
+            }
+            if !s.is_static { declare_proc(name, resolved(type), tokens[start]); }
+        } else {
+            if next_is(OP_ASSIGN) {
+                while !next_is(OP_SEMICOLON) && tokens[at].kind != .END {
+                    if next_is(OP_OPEN_BLOCK) { skip_brackets(); } else { at += 1; }
+                }
+            }
+            if !s.is_static { leave_out(names[name].text, tokens[start], "a variable"); }
+        }
+        if next_is(OP_COMMA) { at += 1; continue; }
+        expect(OP_SEMICOLON, ";");
+        return;
+    }
+}
+
+add_item :: (kind: ItemKind, name: s32, type: s32) -> s64 {
+    i: Item;
+    i.kind = kind;
+    i.name = name;
+    i.type = type;
+    i.order = at;
+    array_add(*items, i);
+    return items.count - 1;
+}
+
+declare_proc :: (name: s32, type: s32, t: Token) {
+    if names[name].is_proc { return; }
+    names[name].is_proc = true;
+    if is_own(t) { add_item(.PROC, name, type); }
+}
+
+declare_typedef :: (name: s32, type: s32) {
+    n := *names[name];
+    if n.type != 0 { return; }      // C allows the same typedef twice
+    if n.word == .BOOL { n.word = .NONE; }
+    t := *types[type];
+    if (is_struct(t.kind) || t.kind == .ENUM) && t.name == 0 {
+        t.name = name;
+        n.type = type;
+        return;
+    }
+    target := type;
+    while types[target].kind == .POINTER { target = types[target].to; }
+    if is_struct(types[target].kind) && types[target].name == 0 && types[target].tag == 0 && types[target].title.count == 0 {
+        types[target].title = fmt.sprint("%_target", names[name].text);
+    }
+    named := derived(.NAMED, type);
+    types[named].name = name;
+    types[named].own = is_own(tokens[at]);
+    types[named].known = files[tokens[at].file].known;
+    names[name].type = named;
+    types[named].item = add_item(.TYPE, name, named);
+}
+
+// Does t start a type?
+starts_type :: (t: Token) -> bool {
+    if t.kind != .NAME { return false; }
+    if names[t.id].type != 0 { return true; }
+    word := names[t.id].word;
+    if word == .IGNORED { return str.contains(t.text, "const") || str.contains(t.text, "volatile"); }
+    return word == .UNKNOWN_TYPE || (word >= .STRUCT && word <= .INT64);
+}
+
+// A type with no name, as in a cast.
+type_name :: () -> s32 {
+    s := specifiers();
+    name: s32 = 0;
+    type := declarator(s.type, *name);
+    if name != 0 { fail("expected a type"); }
+    return type;
+}
+
+// The words before a declarator: the type, and what is said of the name.
+specifiers :: () -> Specifiers {
+    s: Specifiers;
+    base := Word.NONE;
+    longs := 0;
+    signed := false;
+    unsigned := false;
+    while !failed() {
+        t := tokens[at];
+        if next_is(OP_OPEN_INDEX) && is_punct(tokens[at + 1], OP_OPEN_INDEX) { skip_brackets(); continue; }
+        if t.kind != .NAME { break; }
+        word := names[t.id].word;
+        if word == .NONE || word == .DEFINED {
+            if s.type != 0 || base != .NONE || longs > 0 || signed || unsigned { break; }
+            if names[t.id].type == 0 { fail(fmt.sprint("unknown type %", t.text)); return s; }
+            s.type = names[t.id].type;
+            at += 1;
+            continue;
+        }
+        switch word {
+        case .TYPEDEF: s.is_typedef = true;
+        case .EXTERN:
+        case .STATIC: s.is_static = true;
+        case .INLINE:
+        case .IGNORED:
+        case .LONG: longs += 1;
+        case .SIGNED: signed = true;
+        case .UNSIGNED: unsigned = true;
+        case .STRUCT: s.type = struct_specifier(.STRUCT); continue;
+        case .UNION: s.type = struct_specifier(.UNION); continue;
+        case .ENUM: s.type = enum_specifier(); continue;
+        case .UNKNOWN_TYPE: fail(fmt.sprint("Joy has no type like %", t.text)); return s;
+        case:
+            if word >= .VOID && word <= .INT64 {
+                if !(word == .INT && base != .NONE) { base = word; }
+            } else {
+                before := at;
+                skip_attributes(*s.attributes);
+                if at == before { fail(fmt.sprint("'%' cannot stand here", t.text)); }
+                continue;
+            }
+        }
+        at += 1;
+    }
+    if s.type == 0 && !failed() { s.type = base_type(base, longs, signed, unsigned); }
+    return s;
+}
+
+// The type that the words of C for numbers mean.
+base_type :: (base: Word, longs: s64, signed: bool, unsigned: bool) -> s32 {
+    switch base {
+    case .VOID: return T_VOID;
+    case .BOOL: return T_BOOL;
+    case .FLOAT: return T_FLOAT;
+    case .DOUBLE:
+        if longs > 0 { return T_LONG_DOUBLE; }
+        return T_DOUBLE;
+    case .CHAR:
+        if signed { return T_INT8; }
+        return T_CHAR;
+    case .INT8: return int_type(1, !unsigned);
+    case .SHORT: return int_type(2, !unsigned);
+    case .INT16: return int_type(2, !unsigned);
+    case .INT64: return int_type(8, !unsigned);
+    case .INT32: return int_type(4, !unsigned);
+    }
+    if longs == 1 { return int_type(long_size, !unsigned); }
+    if longs > 1 { return int_type(8, !unsigned); }
+    if base == .NONE && !signed && !unsigned { fail(fmt.sprint("expected a type before '%'", tokens[at].text)); }
+    return int_type(4, !unsigned);
+}
+
+// Reads the attributes at at, of any compiler.
+skip_attributes :: (a: *Attributes) {
+    while !failed() {
+        if next_is(OP_OPEN_INDEX) && is_punct(tokens[at + 1], OP_OPEN_INDEX) { skip_brackets(); continue; }
+        word := next_word();
+        if word == .IGNORED { at += 1; continue; }
+        if word != .ATTRIBUTE && word != .DECLSPEC && word != .ALIGNAS && word != .ASM { return; }
+        at += 1;
+        while next_word() == .IGNORED { at += 1; }      // asm volatile
+        start := at;
+        if !next_is(OP_OPEN) { fail("expected '(' after an attribute"); return; }
+        skip_brackets();
+        end := at;
+        if word == .ALIGNAS {
+            read_alignment(a, start, end);
+        } else {
+            for i in start..<end {
+                text := tokens[i].text;
+                if str.equal(text, "packed") || str.equal(text, "__packed__") { a.packed = true; }
+                if str.equal(text, "aligned") || str.equal(text, "__aligned__") || str.equal(text, "align") {
+                    if is_punct(tokens[i + 1], OP_OPEN) { read_alignment(a, i + 1, end); } else { a.align = 16; }
+                }
+            }
+        }
+        at = end;
+    }
+}
+
+// The alignment in the "( ... )" at token start.
+read_alignment :: (a: *Attributes, start: s64, end: s64) {
+    at = start + 1;
+    align := 0;
+    if starts_type(tokens[at]) {
+        size, of_type := size_of_type(type_name());
+        align = of_type;
+    } else {
+        v := conditional();
+        if v.kind != .INT { fail("the alignment is not a constant"); return; }
+        align = v.i;
+    }
+    if align > a.align { a.align = align; }
+    at = end;
+}
+
+// The type of a declarator around base; its name goes to name.
+declarator :: (base: s32, name: *s32) -> s32 {
+    type := base;
+    a: Attributes;
+    skip_attributes(*a);
+    while next_is(OP_STAR) || next_is(OP_XOR) {
+        at += 1;
+        type = derived(.POINTER, type);
+        skip_attributes(*a);
+    }
+    if failed() { return type; }
+    if next_is(OP_OPEN) && opens_declarator() {
+        inside := at + 1;
+        skip_brackets();
+        type = suffixes(type);
+        after := at;
+        at = inside;
+        type = declarator(type, name);
+        expect(OP_CLOSE, ")");
+        at = after;
+        return type;
+    }
+    if tokens[at].kind == .NAME {
+        name.* = tokens[at].id;
+        at += 1;
+    }
+    skip_attributes(*a);
+    return suffixes(type);
+}
+
+// Is the "(" at at one around a declarator, and not one of parameters?
+opens_declarator :: () -> bool {
+    i := at + 1;
+    while tokens[i].kind == .NAME && names[tokens[i].id].word == .IGNORED { i += 1; }
+    t := tokens[i];
+    if t.kind == .PUNCT { return t.id == OP_STAR || t.id == OP_XOR || t.id == OP_OPEN; }
+    if t.kind != .NAME { return false; }
+    word := names[t.id].word;
+    return word == .ATTRIBUTE || word == .DECLSPEC || (word == .NONE && names[t.id].type == 0);
+}
+
+// The arrays and parameters after a declarator's name.
+suffixes :: (base: s32) -> s32 {
+    if failed() { return base; }
+    if next_is(OP_OPEN) { return parameters(base); }
+    if !next_is(OP_OPEN_INDEX) { return base; }
+    start := at;
+    skip_brackets();
+    end := at;
+    at = start + 1;
+    while next_word() == .IGNORED || next_word() == .STATIC { at += 1; }
+    count := 0;
+    if !next_is(OP_CLOSE_INDEX) {
+        v := conditional();
+        if v.kind == .INT && next_is(OP_CLOSE_INDEX) {
+            count = v.i;
+        } else if in_params == 0 {
+            fail("the size of an array is not a constant");
+        }
+    }
+    at = end;
+    inner := suffixes(base);
+    type := derived(.ARRAY, inner);
+    types[type].count = count;
+    return type;
+}
+
+// The procedure type with the parameters at at and this result.
+parameters :: (result: s32) -> s32 {
+    list: [..]Member;
+    variadic := false;
+    at += 1;
+    in_params += 1;
+    while !failed() && !next_is(OP_CLOSE) {
+        if next_is(OP_DOTS) {
+            at += 1;
+            variadic = true;
+            break;
+        }
+        s := specifiers();
+        m: Member;
+        m.bits = -1;
+        m.type = declarator(s.type, *m.name);
+        skip_attributes(*s.attributes);
+        if failed() { break; }
+        real := resolved(m.type);
+        if types[real].kind == .VOID { break; }
+        if types[real].kind == .ARRAY { m.type = derived(.POINTER, types[real].to); }
+        if types[real].kind == .PROC { m.type = derived(.POINTER, m.type); }
+        array_add(*list, m);
+        if !next_is(OP_COMMA) { break; }
+        at += 1;
+    }
+    in_params -= 1;
+    if !failed() { expect(OP_CLOSE, ")"); }
+    type := derived(.PROC, result);
+    types[type].variadic = variadic;
+    types[type].first = members.count;
+    types[type].members = list.count;
+    for i in 0..<list.count { array_add(*members, list[i]); }
+    return type;
+}
+
+// The struct, union or enum with the tag at at, or a new one.
+tagged :: (kind: Kind) -> s32 {
+    tag: s32 = 0;
+    if tokens[at].kind == .NAME && names[tokens[at].id].word == .NONE {
+        tag = tokens[at].id;
+        at += 1;
+        if names[tag].tag != 0 { return names[tag].tag; }
+    }
+    t: CType;
+    t.kind = kind;
+    t.tag = tag;
+    t.own = is_own(tokens[at]);
+    t.size = 4;
+    t.align = 4;
+    t.joy_align = 4;
+    t.signed = true;
+    type := add_type(t);
+    names[tag].tag = type;
+    names[0].tag = 0;
+    types[type].item = add_item(.TYPE, 0, type);
+    return type;
+}
+
+struct_specifier :: (kind: Kind) -> s32 {
+    at += 1;
+    a: Attributes;
+    skip_attributes(*a);
+    type := tagged(kind);
+    if !next_is(OP_OPEN_BLOCK) { return type; }
+    if types[type].complete {
+        skip_brackets();
+        return type;
+    }
+    pack := cast(s64) tokens[at].pack;
+    own := is_own(tokens[at]);
+    at += 1;
+    list: [..]Member;
+    while !failed() && !next_is(OP_CLOSE_BLOCK) { member(*list); }
+    if failed() { return type; }
+    at += 1;
+    skip_attributes(*a);
+    types[type].first = members.count;
+    types[type].members = list.count;
+    types[type].own = own;
+    for i in 0..<list.count { array_add(*members, list[i]); }
+    if list.count > 0 {         // one with no members has no size in C
+        types[type].complete = true;
+        layout(type, pack, a.packed, a.align);
+        show_struct(type);
+    }
+    types[type].item = add_item(.TYPE, 0, type);
+    return type;
+}
+
+// One declaration in a struct.
+member :: (list: *[..]Member) {
+    if next_is(OP_SEMICOLON) { at += 1; return; }
+    if next_word() == .STATIC_ASSERT { skip_external(); return; }
+    s := specifiers();
+    while !failed() {
+        m: Member;
+        m.bits = -1;
+        m.type = s.type;
+        if next_is(OP_SEMICOLON) {
+            // Only a struct or union with no tag has its members here.
+            t := types[s.type];
+            if is_struct(t.kind) && t.tag == 0 { array_add(list, m); }
+            at += 1;
+            return;
+        }
+        if !next_is(OP_COLON) { m.type = declarator(s.type, *m.name); }
+        if next_is(OP_COLON) {
+            at += 1;
+            v := conditional();
+            if v.kind != .INT || v.i < 0 || v.i > 64 { fail("the width of a bit field is not a constant"); return; }
+            m.bits = cast(s32) v.i;
+        }
+        a := s.attributes;
+        skip_attributes(*a);
+        if failed() { return; }
+        m.least = a.align;
+        real := types[resolved(m.type)];
+        size, align := size_of_type(m.type);
+        if size == 0 && real.kind != .ARRAY { fail(fmt.sprint("the size of the member % is not known", names[m.name].text)); return; }
+        array_add(list, m);
+        if next_is(OP_COMMA) { at += 1; continue; }
+        expect(OP_SEMICOLON, ";");
+        return;
+    }
+}
+
+enum_specifier :: () -> s32 {
+    at += 1;
+    a: Attributes;
+    skip_attributes(*a);
+    type := tagged(.ENUM);
+    if next_is(OP_COLON) {      // C23: enum name : type
+        at += 1;
+        s := specifiers();
+        base := types[resolved(s.type)];
+        types[type].size = base.size;
+        types[type].align = base.align;
+        types[type].joy_align = base.align;
+        types[type].signed = base.signed;
+    }
+    if !next_is(OP_OPEN_BLOCK) { return type; }
+    own := is_own(tokens[at]);
+    at += 1;
+    first := constants.count;
+    next := int_value(0, 4, false);
+    while !failed() && !next_is(OP_CLOSE_BLOCK) {
+        if tokens[at].kind != .NAME { fail("expected a name in an enum"); break; }
+        c: Constant;
+        c.name = tokens[at].id;
+        at += 1;
+        skip_attributes(*a);
+        if next_is(OP_ASSIGN) {
+            at += 1;
+            next = conditional();
+            if next.kind != .INT { fail(fmt.sprint("the value of % is not a constant", names[c.name].text)); break; }
+        }
+        c.value = next;
+        array_add(*constants, c);
+        names[c.name].constant = cast(s32) constants.count;
+        if next.i > 0x7FFFFFFF && types[type].size == 4 { types[type].signed = false; }
+        next = int_value(next.i + 1, 8, false);
+        if !next_is(OP_COMMA) { break; }
+        at += 1;
+    }
+    if failed() { return type; }
+    expect(OP_CLOSE_BLOCK, "}");
+    skip_attributes(*a);
+    types[type].complete = true;
+    types[type].own = own;
+    item := add_item(.ENUM, 0, type);
+    items[item].first = first;
+    items[item].count = constants.count - first;
+    types[type].item = item;
+    return type;
+}

@@ -1,0 +1,69 @@
+# C headers
+
+`joy bind` reads a C header and writes a Joy file with its declarations, so a Joy program can call the C library that the header belongs to. It needs no C compiler.
+
+## An example
+
+This makes `sqlite3.joy`, for the library `sqlite3.dll`:
+
+```text
+> joy bind sqlite3.h -o sqlite3/sqlite3.joy
+sqlite3/sqlite3.joy: 292 procedures, 45 types, 485 constants
+3 declarations and 1 macros are not in it; they are listed at its end
+```
+
+The folder `sqlite3` is now a module, and its names are those of C:
+
+```text
+sqlite :: #import "sqlite3";
+
+main :: () -> s64 {
+    db: *sqlite.sqlite3;
+    if sqlite.sqlite3_open(":memory:", *db) != sqlite.SQLITE_OK { return 1; }
+    print("SQLite %\n", sqlite.SQLITE_VERSION);
+    sqlite.sqlite3_close(db);
+    return 0;
+}
+```
+
+## Options
+
+| Option | What it does |
+|---|---|
+| `-o <file.joy>` | The file to write. Without it, that is the header's name with `.joy`, in the current folder. A file that `joy bind` did not make is never replaced. |
+| `--lib <name>` | The name of the library, as `#library` takes it. Without it, that is the name of the header. |
+| `-I <folder>` | A folder with files that the header includes. It may be given more than once. |
+| `-D <name>[=<value>]` | Defines a macro, as a C compiler does with this option. |
+| `--target <target>` | `windows-x64`, `linux-x64` or `macos-arm64`. Without it, that is this machine. |
+
+Some C types have another size on another system, such as `long`. So make one file for each system that you build for, and name them `<name>_windows.joy`, `<name>_linux.joy` and `<name>_macos.joy`: a build takes only the one for its target.
+
+`joy bind` knows the types of the C library's own headers, such as `stdint.h` and `stdio.h`. For other headers of a system, name their folders with `-I`. The headers of the Windows SDK also need `-D _MSC_VER=1940 -D _MSC_EXTENSIONS` and the `include` folder of Visual Studio.
+
+## What C becomes
+
+| In C | In Joy |
+|---|---|
+| `int`, `unsigned char`, `size_t`, `double` | `s32`, `u8`, `u64`, `f64` |
+| `char *`, `void *` | `*u8` |
+| A pointer to a procedure | A procedure type with `#c_abi` |
+| `struct` and `union` | The same, with every member in the same place. One with no name gets a name made from its member. |
+| A struct whose members the header does not give | A struct with the member `opaque`, for use through a pointer |
+| Bit fields | Integers `bits1`, `bits2` and so on, with a comment that says which bits are which |
+| A member of a packed struct that Joy cannot put there | An array of its bytes |
+| `enum` | A name for its integer type, and a constant for each value |
+| `#define` with a constant value | A constant |
+| `...` at the end of the parameters | `args: ..Any` |
+| A name that is a word of Joy, such as `in` | The name with `_` after it |
+
+- A text constant is a Joy string. To give one to a C procedure, write its `data`: `SDL_SetHint(sdl.SDL_HINT_APP_NAME.data, "My game")`. A text written in the call needs no `.data`.
+- The header's own files are the header and what it includes from its folder. From other files, the output has only the types that are used.
+
+## What is left out
+
+The end of the file lists what is not in it, with the reason:
+
+- variables of the library, and procedures whose code is in the header;
+- macros that are not constants, such as those with parameters;
+- procedures that take or give a value that Joy cannot pass as C does, such as a packed struct or a `long double` on Linux;
+- what needs a type that no file declares.

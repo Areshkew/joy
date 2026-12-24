@@ -1,0 +1,440 @@
+// c_expr: the value of a constant expression (C11 6.6), for #if, the size
+// of an array, a value of an enum and a macro that is one.
+
+ValueKind :: enum u8 { BAD; INT; FLOAT; STRING; STRUCT; }
+
+Value :: struct {
+    kind: ValueKind;
+    unsigned: bool;
+    size: u8;           // 4 or 8: of an INT, and of a FLOAT its type
+    hex: bool;          // written with 0x, so it is shown that way
+    i: s64;
+    f: f64;
+    text: string;       // of a STRING its bytes, of a STRUCT its Joy text
+    type: s32;          // of a value cast to a pointer that type
+}
+
+expr_in_if: bool;       // a name is 0 and there are no types
+
+// The value of the tokens of list, all of them; BAD when they are no
+// constant expression.
+constant_of :: (list: []Token, in_if: bool) -> Value {
+    old_tokens := tokens;
+    old_at := at;
+    old_in_if := expr_in_if;
+    old_fail := fail_text;
+    plain: [..]Token;
+    for i in 0..<list.count { array_add(*plain, list[i]); }
+    end: Token;
+    array_add(*plain, end);
+    tokens = plain;
+    at = 0;
+    expr_in_if = in_if;
+    v := conditional();
+    if tokens[at].kind != .END || fail_text.count > old_fail.count { v = bad(); }
+    tokens = old_tokens;
+    at = old_at;
+    expr_in_if = old_in_if;
+    fail_text = old_fail;
+    return v;
+}
+
+bad :: () -> Value {
+    v: Value;
+    return v;
+}
+
+int_value :: (i: s64, size: u8, unsigned: bool) -> Value {
+    v: Value;
+    v.kind = .INT;
+    v.size = size;
+    v.unsigned = unsigned;
+    v.i = i;
+    if size == 4 {
+        v.i = cast(s64) cast(s32) i;
+        if unsigned { v.i = cast(s64) cast(u32) i; }
+    }
+    return v;
+}
+
+// c ? a : b
+conditional :: () -> Value {
+    c := binary(1);
+    if !is_punct(tokens[at], OP_QUESTION) { return c; }
+    at += 1;
+    a := conditional();
+    if !is_punct(tokens[at], OP_COLON) { return bad(); }
+    at += 1;
+    b := conditional();
+    if c.kind != .INT { return bad(); }
+    if c.i != 0 { return a; }
+    return b;
+}
+
+// How strongly the binary operator id binds, 0 when it is none.
+strength :: (t: Token) -> s64 {
+    if t.kind != .PUNCT { return 0; }
+    switch t.id {
+    case OP_EITHER: return 1;
+    case OP_BOTH: return 2;
+    case OP_OR: return 3;
+    case OP_XOR: return 4;
+    case OP_AND: return 5;
+    case OP_EQUAL: return 6;
+    case OP_NOT_EQUAL: return 6;
+    case OP_LESS: return 7;
+    case OP_GREATER: return 7;
+    case OP_AT_MOST: return 7;
+    case OP_AT_LEAST: return 7;
+    case OP_LEFT: return 8;
+    case OP_RIGHT: return 8;
+    case OP_PLUS: return 9;
+    case OP_MINUS: return 9;
+    case OP_STAR: return 10;
+    case OP_SLASH: return 10;
+    case OP_PERCENT: return 10;
+    }
+    return 0;
+}
+
+// An expression of operators that bind at least as strongly as least.
+binary :: (least: s64) -> Value {
+    a := unary();
+    while true {
+        t := tokens[at];
+        s := strength(t);
+        if s < least || s == 0 { return a; }
+        at += 1;
+        b := binary(s + 1);
+        // The side of && and || that C does not run may be anything.
+        if t.id == OP_BOTH && a.kind == .INT && a.i == 0 { a = int_value(0, 4, false); continue; }
+        if t.id == OP_EITHER && a.kind == .INT && a.i != 0 { a = int_value(1, 4, false); continue; }
+        a = apply(t.id, a, b);
+    }
+    return a;
+}
+
+// The value of a op b.
+apply :: (op: s32, a: Value, b: Value) -> Value #wrap {
+    if a.kind == .FLOAT || b.kind == .FLOAT { return apply_float(op, a, b); }
+    if a.kind != .INT || b.kind != .INT { return bad(); }
+    size := a.size;
+    unsigned := a.unsigned;
+    if op != OP_LEFT && op != OP_RIGHT {
+        if b.size > size { size = b.size; unsigned = b.unsigned; }
+        else if b.size == size && b.unsigned { unsigned = true; }
+    }
+    x := int_value(a.i, size, unsigned).i;
+    y := int_value(b.i, size, unsigned).i;
+    less := x < y;
+    if unsigned { less = cast(u64) x < cast(u64) y; }
+    hex := a.hex || b.hex;
+    r: s64 = 0;
+    switch op {
+    case OP_EITHER: return truth(x != 0 || y != 0);
+    case OP_BOTH: return truth(x != 0 && y != 0);
+    case OP_EQUAL: return truth(x == y);
+    case OP_NOT_EQUAL: return truth(x != y);
+    case OP_LESS: return truth(less);
+    case OP_AT_LEAST: return truth(!less);
+    case OP_GREATER: return truth(!less && x != y);
+    case OP_AT_MOST: return truth(less || x == y);
+    case OP_OR: r = x | y;
+    case OP_XOR: r = x ^ y;
+    case OP_AND: r = x & y;
+    case OP_PLUS: r = x + y;
+    case OP_MINUS: r = x - y;
+    case OP_STAR: r = x * y;
+    case OP_LEFT:
+        if b.i < 0 || b.i > 63 { return bad(); }
+        r = x << b.i;
+    case OP_RIGHT:
+        if b.i < 0 || b.i > 63 { return bad(); }
+        r = x >> b.i;
+        if unsigned { r = cast(s64) (cast(u64) x >> b.i); }
+    case OP_SLASH:
+        if y == 0 || y == -1 { return bad(); }
+        r = x / y;
+        if unsigned { r = cast(s64) (cast(u64) x / cast(u64) y); }
+    case OP_PERCENT:
+        if y == 0 || y == -1 { return bad(); }
+        r = x % y;
+        if unsigned { r = cast(s64) (cast(u64) x % cast(u64) y); }
+    }
+    v := int_value(r, size, unsigned);
+    v.hex = hex;
+    return v;
+}
+
+truth :: (b: bool) -> Value {
+    if b { return int_value(1, 4, false); }
+    return int_value(0, 4, false);
+}
+
+float_value :: (f: f64, size: u8) -> Value {
+    v: Value;
+    v.kind = .FLOAT;
+    v.size = size;
+    v.f = f;
+    return v;
+}
+
+// An INT or FLOAT as an f64.
+as_float :: (v: Value) -> f64 {
+    if v.kind == .FLOAT { return v.f; }
+    if v.unsigned { return cast(f64) cast(u64) v.i; }
+    return cast(f64) v.i;
+}
+
+apply_float :: (op: s32, a: Value, b: Value) -> Value {
+    if (a.kind != .INT && a.kind != .FLOAT) || (b.kind != .INT && b.kind != .FLOAT) { return bad(); }
+    x := as_float(a);
+    y := as_float(b);
+    size: u8 = 4;
+    if (a.kind == .FLOAT && a.size == 8) || (b.kind == .FLOAT && b.size == 8) { size = 8; }
+    r := 0.0;
+    switch op {
+    case OP_PLUS: r = x + y;
+    case OP_MINUS: r = x - y;
+    case OP_STAR: r = x * y;
+    case OP_SLASH: r = x / y;
+    case OP_LESS: return truth(x < y);
+    case OP_GREATER: return truth(x > y);
+    case OP_AT_MOST: return truth(x <= y);
+    case OP_AT_LEAST: return truth(x >= y);
+    case OP_EQUAL: return truth(x == y);
+    case OP_NOT_EQUAL: return truth(x != y);
+    case: return bad();
+    }
+    if size == 4 { r = cast(f64) cast(f32) r; }
+    return float_value(r, size);
+}
+
+unary :: () -> Value #wrap {
+    t := tokens[at];
+    if t.kind == .PUNCT {
+        if t.id == OP_PLUS || t.id == OP_MINUS || t.id == OP_TILDE || t.id == OP_NOT {
+            at += 1;
+            v := unary();
+            if v.kind == .FLOAT && t.id == OP_MINUS { return float_value(-v.f, v.size); }
+            if v.kind == .FLOAT && t.id == OP_PLUS { return v; }
+            if v.kind != .INT { return bad(); }
+            if t.id == OP_NOT { return truth(v.i == 0); }
+            r := v;
+            if t.id == OP_MINUS { r = int_value(0 - v.i, v.size, v.unsigned); }
+            if t.id == OP_TILDE { r = int_value(~v.i, v.size, v.unsigned); }
+            r.hex = v.hex && t.id != OP_MINUS;
+            return r;
+        }
+        if t.id == OP_OPEN { return in_parentheses(); }
+        return bad();
+    }
+    if t.kind == .NAME && !expr_in_if {
+        word := names[t.id].word;
+        if word == .SIZEOF || word == .ALIGNOF { return size_value(word); }
+    }
+    return primary();
+}
+
+// "( e )", or "(T) e", or "(T){ ... }".
+in_parentheses :: () -> Value {
+    at += 1;
+    if expr_in_if || !starts_type(tokens[at]) {
+        v := conditional();
+        if !is_punct(tokens[at], OP_CLOSE) { return bad(); }
+        at += 1;
+        return v;
+    }
+    type := type_name();
+    if !is_punct(tokens[at], OP_CLOSE) || fail_text.count > 0 { return bad(); }
+    at += 1;
+    if is_punct(tokens[at], OP_OPEN_BLOCK) { return struct_value(type); }
+    return cast_value(type, unary());
+}
+
+// v cast to type.
+cast_value :: (type: s32, v: Value) -> Value {
+    real := resolved(type);
+    c := types[real];
+    if c.kind == .POINTER && v.kind == .INT {
+        v.type = type;
+        v.size = 8;
+        v.unsigned = false;
+        return v;
+    }
+    if c.kind == .FLOAT && (v.kind == .INT || v.kind == .FLOAT) {
+        f := as_float(v);
+        if c.size == 4 { f = cast(f64) cast(f32) f; }
+        return float_value(f, cast(u8) c.size);
+    }
+    if c.kind != .INT && c.kind != .ENUM && c.kind != .BOOL { return bad(); }
+    i := v.i;
+    if v.kind == .FLOAT {
+        if v.f > 9.0e18 || v.f < -9.0e18 { return bad(); }
+        i = cast(s64) v.f;
+    } else if v.kind != .INT {
+        return bad();
+    }
+    if c.kind == .BOOL { return truth(i != 0); }
+    bits := c.size * 8;
+    if bits < 64 {
+        i = i & ((cast(s64) 1 << bits) - 1);
+        if c.signed && (i >> (bits - 1)) != 0 { i = i - (cast(s64) 1 << bits); }
+    }
+    size: u8 = 4;
+    if c.size == 8 { size = 8; }
+    r := int_value(i, size, !c.signed && c.size >= 4);
+    r.hex = v.hex;
+    return r;
+}
+
+// sizeof and _Alignof of a type, and sizeof of a string.
+size_value :: (word: Word) -> Value {
+    at += 1;
+    if tokens[at].kind == .STRING {
+        v := primary();
+        return int_value(v.text.count + 1, 8, true);
+    }
+    if !is_punct(tokens[at], OP_OPEN) || !starts_type(tokens[at + 1]) { return bad(); }
+    at += 1;
+    type := type_name();
+    if !is_punct(tokens[at], OP_CLOSE) || fail_text.count > 0 { return bad(); }
+    at += 1;
+    size, align := size_of_type(type);
+    if size <= 0 { return bad(); }
+    if word == .ALIGNOF { return int_value(align, 8, true); }
+    return int_value(size, 8, true);
+}
+
+// A number, a character, strings one after the other, or a name.
+primary :: () -> Value {
+    t := tokens[at];
+    if t.kind == .END { return bad(); }
+    at += 1;
+    if t.kind == .NUMBER { return number_value(t.text); }
+    if t.kind == .CHAR {
+        text, ok := literal_bytes(t.text);
+        if !ok || text.count != 1 { return bad(); }
+        return int_value(cast(s64) text[0], 4, false);
+    }
+    if t.kind == .STRING {
+        b: str.Builder;
+        at -= 1;
+        while tokens[at].kind == .STRING {
+            text, ok := literal_bytes(tokens[at].text);
+            if !ok { return bad(); }
+            str.append(*b, text);
+            at += 1;
+        }
+        v: Value;
+        v.kind = .STRING;
+        v.text = str.to_string(*b);
+        return v;
+    }
+    if t.kind == .NAME {
+        if expr_in_if { return int_value(0, 8, false); }
+        n := names[t.id];
+        if n.constant > 0 { return constants[n.constant - 1].value; }
+        if str.equal(t.text, "true") { return int_value(1, 4, false); }
+        if str.equal(t.text, "false") { return int_value(0, 4, false); }
+    }
+    return bad();
+}
+
+// The value of a number of C with its suffix.
+number_value :: (text: string) -> Value #wrap {
+    base := 10;
+    i := 0;
+    if text.count > 2 && text[0] == #char "0" && (text[1] == #char "x" || text[1] == #char "X") { base = 16; i = 2; }
+    else if text.count > 2 && text[0] == #char "0" && (text[1] == #char "b" || text[1] == #char "B") { base = 2; i = 2; }
+    else if text.count > 1 && text[0] == #char "0" && is_digit(text[1]) { base = 8; }
+    is_float := str.find_byte(text, #char ".") >= 0;
+    if base == 10 || base == 8 { is_float = is_float || str.find_byte(text, #char "e") >= 0 || str.find_byte(text, #char "E") >= 0; }
+    if base == 16 { is_float = is_float || str.find_byte(text, #char "p") >= 0; }
+    if is_float || expr_in_if && base != 16 && is_float { return float_number(text, base); }
+    value: u64 = 0;
+    while i < text.count {
+        d := cast(u64) str.digit_value(text[i]);
+        if d >= cast(u64) base { break; }
+        value = value * cast(u64) base + d;
+        i += 1;
+    }
+    unsigned := false;
+    longs := 0;
+    while i < text.count {
+        c := text[i];
+        if c == #char "u" || c == #char "U" { unsigned = true; }
+        else if c == #char "l" || c == #char "L" { longs += 1; }
+        else if str.equal(text[i..<text.count], "i64") { longs = 2; break; }
+        else { return bad(); }
+        i += 1;
+    }
+    size: u8 = 8;
+    if !expr_in_if && (longs == 0 || (longs == 1 && long_size == 4)) {
+        if value <= 0x7FFFFFFF { size = 4; }
+        if value <= 0xFFFFFFFF && (unsigned || base != 10) {
+            size = 4;
+            if value > 0x7FFFFFFF { unsigned = true; }
+        }
+    }
+    if value > 0x7FFFFFFFFFFFFFFF { unsigned = true; }
+    v := int_value(cast(s64) value, size, unsigned);
+    v.hex = base == 16;
+    return v;
+}
+
+// A number with a point or an exponent.
+float_number :: (text: string, base: s64) -> Value {
+    if base == 16 { return bad(); }
+    n := text.count;
+    size: u8 = 8;
+    last := text[n - 1];
+    if last == #char "f" || last == #char "F" { size = 4; n -= 1; }
+    if last == #char "l" || last == #char "L" { n -= 1; }
+    f, ok := str.to_f64(text[0..<n]);
+    if !ok { return bad(); }
+    if size == 8 { return float_value(f, size); }
+    v := float_value(cast(f64) cast(f32) f, size);
+    point := str.find_byte(text, #char ".");
+    if point > 0 && is_digit(text[point + 1]) { v.text = text[0..<n]; }     // as Joy writes it too
+    return v;
+}
+
+// The bytes of a string or character of C; false for one of wide
+// characters and for an escape that is not one of C.
+literal_bytes :: (text: string) -> string, bool {
+    b: str.Builder;
+    i := 1;
+    if str.starts_with(text, "u8") { i = 3; }
+    else if text[0] == #char "L" || text[0] == #char "u" || text[0] == #char "U" { return "", false; }
+    while i < text.count - 1 {
+        c := text[i];
+        i += 1;
+        if c != #char "\\" {
+            str.append_byte(*b, c);
+            continue;
+        }
+        c = text[i];
+        i += 1;
+        k := str.find_byte("abfnrtv\\'\"?", c);
+        if k >= 0 {
+            codes := "\x07\x08\x0C\n\r\t\x0B\\'\"?";
+            str.append_byte(*b, codes[k]);
+            continue;
+        }
+        value := 0;
+        base := 8;
+        digits := 3;
+        if c == #char "x" { base = 16; digits = 2; } else { i -= 1; }
+        start := i;
+        while i < text.count - 1 && i < start + digits {
+            d := str.digit_value(text[i]);
+            if d < 0 || d >= base { break; }
+            value = value * base + d;
+            i += 1;
+        }
+        if i == start { return "", false; }
+        str.append_byte(*b, cast(u8) value);
+    }
+    return str.to_string(*b), true;
+}

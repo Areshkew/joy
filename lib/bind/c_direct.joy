@@ -1,0 +1,343 @@
+// c_direct: the directives of the preprocessor (C11 6.10).
+
+// Does the directive whose "#" is hash, in the file that is read. first
+// is true when nothing stands before it.
+directive :: (hash: Token, first: bool) {
+    r := *sources[sources.count - 1].reader;
+    t := lex(r, true);
+    if t.kind == .LINE_END || t.kind == .END { return; }
+    word := t.text;
+    if str.equal(word, "define") { define(r); }
+    else if str.equal(word, "undef") { undefine(r); }
+    else if str.equal(word, "include") || str.equal(word, "include_next") || str.equal(word, "import") { include(hash); }
+    else if str.equal(word, "if") || str.equal(word, "ifdef") || str.equal(word, "ifndef") {
+        c: Condition;
+        c.source = sources.count;
+        if first && str.equal(word, "ifndef") {
+            ahead := r.*;
+            c.guard = lex(*ahead, true).id;
+        }
+        array_add(*conditions, c);
+        choose_group(hash, word);
+    }
+    else if str.equal(word, "elif") || str.equal(word, "elifdef") || str.equal(word, "elifndef") || str.equal(word, "else") {
+        if !in_condition() { stop(hash, fmt.sprint("#% has no #if", word)); return; }
+        rest_of_line(r);
+        conditions[conditions.count - 1].guard = 0;
+        skip_group();       // an earlier group of this #if was read
+    }
+    else if str.equal(word, "endif") {
+        if !in_condition() { stop(hash, "#endif has no #if"); return; }
+        guard := conditions[conditions.count - 1].guard;
+        array_remove(*conditions, conditions.count - 1);
+        rest_of_line(r);
+        if guard != 0 {
+            ahead := r.*;
+            if lex(*ahead, false).kind == .END { files[r.file].guard = guard; }
+        }
+    }
+    else if str.equal(word, "pragma") { pragma(rest_of_line(r)); }
+    else if str.equal(word, "error") {
+        text := "";
+        list := rest_of_line(r);
+        if list.count > 0 { text = text_of(list); }
+        stop(hash, fmt.sprint("#error %", text));
+    }
+    else { rest_of_line(r); }
+}
+
+// Is there an #if of the file that is read that has no #endif yet?
+in_condition :: () -> bool {
+    return conditions.count > 0 && conditions[conditions.count - 1].source == sources.count;
+}
+
+// The tokens up to the line end.
+rest_of_line :: (r: *Reader) -> []Token {
+    list: [..]Token;
+    while true {
+        t := lex(r, true);
+        if t.kind == .LINE_END || t.kind == .END { break; }
+        array_add(*list, t);
+    }
+    return list;
+}
+
+// The tokens as a text, with a space where they had white space.
+text_of :: (list: []Token) -> string {
+    b: str.Builder;
+    for i in 0..<list.count {
+        if i > 0 && list[i].space { str.append(*b, " "); }
+        str.append(*b, list[i].text);
+    }
+    return str.to_string(*b);
+}
+
+define :: (r: *Reader) {
+    name := lex(r, true);
+    if name.kind != .NAME {
+        rest_of_line(r);
+        return;
+    }
+    list := rest_of_line(r);
+    m: Macro;
+    m.name = name.id;
+    m.line = name.line;
+    m.own = files[r.file].own;
+    m.order = tokens.count;
+    start := 0;
+    if list.count > 0 && is_punct(list[0], OP_OPEN) && !list[0].space {
+        m.has_params = true;
+        start = 1;
+        params: [..]s32;
+        while start < list.count && !is_punct(list[start], OP_CLOSE) {
+            t := list[start];
+            if t.kind == .NAME { array_add(*params, t.id); }
+            if is_punct(t, OP_DOTS) {
+                m.variadic = true;      // "...", or "name..." of GNU C
+                if start == 1 || is_punct(list[start - 1], OP_COMMA) { array_add(*params, name_of("__VA_ARGS__")); }
+            }
+            start += 1;
+        }
+        start += 1;
+        m.params = cast(s32) params.count;
+        for i in start..<list.count {
+            if list[i].kind != .NAME { continue; }
+            for k in 0..<params.count {
+                if params[k] == list[i].id { list[i].param = cast(s16) (k + 1); }
+            }
+        }
+    }
+    if start < list.count { m.body = list[start..<list.count]; }
+    array_add(*macros, m);
+    names[name.id].macro = cast(s32) macros.count;
+}
+
+undefine :: (r: *Reader) {
+    name := lex(r, true);
+    if name.kind == .NAME { names[name.id].macro = 0; }
+    rest_of_line(r);
+}
+
+// Reads the groups of the #if at hash up to the one that is used, whose
+// first directive is word with its condition still to be read.
+choose_group :: (hash: Token, word: string) {
+    r := *sources[sources.count - 1].reader;
+    list := rest_of_line(r);
+    value := true;
+    if str.equal(word, "ifdef") || str.equal(word, "elifdef") {
+        value = list.count > 0 && is_defined(list[0]);
+    } else if str.equal(word, "ifndef") || str.equal(word, "elifndef") {
+        value = list.count > 0 && !is_defined(list[0]);
+    } else if !str.equal(word, "else") {
+        value = condition_value(hash, list);
+    }
+    if stop_text.count > 0 { return; }
+    if value {
+        conditions[conditions.count - 1].taken = true;
+        return;
+    }
+    skip_group();
+}
+
+is_defined :: (t: Token) -> bool { return t.kind == .NAME && names[t.id].macro > 0; }
+
+// Skips lines up to the #elif, #else or #endif of the innermost #if, and
+// goes on with its next group when none was used yet.
+skip_group :: () {
+    r := *sources[sources.count - 1].reader;
+    depth := 0;
+    while true {
+        t := next_directive(r);
+        if t.kind == .END { return; }
+        word := t.text;
+        if str.starts_with(word, "if") {
+            depth += 1;
+        } else if str.equal(word, "endif") {
+            if depth == 0 {
+                rest_of_line(r);
+                array_remove(*conditions, conditions.count - 1);
+                return;
+            }
+            depth -= 1;
+        } else if depth == 0 && str.starts_with(word, "el") && !conditions[conditions.count - 1].taken {
+            choose_group(t, word);
+            return;
+        }
+    }
+}
+
+// The word of the next directive of r, in lines that are skipped. Only
+// comments and line starts are looked at.
+next_directive :: (r: *Reader) -> Token {
+    p := r.text.data;
+    i := r.pos;
+    fresh := false;
+    none: Token;
+    while i + 1 < r.text.count {
+        c := p[i];
+        if c == 10 {
+            r.line += 1;
+            fresh = true;
+        } else if c == #char "/" && p[i + 1] == #char "*" {
+            i = skip_comment(r, i);
+            continue;
+        } else if c == #char "/" && p[i + 1] == #char "/" {
+            while p[i] != 10 { i += 1; }
+            continue;
+        } else if c == #char "#" && fresh {
+            r.pos = i + 1;
+            t := lex(r, true);
+            i = r.pos;
+            fresh = false;
+            if t.kind == .NAME { return t; }
+            continue;
+        } else if c == #char "\"" {
+            fresh = false;
+            i += 1;
+            while p[i] != #char "\"" && p[i] != 10 {
+                if p[i] == #char "\\" && p[i + 1] != 10 { i += 1; }
+                i += 1;
+            }
+            if p[i] == 10 { continue; }
+        } else if c != 32 && c != 9 && c != 13 {
+            fresh = false;
+        }
+        i += 1;
+    }
+    r.pos = i;
+    return none;
+}
+
+// The value of the condition of an #if or #elif.
+condition_value :: (hash: Token, list: []Token) -> bool {
+    // "defined" is worked out before macros are used.
+    plain: [..]Token;
+    i := 0;
+    while i < list.count {
+        t := list[i];
+        if t.kind != .NAME || names[t.id].word != .DEFINED {
+            array_add(*plain, t);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i < list.count && is_punct(list[i], OP_OPEN) { i += 1; }
+        value: s32 = 0;
+        if i < list.count && is_defined(list[i]) { value = 1; }
+        array_add(*plain, number_token(t, value));
+        i += 1;
+        if i < list.count && is_punct(list[i], OP_CLOSE) && i >= 2 && is_punct(list[i - 2], OP_OPEN) { i += 1; }
+    }
+    v := constant_of(expand_list(plain), true);
+    if v.kind != .INT {
+        stop(hash, fmt.sprint("the condition is not a constant: %", text_of(list)));
+        return false;
+    }
+    return v.i != 0;
+}
+
+// #pragma once and #pragma pack.
+pragma :: (list: []Token) {
+    if list.count == 0 { return; }
+    r := *sources[sources.count - 1].reader;
+    if str.equal(list[0].text, "once") { files[r.file].once = true; }
+    if str.equal(list[0].text, "pack") { pragma_pack(list[1..<list.count]); }
+}
+
+// The "( ... )" of a #pragma pack.
+pragma_pack :: (list: []Token) {
+    if list.count <= 2 { pack_now = 0; }
+    for i in 0..<list.count {
+        t := list[i];
+        if str.equal(t.text, "push") { array_add(*packs, pack_now); }
+        if str.equal(t.text, "pop") && packs.count > 0 {
+            pack_now = packs[packs.count - 1];
+            array_remove(*packs, packs.count - 1);
+        }
+        if t.kind == .NUMBER {
+            n, ok := str.to_int(t.text);
+            if ok && n >= 0 && n <= 16 { pack_now = cast(u8) n; }
+        }
+    }
+}
+
+// #include: the file is read next.
+include :: (hash: Token) {
+    r := *sources[sources.count - 1].reader;
+    from := r.file;
+    list := rest_of_line(r);
+    if list.count > 0 && list[0].kind == .NAME { list = expand_list(list); }
+    if list.count == 0 { return; }
+    text := text_of(list);
+    system := text[0] == #char "<";
+    end := str.find_from(text, ">", 1);
+    if !system { end = str.find_from(text, "\"", 1); }
+    if end < 0 {
+        stop(hash, "expected a file name after #include");
+        return;
+    }
+    name := text[1..<end];
+    index := find_file(name, from, system);
+    if index < 0 {
+        for i in 0..<missing.count {
+            if str.equal(missing[i], name) { return; }
+        }
+        array_add(*missing, name);
+        return;
+    }
+    if files[index].once || names[files[index].guard].macro > 0 { return; }
+    if sources.count > 200 {
+        stop(hash, "the files include each other without end");
+        return;
+    }
+    if files[index].known { files[index].once = true; }
+    push_file(index);
+}
+
+// The index of the file that #include name in file from means: next to
+// that file, in the folders of -I, or one that bind knows; else -1.
+find_file :: (name: string, from: s32, system: bool) -> s64 {
+    if !system && !files[from].known {
+        index := open_file(both(folder_of(files[from].path), name));
+        if index >= 0 {
+            if !files[index].placed { files[index].own = in_own_folder(files[index].path); }
+            files[index].placed = true;
+            return index;
+        }
+    }
+    for i in 0..<folders.count {
+        path := fmt.sprint("%/%", folders[i], name);
+        index := open_file(path);
+        if index >= 0 {
+            // Not when -I names the header's folder or one below it: that
+            // may be the folder of all the system's headers.
+            if !files[index].placed { files[index].own = in_own_folder(path) && !in_own_folder(fmt.sprint("%/", folders[i])); }
+            files[index].placed = true;
+            return index;
+        }
+    }
+    return known_file(name);
+}
+
+// Is the file at path in the folder of the header, or below it?
+in_own_folder :: (path: string) -> bool { return str.starts_with(full_folder(path), full_folder(files[0].path)); }
+
+// The folder of path from the root, with "/" between names and at the end,
+// and no "." and "..".
+full_folder :: (path: string) -> string {
+    whole := str.replace(os.join(os.current_directory(), folder_of(path)), "\\", "/");
+    parts: [..]string;
+    for part in str.split(whole, "/") {
+        if part.count == 0 || str.equal(part, ".") { continue; }
+        if str.equal(part, "..") && parts.count > 0 { array_remove(*parts, parts.count - 1); continue; }
+        array_add(*parts, part);
+    }
+    return fmt.sprint("%/", str.join(parts, "/"));
+}
+
+// The folder of path with the "/" after it, "" when path has none.
+folder_of :: (path: string) -> string {
+    n := path.count;
+    while n > 0 && path[n - 1] != #char "/" && path[n - 1] != #char "\\" { n -= 1; }
+    return path[0..<n];
+}

@@ -1,0 +1,328 @@
+// Tests of "joy bind" (lib/bind), which makes Joy declarations from a C
+// header. For each header NNN_name.h of this folder and each target:
+//
+//   - what "joy bind" writes must be NNN_name.<system>.out, or NNN_name.out
+//     when there is no such file; TARGET stands for the target in it;
+//   - "joy check --dll" must accept what it writes;
+//   - with LLVM's clang, the size of each struct of the output and the place
+//     of each member must be those of clang for the target.
+//
+// A first line "// args: ..." of the header gives more options, and a line
+// "// clang: no" says that clang does not take it. For a name
+// from 101 on the header has an error: the exit code must be 1, and
+// NNN_name.out has the message. NNN_name.use.joy is a program that imports
+// what was made for this machine as "c": it is run by "joy run" and as an
+// .exe, and must write NNN_name.use.out. The line "// lib: windows=..." of
+// its header names the library.
+//
+// Usage: joy run tests/bind/run_bind.joy [--joyc build/joyc/joyc.exe] [--clang <path>] [--record] [name ...]
+//        joy run tests/bind/run_bind.joy [--joyc ..] [--clang ..] --header <path> [option of joy bind ...]
+// --record writes the .out files. --header checks one header of another
+// folder against clang, which finds its #include files with the same -I.
+// Work files go to tests/work/bind/.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+map :: #import "std/map";
+
+SYSTEMS :: 3;
+CLANG :: "C:\\Program Files\\LLVM\\bin\\clang.exe";
+
+joyc: string;
+clang: string;
+folder: string;
+work_root: string;
+record: bool;
+checked: s64;       // structs compared with clang
+words: map.Map(string, s64);
+
+system_of :: (i: s64) -> kit.System {
+    if i == 0 { return .WINDOWS; }
+    if i == 1 { return .LINUX; }
+    return .MACOS;
+}
+
+system_word :: (i: s64) -> string {
+    if i == 0 { return "windows"; }
+    if i == 1 { return "linux"; }
+    return "macos";
+}
+
+clang_target :: (i: s64) -> string {
+    if i == 0 { return "--target=x86_64-pc-windows-msvc"; }
+    if i == 1 { return "--target=x86_64-linux-gnu"; }
+    return "--target=arm64-apple-macos11";
+}
+
+// The rest of the line of text that starts with mark, "" without one.
+line_after :: (text: string, mark: string) -> string {
+    for line in kit.lines(text) {
+        if str.starts_with(line, mark) { return line[mark.count..<line.count]; }
+    }
+    return "";
+}
+
+head :: (text: string) -> string {
+    if text.count > 1500 { return text[0..<1500]; }
+    return text;
+}
+
+// Runs "joy bind" on header in directory for system i.
+bind :: (header: string, directory: string, output: string, i: s64, options: []string) -> os.ProcessResult {
+    w := kit.words(joyc, "bind", header, "-o", output, "--target", kit.target_name(system_of(i)));
+    for o in options { array_add(*w, o); }
+    return kit.run(w, directory);
+}
+
+// Is what was written the text of the .out file? "" when it is.
+compare :: (name: string, i: s64, text: string) -> string {
+    general := kit.path(folder, fmt.sprint("%.out", name));
+    special := kit.path(folder, fmt.sprint("%.%.out", name, system_word(i)));
+    if record {
+        if i == 0 || !os.exists(general) { kit.write(general, text); return ""; }
+        if !str.equal(kit.read(general), text) { kit.write(special, text); }
+        return "";
+    }
+    path := general;
+    if os.exists(special) { path = special; }
+    if !os.exists(path) { return fmt.sprint("there is no %", path); }
+    if str.equal(kit.unix_lines(kit.read(path)), text) { return ""; }
+    want := kit.lines(kit.read(path));
+    have := kit.lines(text);
+    for k in 0..<have.count {
+        if k >= want.count || !str.equal(want[k], have[k]) {
+            expected := "the end";
+            if k < want.count { expected = want[k]; }
+            return fmt.sprint("line %: expected %\n            got %", k + 1, expected, have[k]);
+        }
+    }
+    return "the output ends too early";
+}
+
+// Checks that the file output is Joy, and its structs with clang. header
+// and options are those of "joy bind".
+check_output :: (output: string, header: string, i: s64, options: []string) -> string {
+    target := kit.target_name(system_of(i));
+    r := kit.run(kit.words(joyc, "check", "--dll", "--target", target, output));
+    if r.exit_code != 0 || r.output.count > 0 { return fmt.sprint("joy check: % %", head(r.output), head(r.errors)); }
+    if clang.count == 0 || str.contains(kit.read(header), "// clang: no\n") { return ""; }
+    options_c := kit.words(clang, clang_target(i), "-ffreestanding", "-w");
+    for o in options {
+        if str.starts_with(o, "-I") || str.starts_with(o, "-D") || !str.starts_with(o, "-") { array_add(*options_c, o); }
+    }
+    read_words(c_text(options_c, header));
+    list, error := struct_places(output, target);
+    if error.count > 0 { return error; }
+    b: str.Builder;
+    fmt.bprint(*b, "#include \"%\"\n#include <stddef.h>\n", kit.replace(header, "\\", "/"));
+    name := "";
+    for line in kit.lines(list) {
+        parts := str.split(line, " ");
+        if parts.count < 3 { continue; }
+        if str.equal(parts[0], "S") {
+            name = c_name(parts[1]);
+            if name.count == 0 { continue; }
+            checked += 1;
+            fmt.bprint(*b, "_Static_assert(sizeof(%) == %, \"the size of %\");\n", name, parts[2], name);
+        } else if name.count > 0 {
+            member := c_member(parts[1]);
+            if member.count == 0 { continue; }
+            fmt.bprint(*b, "_Static_assert(offsetof(%, %) == %, \"the place of %.%\");\n", name, member, parts[2], name, member);
+        }
+    }
+    c_file := fmt.sprint("%.c", output);
+    kit.write(c_file, str.to_string(*b));
+    array_add(*options_c, "-fsyntax-only");
+    array_add(*options_c, c_file);
+    r = kit.run(options_c);
+    if r.exit_code != 0 { return fmt.sprint("clang: %", head(r.errors)); }
+    return "";
+}
+
+// The header as clang sees it after the preprocessor.
+c_text :: (options: []string, header: string) -> string {
+    w: [..]string;
+    for o in options { array_add(*w, o); }
+    array_add(*w, "-E");
+    array_add(*w, "-P");
+    array_add(*w, header);
+    return kit.run(w).output;
+}
+
+// "S name size" for each struct of the output, and "M name place" for each
+// of its members, as joyc has them for the target.
+struct_places :: (output: string, target: string) -> string, string {
+    b: str.Builder;
+    fmt.bprint(*b, "#load \"%\";\n#run show_all();\nshow :: (name: string, t: Type) {\n", os.base_name(output));
+    str.append(*b, "    info := type_info(t);\n    print(\"S % %\\n\", name, info.size);\n");
+    str.append(*b, "    for i in 0..<info.fields.count { print(\"M % %\\n\", info.fields[i].name, info.fields[i].offset); }\n}\nshow_all :: () {\n");
+    re := kit.regex("^(\\w+) :: (struct|union) \\{$", kit.MULTILINE);
+    text := kit.read(output);
+    for m in kit.find_all(re, text) {
+        name := kit.group(m, text, 1);
+        fmt.bprint(*b, "    show(\"%\", %);\n", name, name);
+    }
+    str.append(*b, "}\n");
+    path := fmt.sprint("%.places.joy", output);
+    kit.write(path, str.to_string(*b));
+    r := kit.run(kit.words(joyc, "check", "--dll", "--target", target, path));
+    if r.exit_code != 0 { return "", fmt.sprint("the places: % %", head(r.output), head(r.errors)); }
+    return r.output, "";
+}
+
+// The words of the header as clang sees it: 1 for one that stands
+// somewhere, 2 after "struct", 3 after "union", 4 between "}" and ";".
+read_words :: (text: string) {
+    map.reset(*words);
+    before := "";
+    closed := false;    // the last token was a "}"
+    i := 0;
+    while i < text.count {
+        c := text[i];
+        start := i;
+        while i < text.count && is_word(text[i]) { i += 1; }
+        if i == start {
+            if !str.is_space(c) {
+                closed = c == #char "}";
+                before = "";
+            }
+            i += 1;
+            continue;
+        }
+        word := text[start..<i];
+        old, found := map.get(*words, word);
+        kind := 1;
+        if closed && i < text.count && text[i] == #char ";" { kind = 4; }
+        if str.equal(before, "struct") { kind = 2; }
+        if str.equal(before, "union") { kind = 3; }
+        if !found || (kind > old && old != 4) { map.put(*words, word, kind); }
+        before = word;
+        closed = false;
+    }
+}
+
+is_word :: (c: u8) -> bool { return (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z") || (c >= #char "0" && c <= #char "9") || c == #char "_"; }
+
+// The type of C with this name in the output, "" for one that bind named.
+c_name :: (name: string) -> string {
+    plain := name;
+    if str.starts_with(name, "struct_") { plain = name[7..<name.count]; }
+    kind, found := map.get(*words, plain);
+    if !found { return ""; }
+    if kind == 4 && plain.count < name.count { kind = 2; }
+    if kind == 2 { return fmt.sprint("struct %", plain); }
+    if kind == 3 { return fmt.sprint("union %", plain); }
+    return plain;
+}
+
+// The member of C with this name in the output, "" for one that bind added.
+c_member :: (name: string) -> string {
+    if map.has(*words, name) { return name; }
+    if str.ends_with(name, "_") { return name[0..<name.count - 1]; }
+    return "";
+}
+
+// Tests header name for system i.
+check_header :: (name: string, i: s64) -> string {
+    work := kit.path(work_root, system_word(i));
+    kit.make_dirs(work);
+    text := kit.read(kit.path(folder, fmt.sprint("%.h", name)));
+    options: [..]string;
+    args := str.trim(line_after(text, "// args: "));
+    if args.count > 0 {
+        for word in str.split(args, " ") { array_add(*options, word); }
+    }
+    header := fmt.sprint("%.h", name);
+    output := kit.path(work, fmt.sprint("%.joy", name));
+    if os.exists(output) { os.delete_file(output); }
+    r := bind(header, folder, output, i, options);
+    if str.compare(name, "101") >= 0 {
+        if r.exit_code != 1 { return fmt.sprint("exit code %, expected 1: %", r.exit_code, head(r.output)); }
+        return compare(name, i, kit.unix_lines(r.errors));
+    }
+    if r.exit_code != 0 { return fmt.sprint("exit code %: %", r.exit_code, head(r.errors)); }
+    made := kit.replace(kit.read(output), kit.target_name(system_of(i)), "TARGET");
+    why := compare(name, i, made);
+    if why.count > 0 { return why; }
+    for k in 0..<options.count {
+        if str.equal(options[k], "outside") { options[k] = kit.path(folder, "outside"); }
+    }
+    return check_output(output, kit.path(folder, header), i, options);
+}
+
+// Runs the program name.use.joy with what is made of name.h.
+check_use :: (name: string) -> string {
+    i := 0;
+    while system_of(i) != kit.host() { i += 1; }
+    work := kit.path(work_root, name);
+    kit.remove_tree(work);
+    kit.make_dirs(kit.path(work, "c"));
+    header := fmt.sprint("%.h", name);
+    libraries := line_after(kit.read(kit.path(folder, header)), "// lib: ");
+    library := "";
+    for word in str.split(libraries, " ") {
+        start := fmt.sprint("%=", system_word(i));
+        if str.starts_with(word, start) { library = str.trim(word[start.count..<word.count]); }
+    }
+    r := bind(header, folder, kit.path(work, "c", "c.joy"), i, kit.words("--lib", library));
+    if r.exit_code != 0 { return fmt.sprint("exit code %: %", r.exit_code, head(r.errors)); }
+    program := kit.path(work, "use.joy");
+    kit.copy_file(kit.path(folder, fmt.sprint("%.use.joy", name)), program);
+    want := kit.unix_lines(kit.read(kit.path(folder, fmt.sprint("%.use.out", name))));
+    exe := kit.path(work, kit.exe_name("use"));
+    built := kit.run(kit.words(joyc, "build", "-o", exe, program));
+    if built.exit_code != 0 { return fmt.sprint("joy build: % %", head(built.output), head(built.errors)); }
+    ran := kit.run(kit.words(exe));
+    if ran.exit_code != 0 || !str.equal(kit.unix_lines(ran.output), want) { return fmt.sprint("the program: exit code %: % %", ran.exit_code, head(ran.output), head(ran.errors)); }
+    // "joy run" cannot let C call a Joy procedure (spec 31.4), as qsort does.
+    return "";
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    joyc = kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
+    usual := "";
+    if os.exists(CLANG) { usual = CLANG; }
+    clang = kit.option(*o, "--clang", usual);
+    record = kit.flag(*o, "--record");
+    folder = kit.path(kit.root(), "tests", "bind");
+    work_root = kit.path(kit.root(), "tests", "work", "bind");
+    outer := kit.option(*o, "--header");
+    names := kit.rest(*o);
+    failed := 0;
+    passed := 0;
+    if outer.count > 0 {
+        for i in 0..<SYSTEMS {
+            work := kit.path(work_root, "outer", system_word(i));
+            kit.make_dirs(work);
+            stem := os.base_name(outer);
+            output := kit.path(work, fmt.sprint("%.joy", stem[0..<stem.count - 2]));
+            r := bind(outer, "", output, i, names);
+            why := head(r.errors);
+            if r.exit_code == 0 { why = check_output(output, kit.absolute(outer), i, names); }
+            if why.count > 0 { print("FAIL % %: %\n", stem, system_word(i), why); failed += 1; } else { passed += 1; }
+        }
+        print("% passed, % failed; % structs compared with clang\n", passed, failed, checked);
+        return cast(s64) (failed > 0);
+    }
+    for file in kit.names(folder, ".h") {
+        name := file[0..<file.count - 2];
+        take := names.count == 0;
+        for n in names { if str.contains(name, n) { take = true; } }
+        if !take { continue; }
+        for i in 0..<SYSTEMS {
+            why := check_header(name, i);
+            if why.count == 0 { passed += 1; continue; }
+            print("FAIL % %: %\n", name, system_word(i), why);
+            failed += 1;
+        }
+        if os.exists(kit.path(folder, fmt.sprint("%.use.joy", name))) {
+            why := check_use(name);
+            if why.count > 0 { print("FAIL %.use: %\n", name, why); failed += 1; } else { passed += 1; }
+        }
+    }
+    print("run_bind: % passed, % failed; % structs compared with clang\n", passed, failed, checked);
+    return cast(s64) (failed > 0);
+}

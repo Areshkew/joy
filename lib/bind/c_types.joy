@@ -1,0 +1,234 @@
+// c_types: the types of a C program with their sizes, and where the
+// members of a struct are, by the rules of the target's C compiler.
+
+Kind :: enum u8 { NONE; VOID; BOOL; INT; FLOAT; OTHER; POINTER; ARRAY; PROC; STRUCT; UNION; ENUM; NAMED; }
+
+CType :: struct {
+    kind: Kind;
+    signed: bool;
+    complete: bool;     // of a struct, union or enum: its members are known
+    variadic: bool;     // of a PROC
+    inexact: bool;      // of a struct: Joy cannot pass it by value as C does
+    own: bool;          // declared in an own file
+    known: bool;        // a typedef of a header that bind knows
+    needed: bool;       // the output uses its name
+    written: bool;      // the output has its declaration
+    size: s64;
+    align: s64;
+    joy_align: s64;     // the alignment of what the output has for it
+    to: s32;            // of a POINTER, ARRAY, PROC (its result) or NAMED
+    count: s64;         // of an ARRAY, 0 when C gives none
+    first: s64;         // of a struct its members, of a PROC its parameters
+    members: s64;       // how many
+    name: s32;          // of a NAMED its name; of a struct a typedef for it
+    tag: s32;
+    item: s64;          // of a struct or enum: the item where the output declares it
+    title: string;      // of a struct its name in the output, "" while it has none
+    parent: s32;        // of a struct with no name: the struct with a member of this type
+    parent_member: s64;
+    first_shown: s64;   // of a struct: its members in the output
+    shown: s64;
+}
+
+// A member of a struct or a parameter.
+Member :: struct {
+    name: s32;
+    type: s32;
+    bits: s32;          // of a bit field its width, else -1
+    offset: s64;
+    bit: s64;           // of a bit field: its first bit in the struct
+    least: s64;         // the alignment that the source asks for, 0 for none
+}
+
+// A member of a struct of the output.
+Shown :: struct {
+    name: s32;
+    label: string;      // the name of a member that C does not have
+    type: s32;          // 0 for bytes or bits
+    bytes: s64;         // the size of an integer for bits; the count of bytes
+    is_bits: bool;
+    is_using: bool;
+    note: string;       // a comment
+}
+
+types: [..]CType;
+members: [..]Member;
+shown: [..]Shown;
+long_size: s64 = 8;
+wide_size: s64 = 4;             // of wchar_t
+windows_layout: bool;           // bit fields as Microsoft's compiler has them
+long_double_size: s64 = 8;
+
+T_VOID: s32;
+T_BOOL: s32;
+T_CHAR: s32;
+T_INT8: s32;
+T_INT: s32;
+T_UNSIGNED: s32;
+T_FLOAT: s32;
+T_DOUBLE: s32;
+T_LONG_DOUBLE: s32;
+
+add_type :: (t: CType) -> s32 {
+    array_add(*types, t);
+    return cast(s32) (types.count - 1);
+}
+
+add_plain :: (kind: Kind, size: s64, signed: bool) -> s32 {
+    t: CType;
+    t.kind = kind;
+    t.size = size;
+    t.align = size;
+    t.joy_align = size;
+    t.signed = signed;
+    return add_type(t);
+}
+
+int_types: [8]s32;              // the signed ones of 1, 2, 4 and 8 bytes, then the unsigned ones
+
+types_init :: () {
+    none: CType;
+    add_type(none);
+    T_VOID = add_plain(.VOID, 0, false);
+    T_BOOL = add_plain(.BOOL, 1, false);
+    size := 1;
+    for i in 0..<4 {
+        int_types[i] = add_plain(.INT, size, true);
+        int_types[i + 4] = add_plain(.INT, size, false);
+        size *= 2;
+    }
+    T_CHAR = int_types[4];      // u8, as a string of Joy has
+    T_INT8 = int_types[0];
+    T_INT = int_types[2];
+    T_UNSIGNED = int_types[6];
+    T_FLOAT = add_plain(.FLOAT, 4, true);
+    T_DOUBLE = add_plain(.FLOAT, 8, true);
+    T_LONG_DOUBLE = T_DOUBLE;
+    if long_double_size == 16 {
+        T_LONG_DOUBLE = add_plain(.OTHER, 16, true);
+        types[T_LONG_DOUBLE].joy_align = 1;
+        types[T_LONG_DOUBLE].inexact = true;
+    }
+}
+
+int_type :: (size: s64, signed: bool) -> s32 {
+    i := 0;
+    if size == 2 { i = 1; }
+    if size == 4 { i = 2; }
+    if size == 8 { i = 3; }
+    if !signed { i += 4; }
+    return int_types[i];
+}
+
+derived :: (kind: Kind, to: s32) -> s32 {
+    t: CType;
+    t.kind = kind;
+    t.to = to;
+    t.size = 8;
+    t.align = 8;
+    t.joy_align = 8;
+    return add_type(t);
+}
+
+// type with typedef names taken off.
+resolved :: (type: s32) -> s32 {
+    t := type;
+    while types[t].kind == .NAMED { t = types[t].to; }
+    return t;
+}
+
+is_struct :: (kind: Kind) -> bool { return kind == .STRUCT || kind == .UNION; }
+
+// The bytes of a type and its alignment, 0 bytes when C does not know them.
+size_of_type :: (type: s32) -> s64, s64 {
+    t := types[resolved(type)];
+    if t.kind == .ARRAY {
+        size, align := size_of_type(t.to);
+        return size * t.count, align;
+    }
+    if t.kind == .PROC || t.kind == .VOID || t.kind == .NONE { return 0, 1; }
+    if is_struct(t.kind) && !t.complete { return 0, 1; }
+    return t.size, t.align;
+}
+
+// The alignment of what the output has for a type.
+joy_align_of :: (type: s32) -> s64 {
+    t := types[resolved(type)];
+    if t.kind == .ARRAY { return joy_align_of(t.to); }
+    return t.joy_align;
+}
+
+// Can Joy not give a value of this type to a C procedure as C does?
+is_inexact :: (type: s32) -> bool {
+    t := types[resolved(type)];
+    if t.kind == .ARRAY { return is_inexact(t.to); }
+    return t.inexact || t.kind == .OTHER;
+}
+
+round_up :: (n: s64, to: s64) -> s64 {
+    if to <= 1 { return n; }
+    return (n + to - 1) / to * to;
+}
+
+// Gives the members of struct type their places, and it its size. pack is
+// that of #pragma pack, packed that of the attribute, and least the
+// alignment that the source asks for (0 for none).
+layout :: (type: s32, pack: s64, packed: bool, least: s64) {
+    t := *types[type];
+    bits := 0;          // the end of the last member, in bits
+    align := 1;
+    size := 0;
+    unit := 0;          // Microsoft: bytes of the open unit of bit fields, 0 for none
+    unit_end := 0;      // the bit after that unit
+    for i in t.first..<t.first + t.members {
+        m := *members[i];
+        bytes, a := size_of_type(m.type);
+        if packed { a = 1; }
+        if pack > 0 && a > pack { a = pack; }
+        if m.least > a { a = m.least; }
+        if t.kind == .UNION { bits = 0; unit = 0; }
+        if m.bits < 0 {
+            if unit > 0 { bits = unit_end; }
+            unit = 0;
+            m.offset = round_up((bits + 7) / 8, a);
+            bits = (m.offset + bytes) * 8;
+            if a > align { align = a; }
+        } else if windows_layout {
+            if unit == bytes && m.bits > 0 && bits + cast(s64) m.bits <= unit_end {
+                m.bit = bits;
+                bits += cast(s64) m.bits;
+            } else {
+                if unit > 0 { bits = unit_end; }
+                if m.bits == 0 && unit == 0 { continue; }
+                unit = 0;
+                start := round_up((bits + 7) / 8, a);
+                m.bit = start * 8;
+                if m.bits == 0 { bits = start * 8; if t.kind != .UNION { continue; } }
+                else {
+                    unit = bytes;
+                    bits = start * 8 + cast(s64) m.bits;
+                    unit_end = (start + bytes) * 8;
+                }
+                if a > align { align = a; }
+            }
+        } else {
+            if m.bits == 0 { bits = round_up(bits, bytes * 8); }
+            else if !packed && crosses(bits, cast(s64) m.bits, bytes) { bits = round_up(bits, a * 8); }
+            m.bit = bits;
+            bits += cast(s64) m.bits;
+            if m.name != 0 && a > align { align = a; }
+        }
+        end := bits;
+        if unit > 0 { end = unit_end; }
+        if (end + 7) / 8 > size { size = (end + 7) / 8; }
+    }
+    if least > align { align = least; }
+    t.size = round_up(size, align);
+    t.align = align;
+}
+
+// Does a bit field of width bits at bit pos go over the end of a unit of
+// its type?
+crosses :: (pos: s64, width: s64, bytes: s64) -> bool {
+    return pos / (bytes * 8) != (pos + width - 1) / (bytes * 8);
+}

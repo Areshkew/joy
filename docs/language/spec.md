@@ -737,7 +737,7 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 
 **36.7** At compile time these procedures of `libSystem` are allowed, by the rules and limits of 22.8 to 22.12. They are `write` to standard output and standard error, `read`, `open` to read a file of the folder, `fstat`, `close`, `mmap` of new memory to read and write, `munmap`, `__error` and `_exit`. Of what `fstat` writes only the size is set. Any other procedure is denied (E0801). Tests: `tests/joy2/sec/029_macos_file_write.joy`, `tests/joy2/sec/030_macos_process.joy`
 
-**36.8** `joyc` itself runs on macOS arm64, with the same commands, messages and exit codes as on Windows, and makes the same bytes for the same target. There `joy run`, `#run` and `build.joy` run code made for macOS. Such a program has no memory below 4 GB, so in a build for `wasm32-wasi` on a Mac a `#run` is an error (E0801). Tests: `tests/cli/check_cli.joy`, `tests/joy2/meta/029_build_host.joy`
+**36.8** `joyc` itself runs on macOS arm64, with the same commands, messages and exit codes as on Windows, and makes the same bytes for the same target. There `joy run`, `#run` and `build.joy` run code made for macOS. Such a program has no memory below 4 GB, so in a build for `wasm32-wasi` on a Mac a `#run` is an error (E0801), and so is a `check_program()` (27.8). Tests: `tests/cli/check_cli.joy`, `tests/joy2/meta/029_build_host.joy`
 
 ## 37. Atomic operations and threads
 

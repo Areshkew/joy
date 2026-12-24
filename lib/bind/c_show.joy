@@ -1,0 +1,136 @@
+// c_show: a struct of C as a struct of Joy with every byte in the same
+// place. Joy puts each member at a multiple of its alignment, so a member
+// that C puts elsewhere becomes bytes, and a gap becomes a member.
+
+show_pos: s64;          // the byte after the last member shown
+show_count: s64;        // members that C does not have, for their names
+
+// Makes the shown members of struct type, after layout.
+show_struct :: (type: s32) {
+    t := types[type];
+    first := shown.count;
+    show_pos = 0;
+    show_count = 0;
+    align := 1;
+    inexact := false;
+    i := t.first;
+    while i < t.first + t.members {
+        m := members[i];
+        if m.bits >= 0 {
+            next, a := show_bits(t, i);
+            if a > align { align = a; }
+            i = next;
+            continue;
+        }
+        name_parent(type, i);
+        size, c_align := size_of_type(m.type);
+        a := joy_align_of(m.type);
+        s: Shown;
+        s.name = m.name;
+        s.type = m.type;
+        if size == 0 {
+            s.note = "no members of C: an array of unknown length starts here";
+            s.type = 0;
+            array_add(*shown, s);
+            i += 1;
+            continue;
+        }
+        exact := m.offset % a == 0 && t.size % a == 0 && types[resolved(m.type)].kind != .OTHER;
+        if !exact {
+            a = 1;
+            s.type = 0;
+            s.bytes = size;
+            s.note = "bytes, because C puts it where Joy does not";
+            if types[resolved(m.type)].kind == .OTHER { s.note = "bytes, because Joy has no such type"; }
+        }
+        if t.kind == .STRUCT && round_up(show_pos, a) < m.offset {
+            gap(m.offset - show_pos);
+            inexact = true;
+        }
+        if m.name == 0 {
+            s.label = fmt.sprint("anon%", nameless_before(t.first, i) + 1);
+            s.is_using = exact;
+        }
+        array_add(*shown, s);
+        if !exact || is_inexact(m.type) { inexact = true; }
+        if a > align { align = a; }
+        if m.offset + size > show_pos { show_pos = m.offset + size; }
+        i += 1;
+    }
+    if round_up(show_pos, align) < t.size {
+        if t.kind == .STRUCT { gap(t.size - show_pos); } else { gap(t.size); }
+        inexact = true;
+    }
+    p := *types[type];
+    p.joy_align = align;
+    p.inexact = inexact;
+    p.first_shown = first;
+    p.shown = shown.count - first;
+}
+
+// Tells the struct with no name of member i of struct type where it is.
+name_parent :: (type: s32, i: s64) {
+    inner := members[i].type;
+    while types[inner].kind == .POINTER || types[inner].kind == .ARRAY { inner = types[inner].to; }
+    t := *types[inner];
+    if !is_struct(t.kind) || t.name != 0 || t.tag != 0 || t.parent != 0 { return; }
+    t.parent = type;
+    t.parent_member = i;
+}
+
+// Shows count bytes that no member of C has.
+gap :: (count: s64) {
+    show_count += 1;
+    s: Shown;
+    s.label = fmt.sprint("pad%", show_count);
+    s.bytes = count;
+    array_add(*shown, s);
+    show_pos += count;
+}
+
+// Shows the bit fields from member i of t on as integers with their bits.
+// The results are the member after them and the alignment of the integers.
+show_bits :: (t: CType, i: s64) -> s64, s64 {
+    start := members[i].bit / 8;
+    end := start;
+    largest := 1;
+    note: str.Builder;
+    k := i;
+    while k < t.first + t.members && members[k].bits >= 0 && (k == i || t.kind == .STRUCT) {
+        m := members[k];
+        k += 1;
+        if m.bits == 0 { continue; }
+        bytes, a := size_of_type(m.type);
+        if bytes > largest { largest = bytes; }
+        last := m.bit + cast(s64) m.bits;
+        end = round_up((last + 7) / 8, bytes);
+        if m.name == 0 { continue; }
+        if note.bytes.count > 0 { str.append(*note, ", "); }
+        low := m.bit - start * 8;
+        if m.bits == 1 { fmt.bprint(*note, "% bit %", names[m.name].text, low); }
+        else { fmt.bprint(*note, "% bits % to %", names[m.name].text, low, low + cast(s64) m.bits - 1); }
+    }
+    limit := t.size;
+    if t.kind == .STRUCT && k < t.first + t.members { limit = members[k].offset; }
+    if end > limit { end = limit; }
+    align := 1;
+    if t.kind == .STRUCT && start > show_pos { gap(start - show_pos); }
+    pos := start;
+    text := str.to_string(*note);
+    while pos < end {
+        size := 8;
+        while size > largest || pos % size != 0 || pos + size > end || t.size % size != 0 { size /= 2; }
+        show_count += 1;
+        s: Shown;
+        s.label = fmt.sprint("bits%", show_count);
+        s.is_bits = true;
+        s.bytes = size;
+        s.note = text;
+        text = "";
+        array_add(*shown, s);
+        if size > align { align = size; }
+        pos += size;
+    }
+    if pos > show_pos { show_pos = pos; }
+    return k, align;
+}
