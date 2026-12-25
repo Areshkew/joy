@@ -1,13 +1,19 @@
 // cg_part.joy: the code of each procedure as a part of its own, and the
 // program made of the parts (docs/plan/phase4.md, 4.1).
 //
-// A part is made in a Work of its own and knows nothing of the other parts.
+// A part is made in a Work for parts and knows nothing of the other parts.
 // What its code uses outside the procedure has a label from LABEL_PROC up
 // (obj.joy), and each field with such a label is an ObjReloc of the part.
 // cg_add_part puts a part after the code of the program so far, which is in
-// work_main, and gives those fields the labels of the program. It is called
-// in the order in which the code before it names the procedures, so the
-// program is the same no matter when a part was made.
+// work_main, and gives those fields the labels of the program. The main thread
+// calls it for the procedures in the order in which the code before names them
+// (cg_queue). So the program is the same no matter which thread made a part,
+// or when.
+//
+// A build starts with one thread, which makes each part when its turn comes.
+// When many procedures wait, more threads start and make the parts ahead of
+// the main thread, which makes parts too while the next one is not ready:
+// cg_todo has the procedures that some code names and no thread has taken yet.
 //
 // Code for WebAssembly has no parts: it is made in work_main.
 
@@ -21,8 +27,32 @@ CgPart :: struct {
     nunwind: s64;
 }
 
-work_part: Work;        // where the parts are made
-cg_part: CgPart;        // the last part made
+CG_PER_THREAD :: 16;    // one more thread starts for so many procedures that wait
+CG_TAKE :: 16;          // the most procedures that a thread takes at once
+
+cg_max_threads: s64;    // the most threads that make parts (--threads), 0 for one for each processor
+cg_ahead: bool;         // parts are made ahead of the main thread, on several threads
+cg_works: *Work;        // the Work for parts of each thread; the main thread has the first
+cg_parts: *s64;         // per declaration: its CgPart (work_load), 0 when it is not made yet
+
+// With several threads, inside work_lock:
+cg_threads: s64 = 1;    // how many make parts, with the main thread
+cg_named: *u8;          // per declaration: 1 when it is or was in cg_todo, or needs no part
+cg_todo: *u32;          // the procedures to make parts of: those from cg_todo_next up wait
+cg_ntodo: s64;
+cg_todo_next: s64;
+cg_nidle: s64;          // threads that wait for more in cg_todo
+cg_main_idle: bool;     // the main thread waits for a part
+cg_stop: bool;          // the threads end
+
+// Makes the first Work for parts.
+cg_start_parts :: () {
+    if cg_max_threads == 0 { cg_max_threads = work_cores(); }
+    if cg_print || cg_verify || cg_map_on || race_on { cg_max_threads = 1; }
+    cg_works = cast(*Work) arena_alloc(*misc, cg_max_threads * size_of(Work));
+    cg_parts = cast(*s64) arena_alloc(*misc, (ck_decl_count + 1) * 8);
+    work_call(*cg_works[0], cg_part_init, 0);
+}
 
 // Makes the arenas of a Work for parts, that of the context.
 cg_part_init :: (unused: s64) {
@@ -31,25 +61,198 @@ cg_part_init :: (unused: s64) {
     obj_init_code();
     x64_unwind_init();
     dbg_init();
+    ti_mark_start();
     arena_init(*w.cg_tmp);
+    arena_init(*w.cg_part_arena);
+    arena_init(*w.cg_new);
+    arena_init(*w.cg_called);
+    arena_commit(*w.cg_called, ck_decl_count + 1);
     ir_decl_room();
 }
 
-// Makes the part of procedure d in the Work of the context, in place of the
-// part before it: cg_part.
+// Makes the part of procedure d in the Work of the context. With one thread it
+// takes the place of the part before it.
 cg_make_part :: (d: s64) {
     w := cast(*Work) context.user_data;
+    if !cg_ahead { cg_part_empty(0); }
+    obj_empty_labels();
+    p := cast(*CgPart) arena_alloc(*w.cg_part_arena, size_of(CgPart));
+    p.work = w;
+    p.proc = w.dbg_nprocs;
+    p.reloc = w.obj_reloc_count;
+    p.unwind = w.x64_unwind_count;
+    cg_build_code(d);
+    if w.dbg_nprocs != p.proc + 1 { cg_internal("a part is not one procedure"); }
+    p.nrelocs = w.obj_reloc_count - p.reloc;
+    p.nunwind = w.x64_unwind_count - p.unwind;
+    work_store(*cg_parts[d], cast(s64) p);
+}
+
+// Empties the Work of the context: its parts are in the program.
+cg_part_empty :: (unused: s64) {
+    w := cast(*Work) context.user_data;
+    w.cg_part_arena.used = 0;
     obj_empty_code();
     x64_unwind_empty();
     dbg_empty();
-    cg_build_code(d);
-    if w.dbg_nprocs != 1 { cg_internal("a part is not one procedure"); }
-    cg_part.work = w;
-    cg_part.proc = 0;
-    cg_part.reloc = 0;
-    cg_part.nrelocs = w.obj_reloc_count;
-    cg_part.unwind = 0;
-    cg_part.nunwind = w.x64_unwind_count;
+}
+
+// The part of procedure d, the one before index next of cg_queue.
+cg_get_part :: (d: s64, next: s64) -> *CgPart {
+    if !cg_ahead {
+        if cg_max_threads == 1 || cg_nqueue - next < CG_PER_THREAD {
+            work_call(*cg_works[0], cg_make_part, d);
+            return cast(*CgPart) cg_parts[d];
+        }
+        cg_first_todo(next - 1);
+    }
+    cg_more_threads();
+    while work_load(*cg_parts[d]) == 0 { work_call(*cg_works[0], cg_help, d); }
+    return cast(*CgPart) cg_parts[d];
+}
+
+// Starts the threads that the waiting procedures need.
+cg_more_threads :: () {
+    if cg_threads >= cg_max_threads { return; }
+    work_lock();
+    first := cg_threads;
+    want := (cg_ntodo - cg_todo_next) / CG_PER_THREAD + 1;
+    if want > cg_max_threads { want = cg_max_threads; }
+    if want > first { cg_threads = want; }
+    work_unlock();
+    for k in first..<want {
+        if !work_start(*cg_works[k], cg_thread) { cg_max_threads = first; }
+    }
+}
+
+// Gets the build ready for several threads: the procedures from index first of
+// cg_queue up wait, and what the threads would else make when they need it is
+// made now.
+cg_first_todo :: (first: s64) {
+    cg_named = arena_alloc(*misc, ck_decl_count + 1);
+    cg_todo = cast(*u32) arena_alloc(*misc, (ck_decl_count + 1) * 4);
+    for k in 0..<cg_nqueue {
+        if k < first { cg_named[cg_queue[k]] = 1; } else { cg_add_todo(cg_queue[k]); }
+    }
+    for f in 0..<src_count { ck_file_string(f); }
+    ck_decl_type(ck_rt_location);
+    ck_decl_type(ck_rt_any);
+    work_call(*cg_works[0], cg_part_empty, 0);
+    cg_ahead = true;
+}
+
+// Puts procedure d in cg_todo, unless it was there. The code of a #foreign one
+// is not a part.
+cg_add_todo :: (d: u32) {
+    if cg_named[d] != 0 { return; }
+    cg_named[d] = 1;
+    if ck_decls[d].kind == .FOREIGN { return; }
+    cg_todo[cg_ntodo] = d;
+    cg_ntodo += 1;
+}
+
+// What each thread but the main thread does.
+cg_thread :: (unused: s64) {
+    cg_part_init(0);
+    work_lock();
+    while !cg_stop {
+        if !cg_make_some() {
+            cg_nidle += 1;
+            work_wait(false);
+            cg_nidle -= 1;
+        }
+    }
+    work_unlock();
+}
+
+// The main thread makes some parts, or waits for part d when all are taken.
+cg_help :: (d: s64) {
+    work_lock();
+    if !cg_make_some() && work_load(*cg_parts[d]) == 0 {
+        cg_main_idle = true;
+        work_wait(true);
+        cg_main_idle = false;
+    }
+    work_unlock();
+}
+
+// Inside work_lock: takes the next procedures of cg_todo and makes their parts,
+// with the lock free meanwhile. False when no procedure waits.
+cg_make_some :: () -> bool {
+    w := cast(*Work) context.user_data;
+    first := cg_todo_next;
+    n := cg_ntodo - first;
+    if n == 0 { return false; }
+    n = n / (2 * cg_threads) + 1;
+    if n > CG_TAKE { n = CG_TAKE; }
+    cg_todo_next += n;
+    work_unlock();
+    for k in first..<first + n { cg_make_part(cast(s64) cg_todo[k]); }
+    work_lock();
+    cg_add_new();
+    if cg_main_idle { work_wake_main(); }
+    return true;
+}
+
+// Inside work_lock: the procedures in the cg_new of the context wait too, and
+// threads that have nothing to do get up for them.
+cg_add_new :: () {
+    w := cast(*Work) context.user_data;
+    new := cast(*s64) w.cg_new.base;
+    for k in 0..<w.cg_new.used / 8 { cg_add_todo(cast(u32) new[k]); }
+    w.cg_new.used = 0;
+    n := cg_ntodo - cg_todo_next;
+    if n > cg_nidle { n = cg_nidle; }
+    work_wake(n);
+}
+
+// The IR of a part is made: the procedures that it calls wait from now on, so
+// that other threads can make them while this one makes the code.
+cg_name_calls :: () {
+    w := cast(*Work) context.user_data;
+    if !cg_ahead || !w.part { return; }
+    for i in 1..<w.ir_nins {
+        x := *w.ir_ins[i];
+        if x.op == .CALL || x.op == .FUNC { cg_name_proc(cast(s64) x.a); }
+    }
+    if w.cg_new.used == 0 { return; }
+    work_lock();
+    cg_add_new();
+    work_unlock();
+}
+
+// The code that this thread makes names procedure d.
+cg_name_proc :: (d: s64) {
+    if !cg_ahead { return; }
+    w := cast(*Work) context.user_data;
+    if w.part {
+        if w.cg_called.base[d] != 0 { return; }
+        w.cg_called.base[d] = 1;
+        (cast(*s64) arena_alloc(*w.cg_new, 8)).* = d;
+        return;
+    }
+    work_lock();
+    cg_add_todo(cast(u32) d);
+    work_unlock();
+}
+
+// Ends the threads. What each Work knows of all its parts goes to the program.
+cg_end_parts :: () {
+    w := cast(*Work) context.user_data;
+    work_lock();
+    cg_stop = true;
+    work_wake(cg_nidle);
+    work_unlock();
+    work_join();
+    for k in 0..<cg_threads {
+        from := *cg_works[k];
+        if !from.part { continue; }         // its thread did not start
+        if from.cg_ti_used { w.cg_ti_used = true; }
+        w.ir_verify_errors += from.ir_verify_errors;
+        w.tm_ir += from.tm_ir;
+        w.tm_code += from.tm_code;
+        ti_mark_all(from);
+    }
 }
 
 // Adds part p to the program.
@@ -65,9 +268,6 @@ cg_add_part :: (p: *CgPart) {
     w.obj_code.used += size;
     dbg_add_proc(p.work, p.proc, shift);
     for k in 0..<p.nunwind { x64_unwind_add(p.work, p.unwind + k, shift); }
-    if p.work.cg_ti_used { w.cg_ti_used = true; }
-    w.ir_verify_errors += p.work.ir_verify_errors;
-    p.work.ir_verify_errors = 0;
     relocs := cast(*ObjReloc) p.work.obj_reloc_arena.base;
     for k in p.reloc..<p.reloc + p.nrelocs {
         r := *relocs[k];

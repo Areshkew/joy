@@ -30,11 +30,15 @@ cg_ti_label: s64;           // the type info table (ir_typeinfo.joy)
 // of procedures to build.
 cg_proc_label :: (d: s64) -> s64 {
     w := cast(*Work) context.user_data;
-    if w.part { return LABEL_PROC + d; }
+    if w.part {
+        cg_name_proc(d);
+        return LABEL_PROC + d;
+    }
     if cg_proc_labels[d] == 0 {
         cg_proc_labels[d] = obj_label() + 1;
         cg_queue[cg_nqueue] = cast(u32) d;
         cg_nqueue += 1;
+        cg_name_proc(d);
     }
     return cg_proc_labels[d] - 1;
 }
@@ -50,10 +54,10 @@ cg_build_queue :: () {
         } else if target_arch == TARGET_WASM32 {
             cg_build_code(d);
         } else {
-            work_call(*work_part, cg_make_part, d);
-            cg_add_part(*cg_part);
+            cg_add_part(cg_get_part(d, k));
         }
     }
+    if target_arch != TARGET_WASM32 { cg_end_parts(); }
 }
 
 // The zero-terminated string s as a string value without the zero.
@@ -238,6 +242,7 @@ cg_build_program :: (out: *u8, want_print: bool, want_verify: bool, map_path: *u
     }
     obj_init();
     x64_unwind_init();
+    dbg_vars = dbg_debugger;
     dbg_init();
     arena_init(*w.cg_tmp);
     tg_init_regs();
@@ -245,15 +250,18 @@ cg_build_program :: (out: *u8, want_print: bool, want_verify: bool, map_path: *u
     cg_ti_label = obj_label();
     w.cg_ti_used = false;
     ti_mark_start();
+    ti_marking = true;
     cg_globals();
     tg_routines();
-    if target_arch != TARGET_WASM32 { work_call(*work_part, cg_part_init, 0); }
+    if target_arch != TARGET_WASM32 { cg_start_parts(); }
     for i in 0..<ck_nexports {
         d := cast(s64) node_ref[ck_exports[i]];
         nm := names[ck_decls[d].name];
         obj_export([]u8{nm.text, cast(s64) nm.len}, cg_proc_label(d));
     }
+    t0 := tm_now();
     cg_build_queue();
+    cg_build_time(t0);
     if !ln_link() || !pkg_report_bad() { return EXIT_COMPILE_ERROR; }
     if target_os == TARGET_LINUX { sysv64_threads(); }
     if target_os == TARGET_LINUX && out_kind == OUT_EXE && obj_lib_count > 0 {
@@ -267,7 +275,7 @@ cg_build_program :: (out: *u8, want_print: bool, want_verify: bool, map_path: *u
         CloseHandle(cg_map.handle);
     }
     if w.ir_verify_errors > 0 { return 3; }
-    t0 := tm_now();
+    t0 = tm_now();
     cg_free_work();
     if !cg_write(out) { return EXIT_FILE_ERROR; }
     tm_add(TM_WRITE, t0);
@@ -279,7 +287,7 @@ cg_build_program :: (out: *u8, want_print: bool, want_verify: bool, map_path: *u
 // build (nt_collect).
 cg_free_work :: () {
     w := cast(*Work) context.user_data;
-    if target_arch != TARGET_WASM32 { w = *work_part; }
+    if target_arch != TARGET_WASM32 { w = *cg_works[0]; }
     arena_release(*w.cg_tmp);
     arena_release(*w.ir_tmp);
     arena_release(*w.ir_ins_arena);
@@ -320,13 +328,26 @@ cg_init_labels :: () {
     }
 }
 
+// The time since t0, when the building of procedures started, as that of the
+// IR and of the code (--time): the threads had both in the same ratio.
+cg_build_time :: (t0: s64) {
+    if !tm_on { return; }
+    w := cast(*Work) context.user_data;
+    all := tm_now() - t0;
+    tm_ticks[TM_IR] = all * w.tm_ir / (w.tm_ir + w.tm_code);
+    tm_ticks[TM_CODE] = all - tm_ticks[TM_IR];
+}
+
 // Builds the IR and the code of procedure or entry d.
 cg_build_code :: (d: s64) {
+    w := cast(*Work) context.user_data;
     t0 := tm_now();
     if ck_is_entry(cast(u32) d) { ir_build_entry(cast(u32) d); } else { ir_build_proc(ck_decls[d].node); }
-    t0 = tm_add(TM_IR, t0);
+    t1 := tm_now();
+    w.tm_ir += t1 - t0;
+    cg_name_calls();
     cg_build_done();
-    tm_add(TM_CODE, t0);
+    w.tm_code += tm_now() - t1;
 }
 
 // runtime_type_infos and runtime_type_index hold the addresses of the

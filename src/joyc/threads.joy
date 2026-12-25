@@ -1,6 +1,23 @@
 // threads.joy: the threads of joyc itself, each with its own Work (work.joy).
-// joy1 does not know with_context: bootstrap/threads.joy is in place of this
-// file when it builds the first joyc.
+// joy1 does not know with_context and has no threads: bootstrap/threads.joy is
+// in place of this file when it builds the first joyc.
+
+os_thread :: #import "std/thread"(THREAD_STACK = 0x4000000);       // as JOYC_STACK
+os_atomic :: #import "std/atomic";
+
+WORK_MAX :: 64;             // the most threads
+
+WorkThread :: struct {
+    system: *os_thread.Thread;
+    work: *Work;
+    f: (s64);
+}
+
+work_threads: [WORK_MAX]WorkThread;         // those that work_start started
+work_nthreads: s64;
+work_mutex: os_thread.Mutex;                // work_lock
+work_more: os_thread.Condition;             // work_wait and work_wake
+work_main_more: os_thread.Condition;        // the same for the main thread
 
 // Gives the main thread its Work.
 work_begin :: () { runtime_context.user_data = cast(*u8) *work_main; }
@@ -9,3 +26,57 @@ work_begin :: () { runtime_context.user_data = cast(*u8) *work_main; }
 work_call :: (w: *Work, f: (s64), x: s64) {
     with_context { user_data = cast(*u8) w; } { f(x); }
 }
+
+// The most threads that can run at the same time.
+work_cores :: () -> s64 {
+    n := os_thread.processors();
+    if n > WORK_MAX { return WORK_MAX; }
+    return n;
+}
+
+// Starts a thread that calls f(0) with Work w. False when there is no room for
+// one more.
+work_start :: (w: *Work, f: (s64)) -> bool {
+    if work_nthreads == WORK_MAX { return false; }
+    t := *work_threads[work_nthreads];
+    t.work = w;
+    t.f = f;
+    ok: bool;
+    t.system, ok = os_thread.start(work_run, t);
+    if ok { work_nthreads += 1; }
+    return ok;
+}
+
+// What thread t does.
+work_run :: (t: *WorkThread) { work_call(t.work, t.f, 0); }
+
+// Waits until all threads of work_start have ended.
+work_join :: () {
+    for k in 0..<work_nthreads { os_thread.join(work_threads[k].system); }
+    work_nthreads = 0;
+}
+
+// One thread at a time is between work_lock and work_unlock.
+work_lock :: () { os_thread.lock(*work_mutex); }
+
+// Ends what work_lock started.
+work_unlock :: () { os_thread.unlock(*work_mutex); }
+
+// Inside the lock: waits for work_wake, or in the main thread for
+// work_wake_main. The lock is free meanwhile. It can end with neither.
+work_wait :: (is_main: bool) {
+    if is_main { os_thread.wait(*work_main_more, *work_mutex); } else { os_thread.wait(*work_more, *work_mutex); }
+}
+
+// Inside the lock: wakes up to n threads that wait.
+work_wake :: (n: s64) { for k in 0..<n { os_thread.signal(*work_more); } }
+
+// Inside the lock: wakes the main thread when it waits.
+work_wake_main :: () { os_thread.signal(*work_main_more); }
+
+// What another thread stored at p with work_store, and all that it wrote before
+// that can be read then.
+work_load :: (p: *s64) -> s64 { return os_atomic.load(p); }
+
+// Stores v at p for work_load.
+work_store :: (p: *s64, v: s64) { os_atomic.store(p, v); }

@@ -1,0 +1,174 @@
+// check_threads: a build with several threads writes the same bytes as one
+// with one thread, and the threads have no data race (docs/plan/phase4.md,
+// 4.1.3; src/joyc/cg_part.joy).
+//
+// A small program is built on one thread. So this makes a second joyc from a
+// copy of build.joy and src/joyc, in which threads start for every program and
+// take one procedure at a time ("eager"), and a third, the same built with
+// --race. Then:
+//
+//   joyc builds itself for each target with 1, 2 and 16 threads: the
+//   same bytes
+//   joyc with one thread and eager with 5 build each program of
+//   tests/joy2/lang in the ways of KINDS: the same exit code, messages and bytes
+//   the joyc with --race builds some of them, and this file, with 4 threads:
+//   the same again, so it found no race
+//
+// Usage: joy run tests/joyc/check_threads.joy [-- --joyc build/joyc/joyc.exe]
+// Work files go to tests/work/check_threads/.
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+
+KINDS :: "--target windows-x64,--target windows-x64 --debugger,--target linux-x64 --no-debug,--target linux-arm64,--target macos-arm64 --debugger";
+RACE_EVERY :: 9;        // the joyc with --race builds every ninth program
+TIMEOUT_MS :: 120000;   // of a build: threads that wait for each other never end
+
+ROOT: string;
+WORK: string;
+JOBS: s64;
+failures := 0;
+
+// Two builds that must be the same.
+Pair :: struct {
+    name: string;
+    first: os.Command;
+    second: os.Command;
+}
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(ROOT, "build", "joyc", kit.exe_name("joyc"))));
+    kit.rest(*o);
+    WORK = kit.path(ROOT, "tests", "work", "check_threads");
+    JOBS = kit.cpu_count() / 2 + 1;
+    kit.remove_tree(WORK);
+    source := kit.path(WORK, "source");
+    if !make_source(source) { return 1; }
+    eager := kit.path(WORK, kit.exe_name("eager"));
+    race := kit.path(WORK, kit.exe_name("race"));
+    makers: [..]os.Command;
+    array_add(*makers, command(source, joyc, "build", "-o", eager));
+    array_add(*makers, command(source, joyc, "build", "--race", "-o", race));
+    for r in os.run_processes(makers, 2) {
+        if r.exit_code != 0 {
+            print("check_threads: a copy of joyc does not build:\n%\n%\n", r.output, r.errors);
+            return 1;
+        }
+    }
+
+    pairs: [..]Pair;
+    for target in kit.words("windows-x64", "linux-x64", "linux-arm64", "macos-arm64") {
+        for n in kit.words("2", "16") {
+            name := fmt.sprint("joyc-%-%", target, n);
+            options := kit.words("--target", target);
+            array_add(*pairs, pair(name, ROOT, joyc, "1", joyc, n, options, ""));
+        }
+    }
+    programs := kit.files_under(kit.path(ROOT, "tests", "joy2", "lang"), ".joy");
+    kinds := str.split(KINDS, ",");
+    for p, i in programs {
+        for k, j in kinds {
+            options := str.split(k, " ");
+            array_add(*pairs, pair(fmt.sprint("p%-%", i, j), "", joyc, "1", eager, "5", options, p));
+        }
+    }
+    compare(pairs, JOBS);
+
+    races: [..]Pair;
+    for p, i in programs {
+        if i % RACE_EVERY != 0 { continue; }
+        options := str.split(kinds[(i / RACE_EVERY) % kinds.count], " ");
+        array_add(*races, pair(fmt.sprint("r%", i), "", joyc, "1", race, "4", options, p));
+    }
+    array_add(*races, pair("r", "", joyc, "1", race, "4", kit.words("--target", "linux-x64"), kit.path(ROOT, "tests", "joyc", "check_threads.joy")));
+    compare(races, JOBS / 2 + 1);
+    print("check_threads: % builds compared, % differ\n", pairs.count + races.count, failures);
+    if failures > 0 { return 1; }
+    return 0;
+}
+
+// Copies build.joy and the source of joyc to folder to, with the limits of
+// cg_part.joy at 1.
+make_source :: (to: string) -> bool {
+    kit.copy_file(kit.path(ROOT, "build.joy"), kit.path(to, "build.joy"));
+    kit.copy_tree(kit.path(ROOT, "src", "joyc"), kit.path(to, "src", "joyc"));
+    file := kit.path(to, "src", "joyc", "cg_part.joy");
+    text := kit.read(file);
+    for name in kit.words("CG_PER_THREAD", "CG_TAKE") {
+        line := fmt.sprint("\n% :: 16;", name);
+        if !str.contains(text, line) {
+            print("check_threads: no line '% :: 16;' in %\n", name, file);
+            return false;
+        }
+        text = kit.replace(text, line, fmt.sprint("\n% :: 1;", name));
+    }
+    kit.write(file, text);
+    return true;
+}
+
+command :: (directory: string, words: ..string) -> os.Command {
+    c: os.Command;
+    c.words = kit.words(..words);
+    c.directory = directory;
+    return c;
+}
+
+// Builds program with the joyc a and with b, each with its number of threads,
+// in a folder of its own, or in folder directory. No program: joyc itself.
+pair :: (name: string, directory: string, a: string, threads_a: string, b: string, threads_b: string, options: []string, program: string) -> Pair {
+    p: Pair;
+    p.name = name;
+    p.first = build(kit.path(WORK, "a", name), directory, a, threads_a, options, program);
+    p.second = build(kit.path(WORK, "b", name), directory, b, threads_b, options, program);
+    return p;
+}
+
+build :: (out: string, directory: string, joyc: string, threads: string, options: []string, program: string) -> os.Command {
+    kit.make_dirs(out);
+    words := kit.words(joyc, "build", "--threads", threads, "-o", kit.path(out, "t.exe"));
+    for w in options { array_add(*words, w); }
+    if program.count > 0 { array_add(*words, program); }
+    where := directory;
+    if where.count == 0 { where = out; }
+    c := command(where, ..words);
+    c.timeout_ms = TIMEOUT_MS;
+    return c;
+}
+
+// Runs both builds of each pair, jobs at a time, and compares what they wrote.
+compare :: (pairs: []Pair, jobs: s64) {
+    commands: [..]os.Command;
+    for p in pairs {
+        array_add(*commands, p.first);
+        array_add(*commands, p.second);
+    }
+    results := os.run_processes(commands, jobs);
+    for p, i in pairs {
+        a := results[2 * i];
+        b := results[2 * i + 1];
+        same := !b.timed_out && a.exit_code == b.exit_code && str.equal(a.output, b.output) && str.equal(a.errors, b.errors);
+        if same { same = same_files(kit.path(WORK, "a", p.name), kit.path(WORK, "b", p.name)); }
+        if same { continue; }
+        failures += 1;
+        if failures <= 10 {
+            print("differs: %\n  exit % and %", kit.join(p.second.words, " "), a.exit_code, b.exit_code);
+            if b.timed_out { print(" (it did not end)"); }
+            print("\n%\n", b.errors);
+        }
+    }
+}
+
+// Whether folders a and b have the same files.
+same_files :: (a: string, b: string) -> bool {
+    names := kit.names(a);
+    other := kit.names(b);
+    if names.count != other.count { return false; }
+    for n, i in names {
+        if !str.equal(n, other[i]) || !str.equal(kit.read(kit.path(a, n)), kit.read(kit.path(b, n))) { return false; }
+    }
+    return true;
+}
