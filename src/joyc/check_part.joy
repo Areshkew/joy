@@ -1,0 +1,350 @@
+// check_part.joy: the bodies of procedures are checked ahead of the main
+// thread, on several threads (docs/plan/phase4.md, 4.1.5).
+//
+// To check a body, the checker reads the tables of the program and writes to
+// the nodes of the body. It seldom changes what other bodies see: it makes a
+// type, an instance of a polymorph or a string, it runs a #run, or it reports
+// an error. The order of these changes gives types their numbers, so it must
+// be the order of one thread.
+//
+// So threads check the bodies in groups, and change nothing that others see. A
+// body that needs such a change is given up (ck_may_change), and its nodes get
+// back what they had. When all bodies of a group are done, the main thread
+// checks those given up, in their order. The other bodies changed nothing, so
+// that is what one thread does. The first groups are small, because what later
+// bodies need is mostly made there.
+//
+// Locals, constants and new nodes come from blocks that a thread takes for
+// itself. So their numbers differ from build to build, and what joyc writes
+// must not depend on them.
+
+CK_PER_THREAD :: 256;       // one more thread starts for so many bodies
+CK_GROUP :: 256;            // the units of the first group
+CK_TAKE :: 16;              // the most units that a thread takes at once
+CK_BLOCK :: 256;            // the entries of a table that a thread takes at once
+
+// The body of a procedure, and after it those of the procedure literals in it.
+CkUnit :: struct {
+    first: s64;             // in ck_bodies
+    count: s64;
+    from: u32;              // its nodes: from ..< to
+    to: u32;
+    module: u32;
+    given_up: bool;         // the main thread checks it
+}
+
+ck_body_arena: Arena;
+ck_bodies: *u32;            // the nodes of the procedures, in the order of one thread
+ck_unit_arena: Arena;
+ck_units: *CkUnit;
+ck_nunits: s64;
+
+ck_at_module: s64;          // the main thread is at this module
+ck_files_then: s64;         // the files that were there when it came to it
+
+ck_works: *Work;            // of each thread; the main thread has the first
+
+// Inside work_lock:
+ck_unit_next: s64;          // the units of the group from this one up wait
+ck_unit_end: s64;
+ck_unit_left: s64;          // the units of the group that are not done
+ck_nidle: s64;              // threads that wait for a group
+ck_main_idle: bool;         // the main thread waits for the last units
+ck_stop: bool;              // the threads end
+
+// --- What a body may change ---
+
+// May the code being checked change what other bodies see? Not ahead of the
+// main thread: then its body is given up.
+ck_may_change :: () -> bool {
+    w := cast(*Work) context.user_data;
+    if !w.ck_ahead { return true; }
+    w.ck_gave_up = true;
+    w.ck_silent = true;
+    return false;
+}
+
+// Stops joyc when a body that is checked ahead changes a table of all threads:
+// a ck_may_change is missing.
+ck_main_only :: () {
+    w := cast(*Work) context.user_data;
+    if !w.ck_ahead { return; }
+    write_error("joy: internal error: checker: a type is made ahead of the main thread\n");
+    exit(3);
+}
+
+// The next free declaration for a body that is checked ahead.
+ck_ahead_decl :: () -> s64 {
+    w := cast(*Work) context.user_data;
+    if w.ck_decl_next == w.ck_decl_end {
+        work_lock();
+        w.ck_decl_next = ck_decl_count;
+        ck_decl_count += CK_BLOCK;
+        arena_commit(*ck_decl_arena, ck_decl_count * size_of(CkDecl));
+        work_unlock();
+        w.ck_decl_end = w.ck_decl_next + CK_BLOCK;
+    }
+    w.ck_decl_next += 1;
+    return w.ck_decl_next - 1;
+}
+
+// The next free constant for a body that is checked ahead.
+ck_ahead_const :: () -> s64 {
+    w := cast(*Work) context.user_data;
+    if w.ck_const_next == w.ck_const_end {
+        work_lock();
+        w.ck_const_next = ck_const_count;
+        ck_const_count += CK_BLOCK;
+        arena_commit(*ck_const_arena, ck_const_count * size_of(CkConst));
+        work_unlock();
+        w.ck_const_end = w.ck_const_next + CK_BLOCK;
+    }
+    w.ck_const_next += 1;
+    return w.ck_const_next - 1;
+}
+
+// Gives new_node a block of nodes for bodies that are checked ahead.
+ck_ahead_nodes :: () {
+    w := cast(*Work) context.user_data;
+    m := *work_main;
+    work_lock();
+    w.node_count = m.node_count;
+    m.node_count += CK_BLOCK;
+    arena_commit(*m.node_arena, m.node_count * size_of(Node));
+    m.node_room = m.node_arena.committed / size_of(Node);
+    arena_commit(*ck_node_type_arena, m.node_count * 4);
+    arena_commit(*ck_node_ref_arena, m.node_count * 4);
+    work_unlock();
+    w.node_room = w.node_count + CK_BLOCK;
+}
+
+// --- The main thread ---
+
+// Checks the bodies of all modules on several threads, when there are many.
+// Gives back the number of files whose bodies are checked: 0 when one thread
+// must check them.
+ck_check_ahead :: () -> s64 {
+    threads := cg_max_threads;
+    if threads == 0 { threads = work_cores(); }
+    if threads == 1 { return 0; }
+    files := src_count;
+    ck_at_module = 0;
+    ck_files_then = files;
+    bodies := ck_find_units();
+    if bodies / CK_PER_THREAD < threads { threads = bodies / CK_PER_THREAD; }
+    if threads < 2 { return 0; }
+    ck_stop = false;
+    ck_works = cast(*Work) arena_alloc(*misc, threads * size_of(Work));
+    work_call(*ck_works[0], ck_ahead_init, 0);
+    for k in 1..<threads {
+        if !work_start(*ck_works[k], ck_thread) { break; }
+    }
+    first := 0;
+    size := CK_GROUP;
+    while first < ck_nunits {
+        end := first + size;
+        if end > ck_nunits { end = ck_nunits; }
+        ck_check_group(first, end);
+        if ck_check_given_up(first, end, files) * 8 < end - first { size *= 2; }
+        first = end;
+    }
+    ck_go_to_module(module_count, files);
+    work_lock();
+    ck_stop = true;
+    work_wake(ck_nidle);
+    work_unlock();
+    work_join();
+    return files;
+}
+
+// Finds the bodies to check and puts them in units. Gives back their number. A
+// unit with a literal that is not in its body is for the main thread, because
+// only the nodes of the body get back what they had.
+ck_find_units :: () -> s64 {
+    arena_init(*ck_body_arena);
+    ck_bodies = cast(*u32) ck_body_arena.base;
+    arena_init(*ck_unit_arena);
+    ck_units = cast(*CkUnit) ck_unit_arena.base;
+    ck_nunits = 0;
+    count := 0;
+    for m in 0..<module_count {
+        for i in 0..<src_count {
+            d := src_files[i].decls;
+            if cast(s64) src_files[i].module != m { d = 0; }
+            open := false;          // the last unit is that of the declaration before d
+            while d != 0 {
+                literal := nodes[d].kind == .D_PROC && tk_kinds[ck_tok(d)] == .LPAREN;
+                if open && !literal {
+                    ck_end_unit(d);
+                    open = false;
+                }
+                if ck_has_body(d) {
+                    if !open { ck_new_unit(d, count); }
+                    if !literal { open = true; }
+                    arena_commit(*ck_body_arena, (count + 1) * 4);
+                    ck_bodies[count] = d;
+                    count += 1;
+                    u := *ck_units[ck_nunits - 1];
+                    u.count += 1;
+                    // Not in the body: in the value of a parameter or a constant.
+                    if literal && d < u.from { u.given_up = true; }
+                }
+                d = nodes[d].next;
+            }
+            if open { ck_end_unit(0); }
+        }
+    }
+    return count;
+}
+
+// Has declaration node n a body that is not checked yet?
+ck_has_body :: (n: u32) -> bool {
+    if nodes[n].kind != .D_PROC || ck_flag(n, F_FOREIGN) { return false; }
+    d := *ck_decls[node_ref[n]];
+    return d.kind == .PROC && d.state == 2 && d.body == 0;
+}
+
+// Starts the unit of procedure node n, which is body number first.
+ck_new_unit :: (n: u32, first: s64) {
+    arena_commit(*ck_unit_arena, (ck_nunits + 1) * size_of(CkUnit));
+    u := *ck_units[ck_nunits];
+    u.first = first;
+    u.from = nodes[n].c;
+    u.module = ck_decls[node_ref[n]].module;
+    ck_nunits += 1;
+}
+
+// Ends the last unit: its nodes are those before declaration node next, or the
+// rest of its file when next is 0 or in another file.
+ck_end_unit :: (next: u32) {
+    u := *ck_units[ck_nunits - 1];
+    u.to = next;
+    if next < u.from { u.to = src_files[token_file(ck_tok(u.from))].node_end; }
+}
+
+// Checks the units first ..< end on all threads.
+ck_check_group :: (first: s64, end: s64) {
+    work_lock();
+    ck_unit_next = first;
+    ck_unit_end = end;
+    ck_unit_left = end - first;
+    work_wake(ck_nidle);
+    work_unlock();
+    work_call(*ck_works[0], ck_help, 0);
+}
+
+// Checks those of the units first ..< end that were given up. Gives back how
+// many they are. files: the number of files at the start.
+ck_check_given_up :: (first: s64, end: s64, files: s64) -> s64 {
+    n := 0;
+    for k in first..<end {
+        u := *ck_units[k];
+        ck_go_to_module(cast(s64) u.module, files);
+        if !u.given_up { continue; }
+        n += 1;
+        for i in u.first..<u.first + u.count { ck_check_body(ck_bodies[i]); }
+    }
+    return n;
+}
+
+// The bodies of the modules before m are checked. A file that an #insert added
+// after the first files is not in the units. One thread checks its bodies at
+// the end of its module, if it was there when that module began.
+ck_go_to_module :: (m: s64, files: s64) {
+    while ck_at_module < m {
+        for i in files..<ck_files_then {
+            d := src_files[i].decls;
+            if cast(s64) src_files[i].module != ck_at_module { d = 0; }
+            while d != 0 {
+                ck_check_body(d);
+                d = nodes[d].next;
+            }
+        }
+        ck_at_module += 1;
+        ck_files_then = src_count;
+    }
+}
+
+// --- The threads ---
+
+// Gets the Work of the context ready to check bodies ahead.
+ck_ahead_init :: (unused: s64) {
+    w := cast(*Work) context.user_data;
+    w.part = true;
+    w.ck_ahead = true;
+    w.nodes = nodes;
+    ck_work_init();
+    arena_init(*w.ck_saved);
+}
+
+// What each thread but the main thread does.
+ck_thread :: (unused: s64) {
+    ck_ahead_init(0);
+    work_lock();
+    while !ck_stop {
+        if !ck_check_some() {
+            ck_nidle += 1;
+            work_wait(false);
+            ck_nidle -= 1;
+        }
+    }
+    work_unlock();
+}
+
+// The main thread checks units too, until all of the group are done.
+ck_help :: (unused: s64) {
+    work_lock();
+    while ck_unit_left > 0 {
+        if !ck_check_some() {
+            ck_main_idle = true;
+            work_wait(true);
+            ck_main_idle = false;
+        }
+    }
+    work_unlock();
+}
+
+// Inside work_lock: takes the next units of the group and checks them, with the
+// lock free meanwhile. False when none waits.
+ck_check_some :: () -> bool {
+    first := ck_unit_next;
+    n := ck_unit_end - first;
+    if n == 0 { return false; }
+    if n > CK_TAKE { n = CK_TAKE; }
+    ck_unit_next += n;
+    work_unlock();
+    for k in first..<first + n { ck_try_unit(*ck_units[k]); }
+    work_lock();
+    ck_unit_left -= n;
+    if ck_unit_left == 0 && ck_main_idle { work_wake_main(); }
+    return true;
+}
+
+// Checks the bodies of unit u, or gives them up. A body that a #run has checked
+// already is in the program as it is, so its unit is for the main thread.
+ck_try_unit :: (u: *CkUnit) {
+    w := cast(*Work) context.user_data;
+    for i in u.first..<u.first + u.count {
+        if ck_decls[node_ref[ck_bodies[i]]].body != 0 { u.given_up = true; }
+    }
+    if u.given_up { return; }
+    from := cast(s64) u.from;
+    n := cast(s64) u.to - from;
+    arena_commit(*w.ck_saved, n * (size_of(Node) + 8));
+    saved := w.ck_saved.base;
+    types := *saved[n * size_of(Node)];
+    refs := *types[n * 4];
+    RtlMoveMemory(saved, cast(*u8) *nodes[from], n * size_of(Node));
+    RtlMoveMemory(types, cast(*u8) *node_type[from], n * 4);
+    RtlMoveMemory(refs, cast(*u8) *node_ref[from], n * 4);
+    w.ck_gave_up = false;
+    for i in u.first..<u.first + u.count {
+        if !w.ck_gave_up { ck_check_body(ck_bodies[i]); }
+    }
+    if !w.ck_gave_up { return; }
+    u.given_up = true;
+    RtlMoveMemory(cast(*u8) *nodes[from], saved, n * size_of(Node));
+    RtlMoveMemory(cast(*u8) *node_type[from], types, n * 4);
+    RtlMoveMemory(cast(*u8) *node_ref[from], refs, n * 4);
+    for i in u.first..<u.first + u.count { ck_decls[node_ref[ck_bodies[i]]].body = 0; }
+}

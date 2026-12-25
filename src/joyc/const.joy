@@ -11,15 +11,13 @@
 // (FLOAT-1), with big integers: value = N / M exactly, then the division
 // gives the bits.
 
-cv_neg: bool;
-cv_mag: u64;
-
 CV_S64_MIN :: 0x8000000000000000;
 
 // Sets the constant result cv_neg and cv_mag. Zero is never negative.
 cv_set :: (neg: bool, mag: u64) {
-    cv_neg = neg && mag != 0;
-    cv_mag = mag;
+    w := cast(*Work) context.user_data;
+    w.cv_neg = neg && mag != 0;
+    w.cv_mag = mag;
 }
 
 // Reports E0701 at token t (result outside -2^63 to 2^64-1) and sets
@@ -31,7 +29,8 @@ cv_outside :: (t: s64) {
 
 // Reports a result outside -2^63 to 2^64-1.
 cv_range :: (t: s64) {
-    if cv_neg && cv_mag > CV_S64_MIN { cv_outside(t); }
+    w := cast(*Work) context.user_data;
+    if w.cv_neg && w.cv_mag > CV_S64_MIN { cv_outside(t); }
 }
 
 // Sets the result to a + b, each as sign (an, bn) and magnitude (am, bm).
@@ -177,11 +176,6 @@ FlBig :: struct {
     d: [128]u32;            // little endian
 }
 
-fl_num: FlBig;
-fl_den: FlBig;
-fl_a: FlBig;
-fl_b: FlBig;
-
 // Sets big number b to the 64-bit value v.
 big_set :: (b: *FlBig, v: u64) {
     b.n = 0;
@@ -288,22 +282,23 @@ big_sub :: (a: *FlBig, b: *FlBig) {
 // q = floor(fl_num * 2^s / fl_den), below 2^57. The remainder is left in
 // fl_a and the divisor in fl_b.
 fl_divide :: (s: s64) -> s64 {
-    big_copy(*fl_a, *fl_num);
-    big_copy(*fl_b, *fl_den);
+    w := cast(*Work) context.user_data;
+    big_copy(*w.fl_a, *w.fl_num);
+    big_copy(*w.fl_b, *w.fl_den);
     if s >= 0 {
-        big_shl(*fl_a, s);
+        big_shl(*w.fl_a, s);
     } else {
-        big_shl(*fl_b, 0 - s);
+        big_shl(*w.fl_b, 0 - s);
     }
-    big_shl(*fl_b, 56);
+    big_shl(*w.fl_b, 56);
     q: s64 = 0;
     k: s64 = 56;
     while k >= 0 {
-        if big_compare(*fl_a, *fl_b) >= 0 {
-            big_sub(*fl_a, *fl_b);
+        if big_compare(*w.fl_a, *w.fl_b) >= 0 {
+            big_sub(*w.fl_a, *w.fl_b);
             q = q | 1 << k;
         }
-        if k > 0 { big_shr1(*fl_b); }
+        if k > 0 { big_shr1(*w.fl_b); }
         k -= 1;
     }
     return q;
@@ -322,6 +317,7 @@ fl_too_big :: (single: bool, t: s64) {
 // The bits of the float nearest to fl_num / fl_den (both > 0), with sign
 // neg, as f32 (single) or f64.
 float_bits :: (neg: bool, single: bool, t: s64) -> u64 {
+    w := cast(*Work) context.user_data;
     p: s64 = 53;            // bits of precision
     emin: s64 = -1022;      // exponent of the smallest normal number
     bias: s64 = 1023;
@@ -330,7 +326,7 @@ float_bits :: (neg: bool, single: bool, t: s64) -> u64 {
         emin = -126;
         bias = 127;
     }
-    s := p - (big_bits(*fl_num) - big_bits(*fl_den));
+    s := p - (big_bits(*w.fl_num) - big_bits(*w.fl_den));
     q := fl_divide(s);
     if q >= 1 << p {
         s -= 1;
@@ -343,8 +339,8 @@ float_bits :: (neg: bool, single: bool, t: s64) -> u64 {
         e = emin;
     }
     // Round to nearest, ties to even: compare 2 * remainder with divisor.
-    big_shl(*fl_a, 1);
-    c := big_compare(*fl_a, *fl_b);
+    big_shl(*w.fl_a, 1);
+    c := big_compare(*w.fl_a, *w.fl_b);
     if c > 0 || (c == 0 && (q & 1) == 1) { q += 1; }
     if q == 1 << p {
         q = q >> 1;
@@ -369,16 +365,18 @@ float_bits :: (neg: bool, single: bool, t: s64) -> u64 {
 
 // The bits of the float nearest to the integer constant (neg, mag).
 float_from_int :: (neg: bool, mag: u64, single: bool, t: s64) -> u64 {
+    w := cast(*Work) context.user_data;
     if mag == 0 { return 0; }
-    big_set(*fl_num, mag);
-    big_set(*fl_den, 1);
+    big_set(*w.fl_num, mag);
+    big_set(*w.fl_den, 1);
     return float_bits(neg, single, t);
 }
 
 // The bits of a FLOAT literal (joy1.md section 2): digits, '.', digits,
 // then an optional exponent.
 float_from_text :: (text: *u8, n: s64, single: bool, t: s64) -> u64 {
-    big_set(*fl_num, 0);
+    w := cast(*Work) context.user_data;
+    big_set(*w.fl_num, 0);
     digits: s64 = 0;
     exp: s64 = 0;
     i: s64 = 0;
@@ -388,13 +386,13 @@ float_from_text :: (text: *u8, n: s64, single: bool, t: s64) -> u64 {
         if c == #char "." {
             after_dot = true;
         } else {
-            if fl_num.n != 0 || c != #char "0" {
+            if w.fl_num.n != 0 || c != #char "0" {
                 digits += 1;
                 if digits > 400 {
                     ck_fail(t, 708, "a float literal may have at most 400 significant digits");
                     return 0;
                 }
-                big_mul_add(*fl_num, 10, cast(u64) (c - #char "0"));
+                big_mul_add(*w.fl_num, 10, cast(u64) (c - #char "0"));
             }
             if after_dot { exp -= 1; }
         }
@@ -416,19 +414,19 @@ float_from_text :: (text: *u8, n: s64, single: bool, t: s64) -> u64 {
         if minus { e = 0 - e; }
         exp += e;
     }
-    if fl_num.n == 0 { return 0; }
+    if w.fl_num.n == 0 { return 0; }
     if exp + digits > 320 {
         fl_too_big(single, t);
         return 0;
     }
     if exp + digits < -345 { return 0; }
-    big_set(*fl_den, 1);
+    big_set(*w.fl_den, 1);
     while exp > 0 {
-        big_mul_add(*fl_num, 10, 0);
+        big_mul_add(*w.fl_num, 10, 0);
         exp -= 1;
     }
     while exp < 0 {
-        big_mul_add(*fl_den, 10, 0);
+        big_mul_add(*w.fl_den, 10, 0);
         exp += 1;
     }
     return float_bits(false, single, t);

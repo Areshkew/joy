@@ -52,6 +52,7 @@ ck_lookup_wait :: (m: u32, name: u32) -> u32 {
 // in source order: all of them when name is 0, else those that may
 // declare name, until it is declared.
 ck_decide_module :: (m: u32, name: u32) {
+    w := cast(*Work) context.user_data;
     for i in 0..<src_count {
         f := src_files[i];
         if f.module != m { continue; }
@@ -61,12 +62,12 @@ ck_decide_module :: (m: u32, name: u32) {
             if (k == .D_IF || k == .D_INSERT) && node_ref[x] != 0 && ck_decls[node_ref[x]].state == 0 {
                 if name == 0 {
                     // The declarations phase: a clean place for each.
-                    ck_module = m;
-                    ck_cur = 0;
-                    ck_proc = 0;
-                    ck_silent = false;
-                    ck_local_count = 0;
-                    ck_local_base = 0;
+                    w.ck_module = m;
+                    w.ck_cur = 0;
+                    w.ck_proc = 0;
+                    w.ck_silent = false;
+                    w.ck_local_count = 0;
+                    w.ck_local_base = 0;
                     ck_decide(node_ref[x]);
                 } else if ck_may_declare(x, name, true) {
                     ck_decide(node_ref[x]);
@@ -124,7 +125,8 @@ ck_find_cycle :: (m: u32, name: u32) {
 // a directive of the module failed; E0809 when an #if needs a name that
 // it declares itself.
 ck_fail_unknown :: (t: s64, code: s64, before: *u8, name: u32) {
-    if ck_private_miss != 0 && ck_decls[ck_private_miss].name == name {
+    w := cast(*Work) context.user_data;
+    if w.ck_private_miss != 0 && ck_decls[w.ck_private_miss].name == name {
         ck_fail_private(t, name);
         return;
     }
@@ -140,19 +142,19 @@ ck_fail_unknown :: (t: s64, code: s64, before: *u8, name: u32) {
         err_finish();
         return;
     }
-    if ck_dir_failed[cast(s64) ck_module] {
+    if ck_dir_failed[cast(s64) w.ck_module] {
         ck_failed();
         return;
     }
     // Once for each name in a body.
-    if ck_proc != 0 && ck_cur == 0 && !ck_silent {
+    if w.ck_proc != 0 && w.ck_cur == 0 && !w.ck_silent && !w.ck_ahead {
         for i in 0..<ck_unknown_count {
-            if ck_unknown_procs[i] == ck_proc && ck_unknown_names[i] == name {
+            if ck_unknown_procs[i] == w.ck_proc && ck_unknown_names[i] == name {
                 ck_failed();
                 return;
             }
         }
-        ck_unknown_procs[ck_unknown_count] = ck_proc;
+        ck_unknown_procs[ck_unknown_count] = w.ck_proc;
         ck_unknown_names[ck_unknown_count] = name;
         ck_unknown_count += 1;
     }
@@ -168,11 +170,12 @@ ck_unknown_count: s64;
 // E0427: name is a declaration after #private in another file
 // (ck_private_miss).
 ck_fail_private :: (t: s64, name: u32) {
+    w := cast(*Work) context.user_data;
     ck_begin(t, 427);
     err_text("'");
     ck_name(name);
     err_text("' is #private to ");
-    err_text(src_files[token_file(ck_tok(ck_decls[ck_private_miss].node))].path);
+    err_text(src_files[token_file(ck_tok(ck_decls[w.ck_private_miss].node))].path);
     err_finish();
 }
 
@@ -212,6 +215,7 @@ ck_decide :: (d: u32) {
 // Puts the declarations of list after directive node n and adds them to
 // the module (d is the directive's declaration).
 ck_splice_decls :: (n: u32, list: u32, d: u32) {
+    w := cast(*Work) context.user_data;
     last: u32 = 0;
     x := list;
     while x != 0 {
@@ -230,17 +234,17 @@ ck_splice_decls :: (n: u32, list: u32, d: u32) {
     after := nodes[n].next;
     nodes[last].next = after;
     nodes[n].next = list;
-    m := ck_module;
-    silent := ck_silent;
+    m := w.ck_module;
+    silent := w.ck_silent;
     x = list;
     while x != after {
-        ck_module = m;
+        w.ck_module = m;
         ck_add_top_decl(x);
         x = nodes[x].next;
     }
-    ck_module = m;
-    ck_cur = d;
-    ck_silent = silent;
+    w.ck_module = m;
+    w.ck_cur = d;
+    w.ck_silent = silent;
 }
 
 // --- In a body ---
@@ -261,27 +265,29 @@ ck_static_if :: (s: u32) {
 // "#insert" in a body. The procedure literals of its text become
 // procedures of the module, as those of a top-level declaration do.
 ck_insert_stmt :: (s: u32) {
+    w := cast(*Work) context.user_data;
+    if !ck_may_change() { return; }
     list := ck_insert_text(s, false);
     p := work_main.ps_lifted_first;
     work_main.ps_lifted_first = 0;
     work_main.ps_lifted_last = 0;
     if list == 0 { return; }
-    m := ck_module;
-    d := ck_cur;
-    silent := ck_silent;
+    m := w.ck_module;
+    d := w.ck_cur;
+    silent := w.ck_silent;
     while p != 0 {
         next := nodes[p].next;
         // A declaration of the text's file, so its body is checked and built.
         f := src_files[token_file(ck_tok(p))];
         nodes[p].next = f.decls;
         f.decls = p;
-        ck_module = m;
+        w.ck_module = m;
         ck_add_top_decl(p);
         p = next;
     }
-    ck_module = m;
-    ck_cur = d;
-    ck_silent = silent;
+    w.ck_module = m;
+    w.ck_cur = d;
+    w.ck_silent = silent;
     ck_splice_stmts(s, list);
 }
 
@@ -300,6 +306,7 @@ ck_splice_stmts :: (s: u32, list: u32) {
 // The right side of && and || is checked, and its #run run, only when
 // the left side does not decide the result (spec 8.2).
 ck_static_cond :: (e: u32) -> s64 {
+    w := cast(*Work) context.user_data;
     op := nodes[e].op;
     if nodes[e].kind == .BINARY && (op == .ANDAND || op == .OROR) {
         a := ck_static_cond(nodes[e].a);
@@ -314,19 +321,18 @@ ck_static_cond :: (e: u32) -> s64 {
         return 1 - b;
     }
     if !ck_expect(e, ty_bool) { return -1; }
-    ck_not_const = 0;
+    w.ck_not_const = 0;
     v := ck_static_bool(e);
     if v < 0 {
-        ck_fail(ck_tok(ck_not_const), 807, "the condition of #if must be a constant: this is not known at compile time; use constants, or #run");
+        ck_fail(ck_tok(w.ck_not_const), 807, "the condition of #if must be a constant: this is not known at compile time; use constants, or #run");
     }
     return v;
 }
 
-ck_not_const: u32;      // the part of a condition that is not a constant
-
 // The value of checked bool expression e if it is a constant: 1 or 0;
 // else -1, with ck_not_const set.
 ck_static_bool :: (e: u32) -> s64 {
+    w := cast(*Work) context.user_data;
     k := nodes[e].kind;
     if ck_flag(e, F_CK_CONST) {
         if ck_consts[node_ref[e]].bits != 0 { return 1; }
@@ -352,12 +358,13 @@ ck_static_bool :: (e: u32) -> s64 {
         return 0;
     }
     if k == .BINARY && ck_is_comparison(op) { return ck_static_compare(e); }
-    ck_not_const = e;
+    w.ck_not_const = e;
     return -1;
 }
 
 // The value of comparison e, as for ck_static_bool.
 ck_static_compare :: (e: u32) -> s64 {
+    w := cast(*Work) context.user_data;
     op := nodes[e].op;
     ty := node_type[nodes[e].a];
     x: u64 = 0;
@@ -372,13 +379,13 @@ ck_static_compare :: (e: u32) -> s64 {
     } else {
         tk := ty_table[ty].kind;
         if tk != .INT && tk != .ENUM && tk != .TYPE {
-            ck_not_const = e;
+            w.ck_not_const = e;
             return -1;
         }
         if !ck_const_bits(nodes[e].a, ty) { return -1; }
-        x = ck_cb;
+        x = w.ck_cb;
         if !ck_const_bits(nodes[e].b, ty) { return -1; }
-        y = ck_cb;
+        y = w.ck_cb;
     }
     r := false;
     if op == .EQ { r = x == y; }
@@ -400,13 +407,12 @@ ck_static_compare :: (e: u32) -> s64 {
     return 0;
 }
 
-ck_cb: u64;
-
 // The value of constant node e of integer, enum or Type type ty, as 64
 // bits extended from the type's size, into ck_cb.
 ck_const_bits :: (e: u32, ty: u32) -> bool {
+    w := cast(*Work) context.user_data;
     if !ck_flag(e, F_CK_CONST) {
-        ck_not_const = e;
+        w.ck_not_const = e;
         return false;
     }
     c := ck_consts[node_ref[e]];
@@ -419,7 +425,7 @@ ck_const_bits :: (e: u32, ty: u32) -> bool {
         v = v & mask;
         if ty_table[ty].signed && (v >> cast(u64) (bits - 1)) != 0 { v = v | ~mask; }
     }
-    ck_cb = v;
+    w.ck_cb = v;
     return true;
 }
 

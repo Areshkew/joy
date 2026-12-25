@@ -9,11 +9,12 @@
 // Checks e and returns its type: 0 for a call with no return value, a
 // tuple for a call with several.
 ck_expr :: (e: u32, expected: u32) -> u32 {
-    if ck_silent || !ck_deeper(ck_tok(e), 4) { return ty_err; }
+    w := cast(*Work) context.user_data;
+    if w.ck_silent || !ck_deeper(ck_tok(e), 4) { return ty_err; }
     ty: u32 = 0;
     if nodes[e].kind == .NAME { ty = ck_variable(e); }
     if ty == 0 { ty = ck_expr_now(e, expected); }
-    ck_depth -= 4;
+    w.ck_depth -= 4;
     return ty;
 }
 
@@ -33,6 +34,7 @@ ck_variable :: (e: u32) -> u32 {
 // The type of expression e (expected: the type the context wants, or 0),
 // by its kind; ck_expr adds the depth check.
 ck_expr_now :: (e: u32, expected: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     ty := ty_err;
     k := nodes[e].kind;
     t := ck_tok(e);
@@ -41,7 +43,7 @@ ck_expr_now :: (e: u32, expected: u32) -> u32 {
             || k == .CALL || k == .T_POLY || k == .T_RESIZABLE {
         tv := ck_type_as_value(e);
         if tv != 0 { return tv; }
-        if ck_silent { return ty_err; }
+        if w.ck_silent { return ty_err; }
     }
     if ck_is_constant(e) { ty = ck_constant(e, expected); }
     else if k == .FLOAT { ty = ck_float(e, expected); }
@@ -125,6 +127,7 @@ ck_null :: (t: s64, expected: u32) -> u32 {
 // Type, a constant of type Type, *T, []T, [N]T, a procedure type or
 // type_of(x). 0: e names no type; ty_err: it does, and that failed.
 ck_type_expr :: (e: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     k := nodes[e].kind;
     t := ck_tok(e);
     if k == .NAME {
@@ -157,7 +160,7 @@ ck_type_expr :: (e: u32) -> u32 {
     if k == .T_POLY {
         // "$T" in a pattern argument: the type bound to it.
         d: u32 = 0;
-        if ck_poly_types { d = ck_lookup_bind(ck_nm(e)); }
+        if w.ck_poly_types { d = ck_lookup_bind(ck_nm(e)); }
         if d != 0 && ck_decls[d].ty != ty_type { return 0; }
         return ck_resolve_dollar(e);
     }
@@ -181,13 +184,14 @@ ck_type_expr :: (e: u32) -> u32 {
 // runtime's names give way. The name of a using parameter is the
 // parameter.
 ck_using_name :: (e: u32, d: u32) -> u32 {
-    if ck_proc == 0 || !ck_flag(ck_decls[ck_proc].node, F_USING) { return 0; }
+    w := cast(*Work) context.user_data;
+    if w.ck_proc == 0 || !ck_flag(ck_decls[w.ck_proc].node, F_USING) { return 0; }
     if d != 0 && ck_decls[d].kind == .PARAM && ck_flag(ck_decls[d].node, F_USING) { return 0; }
     name := ck_nm(e);
     t := ck_tok(e);
     found: u32 = 0;
-    for i in ck_local_base..<ck_local_count {
-        p := ck_locals[i];
+    for i in w.ck_local_base..<w.ck_local_count {
+        p := w.ck_locals[i];
         if ck_decls[p].kind == .PARAM && ck_flag(ck_decls[p].node, F_USING) && ck_type_has(ck_decls[p].ty, name, 0, t) {
             if found != 0 {
                 ck_begin(t, 546);
@@ -204,7 +208,7 @@ ck_using_name :: (e: u32, d: u32) -> u32 {
             found = p;
         }
     }
-    if ck_silent { return ty_err; }
+    if w.ck_silent { return ty_err; }
     if found == 0 { return 0; }
     if d != 0 && cast(s64) ck_decls[d].module != rt_module {
         ck_begin(t, 404);
@@ -228,11 +232,13 @@ ck_using_name :: (e: u32, d: u32) -> u32 {
 // its name. The procedure is an instance, with the names of the instance
 // around it, so its body is checked and built as those of polymorphs are.
 ck_lambda :: (e: u32, expected: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     t := ck_tok(e);
     if ty_table[expected].kind != .PROC {
         ck_fail(t, 559, "a procedure literal with '=>' needs a procedure type from the context, which gives the types of its parameters");
         return ty_err;
     }
+    if !ck_may_change() { return ty_err; }
     n := nodes[e].a;
     count := ck_list_count(nodes[n].a);
     if count != cast(s64) ty_table[expected].count {
@@ -255,7 +261,7 @@ ck_lambda :: (e: u32, expected: u32) -> u32 {
             return ty_err;
         }
         if !ck_not_reserved(ck_nm(p), ck_tok(p)) { return ty_err; }
-        pd := ck_new_decl(.PARAM, ck_nm(p), p, ck_module);
+        pd := ck_new_decl(.PARAM, ck_nm(p), p, w.ck_module);
         ck_decls[pd].ty = ty_fields[f].ty;
         node_ref[p] = pd;
         f = ty_fields[f].next;
@@ -338,12 +344,13 @@ ck_to_c_entry :: (e: u32) -> bool {
 // An integer constant takes the expected integer type, or s64. Where a
 // float is expected it becomes that float.
 ck_constant :: (e: u32, expected: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     if !ck_fold(e) { return ty_err; }
-    neg := cv_neg;
-    mag := cv_mag;
+    neg := w.cv_neg;
+    mag := w.cv_mag;
     if is_float(expected) {
         bits := float_from_int(neg, mag, ty_table[expected].size == 4, ck_tok(e));
-        if ck_silent { return ty_err; }
+        if w.ck_silent { return ty_err; }
         ck_mark_const(e, false, bits);
         return expected;
     }
@@ -359,12 +366,13 @@ ck_constant :: (e: u32, expected: u32) -> u32 {
 
 // A FLOAT literal: f32 or f64 from the context, else f64.
 ck_float :: (e: u32, expected: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     ty := ty_f64;
     if is_float(expected) { ty = expected; }
     t := ck_tok(e);
     f := src_files[token_file(t)];
     bits := float_from_text(*f.text[tokens[t].start], cast(s64) tokens[t].val, ty_table[ty].size == 4, t);
-    if ck_silent { return ty_err; }
+    if w.ck_silent { return ty_err; }
     ck_mark_const(e, false, bits);
     return ty;
 }
@@ -624,6 +632,7 @@ ck_field :: (e: u32) -> u32 {
 // made here. In Context also the name of an import whose module has an
 // #add_context: the member with its struct. Returns its type.
 ck_struct_field :: (e: u32, st_in: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     name := ck_nm(e);
     t := ck_tok(e);
     st := st_in;
@@ -632,7 +641,7 @@ ck_struct_field :: (e: u32, st_in: u32) -> u32 {
     if f == 0 && ty_table[st].decl == ck_rt_context { f = ck_ctx_import(name); }
     while f == 0 {
         u := ck_using_way(st, name, 0, t);
-        if ck_silent { return ty_err; }
+        if w.ck_silent { return ty_err; }
         if u == 0 {
             if ck_fail_no_value(t, st, name) { return ty_err; }
             ck_begin(t, 512);
@@ -944,12 +953,13 @@ ck_call :: (e: u32) -> u32 {
 // The declaration that the callee of call e names, by its name or as a
 // module member, or 0 for another value; false after an error.
 ck_call_target :: (e: u32) -> u32, bool {
+    w := cast(*Work) context.user_data;
     callee := nodes[e].a;
     d: u32 = 0;
     if nodes[callee].kind == .NAME {
         d = ck_lookup(ck_nm(callee));
         // A member of a "using" parameter is a procedure value (Joy-2).
-        if ck_proc != 0 && ck_flag(ck_decls[ck_proc].node, F_USING) {
+        if w.ck_proc != 0 && ck_flag(ck_decls[w.ck_proc].node, F_USING) {
             ut := ck_using_name(callee, d);
             if ut == ty_err { return 0, false; }
             if ut != 0 {
@@ -1079,6 +1089,7 @@ ck_slicing :: (e: u32) -> u32 {
 
 // cast(T) x (joy0.md section 5 and joy1.md section 3).
 ck_cast :: (e: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     t := ck_tok(e);
     target := ck_resolve_type(nodes[e].b);
     if !ck_complete(target, t) { return ty_err; }
@@ -1110,7 +1121,7 @@ ck_cast :: (e: u32) -> u32 {
         || (s == .INT && k == .ENUM)
         // The runtime's type_info indexes its table by a Type's number;
         // programs never see the numbers (spec.md, 21.6).
-        || (s == .TYPE && target == ty_u32 && cast(s64) ck_module == rt_module);
+        || (s == .TYPE && target == ty_u32 && cast(s64) w.ck_module == rt_module);
     if !ok {
         ck_begin(t, 524);
         err_text("cannot cast ");
@@ -1123,13 +1134,17 @@ ck_cast :: (e: u32) -> u32 {
     return target;
 }
 
-// The members of a slice type, for []T{data, count}.
+// The members of a slice type, for []T{data, count}. Made once and kept.
 ck_slice_fields :: (ty: u32) -> u32 {
-    data := ty_new_field(ck_name_data, pointer_to(ty_table[ty].elem), 0);
-    count := ty_new_field(ck_name_count, ty_s64, 0);
-    ty_fields[count].offset = 8;
-    ty_fields[data].next = count;
-    return data;
+    if ty_table[ty].fields == 0 {
+        if !ck_may_change() { return 0; }
+        data := ty_new_field(ck_name_data, pointer_to(ty_table[ty].elem), 0);
+        count := ty_new_field(ck_name_count, ty_s64, 0);
+        ty_fields[count].offset = 8;
+        ty_fields[data].next = count;
+        ty_table[ty].fields = data;
+    }
+    return ty_table[ty].fields;
 }
 
 // T{values}, T{name = value}, .{...} and []T{data, count}. A NAMED value
@@ -1223,13 +1238,13 @@ ck_literal_named :: (v: u32, first: u32, fields: u32, ty: u32) -> u32 {
         err_finish();
         return 0;
     }
-    w := first;
-    while w != v {
-        if ck_nm(w) == name {
+    prior := first;
+    while prior != v {
+        if ck_nm(prior) == name {
             ck_fail_name(ck_tok(v), 529, "member '", name, "' is given twice");
             return 0;
         }
-        w = nodes[w].next;
+        prior = nodes[prior].next;
     }
     if !ck_expect(nodes[v].a, ty_fields[f].ty) { return 0; }
     node_type[v] = ty_fields[f].ty;

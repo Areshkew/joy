@@ -1,11 +1,12 @@
 // check_threads: a build with several threads writes the same bytes and
 // messages as one with one thread, and the threads have no data race
-// (docs/plan/phase4.md, 4.1.3 and 4.1.4; src/joyc/load_part.joy, cg_part.joy).
+// (docs/plan/phase4.md, 4.1.3 to 4.1.5; src/joyc/load_part.joy, check_part.joy,
+// cg_part.joy).
 //
 // A small program is built on one thread. So this makes a second joyc from a
 // copy of build.joy and src/joyc, in which threads start for every program and
-// take one procedure or a small piece of a file at a time ("eager"), and a
-// third, the same built with --race. Then:
+// take one procedure, one body or a small piece of a file at a time ("eager"),
+// and a third, the same built with --race. Then:
 //
 //   joyc builds itself for each target with 1, 2 and 16 threads: the
 //   same bytes
@@ -14,6 +15,7 @@
 //   of make_traps: the same exit code, messages and bytes
 //   the joyc with --race builds some of them, and this file, with 4 threads:
 //   the same again, so it found no race
+//   the last of the traps again, alone, a few times with each
 //
 // Usage: joy run tests/joyc/check_threads.joy [-- --joyc build/joyc/joyc.exe]
 // Work files go to tests/work/check_threads/.
@@ -25,6 +27,7 @@ fmt :: #import "std/fmt";
 
 KINDS :: "--target windows-x64,--target windows-x64 --debugger,--target linux-x64 --no-debug,--target linux-arm64,--target macos-arm64 --debugger";
 RACE_EVERY :: 9;        // the joyc with --race builds every ninth program
+ALONE :: 8;             // builds of the last trap, one at a time
 TIMEOUT_MS :: 120000;   // of a build: threads that wait for each other never end
 
 ROOT: string;
@@ -95,7 +98,16 @@ main :: () -> s64 {
     array_add(*races, pair("rt", "", joyc, "1", race, "4", none, ..traps));
     array_add(*races, pair("r", "", joyc, "1", race, "4", kit.words("--target", "linux-x64"), kit.path(ROOT, "tests", "joyc", "check_threads.joy")));
     compare(races, JOBS / 2 + 1);
-    print("check_threads: % builds compared, % differ\n", pairs.count + races.count, failures);
+
+    // Its bodies must be checked at the same time, so nothing else runs.
+    alone: [..]Pair;
+    last := traps[traps.count - 1];
+    for i in 0..<ALONE {
+        array_add(*alone, pair(fmt.sprint("m%", i), "", joyc, "1", eager, "5", none, last));
+        array_add(*alone, pair(fmt.sprint("rm%", i), "", joyc, "1", race, "5", none, last));
+    }
+    compare(alone, 1);
+    print("check_threads: % builds compared, % differ\n", pairs.count + races.count + alone.count, failures);
     if failures > 0 { return 1; }
     return 0;
 }
@@ -107,6 +119,10 @@ make_source :: (to: string) -> bool {
     kit.copy_tree(kit.path(ROOT, "src", "joyc"), kit.path(to, "src", "joyc"));
     ok := set_limit(to, "cg_part.joy", "CG_PER_THREAD :: 16;", "CG_PER_THREAD :: 1;");
     ok = ok && set_limit(to, "cg_part.joy", "CG_TAKE :: 16;", "CG_TAKE :: 1;");
+    ok = ok && set_limit(to, "check_part.joy", "CK_PER_THREAD :: 256;", "CK_PER_THREAD :: 1;");
+    ok = ok && set_limit(to, "check_part.joy", "CK_GROUP :: 256;", "CK_GROUP :: 32;");
+    ok = ok && set_limit(to, "check_part.joy", "CK_TAKE :: 16;", "CK_TAKE :: 1;");
+    ok = ok && set_limit(to, "check_part.joy", "CK_BLOCK :: 256;", "CK_BLOCK :: 3;");
     ok = ok && set_limit(to, "load_part.joy", "SRC_PER_THREAD :: 8;", "SRC_PER_THREAD :: 1;");
     return ok && set_limit(to, "load_part.joy", "SRC_PIECE :: 0x10000;", "SRC_PIECE :: 100;");
 }
@@ -127,12 +143,13 @@ set_limit :: (to: string, name: string, old: string, new: string) -> bool {
 // Writes files to folder to that are hard to read in pieces of 100 bytes and the
 // rest of a declaration. The pieces of the first have procedure literals, an
 // operator and a #private. In the next two, a line that looks like the start of a
-// declaration is inside a comment or a string. The last two have errors of the
-// lexer, the parser and the loader.
+// declaration is inside a comment or a string. The next two have errors of the
+// lexer, the parser and the loader. In the last three, bodies make types,
+// instances and strings, run code or have errors, so they are checked again.
 make_traps :: (to: string) -> [..]string {
     kit.make_dirs(to);
     files: [..]string;
-    for name in kit.words("good", "comment", "text", "bad", "worse") { array_add(*files, kit.path(to, fmt.sprint("%.joy", name))); }
+    for name in kit.words("good", "comment", "text", "bad", "worse", "bodies", "errors") { array_add(*files, kit.path(to, fmt.sprint("%.joy", name))); }
     kit.write(files[0], #string END
 V :: struct { x: s64; }
 operator + :: (a: V, b: V) -> V { return V{a.x + b.x}; }
@@ -186,7 +203,122 @@ other :: #import "missing_folder";
 eighth :: () -> s64 { /* a comment that is not closed, and so has all the rest of the file, with this line:
 ninth :: () -> s64 { return 1; }
 END);
+    kit.write(files[5], #string END
+Pair :: struct { a: u8; b: [3]u16; }
+first :: () -> s64 {
+    p: [7]Pair;
+    total := size_of(Pair);
+    for x, i in p { total += i * cast(s64) x.a; }
+    return total + larger(3, 4) + LATER;
+}
+larger :: (a: $T, b: T) -> T { if a > b { return a; } return b; }
+LATER :: #run later(5);
+second :: () -> s64 {
+    twice := (x: s64) -> s64 {
+        thrice := (y: s64) -> s64 { q: *[5]*u16; return y * 3 + size_of([9]u32); };
+        return thrice(x) + cast(s64) larger(cast(u8) 1, 2);
+    };
+    #insert "made := (x: s64) -> s64 { r: [11]*u8; r[2] = null; return x + size_of([11]*u8); };";
+    return twice(2) + made(1);
+}
+later :: (n: s64) -> s64 { if n == 0 { return first_name().count; } return later(n - 1) + 1; }
+first_name :: () -> string { return "a string that only this body has"; }
+third :: () -> s64 {
+    sum := 0;
+    for c, i in "some letters" { for d, j in "and more" { if c == d { sum += i - j; } } }
+    return sum + larger(cast(s64) 2, 1);
+}
+main :: () -> s64 {
+    print("% % % % %\n", first(), second(), third(), larger(1.5, 2.5), type_of(first));
+    return 0;
+}
+END);
+    kit.write(files[6], #string END
+one :: () -> s64 { a: [3]u8; return a; }
+two :: () -> s64 { b: [4]u8; return b.missing; }
+same :: (a: $T, b: T) -> T { return a.missing; }
+three :: () -> s64 { return same(1, 2); }
+four :: () -> s64 { return ((x: s64) -> s64 { return "text"; })(1) + unknown; }
+five :: () { for x, i in 5 { x = i; } }
+six :: () -> s64 { #insert "return missing_too;"; }
+seven :: () -> s64 { return #run eight(); }
+eight :: () -> s64 { return "text"; }
+nine :: () -> s64 { return same(1.5, 2.5); }
+main :: () -> s64 { return one() + two() + three(); }
+END);
+    array_add(*files, kit.path(to, "many.joy"));
+    make_many(to, files[7]);
     return files;
+}
+
+// Writes the program file, in which bodies that wait at the same time need the
+// same change or one of their own, and the module of it in folder to. Each part of
+// the text is there twelve times, with a number for @, and 11 less that for ~.
+make_many :: (to: string, file: string) {
+    parts := #string END
+Item@ :: struct { x: u32; }
+items@: [20]Item@;
+
+early@ :: () -> s64 { return #run late~(2); }
+
+entry@ :: () -> s64 { return call_c(joy_proc, @); }
+
+short@ :: () -> s64 { return apply(x => x * @ + 1, 2) + apply(x => x - @, 3); }
+
+slice@ :: () -> s64 { s := items@[1..<@ + 2]; return s.count; }
+
+given@ :: (n: s64, f: (s64) -> s64 = (x: s64) -> s64 {
+    inner := (y: s64) -> s64 { return add_all(y, @, 3); };
+    sum := inner(x) + add_all(x, 1, 2);
+    a: [21]*Item@;
+    a[1] = null;
+    return sum;
+}) -> s64 { return f(n); }
+
+late@ :: (n: s64) -> s64 {
+    #insert "k := n + add_all(n, @);";
+    if n == 100 {
+        f := (x: s64) -> s64 { a: [22]*Item@; a[0] = null; return x; };
+        k += f(n);
+    }
+    return k;
+}
+END;
+    calls := "early@(), entry@(), short@(), slice@(), given@(1), late@(100),";
+    text := #string END
+part :: #import "part";
+call_c :: (f: (s64) -> s64 #c_abi, x: s64) -> s64 { return f(x); }
+joy_proc :: (x: s64) -> s64 { return x * 2; }
+apply :: (f: (s64) -> s64, x: s64) -> s64 { return f(x); }
+add_all :: (list: ..s64) -> s64 { sum := 0; for x in list { sum += x; } return sum; }
+main :: () -> s64 { print("% %\n", part.number(1), add_all(CALLS from_part(), own_text())); return 0; }
+from_part :: () -> s64 { return #run part.number(2); }
+own_text :: () -> s64 {
+    #insert "f := (x: s64) -> s64 { a: [70]u8; a[0] = 1; print(\"%\", a); return x; };";
+    return f(1);
+}
+END;
+    text = kit.replace(text, "CALLS", twelve(calls));
+    for p in str.split(parts, "\n\n") { text = fmt.sprint("%\n%", text, twelve(p)); }
+    kit.write(file, text);
+    kit.make_dirs(kit.path(to, "part"));
+    kit.write(kit.path(to, "part", "part.joy"), #string END
+number :: (n: s64) -> s64 {
+    #insert "f := (x: s64) -> s64 { a: [71]u8; a[0] = 1; print(\"%\", a); return x; };";
+    if n == 1 { n2 := f(n); return n2; }
+    return n;
+}
+END);
+}
+
+// Twelve times text, with the numbers for @ and ~.
+twelve :: (text: string) -> string {
+    all := "";
+    for i in 0..<12 {
+        one := kit.replace(kit.replace(text, "@", fmt.sprint("%", i)), "~", fmt.sprint("%", 11 - i));
+        all = fmt.sprint("%\n%", all, one);
+    }
+    return all;
 }
 
 command :: (directory: string, words: ..string) -> os.Command {

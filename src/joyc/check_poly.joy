@@ -80,15 +80,11 @@ ck_inst_checked: s64;   // instances before this have had their bodies checked
 ck_bind_arena: Arena;
 ck_bind_decls: *u32;
 ck_bind_total: s64;
-ck_pb_arena: Arena;
-ck_pbs: *CkBind;
-ck_pb_top: s64;
-ck_inst_cur: u32;       // the instance whose names are seen now, or 0
-ck_poly_types: bool;    // "$T" may be resolved: an instance's parameter types
 
 // Sets up the arenas and counters for instances, bindings and pattern
 // bindings of polymorphic procedures and structs.
 ck_poly_init :: () {
+    w := cast(*Work) context.user_data;
     arena_init(*ck_inst_arena);
     ck_insts = cast(*CkInst) ck_inst_arena.base;
     ck_inst_count = 1;
@@ -97,11 +93,9 @@ ck_poly_init :: () {
     arena_init(*ck_bind_arena);
     ck_bind_decls = cast(*u32) ck_bind_arena.base;
     ck_bind_total = 0;
-    arena_init(*ck_pb_arena);
-    ck_pbs = cast(*CkBind) ck_pb_arena.base;
-    ck_pb_top = 0;
-    ck_inst_cur = 0;
-    ck_poly_types = false;
+    w.ck_pb_top = 0;
+    w.ck_inst_cur = 0;
+    w.ck_poly_types = false;
 }
 
 // --- The polymorph's declaration ---
@@ -144,8 +138,9 @@ ck_is_poly_node :: (n: u32) -> bool {
 
 // The slot of name in ck_pbs[base ..< base + count], or -1.
 ck_pb_find :: (base: s64, count: s64, name: u32) -> s64 {
+    w := cast(*Work) context.user_data;
     for i in base..<base + count {
-        if ck_pbs[i].name == name { return i; }
+        if w.ck_pbs[i].name == name { return i; }
     }
     return -1;
 }
@@ -153,6 +148,7 @@ ck_pb_find :: (base: s64, count: s64, name: u32) -> s64 {
 // Adds a compile-time name at ck_pbs[base + count]. With report, a name
 // given twice is an error (E0901). Returns the new count, or -1.
 ck_pb_add :: (base: s64, count: s64, name: u32, t: s64, report: bool) -> s64 {
+    w := cast(*Work) context.user_data;
     if ck_pb_find(base, count, name) >= 0 {
         if report { ck_fail_name(t, 901, "'$", name, "' is declared twice; '$' declares a compile-time name once, later uses have no '$'"); }
         return -1;
@@ -161,8 +157,8 @@ ck_pb_add :: (base: s64, count: s64, name: u32, t: s64, report: bool) -> s64 {
         if report { ck_fail(t, 901, "a polymorphic procedure may have at most 64 compile-time names"); }
         return -1;
     }
-    arena_commit(*ck_pb_arena, (base + count + 1) * size_of(CkBind));
-    b := *ck_pbs[base + count];
+    arena_commit(*w.ck_pb_arena, (base + count + 1) * size_of(CkBind));
+    b := *w.ck_pbs[base + count];
     b.name = name;
     b.tok = cast(u32) t;
     b.ty = 0;
@@ -249,15 +245,16 @@ ck_first_dollar :: (n: u32) -> u32 {
 // the types of "$NAME: type" parameters. Each such type is kept in
 // node_type of the parameter.
 ck_poly_check :: (d: u32) {
+    w := cast(*Work) context.user_data;
     n := ck_decls[d].node;
-    base := ck_pb_top;
+    base := w.ck_pb_top;
     count := ck_poly_names(n, base, true);
     if count < 0 { return; }
     for i in base..<base + count {
-        name := ck_pbs[i].name;
-        t := cast(s64) ck_pbs[i].tok;
+        name := w.ck_pbs[i].name;
+        t := cast(s64) w.ck_pbs[i].tok;
         if !ck_not_reserved(name, t) { return; }
-        if ck_lookup_in(ck_module, name) != 0 {
+        if ck_lookup_in(w.ck_module, name) != 0 {
             ck_fail_name(t, 404, "'", name, "' is already declared; Joy-1 has no shadowing");
             return;
         }
@@ -327,6 +324,7 @@ ck_poly_ready :: (d: u32) -> bool {
         ck_failed();
         return false;
     }
+    if !ck_may_change() { return false; }
     saved := ck_enter(d);
     dd.state = 1;
     ck_poly_check(d);
@@ -351,6 +349,7 @@ ck_list_count :: (first: u32) -> s64 {
 // the instance, checks the other arguments against it. Returns the type
 // of the call, as ck_call does.
 ck_call_poly :: (e: u32, p: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     t := ck_tok(e);
     callee := nodes[e].a;
     if !ck_poly_ready(p) { return ty_err; }
@@ -370,16 +369,16 @@ ck_call_poly :: (e: u32, p: u32) -> u32 {
         err_finish();
         return ty_err;
     }
-    base := ck_pb_top;
+    base := w.ck_pb_top;
     count := ck_poly_names(n, base, false);
-    ck_pb_top = base + count;
+    w.ck_pb_top = base + count;
     inst: s64 = 0;
     // Struct patterns name their struct in the polymorph's module.
-    saved_module := ck_match_module;
-    ck_match_module = ck_decls[p].module;
+    saved_module := w.ck_match_module;
+    w.ck_match_module = ck_decls[p].module;
     if ck_poly_bind(e, n, base, count) { inst = ck_instance(p, t, base, count); }
-    ck_match_module = saved_module;
-    ck_pb_top = base;
+    w.ck_match_module = saved_module;
+    w.ck_pb_top = base;
     if inst == 0 { return ty_err; }
     d := ck_insts[inst].decl;
     pt := ck_decls[d].ty;
@@ -408,6 +407,7 @@ ck_call_poly :: (e: u32, p: u32) -> u32 {
 // arguments of call e, into ck_pbs[base ..< base + count]. False after
 // an error.
 ck_poly_bind :: (e: u32, n: u32, base: s64, count: s64) -> bool {
+    w := cast(*Work) context.user_data;
     param := nodes[n].a;
     arg := nodes[e].b;
     while param != 0 {
@@ -439,9 +439,9 @@ ck_poly_bind :: (e: u32, n: u32, base: s64, count: s64) -> bool {
         arg = nodes[arg].next;
     }
     for i in base..<base + count {
-        if !ck_pbs[i].set {
+        if !w.ck_pbs[i].set {
             // Every "$NAME" is in a matched pattern; this is not expected.
-            ck_fail_name(cast(s64) ck_pbs[i].tok, 906, "no value for '$", ck_pbs[i].name, "'");
+            ck_fail_name(cast(s64) w.ck_pbs[i].tok, 906, "no value for '$", w.ck_pbs[i].name, "'");
             return false;
         }
     }
@@ -450,10 +450,11 @@ ck_poly_bind :: (e: u32, n: u32, base: s64, count: s64) -> bool {
 
 // The constant argument arg of compile-time parameter param, into slot.
 ck_bind_value :: (arg: u32, param: u32, slot: s64) -> bool {
+    w := cast(*Work) context.user_data;
     pty := node_type[param];
     got := ck_value(arg, pty);
     if got == ty_err || !ck_expect_type(arg, got, pty) { return false; }
-    b := *ck_pbs[slot];
+    b := *w.ck_pbs[slot];
     if nodes[arg].kind == .BOOL {
         b.ty = ty_bool;
         b.mag = 0;
@@ -476,8 +477,8 @@ ck_bind_value :: (arg: u32, param: u32, slot: s64) -> bool {
         ck_run_int(arg, pty);
         if c.neg { cv_set(true, c.bits); }
         b.ty = 0;
-        b.neg = cv_neg;
-        b.mag = cv_mag;
+        b.neg = w.cv_neg;
+        b.mag = w.cv_mag;
         return true;
     }
     b.ty = pty;
@@ -490,11 +491,12 @@ ck_bind_value :: (arg: u32, param: u32, slot: s64) -> bool {
 // sets the names it binds. A part without "$NAME" matches anything here:
 // the instance's parameter type checks it later.
 ck_poly_match :: (pat: u32, ty: u32, base: s64, count: s64) -> bool {
+    w := cast(*Work) context.user_data;
     if !ck_has_dollar(pat) { return true; }
     k := nodes[pat].kind;
     tk := ty_table[ty].kind;
     if k == .T_POLY {
-        b := *ck_pbs[ck_pb_find(base, count, ck_nm(pat))];
+        b := *w.ck_pbs[ck_pb_find(base, count, ck_nm(pat))];
         b.ty = ty_type;
         b.mag = cast(u64) ty;
         b.set = true;
@@ -515,7 +517,7 @@ ck_poly_match :: (pat: u32, ty: u32, base: s64, count: s64) -> bool {
         if tk != .ARRAY { return false; }
         size := nodes[pat].b;
         if nodes[size].kind == .T_POLY {
-            b := *ck_pbs[ck_pb_find(base, count, ck_nm(size))];
+            b := *w.ck_pbs[ck_pb_find(base, count, ck_nm(size))];
             b.ty = 0;
             b.neg = false;
             b.mag = cast(u64) ty_table[ty].count;
@@ -531,21 +533,22 @@ ck_poly_match :: (pat: u32, ty: u32, base: s64, count: s64) -> bool {
 // then each argument is compared with its parameter's type. True also
 // where only the instance can tell.
 ck_poly_takes :: (e: u32, d: u32) -> bool {
+    w := cast(*Work) context.user_data;
     n := ck_decls[d].node;
     if !ck_poly_ready(d) || !ck_plan_args(e, n, ck_decls[d].name, false) { return false; }
-    plan := ck_plan;
-    base := ck_pb_top;
+    plan := w.ck_plan;
+    base := w.ck_pb_top;
     count := ck_poly_names(n, base, false);
-    ck_pb_top = base + count;
-    saved_module := ck_match_module;
-    ck_match_module = ck_decls[d].module;
+    w.ck_pb_top = base + count;
+    saved_module := w.ck_match_module;
+    w.ck_match_module = ck_decls[d].module;
     yes := true;
     for round in 0..<2 {
         i := 0;
         p := nodes[n].a;
         while p != 0 && yes {
             if !ck_flag(p, F_CT_PARAM) {
-                a := ck_args_buf[plan.slots + i];
+                a := w.ck_args_buf[plan.slots + i];
                 if plan.trivial { a = ck_nth_arg(e, i); }
                 if nodes[a].kind == .NAMED { a = nodes[a].a; }
                 if round == 1 { yes = ck_poly_fits(a, nodes[p].b, d, base, count); }
@@ -555,8 +558,8 @@ ck_poly_takes :: (e: u32, d: u32) -> bool {
             p = nodes[p].next;
         }
     }
-    ck_match_module = saved_module;
-    ck_pb_top = base;
+    w.ck_match_module = saved_module;
+    w.ck_pb_top = base;
     return yes;
 }
 
@@ -587,12 +590,13 @@ ck_poly_fits :: (a: u32, pat: u32, d: u32, base: s64, count: s64) -> bool {
 // The type that type syntax pat of polymorph d names, bound at base or
 // declared, or 0 when pat is not just a name.
 ck_poly_named :: (pat: u32, d: u32, base: s64, count: s64) -> u32 {
+    w := cast(*Work) context.user_data;
     k := nodes[pat].kind;
     if k == .T_NAME || k == .NAME || k == .T_POLY {
         i := ck_pb_find(base, count, ck_nm(pat));
         if i >= 0 {
-            if ck_pbs[i].ty != ty_type { return 0; }
-            return cast(u32) ck_pbs[i].mag;
+            if w.ck_pbs[i].ty != ty_type { return 0; }
+            return cast(u32) w.ck_pbs[i].mag;
         }
     } else if k != .T_QUALIFIED && k != .FIELD {
         return 0;
@@ -646,11 +650,12 @@ ck_poly_same_inst :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool 
 // Is mag the value of n, an integer or a name bound at base? True for
 // other expressions: only the instance can tell.
 ck_poly_number :: (n: u32, mag: u64, base: s64, count: s64) -> bool {
+    w := cast(*Work) context.user_data;
     k := nodes[n].kind;
     if k == .INT { return ck_int_value(n) == mag; }
     if k != .NAME && k != .T_POLY { return true; }
     i := ck_pb_find(base, count, ck_nm(n));
-    return i < 0 || ck_pbs[i].mag == mag;
+    return i < 0 || w.ck_pbs[i].mag == mag;
 }
 
 // Writes type syntax n into the current message, as written.
@@ -708,10 +713,11 @@ ck_pattern :: (n: u32) {
 
 // Do instance i's values equal those at ck_pbs[base]?
 ck_inst_same :: (i: s64, base: s64, count: s64) -> bool {
+    w := cast(*Work) context.user_data;
     first := cast(s64) ck_insts[i].binds;
     for k in 0..<count {
         dd := *ck_decls[ck_bind_decls[first + k]];
-        b := *ck_pbs[base + k];
+        b := *w.ck_pbs[base + k];
         if dd.ty != b.ty || dd.neg != b.neg || dd.mag != b.mag { return false; }
     }
     return true;
@@ -721,6 +727,7 @@ ck_inst_same :: (i: s64, base: s64, count: s64) -> bool {
 // the call at token t if it is new. Returns its number, or 0 after an
 // error (reported at the call, or in the instance).
 ck_instance :: (p: u32, t: s64, base: s64, count: s64) -> s64 {
+    w := cast(*Work) context.user_data;
     i := cast(s64) ck_decls[p].target;
     last: s64 = 0;
     while i != 0 && !ck_inst_same(i, base, count) {
@@ -728,8 +735,9 @@ ck_instance :: (p: u32, t: s64, base: s64, count: s64) -> s64 {
         i = cast(s64) ck_insts[i].next;
     }
     if i != 0 { return ck_instance_found(p, i, t); }
+    if !ck_may_change() { return 0; }
     depth: u32 = 1;
-    if ck_inst_cur != 0 { depth = ck_insts[ck_inst_cur].depth + 1; }
+    if w.ck_inst_cur != 0 { depth = ck_insts[w.ck_inst_cur].depth + 1; }
     if depth > CK_MAX_BAKE {
         ck_begin(t, 908);
         err_text("too many nested instances: making an instance of '");
@@ -806,6 +814,7 @@ ck_instance_found :: (p: u32, i: s64, t: s64) -> s64 {
 // the first): a copy of the tree, a PROC or TYPE declaration and the
 // bindings. Returns its number and the copy.
 ck_new_instance :: (p: u32, t: s64, base: s64, count: s64, depth: u32, last: s64) -> s64, u32 {
+    w := cast(*Work) context.user_data;
     copy := ck_copy_node(ck_decls[p].node);
     ck_nodes_room();
     module := ck_decls[p].module;
@@ -829,7 +838,7 @@ ck_new_instance :: (p: u32, t: s64, base: s64, count: s64, depth: u32, last: s64
     rec.where_failed = false;
     arena_commit(*ck_bind_arena, (ck_bind_total + count + 1) * 4);
     for k in 0..<count {
-        b := *ck_pbs[base + k];
+        b := *w.ck_pbs[base + k];
         bd := ck_new_decl(.CONST, b.name, copy, module);
         ck_decls[bd].ty = b.ty;
         ck_decls[bd].neg = b.neg;
@@ -847,12 +856,13 @@ ck_new_instance :: (p: u32, t: s64, base: s64, count: s64, depth: u32, last: s64
 // as a new instance: it has the names, the maker and the depth of the
 // instance around it, or none.
 ck_literal_instance :: (n: u32) -> u32 {
-    d := ck_new_decl(.PROC, ck_nm(n), n, ck_module);
+    w := cast(*Work) context.user_data;
+    d := ck_new_decl(.PROC, ck_nm(n), n, w.ck_module);
     node_ref[n] = d;
     i := ck_inst_count;
     ty_room(*ck_inst_arena, i, size_of(CkInst));
     ck_inst_count += 1;
-    ck_insts[i] = ck_insts[cast(s64) ck_inst_cur];
+    ck_insts[i] = ck_insts[cast(s64) w.ck_inst_cur];
     ck_insts[i].decl = d;
     ck_insts[i].next = 0;
     ck_decls[d].offset = i;
@@ -862,12 +872,13 @@ ck_literal_instance :: (n: u32) -> u32 {
 // The where condition of new struct instance i, made at token t. Returns
 // i, or 0 when it is false or failed. The layout is not done here.
 ck_struct_where :: (i: s64, t: s64) -> s64 {
+    w := cast(*Work) context.user_data;
     d := ck_insts[i].decl;
     cond := nodes[ck_decls[d].node].c;
     if cond == 0 || nodes[cond].kind != .RUN { return i; }
     saved := ck_enter(d);
-    poly_types := ck_poly_types;
-    ck_poly_types = false;
+    poly_types := w.ck_poly_types;
+    w.ck_poly_types = false;
     ck_insts[i].in_where = true;
     ok := false;
     ty := ck_value(cond, ty_bool);
@@ -876,8 +887,8 @@ ck_struct_where :: (i: s64, t: s64) -> s64 {
         if ck_consts[node_ref[cond]].bits == 0 { ck_insts[i].where_false = true; }
     }
     ck_insts[i].in_where = false;
-    ck_poly_types = poly_types;
-    if !ok || ck_silent { ck_insts[i].where_failed = true; }
+    w.ck_poly_types = poly_types;
+    if !ok || w.ck_silent { ck_insts[i].where_failed = true; }
     if !ck_leave(saved) || ck_insts[i].where_failed { return 0; }
     if ck_insts[i].where_false {
         ck_fail_where(i, t);
@@ -938,7 +949,8 @@ ck_bind_text :: (d: u32) {
 // Ends a message inside instance ck_inst_cur with the instance and the
 // call that made it (errors.joy, err_finish).
 ck_inst_note :: () {
-    i := cast(s64) ck_inst_cur;
+    w := cast(*Work) context.user_data;
+    i := cast(s64) w.ck_inst_cur;
     err_text(" (in ");
     ck_name(ck_decls[ck_insts[i].poly].name);
     err_text("(");
@@ -966,9 +978,10 @@ ck_inst_bind :: (i: s64, name: u32) -> u32 {
 
 // Finds the binding called name of instance ck_inst_cur, or 0.
 ck_lookup_bind :: (name: u32) -> u32 {
-    if ck_inst_cur == 0 { return 0; }
-    first := cast(s64) ck_insts[ck_inst_cur].binds;
-    for k in first..<first + cast(s64) ck_insts[ck_inst_cur].nbinds {
+    w := cast(*Work) context.user_data;
+    if w.ck_inst_cur == 0 { return 0; }
+    first := cast(s64) ck_insts[w.ck_inst_cur].binds;
+    for k in first..<first + cast(s64) ck_insts[w.ck_inst_cur].nbinds {
         if ck_decls[ck_bind_decls[k]].name == name { return ck_bind_decls[k]; }
     }
     return 0;
@@ -977,8 +990,9 @@ ck_lookup_bind :: (name: u32) -> u32 {
 // "$NAME" used as a type: the type bound to it in an instance's
 // parameter types; anywhere else an error.
 ck_resolve_dollar :: (n: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     d: u32 = 0;
-    if ck_poly_types { d = ck_lookup_bind(ck_nm(n)); }
+    if w.ck_poly_types { d = ck_lookup_bind(ck_nm(n)); }
     if d == 0 {
         ck_fail_dollar(ck_tok(n));
         return ty_err;
@@ -992,8 +1006,9 @@ ck_resolve_dollar :: (n: u32) -> u32 {
 
 // "$N" as the size of an array: the integer bound to it.
 ck_fold_dollar :: (n: u32) -> bool {
+    w := cast(*Work) context.user_data;
     d: u32 = 0;
-    if ck_poly_types { d = ck_lookup_bind(ck_nm(n)); }
+    if w.ck_poly_types { d = ck_lookup_bind(ck_nm(n)); }
     if d == 0 {
         ck_fail_dollar(ck_tok(n));
         return false;
@@ -1019,19 +1034,20 @@ ck_check_instances :: () {
 // condition is false or failed is left alone; its use was an error.
 // True if it laid out any.
 ck_lay_out_instances :: () -> bool {
+    w := cast(*Work) context.user_data;
     did := false;
     i := 1;
     while i < ck_inst_count {
         rec := *ck_insts[i];
         d := rec.decl;
         if ck_decls[d].kind == .TYPE && ck_decls[d].state == 0 && !rec.where_false && !rec.where_failed && !rec.in_where {
-            ck_module = ck_decls[d].module;
-            ck_inst_cur = 0;
-            ck_local_count = 0;
-            ck_local_base = 0;
-            ck_proc = 0;
-            ck_cur = d;
-            ck_silent = false;
+            w.ck_module = ck_decls[d].module;
+            w.ck_inst_cur = 0;
+            w.ck_local_count = 0;
+            w.ck_local_base = 0;
+            w.ck_proc = 0;
+            w.ck_cur = d;
+            w.ck_silent = false;
             ck_complete(ck_decls[d].ty, ck_tok(ck_decls[d].node));
             did = true;
         }
@@ -1079,6 +1095,7 @@ ck_pstruct_ready :: (d: u32) -> bool {
         ck_failed();
         return false;
     }
+    if !ck_may_change() { return false; }
     saved := ck_enter(d);
     dd.state = 1;
     ck_pstruct_check(d);
@@ -1091,6 +1108,7 @@ ck_pstruct_ready :: (d: u32) -> bool {
 // is Type, an integer, bool or an enum (E0903). A member may not be named
 // like a parameter (E0410). Stops at the first error.
 ck_pstruct_check :: (d: u32) {
+    w := cast(*Work) context.user_data;
     n := ck_decls[d].node;
     ck_param_stamp += 1;
     p := nodes[n].b;
@@ -1098,7 +1116,7 @@ ck_pstruct_check :: (d: u32) {
         name := ck_nm(p);
         t := ck_tok(p);
         if !ck_not_reserved(name, t) { return; }
-        if ck_lookup_in(ck_module, name) != 0 {
+        if ck_lookup_in(w.ck_module, name) != 0 {
             ck_fail_name(t, 404, "'", name, "' is already declared; Joy-1 has no shadowing");
             return;
         }
@@ -1142,6 +1160,7 @@ ck_pstruct_check :: (d: u32) {
 // "Name(args)" (T_INST, or a CALL where a value is expected): the struct
 // instance type, or ty_err after an error.
 ck_resolve_inst :: (n: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     c := nodes[n].a;
     t := ck_tok(n);
     d := ck_callee_decl(c);
@@ -1168,14 +1187,14 @@ ck_resolve_inst :: (n: u32) -> u32 {
         err_finish();
         return ty_err;
     }
-    base := ck_pb_top;
+    base := w.ck_pb_top;
     count: s64 = 0;
     param := nodes[sn].b;
     while param != 0 {
         count = ck_pb_add(base, count, ck_nm(param), ck_tok(param), false);
         param = nodes[param].next;
     }
-    ck_pb_top = base + count;
+    w.ck_pb_top = base + count;
     ok := true;
     param = nodes[sn].b;
     arg := nodes[n].b;
@@ -1186,7 +1205,7 @@ ck_resolve_inst :: (n: u32) -> u32 {
     }
     inst: s64 = 0;
     if ok { inst = ck_instance(d, t, base, count); }
-    ck_pb_top = base;
+    w.ck_pb_top = base;
     if inst == 0 { return ty_err; }
     return ck_decl_type(ck_insts[inst].decl);
 }
@@ -1221,14 +1240,13 @@ ck_inst_field_decl :: (e: u32) -> u32 {
     return ck_inst_bind(cast(s64) i, ck_nm(e));
 }
 
-ck_match_module: u32;   // the module of the polymorph whose call is matched
-
 // Matches pattern pat, "Vec($N, $T)", against type ty: ty must be an
 // instance of the polymorphic struct named there; each "$NAME" argument
 // takes the value of that parameter, and an argument such as "*$T" is
 // matched against its type. The bindings are the count entries from
 // base. Returns false if ty does not match.
 ck_match_inst :: (pat: u32, ty: u32, base: s64, count: s64) -> bool {
+    w := cast(*Work) context.user_data;
     if ty_table[ty].kind != .STRUCT { return false; }
     i := cast(s64) ck_inst_of(ty_table[ty].decl);
     if i == 0 { return false; }
@@ -1241,7 +1259,7 @@ ck_match_inst :: (pat: u32, ty: u32, base: s64, count: s64) -> bool {
     while arg != 0 {
         bd := *ck_decls[ck_bind_decls[first + k]];
         if nodes[arg].kind == .T_POLY {
-            b := *ck_pbs[ck_pb_find(base, count, ck_nm(arg))];
+            b := *w.ck_pbs[ck_pb_find(base, count, ck_nm(arg))];
             b.ty = bd.ty;
             b.neg = bd.neg;
             b.mag = bd.mag;
@@ -1258,16 +1276,17 @@ ck_match_inst :: (pat: u32, ty: u32, base: s64, count: s64) -> bool {
 // The declaration that the name c of a struct pattern names, looked up
 // as in the polymorph's module (ck_match_module), or 0.
 ck_pattern_struct :: (c: u32) -> u32 {
-    saved_module := ck_module;
-    saved_inst := ck_inst_cur;
-    saved_base := ck_local_base;
-    ck_module = ck_match_module;
-    ck_inst_cur = 0;
-    ck_local_base = ck_local_count;
+    w := cast(*Work) context.user_data;
+    saved_module := w.ck_module;
+    saved_inst := w.ck_inst_cur;
+    saved_base := w.ck_local_base;
+    w.ck_module = w.ck_match_module;
+    w.ck_inst_cur = 0;
+    w.ck_local_base = w.ck_local_count;
     d := ck_callee_decl(c);
-    ck_module = saved_module;
-    ck_inst_cur = saved_inst;
-    ck_local_base = saved_base;
+    w.ck_module = saved_module;
+    w.ck_inst_cur = saved_inst;
+    w.ck_local_base = saved_base;
     return d;
 }
 
