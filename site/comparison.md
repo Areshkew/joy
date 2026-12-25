@@ -9,7 +9,7 @@ The program has 6,700 small functions, about 100,000 lines. Each compiler makes 
 | Compiler | Build time | Memory |
 |---|---:|---:|
 | [tcc](https://bellard.org/tcc/) (C) | 0.073 s | 14 MB |
-| **Joy** | **0.157 s** | **54 MB** |
+| **Joy** | **0.076 s** | **62 MB** |
 | [Vox](https://github.com/MrSmith33/vox) | 0.163 s | 109 MB |
 | [Onyx](https://onyxlang.io) | 0.249 s | 254 MB |
 | [D](https://dlang.org) | 0.818 s | 581 MB |
@@ -22,7 +22,9 @@ The program has 6,700 small functions, about 100,000 lines. Each compiler makes 
 
 Memory is the most that all processes of the build had reserved at one time.
 
-A debug build of Joy also stops when a whole number gets too large for its type, and that code has to be made. tcc and Vox do not check this. Blood and Zig do, but the program turns it off for them, because its sums get too large on purpose. Two days before, without this check, Joy needed 0.143 s and 60 MB.
+Joy uses all 16 threads of the processor for this build, and tcc uses one. With `--threads 1` Joy needs 0.165 s and 45 MB.
+
+A debug build of Joy also stops when a whole number gets too large for its type, and that code has to be made. tcc and Vox do not check this. Blood and Zig do, but the program turns it off for them, because its sums get too large on purpose.
 
 ## Build a million lines
 
@@ -30,22 +32,22 @@ This project has 50 packages in a chain, 4,500 files and 1.04 million lines. It 
 
 | Compiler | From zero | After a change in the last package | After a change in the middle package | Memory |
 |---|---:|---:|---:|---:|
-| **Joy** | **1.40 s** | **1.42 s** | **1.46 s** | **541 MB** |
+| **Joy** | **0.51 s** | **0.53 s** | **0.52 s** | **624 MB** |
 | Go | 12.26 s | 0.85 s | 1.06 s | 321 MB |
 | Blood | 18.06 s | 5.39 s | 5.46 s | 3,075 MB |
 | Rust | 30.78 s | 0.46 s | 3.95 s | 426 MB |
 
-Each change is one number in one line. Joy uses one thread and keeps nothing between builds, so it always builds everything. The others use all 16 threads of the processor and keep the parts that did not change.
+Each change is one number in one line. All four use the 16 threads of the processor. Joy keeps nothing between builds, so it always builds everything. The others keep the parts that did not change.
 
 A compiler can also only look for errors. Go has no command for this.
 
 | Compiler | Check after a change in the last package | Check after a change in the middle package |
 |---|---:|---:|
 | Blood | 0.08 s | 0.07 s |
+| **Joy** | **0.22 s** | **0.23 s** |
 | Rust | 0.30 s | 3.98 s |
-| **Joy** | **0.64 s** | **0.62 s** |
 
-Most projects are smaller. The same test with 35,600 lines takes Joy 0.05 s from zero. After a change of one line Rust needs 0.12 s to 0.26 s, Go 0.15 s to 0.19 s, and Blood 0.35 s to 0.36 s.
+Most projects are smaller. The same test with 35,600 lines takes Joy 0.04 s from zero. After a change of one line Rust needs 0.12 s to 0.26 s, Go 0.15 s to 0.19 s, and Blood 0.35 s to 0.36 s.
 
 ## Hello world and the install
 
@@ -53,7 +55,7 @@ Most projects are smaller. The same test with 35,600 lines takes Joy 0.05 s from
 |---|---:|---:|---:|---|
 | tcc (C) | 0.009 s | 3.5 KB | 1.6 MB | nothing |
 | Vox | 0.011 s | 2.5 KB | 2.8 MB | nothing |
-| **Joy** | **0.009 s** | **20 KB** | **1.5 MB** | nothing |
+| **Joy** | **0.010 s** | **20 KB** | **2.2 MB** | nothing |
 | Onyx | 0.091 s | 82 KB | 29 MB | nothing |
 | D | 0.282 s | 1,707 KB | 314 MB | nothing |
 | C3 | 0.378 s | 258 KB | 81 MB | Microsoft's SDK |
@@ -112,8 +114,8 @@ The server of Joy has a thread for each connection. The others share a few threa
 
 ## Where the others are better
 
-- **tcc** builds more than twice as fast as Joy and uses a quarter of the memory.
-- **Rust and Go** build a million lines faster than Joy after a small change, and **Blood** checks them faster.
+- **tcc** builds the large program a little faster than Joy with one thread, and uses a quarter of the memory. With one thread Joy needs more than twice its time.
+- **Rust** builds a million lines faster than Joy after a change in the last package, and **Blood** checks them faster. **Go** and **Rust** use less memory for them.
 - **tcc** and **Vox** make a smaller hello world. Without debug data Joy's is 13.5 KB, still larger than both.
 - **C, Rust and Blood** need less than half the time of Joy for the ten programs above, and **Go** about half. C3, D, Odin, BL and Zig have an optimizing build too.
 - **Blood** has the fastest web server of the four. With 512 connections **Rust** is faster than Joy too, and the slowest answers of Joy take longest of all.
@@ -130,7 +132,7 @@ The server of Joy has a thread for each connection. The others share a few threa
 - **The PC**: AMD Ryzen 7 5800X3D, 48 GB of memory, Windows 11 build 26300, with the virus scanner of Windows on.
 - **The programs**: a script writes the same functions in each language. Each program must print the right result, or the measurement stops.
 - **Joy's overflow check**: the sums of the large program get too large on purpose, and a debug build of Joy stops there. So the build that is timed has the check, and a second one with `--no-check overflow` prints the result. The run times of `real` are without the check for the same reason.
-- **The runs**: three rounds in a different order. In each round a compiler builds a program 10 times, or 5 times if a build takes over 1 s. The numbers are the middle values of all these builds.
+- **The runs**: three rounds in a different order. In each round a compiler builds a program 10 times, or 5 times if a build takes over 1 s. The numbers are the middle values of all these builds. Joy, tcc and Vox ran again later that day, without the others, for a newer version of Joy.
 - **Between builds**: the output is deleted. The parts that a compiler keeps for all programs stay: the standard library of Go and of Blood, and the shared cache of Zig.
 - **BL** needs the large program in four files, because it counts at most 65,535 lines in a file.
 - **Blood** has two ways to turn its overflow check off. The program uses the one that builds faster, `@overflow(wrap)`.
@@ -139,7 +141,7 @@ The server of Joy has a thread for each connection. The others share a few threa
 | Compiler | Version | Command |
 |---|---|---|
 | tcc | 0.9.27 | `tcc -g big100k.c -o big100k.exe` |
-| Joy | commit `e8a1927` | `joy build -o big100k.exe big100k.joy` |
+| Joy | commit `c980d35` | `joy build -o big100k.exe big100k.joy` |
 | Vox | 0.2.0, from 2022 | `vox big100k.vx --no-dce --no-inline --of big100k.exe` |
 | Onyx | 2611 beta | `onyx build --debug -o big100k.wasm big100k.onyx` |
 | D | DMD 2.114.0 | `dmd -g big100k.d -ofbig100k.exe` |
@@ -160,7 +162,7 @@ The test with a million lines ran on the same PC, with Linux in WSL 2:
 
 | Compiler | Version | Command |
 |---|---|---|
-| Joy | commit `e8a1927` | `joy build -o app app.joy` |
+| Joy | commit `c980d35` | `joy build -o app app.joy` |
 | Go | 1.27.5 | `go build "-gcflags=all=-N -l" -o app ./cmd/app` |
 | Blood | 0.0.22, with clang 23.1.8 | `blood build --dev app.main -o app.out` |
 | Rust | 1.100.1 | `cargo build --bin app` |
