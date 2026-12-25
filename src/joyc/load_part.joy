@@ -1,0 +1,639 @@
+// load_part.joy: source files are read, lexed and parsed ahead of the main
+// thread, on several threads (docs/plan/phase4.md, 4.1.4).
+//
+// The main thread loads the files in a fixed order (load.joy), which gives
+// names, tokens, strings and nodes their numbers. As soon as it knows which
+// files come later, it puts them in src_todo, where other threads take them.
+// Each thread has tables of its own for what it reads (Work). When the turn of
+// a file comes, the main thread copies its tokens, and later its nodes, to the
+// tables of the program, with the numbers that they have when one thread does
+// it all. A file that no thread has taken by then, it reads itself.
+//
+// A large file is read in pieces. A piece ends before a line that starts with
+// "name ::". That is a declaration of the file, unless the line is inside a
+// comment, a string or a declaration. But then the piece before the line does
+// not end there, so it fails.
+//
+// A thread reports no errors. A piece with an error fails, and the main thread
+// reads the whole file again. So the messages are those of one thread too.
+
+SRC_PER_THREAD :: 8;        // one more thread starts for so many files that wait, or one piece
+SRC_PIECE :: 0x10000;       // the bytes of a piece, and the rest of its last declaration
+SRC_THREADS :: 8;           // the most threads: with more, the main thread is no faster
+
+// What the value of a token is, by its kind (tk_table), when it is an index.
+TK_NAMES :: 1;
+TK_INTS :: 2;
+TK_STRINGS :: 3;
+tk_table: [256]u8;
+
+// A file to read.
+SrcJob :: struct {
+    path: *u8;
+    taken: bool;            // inside work_lock: a thread reads it
+    ready: s64;             // 1 when the rest is there (work_load)
+    text: *u8;              // null when it cannot be read
+    len: s64;
+    pieces: *SrcPiece;
+    npieces: s64;
+    whole: bool;            // no thread makes pieces of it
+}
+
+// The bytes from ..< to of a file, and what a thread made of them: the first
+// and the number of its records in each table of work.
+SrcPiece :: struct {
+    job: *SrcJob;
+    from: s64;
+    to: s64;
+    ready: s64;             // 1 when the rest is there (work_load)
+    failed: bool;
+    private: bool;          // it ends after a #private
+    work: *Work;
+    token: s64;
+    ntokens: s64;           // without the EOF tokens at the end
+    name: s64;              // in src_names
+    nnames: s64;
+    int: s64;
+    nints: s64;
+    str: s64;
+    nstrs: s64;
+    bytes: s64;             // in str_bytes
+    nbytes: s64;
+    node: s64;
+    nnodes: s64;
+    note: s64;              // in proc_notes
+    nnotes: s64;
+    later: s64;             // in src_later
+    nlater: s64;
+    decls: u32;             // the list of its declarations: the first and the last node
+    last_decl: u32;
+    token_base: s64;        // the number of its first token in the program
+}
+
+// A token that gets its name when its piece is in the program: op, or the
+// next procedure literal when op is EOF.
+SrcLater :: struct {
+    tok: u32;
+    op: Tk;
+}
+
+// A folder: its files for the target, and count -1 when it cannot be read.
+SrcFolder :: struct {
+    dir: *u8;
+    full: *u8;              // its full path, once it is in src_todo
+    paths: **u8;
+    count: s64;
+    jobs: *SrcJob;          // of its files, once they are in src_todo
+}
+
+// What a thread takes: a piece, or with null a whole file.
+SrcTodo :: struct {
+    job: *SrcJob;
+    piece: *SrcPiece;
+}
+
+src_folder_arena: Arena;
+src_folders: *SrcFolder;
+src_nfolders: s64;
+
+src_max_threads: s64;
+src_works: *Work;           // of each thread; the main thread has the first
+src_threads: s64;           // the threads, with the main thread
+src_time: s64;              // when src_start was called
+
+// Inside work_lock:
+src_todo_arena: Arena;
+src_todo: *SrcTodo;         // those from src_todo_next up wait
+src_ntodo: s64;
+src_todo_next: s64;
+src_waiting: s64;           // a file that waits counts 1, a piece SRC_PER_THREAD
+src_nidle: s64;             // threads that wait for more in src_todo
+src_main_idle: bool;        // the main thread waits for a file or a piece
+src_stop: bool;             // the threads end
+
+// --- The queue ---
+
+// Gets ready for src_queue.
+src_start :: () {
+    src_time = tm_now();
+    tk_table[cast(s64) Tk.NAME] = TK_NAMES;
+    for k in 1..<work_main.name_count { tk_table[cast(s64) names[k].keyword] = TK_NAMES; }
+    tk_table[cast(s64) Tk.INT] = TK_INTS;
+    tk_table[cast(s64) Tk.STRING] = TK_STRINGS;
+    src_max_threads = cg_max_threads;
+    if src_max_threads == 0 { src_max_threads = work_cores(); }
+    if src_max_threads > SRC_THREADS { src_max_threads = SRC_THREADS; }
+    src_works = cast(*Work) arena_alloc(*misc, src_max_threads * size_of(Work));
+    src_threads = 1;
+    arena_init(*src_todo_arena);
+    src_todo = cast(*SrcTodo) src_todo_arena.base;
+}
+
+// Puts the files at count paths in src_todo. Gives back their jobs.
+src_queue :: (paths: **u8, count: s64) -> *SrcJob {
+    jobs := cast(*SrcJob) arena_alloc(*misc, count * size_of(SrcJob));
+    work_lock();
+    for i in 0..<count {
+        jobs[i].path = paths[i];
+        src_add_todo(*jobs[i], null);
+    }
+    src_wake(count);
+    work_unlock();
+    src_more_threads();
+    return jobs;
+}
+
+// Inside work_lock: job, or its piece p, waits.
+src_add_todo :: (job: *SrcJob, p: *SrcPiece) {
+    t := cast(*SrcTodo) arena_alloc(*src_todo_arena, size_of(SrcTodo));
+    t.job = job;
+    t.piece = p;
+    src_ntodo += 1;
+    if p == null { src_waiting += 1; } else { src_waiting += SRC_PER_THREAD; }
+}
+
+// Inside work_lock, after n calls of src_add_todo: threads that have nothing to
+// do get up for them.
+src_wake :: (n: s64) {
+    if n > src_nidle { work_wake(src_nidle); } else { work_wake(n); }
+    if src_main_idle && n > 0 { work_wake_main(); }
+}
+
+// Starts the threads that the waiting files and pieces need.
+src_more_threads :: () {
+    if src_threads >= src_max_threads { return; }
+    work_lock();
+    want := src_waiting / SRC_PER_THREAD + 1;
+    work_unlock();
+    if want > src_max_threads { want = src_max_threads; }
+    if want <= src_threads { return; }
+    for k in src_threads..<want {
+        if !work_start(*src_works[k], src_thread) { src_max_threads = 1; }
+    }
+    src_threads = want;
+}
+
+// Makes the tables of the context's Work, for pieces.
+src_tables :: (unused: s64) {
+    w := cast(*Work) context.user_data;
+    w.part = true;
+    arena_init(*w.src_misc);
+    arena_init(*w.str_bytes);
+    lexer_tables();
+    parser_tables();
+    arena_init(*w.src_name_arena);
+    w.src_names = cast(*u32) w.src_name_arena.base;
+    arena_init(*w.src_later_arena);
+    arena_init(*w.src_map_arena);
+}
+
+// What each thread but the main thread does.
+src_thread :: (unused: s64) {
+    src_tables(0);
+    work_lock();
+    while !src_stop {
+        if !src_make_one() {
+            src_nidle += 1;
+            work_wait(false);
+            src_nidle -= 1;
+        }
+    }
+    work_unlock();
+}
+
+// Inside work_lock: takes the next file or piece of src_todo and reads it, with
+// the lock free meanwhile. False when none waits.
+src_make_one :: () -> bool {
+    if src_todo_next == src_ntodo { return false; }
+    t := *src_todo[src_todo_next];
+    src_todo_next += 1;
+    job := t.job;
+    p := t.piece;
+    if p == null {
+        if job.taken { return true; }
+        job.taken = true;
+        src_waiting -= 1;
+    } else {
+        src_waiting -= SRC_PER_THREAD;
+    }
+    work_unlock();
+    if p == null {
+        src_read(job);
+        p = job.pieces;
+    }
+    if p != null { src_make_piece(p); }         // the file can be read
+    work_lock();
+    if src_main_idle { work_wake_main(); }
+    return true;
+}
+
+// The main thread waits until the ready at address flag is 1, and reads other
+// files and pieces meanwhile.
+src_wait :: (flag: *s64) {
+    if work_load(flag) != 0 { return; }
+    if !src_works[0].part { work_call(*src_works[0], src_tables, 0); }
+    while work_load(flag) == 0 {
+        src_more_threads();
+        work_call(*src_works[0], src_help, cast(s64) flag);
+    }
+}
+
+// Reads one file or piece in the main thread, or waits when none waits.
+src_help :: (flag: s64) {
+    work_lock();
+    if !src_make_one() && work_load(cast(*s64) flag) == 0 {
+        src_main_idle = true;
+        work_wait(true);
+        src_main_idle = false;
+    }
+    work_unlock();
+}
+
+// Whether the main thread takes the file of job: no other thread has it.
+src_claim :: (job: *SrcJob) -> bool {
+    work_lock();
+    mine := !job.taken;
+    if mine {
+        job.taken = true;
+        src_waiting -= 1;
+    }
+    work_unlock();
+    return mine;
+}
+
+// Ends the threads and gives back the memory of their tables, but not the text
+// of the files.
+src_end :: () {
+    work_lock();
+    src_stop = true;
+    work_wake(src_nidle);
+    work_unlock();
+    work_join();
+    src_add_times();
+    for k in 0..<src_threads {
+        w := *src_works[k];
+        if !w.part { continue; }            // it made no piece
+        arena_release(*w.tok_arena);
+        arena_release(*w.kind_arena);
+        arena_release(*w.name_arena);
+        arena_release(*w.name_slot_arena);
+        arena_release(*w.int_arena);
+        arena_release(*w.str_arena);
+        arena_release(*w.str_bytes);
+        arena_release(*w.node_arena);
+        arena_release(*w.src_map_arena);
+    }
+}
+
+// The times to read, lex and parse for --time. When the threads together
+// needed longer than the time since src_start, that time is divided in the
+// same ratio.
+src_add_times :: () {
+    read := work_main.tm_read;
+    lex := work_main.tm_lex;
+    parse := work_main.tm_parse;
+    for k in 0..<src_threads {
+        read += src_works[k].tm_read;
+        lex += src_works[k].tm_lex;
+        parse += src_works[k].tm_parse;
+    }
+    sum := read + lex + parse;
+    if sum == 0 { return; }
+    all := tm_now() - src_time;
+    if all > sum { all = sum; }
+    tm_ticks[TM_READ] = all * read / sum;
+    tm_ticks[TM_LEX] = all * lex / sum;
+    tm_ticks[TM_PARSE] = all - tm_ticks[TM_READ] - tm_ticks[TM_LEX];
+}
+
+// --- Folders ---
+
+// The folder dir, listed the first time.
+src_folder :: (dir: *u8) -> *SrcFolder {
+    if src_folders == null {
+        arena_init(*src_folder_arena);
+        src_folders = cast(*SrcFolder) src_folder_arena.base;
+    }
+    for k in 0..<src_nfolders {
+        if same_cstr(src_folders[k].dir, dir) { return *src_folders[k]; }
+    }
+    f := cast(*SrcFolder) arena_alloc(*src_folder_arena, size_of(SrcFolder));
+    f.dir = dir;
+    f.paths, f.count = list_joy_files(dir);
+    src_nfolders += 1;
+    return f;
+}
+
+// Puts the files of folder f in src_todo, unless they were there, also under
+// another name of the folder.
+src_queue_folder :: (f: *SrcFolder) {
+    if f.jobs != null || f.count <= 0 { return; }
+    f.full = path_full(f.dir);
+    for k in 0..<src_nfolders {
+        g := *src_folders[k];
+        if g.jobs != null && f.full != null && same_cstr(g.full, f.full) {
+            f.jobs = g.jobs;
+            return;
+        }
+    }
+    f.jobs = src_queue(f.paths, f.count);
+}
+
+// Puts the files of the modules that module m imports in src_todo. Those of a
+// package wait for import_dir, which checks it.
+src_queue_imports :: (m: s64) {
+    for i in 0..<src_count {
+        f := src_files[i];
+        if cast(s64) f.module != m { continue; }
+        d := f.decls;
+        while d != 0 {
+            if nodes[d].kind == .D_IMPORT {
+                name := strings[tokens[cast(s64) nodes[d].tok + 3].val].data;
+                dir := path_join(f.path, name);
+                if src_folder(dir).count <= 0 { dir = lib_find(name); }
+                if dir != null && find_module(dir) < 0 { src_queue_folder(src_folder(dir)); }
+            }
+            d = nodes[d].next;
+        }
+    }
+}
+
+// Puts the files that the #load lines of file f name in src_todo. Gives back
+// their jobs, in the order of the lines.
+src_queue_loads :: (f: *SrcFile) -> *SrcJob {
+    n := 0;
+    d := f.decls;
+    while d != 0 {
+        if nodes[d].kind == .D_LOAD { n += 1; }
+        d = nodes[d].next;
+    }
+    if n == 0 { return null; }
+    paths := cast(**u8) arena_alloc(*misc, n * 8);
+    n = 0;
+    d = f.decls;
+    while d != 0 {
+        if nodes[d].kind == .D_LOAD {
+            paths[n] = path_join(f.path, strings[tokens[cast(s64) nodes[d].tok + 1].val].data);
+            n += 1;
+        }
+        d = nodes[d].next;
+    }
+    return src_queue(paths, n);
+}
+
+// --- A thread reads a file ---
+
+// Reads the file of job and finds its pieces. All but the first wait in
+// src_todo. In the main thread the first waits too, unless it is the only one:
+// then the main thread needs no pieces.
+src_read :: (job: *SrcJob) {
+    w := cast(*Work) context.user_data;
+    t0 := tm_now();
+    job.text, job.len = file_read(job.path);
+    if job.text != null {
+        most := job.len / SRC_PIECE + 1;
+        if src_max_threads == 1 { most = 1; }
+        job.pieces = cast(*SrcPiece) arena_alloc(misc_here(), most * size_of(SrcPiece));
+        from := 0;
+        while from < job.len || job.npieces == 0 {
+            p := *job.pieces[job.npieces];
+            p.job = job;
+            p.from = from;
+            p.to = job.len;
+            if job.npieces + 1 < most { p.to = src_piece_end(job, from + SRC_PIECE); }
+            from = p.to;
+            job.npieces += 1;
+        }
+        first := 1;
+        if !w.part && job.npieces > 1 { first = 0; }
+        work_lock();
+        for k in first..<job.npieces { src_add_todo(job, *job.pieces[k]); }
+        src_wake(job.npieces - first);
+        work_unlock();
+        job.whole = !w.part && job.npieces == 1;
+    }
+    w.tm_read += tm_now() - t0;
+    work_store(*job.ready, 1);
+}
+
+// The start of the first line after offset i of the file of job that starts
+// with "name ::", or the end of the file.
+src_piece_end :: (job: *SrcJob, i: s64) -> s64 {
+    t := job.text;
+    k := i;
+    while k < job.len {
+        while k < job.len && t[k] != 10 { k += 1; }
+        k += 1;
+        if k >= job.len { break; }
+        if char_class[t[k]] != 1 { continue; }
+        e := k;
+        while char_class[t[e]] != 0 { e += 1; }
+        while t[e] == #char " " { e += 1; }
+        if t[e] == #char ":" && t[e + 1] == #char ":" { return k; }
+    }
+    return job.len;
+}
+
+// Something is wrong in the piece that Work w makes: the main thread reads the
+// file again and reports it.
+src_fail :: (w: *Work) {
+    w.src_failed = true;
+    w.err_quiet = true;
+}
+
+// Token t of the piece being made gets its name later (SrcLater).
+src_name_later :: (t: s64, op: Tk) {
+    w := cast(*Work) context.user_data;
+    x := cast(*SrcLater) arena_alloc(*w.src_later_arena, size_of(SrcLater));
+    x.tok = cast(u32) t;
+    x.op = op;
+}
+
+// Lexes and parses piece p, in the tables of the Work of the context.
+src_make_piece :: (p: *SrcPiece) {
+    w := cast(*Work) context.user_data;
+    job := p.job;
+    t0 := tm_now();
+    p.work = w;
+    w.src_failed = false;
+    w.err_quiet = false;
+    p.token = w.tk_count;
+    p.int = w.int_count;
+    p.str = w.str_count;
+    p.bytes = w.str_bytes.used;
+    lex_text(job.text, job.len, p.from, p.to);
+    p.ntokens = w.tk_count - 4 - p.token;
+    p.nints = w.int_count - p.int;
+    p.nstrs = w.str_count - p.str;
+    p.nbytes = w.str_bytes.used - p.bytes;
+    if w.lx_i != p.to { src_fail(w); }
+    src_note_names(p);
+    t1 := tm_now();
+    w.tm_lex += t1 - t0;
+    p.node = w.node_count;
+    p.note = w.proc_note_count;
+    p.later = w.src_later_arena.used / size_of(SrcLater);
+    if !w.src_failed { p.decls, p.last_decl = parse_tokens(p.token, job.text); }
+    p.nnodes = w.node_count - p.node;
+    p.nnotes = w.proc_note_count - p.note;
+    p.nlater = w.src_later_arena.used / size_of(SrcLater) - p.later;
+    p.private = w.ps_private;
+    p.failed = w.src_failed;
+    w.tm_parse += tm_now() - t1;
+    work_store(*p.ready, 1);
+}
+
+// Notes the names of the tokens of piece p, each once, in the order in which
+// they come first.
+src_note_names :: (p: *SrcPiece) {
+    w := cast(*Work) context.user_data;
+    p.name = w.src_name_arena.used / 4;
+    arena_commit(*w.src_name_arena, w.src_name_arena.used + p.ntokens * 4);
+    w.src_stamp += 1;
+    n := p.name;
+    for t in p.token..<p.token + p.ntokens {
+        if tk_table[cast(s64) w.tk_kinds[t]] != TK_NAMES { continue; }
+        k := w.tokens[t].val;
+        if w.names[k].file == w.src_stamp { continue; }
+        w.names[k].file = w.src_stamp;
+        w.src_names[n] = k;
+        n += 1;
+    }
+    p.nnames = n - p.name;
+    w.src_name_arena.used = n * 4;
+}
+
+// --- The main thread puts a file into the program ---
+
+// Waits for the pieces of job, and copies their tokens to the program for file
+// f, number index. Without pieces, or when one failed, it lexes the file itself.
+src_take_tokens :: (f: *SrcFile, index: s64, job: *SrcJob) {
+    ok := !job.whole;
+    n := job.npieces;
+    if job.whole { n = 0; }
+    for k in 0..<n {
+        p := *job.pieces[k];
+        src_wait(*p.ready);
+        if p.failed || (p.private && k + 1 < n) { ok = false; }
+    }
+    t0 := tm_now();
+    if ok {
+        w := cast(*Work) context.user_data;
+        f.first_token = w.tk_count;
+        for k in 0..<n { src_add_tokens(*job.pieces[k], k + 1 == n); }
+        f.token_count = w.tk_count - 3 - f.first_token;
+        f.job = job;
+    } else {
+        lex_file(index);
+    }
+    work_main.tm_lex += tm_now() - t0;
+}
+
+// Copies the tokens of piece p to the program, and with last the EOF tokens
+// too. Names, numbers and strings get the numbers of the program.
+src_add_tokens :: (p: *SrcPiece, last: bool) {
+    w := cast(*Work) context.user_data;
+    from := p.work;
+    n := p.ntokens;
+    if last { n += 4; }
+    base := w.tk_count;
+    p.token_base = base;
+    grow_tokens(n);
+    add: [4]u32;            // by the value of tk_table, what a val gets added
+    add[TK_INTS] = cast(u32) (w.int_count - p.int);
+    add[TK_STRINGS] = cast(u32) (w.str_count - p.str);
+    src_add_names(p);
+    src_add_values(p);
+    map := cast(*u32) from.src_map_arena.base;
+    a := *from.tokens[p.token];
+    b := *w.tokens[base];
+    kinds := *from.tk_kinds[p.token];
+    RtlMoveMemory(cast(*u8) *w.tk_kinds[base], cast(*u8) kinds, n);
+    for k in 0..<n {
+        table := cast(s64) tk_table[cast(s64) kinds[k]];
+        b[k].start = a[k].start;
+        if table == TK_NAMES { b[k].val = map[a[k].val]; } else { b[k].val = a[k].val + add[table]; }
+    }
+    w.tk_count = base + n;
+}
+
+// Gives the names of piece p their numbers in the program, in src_map_arena of
+// its Work.
+src_add_names :: (p: *SrcPiece) {
+    from := p.work;
+    map := cast(*u32) from.src_map_arena.base;
+    for k in p.name..<p.name + p.nnames {
+        x := cast(s64) from.src_names[k];
+        arena_commit(*from.src_map_arena, (x + 1) * 4);
+        nm := *from.names[x];
+        if map[x] == 0 { map[x] = intern_hash(*work_main, nm.text, cast(s64) nm.len, nm.hash); }
+    }
+}
+
+// Copies the integer values and the strings of piece p to the program.
+src_add_values :: (p: *SrcPiece) {
+    w := cast(*Work) context.user_data;
+    from := p.work;
+    arena_commit(*w.int_arena, (w.int_count + p.nints + 1) * 8);
+    RtlMoveMemory(cast(*u8) *w.int_values[w.int_count], cast(*u8) *from.int_values[p.int], p.nints * 8);
+    w.int_count += p.nints;
+    bytes := arena_alloc(*w.str_bytes, p.nbytes);
+    old := *from.str_bytes.base[p.bytes];
+    RtlMoveMemory(bytes, old, p.nbytes);
+    arena_commit(*w.str_arena, (w.str_count + p.nstrs + 1) * size_of(Str));
+    for k in 0..<p.nstrs {
+        s := from.strings[p.str + k];
+        w.strings[w.str_count + k] = Str{*bytes[cast(s64) s.data - cast(s64) old], s.len};
+    }
+    w.str_count += p.nstrs;
+}
+
+// Copies the nodes of file f to the program, whose tokens are there. Its
+// pieces did not fail.
+src_take_nodes :: (f: *SrcFile) {
+    last: u32 = 0;
+    for k in 0..<f.job.npieces {
+        p := *f.job.pieces[k];
+        add := work_main.node_count - p.node;
+        src_add_nodes(p);
+        if p.decls == 0 { continue; }
+        first := cast(u32) (cast(s64) p.decls + add);
+        if last == 0 { f.decls = first; } else { nodes[last].next = first; }
+        last = cast(u32) (cast(s64) p.last_decl + add);
+    }
+}
+
+// Copies the nodes and the notes of piece p to the program.
+src_add_nodes :: (p: *SrcPiece) {
+    w := cast(*Work) context.user_data;
+    from := p.work;
+    add := cast(u32) (w.node_count - p.node);
+    tok := cast(u32) (p.token_base - p.token);
+    grow_nodes(p.nnodes);
+    a := *from.nodes[p.node];
+    b := *w.nodes[w.node_count];
+    for k in 0..<p.nnodes {
+        x := *a[k];
+        y := *b[k];
+        y.kind = x.kind;
+        y.op = x.op;
+        y.flags = x.flags;
+        y.tok = x.tok + tok;
+        if x.a != 0 { y.a = x.a + add; }
+        if x.b != 0 { y.b = x.b + add; }
+        if x.c != 0 { y.c = x.c + add; }
+        if x.next != 0 { y.next = x.next + add; }
+        // The token of the '}'.
+        if x.kind == .S_BLOCK && x.b != 0 { y.b = x.b + tok; }
+        if x.kind == .S_SWITCH { y.c = x.c + tok; }
+    }
+    w.node_count += p.nnodes;
+    for k in p.note..<p.note + p.nnotes {
+        add_proc_note(from.proc_notes[k].proc + add, cast(s64) (from.proc_notes[k].tok + tok));
+    }
+    later := cast(*SrcLater) from.src_later_arena.base;
+    for k in p.later..<p.later + p.nlater {
+        t := cast(s64) (later[k].tok + tok);
+        if later[k].op == .EOF { name_literal(t); } else { name_operator(t, later[k].op); }
+    }
+}

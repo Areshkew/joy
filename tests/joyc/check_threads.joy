@@ -1,16 +1,17 @@
-// check_threads: a build with several threads writes the same bytes as one
-// with one thread, and the threads have no data race (docs/plan/phase4.md,
-// 4.1.3; src/joyc/cg_part.joy).
+// check_threads: a build with several threads writes the same bytes and
+// messages as one with one thread, and the threads have no data race
+// (docs/plan/phase4.md, 4.1.3 and 4.1.4; src/joyc/load_part.joy, cg_part.joy).
 //
 // A small program is built on one thread. So this makes a second joyc from a
 // copy of build.joy and src/joyc, in which threads start for every program and
-// take one procedure at a time ("eager"), and a third, the same built with
-// --race. Then:
+// take one procedure or a small piece of a file at a time ("eager"), and a
+// third, the same built with --race. Then:
 //
 //   joyc builds itself for each target with 1, 2 and 16 threads: the
 //   same bytes
 //   joyc with one thread and eager with 5 build each program of
-//   tests/joy2/lang in the ways of KINDS: the same exit code, messages and bytes
+//   tests/joy2/lang in the ways of KINDS, each of tests/joy2/reject, and those
+//   of make_traps: the same exit code, messages and bytes
 //   the joyc with --race builds some of them, and this file, with 4 threads:
 //   the same again, so it found no race
 //
@@ -65,7 +66,7 @@ main :: () -> s64 {
         for n in kit.words("2", "16") {
             name := fmt.sprint("joyc-%-%", target, n);
             options := kit.words("--target", target);
-            array_add(*pairs, pair(name, ROOT, joyc, "1", joyc, n, options, ""));
+            array_add(*pairs, pair(name, ROOT, joyc, "1", joyc, n, options));
         }
     }
     programs := kit.files_under(kit.path(ROOT, "tests", "joy2", "lang"), ".joy");
@@ -76,6 +77,13 @@ main :: () -> s64 {
             array_add(*pairs, pair(fmt.sprint("p%-%", i, j), "", joyc, "1", eager, "5", options, p));
         }
     }
+    none: []string;
+    for p, i in kit.files_under(kit.path(ROOT, "tests", "joy2", "reject"), ".joy") {
+        array_add(*pairs, pair(fmt.sprint("e%", i), "", joyc, "1", eager, "5", none, p));
+    }
+    traps := make_traps(kit.path(WORK, "traps"));
+    for p, i in traps { array_add(*pairs, pair(fmt.sprint("t%", i), "", joyc, "1", eager, "5", none, p)); }
+    array_add(*pairs, pair("t", "", joyc, "1", eager, "5", none, ..traps));
     compare(pairs, JOBS);
 
     races: [..]Pair;
@@ -84,6 +92,7 @@ main :: () -> s64 {
         options := str.split(kinds[(i / RACE_EVERY) % kinds.count], " ");
         array_add(*races, pair(fmt.sprint("r%", i), "", joyc, "1", race, "4", options, p));
     }
+    array_add(*races, pair("rt", "", joyc, "1", race, "4", none, ..traps));
     array_add(*races, pair("r", "", joyc, "1", race, "4", kit.words("--target", "linux-x64"), kit.path(ROOT, "tests", "joyc", "check_threads.joy")));
     compare(races, JOBS / 2 + 1);
     print("check_threads: % builds compared, % differ\n", pairs.count + races.count, failures);
@@ -91,23 +100,93 @@ main :: () -> s64 {
     return 0;
 }
 
-// Copies build.joy and the source of joyc to folder to, with the limits of
-// cg_part.joy at 1.
+// Copies build.joy and the source of joyc to folder to, with small limits for
+// the threads.
 make_source :: (to: string) -> bool {
     kit.copy_file(kit.path(ROOT, "build.joy"), kit.path(to, "build.joy"));
     kit.copy_tree(kit.path(ROOT, "src", "joyc"), kit.path(to, "src", "joyc"));
-    file := kit.path(to, "src", "joyc", "cg_part.joy");
+    ok := set_limit(to, "cg_part.joy", "CG_PER_THREAD :: 16;", "CG_PER_THREAD :: 1;");
+    ok = ok && set_limit(to, "cg_part.joy", "CG_TAKE :: 16;", "CG_TAKE :: 1;");
+    ok = ok && set_limit(to, "load_part.joy", "SRC_PER_THREAD :: 8;", "SRC_PER_THREAD :: 1;");
+    return ok && set_limit(to, "load_part.joy", "SRC_PIECE :: 0x10000;", "SRC_PIECE :: 100;");
+}
+
+// Changes the line of file name in the copy that starts with old.
+set_limit :: (to: string, name: string, old: string, new: string) -> bool {
+    file := kit.path(to, "src", "joyc", name);
     text := kit.read(file);
-    for name in kit.words("CG_PER_THREAD", "CG_TAKE") {
-        line := fmt.sprint("\n% :: 16;", name);
-        if !str.contains(text, line) {
-            print("check_threads: no line '% :: 16;' in %\n", name, file);
-            return false;
-        }
-        text = kit.replace(text, line, fmt.sprint("\n% :: 1;", name));
+    line := fmt.sprint("\n%", old);
+    if !str.contains(text, line) {
+        print("check_threads: no line '%' in %\n", old, file);
+        return false;
     }
-    kit.write(file, text);
+    kit.write(file, kit.replace(text, line, fmt.sprint("\n%", new)));
     return true;
+}
+
+// Writes files to folder to that are hard to read in pieces of 100 bytes and the
+// rest of a declaration. The pieces of the first have procedure literals, an
+// operator and a #private. In the next two, a line that looks like the start of a
+// declaration is inside a comment or a string. The last two have errors of the
+// lexer, the parser and the loader.
+make_traps :: (to: string) -> [..]string {
+    kit.make_dirs(to);
+    files: [..]string;
+    for name in kit.words("good", "comment", "text", "bad", "worse") { array_add(*files, kit.path(to, fmt.sprint("%.joy", name))); }
+    kit.write(files[0], #string END
+V :: struct { x: s64; }
+operator + :: (a: V, b: V) -> V { return V{a.x + b.x}; }
+
+apply :: (f: (s64) -> s64, x: s64) -> s64 { return f(x); }
+one :: () -> s64 { return apply((x: s64) -> s64 { return x + 1; }, 1); }
+two :: () -> s64 { return apply(x => x * 2, 1) + apply((x: s64) -> s64 { return x + 3; }, 1); }
+
+#private
+hidden :: () -> s64 { return apply((x: s64) -> s64 { return x + 5; }, 1); }
+hidden_too :: "a name that is here so that this file has some more bytes after the line with the word private";
+
+main :: () -> s64 {
+    v := V{1} + V{2};
+    print("% % % % %\n", v.x, one(), two(), hidden(), hidden_too);
+    return 0;
+}
+END);
+    kit.write(files[1], #string END
+main :: () -> s64 { return 0; }
+/* a comment, the last line of which is a declaration when it is read alone: 0123456789 0123456789 0123456789
+main :: 1; // */
+END);
+    kit.write(files[2], #string END
+main :: () -> s64 {
+    print(#string TEXT
+some lines, more than one piece of the file: 0123456789 0123456789 0123456789 0123456789 0123456789
+main :: 1; //
+TEXT);
+    return 0;
+}
+END);
+    kit.write(files[3], #string END
+first :: () -> s64 { return 1 }
+second :: () -> s64 { return "a string that is long, so that the file has pieces, and with an unknown escape: \q"; }
+#load "missing.joy";
+third :: () -> s64 {
+    n := 08; n = n + 1; n = n + 1; n = n + 1; n = n + 1; n = n + 1; n = n + 1; n = n + 1; n = n + 1;
+inside :: 4;
+    return n + inside;
+}
+fourth :: () -> s64 { x := ; return 1; }
+fifth :: () -> s64 { return "a string that does not end before the line end; the next line starts a declaration;
+sixth :: () -> s64 { return 1; }
+END);
+    kit.write(files[4], #string END
+#load "bad.joy";
+seventh :: () -> s64 { return 1 + ; }
+#load "missing_too.joy";
+other :: #import "missing_folder";
+eighth :: () -> s64 { /* a comment that is not closed, and so has all the rest of the file, with this line:
+ninth :: () -> s64 { return 1; }
+END);
+    return files;
 }
 
 command :: (directory: string, words: ..string) -> os.Command {
@@ -119,7 +198,7 @@ command :: (directory: string, words: ..string) -> os.Command {
 
 // Builds program with the joyc a and with b, each with its number of threads,
 // in a folder of its own, or in folder directory. No program: joyc itself.
-pair :: (name: string, directory: string, a: string, threads_a: string, b: string, threads_b: string, options: []string, program: string) -> Pair {
+pair :: (name: string, directory: string, a: string, threads_a: string, b: string, threads_b: string, options: []string, program: ..string) -> Pair {
     p: Pair;
     p.name = name;
     p.first = build(kit.path(WORK, "a", name), directory, a, threads_a, options, program);
@@ -127,11 +206,11 @@ pair :: (name: string, directory: string, a: string, threads_a: string, b: strin
     return p;
 }
 
-build :: (out: string, directory: string, joyc: string, threads: string, options: []string, program: string) -> os.Command {
+build :: (out: string, directory: string, joyc: string, threads: string, options: []string, program: []string) -> os.Command {
     kit.make_dirs(out);
     words := kit.words(joyc, "build", "--threads", threads, "-o", kit.path(out, "t.exe"));
     for w in options { array_add(*words, w); }
-    if program.count > 0 { array_add(*words, program); }
+    for f in program { array_add(*words, f); }
     where := directory;
     if where.count == 0 { where = out; }
     c := command(where, ..words);

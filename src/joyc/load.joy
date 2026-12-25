@@ -14,17 +14,16 @@ MAX_MODULES :: 1024;
 module_dirs: [MAX_MODULES]*u8;      // full path of the folder; null for module 0
 module_states: [MAX_MODULES]u8;     // 0 not imported yet, 1 importing, 2 done
 
-// Reads the file at path into module m and lexes it. Returns false if it
-// cannot be read. A file that is already loaded is not read again.
-load_file :: (m: s64, path: *u8) -> bool {
+// Reads the file at path into module m and lexes it, or takes what other
+// threads made of job, that file (load_part.joy). Returns false if it cannot be
+// read. A file that is already loaded is not read again.
+load_file :: (m: s64, path: *u8, job: *SrcJob) -> bool {
     full := path_full(path);
     if full == null { return false; }
     name := intern(full, cstr_len(full));
     if names[name].file != 0 { return true; }
-    t0 := tm_now();
-    text, len := file_read(path);
-    t0 = tm_add(TM_READ, t0);
-    if text == null { return false; }
+    if src_claim(job) { src_read(job); } else { src_wait(*job.ready); }
+    if job.text == null { return false; }
     if src_count == MAX_FILES {
         write_error("joy: error: too many files\n");
         exit(EXIT_FILE_ERROR);
@@ -32,14 +31,13 @@ load_file :: (m: s64, path: *u8) -> bool {
     f := cast(*SrcFile) arena_alloc(*misc, size_of(SrcFile));
     f.path = path;
     f.full = full;
-    f.text = text;
-    f.len = len;
+    f.text = job.text;
+    f.len = job.len;
     f.module = cast(u32) m;
     src_files[src_count] = f;
     src_count += 1;
     names[name].file = cast(u32) src_count;
-    lex_file(src_count - 1);
-    tm_add(TM_LEX, t0);
+    src_take_tokens(f, src_count - 1, job);
     return true;
 }
 
@@ -48,13 +46,18 @@ load_file :: (m: s64, path: *u8) -> bool {
 // be read.
 load_program :: (paths: **u8, count: s64) {
     module_count = 1;
+    src_start();
+    jobs := src_queue(paths, count);
+    runtime := lib_find("runtime");
+    if runtime != null { src_queue_folder(src_folder(runtime)); }
     for i in 0..<count {
-        if !load_file(0, paths[i]) { fail_read(paths[i]); }
+        if !load_file(0, paths[i], *jobs[i]) { fail_read(paths[i]); }
     }
     parse_module(0);
     import_modules(0);
     load_runtime();
     rules_load();
+    src_end();
 }
 
 // The runtime module (docs/plan/joyc-language.md, "The implicit context"):
@@ -96,8 +99,7 @@ lib_find :: (name: *u8) -> *u8 {
         dir[n + 3] = #char "/";
         for i in 0..<k { dir[n + 4 + i] = name[i]; }
         dir[n + 4 + k] = 0;
-        found, count := list_joy_files(dir);
-        if count > 0 { return dir; }
+        if src_folder(dir).count > 0 { return dir; }
         n -= 1;
         while n > 0 && buf[n - 1] != #char "\\" && buf[n - 1] != #char "/" { n -= 1; }
     }
@@ -111,20 +113,23 @@ parse_module :: (m: s64) {
         f := src_files[i];
         if cast(s64) f.module == m {
             t0 := tm_now();
-            parse_file(i);
-            tm_add(TM_PARSE, t0);
+            if f.job != null { src_take_nodes(f); } else { parse_file(i); }
+            work_main.tm_parse += tm_now() - t0;
+            jobs := src_queue_loads(f);
+            k := 0;
             d := f.decls;
             while d != 0 {
                 if nodes[d].kind == .D_LOAD {
                     t := cast(s64) nodes[d].tok;
                     path := path_join(f.path, strings[tokens[t + 1].val].data);
-                    if !load_file(m, path) {
+                    if !load_file(m, path, *jobs[k]) {
                         err_begin(t, 301);
                         err_text("cannot read file '");
                         err_text(path);
                         err_text("'");
                         err_finish();
                     }
+                    k += 1;
                 }
                 d = nodes[d].next;
             }
@@ -136,6 +141,7 @@ parse_module :: (m: s64) {
 // Imports the modules that module m imports, and theirs, depth first.
 import_modules :: (m: s64) {
     module_states[m] = 1;
+    src_queue_imports(m);
     for i in 0..<src_count {
         f := src_files[i];
         if cast(s64) f.module != m { continue; }
@@ -164,8 +170,7 @@ import_modules :: (m: s64) {
 // "build";"), otherwise the relative folder, for its error.
 import_dir :: (path: *u8, name: *u8) -> *u8 {
     dir := path_join(path, name);
-    found, count := list_joy_files(dir);
-    if count > 0 { return dir; }
+    if src_folder(dir).count > 0 { return dir; }
     lib := lib_find(name);
     if lib != null { return lib; }
     package := pkg_dir(name);
@@ -517,10 +522,9 @@ find_module :: (dir: *u8) -> s64 {
 // index, or -1 after an error at token t.
 new_module :: (dir: *u8, t: s64) -> s64 {
     full := path_full(dir);
-    count := 0;
-    paths: **u8 = null;
-    if full != null { paths, count = list_joy_files(dir); }
-    if full == null || count < 0 {
+    folder: *SrcFolder = null;
+    if full != null { folder = src_folder(dir); }
+    if full == null || folder.count < 0 {
         err_begin(t, 302);
         err_text("cannot read folder '");
         err_text(dir);
@@ -535,8 +539,9 @@ new_module :: (dir: *u8, t: s64) -> s64 {
     m := module_count;
     module_count += 1;
     module_dirs[m] = full;
-    for i in 0..<count {
-        if !load_file(m, paths[i]) { fail_read(paths[i]); }
+    src_queue_folder(folder);
+    for i in 0..<folder.count {
+        if !load_file(m, folder.paths[i], *folder.jobs[i]) { fail_read(folder.paths[i]); }
     }
     parse_module(m);
     import_modules(m);
@@ -584,24 +589,21 @@ list_joy_files :: (dir: *u8) -> **u8, s64 {
     if file_count < 0 { return null, -1; }
     found_paths := cast(**u8) arena_alloc(*misc, (file_count + 1) * 8);
     count := 0;
-    folder := pkg_cat(dir, "/");
     for i in 0..<file_count {
         // "*.joy" of Windows also matches longer endings such as ".joyx".
         if ends_in(files[i], ".joy") && for_target(files[i]) {
-            found_paths[count] = pkg_cat(folder, files[i]);
+            // Insertion sort.
+            j := count;
+            while j > 0 && cstr_compare(found_paths[j - 1], files[i]) > 0 {
+                found_paths[j] = found_paths[j - 1];
+                j -= 1;
+            }
+            found_paths[j] = files[i];
             count += 1;
         }
     }
-    // Insertion sort by the name; the folder part is the same for all.
-    for i in 1..<count {
-        j := i;
-        while j > 0 && cstr_compare(found_paths[j - 1], found_paths[j]) > 0 {
-            x := found_paths[j];
-            found_paths[j] = found_paths[j - 1];
-            found_paths[j - 1] = x;
-            j -= 1;
-        }
-    }
+    folder := pkg_cat(dir, "/");
+    for i in 0..<count { found_paths[i] = pkg_cat(folder, found_paths[i]); }
     return found_paths, count;
 }
 

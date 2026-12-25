@@ -26,38 +26,19 @@
 // once and leaves out the rest of the declaration, so no input can make
 // it run out of stack.
 
-node_arena: Arena;
-nodes: *Node;
-node_count: s64;        // node 0 is "none"
-node_room: s64;
-
-ps_i: s64;              // the current token
-ps_no_literal: bool;
-ps_text: *u8;           // the text of the file being parsed
-ps_failed: bool;        // an error was found; return to a recovery point
-ps_abort: bool;         // stop at a declaration start; ps_i is at it
-ps_stmt_start: s64;     // the first token of the current statement
-ps_depth: s64;          // statements, unary operators and types being parsed
-ps_too_deep: bool;      // E0205 was reported; leave out the declaration
-ps_private: bool;       // after #private in this file: declarations get F_PRIVATE (Joy-2)
-ps_lifted_first: u32;   // the procedure literals of the declaration being parsed
-ps_lifted_last: u32;
-ps_literal_count: s64;  // procedure literals so far, for their names
+nodes: *Node;           // those of the program, in work_main
 
 MAX_NESTING :: 256;
 
 // Binding powers of binary operators, by token kind; 0 for others.
 bin_level: [256]u8;
 
-// Sets up the parser: the node and procedure note arenas, and the
-// binding powers of the binary operators (bin_level).
+// Sets up the parser: the tables of the program, and the binding powers of the
+// binary operators (bin_level).
 parser_init :: () {
-    arena_init(*node_arena);
-    nodes = cast(*Node) node_arena.base;
-    node_count = 1;
-    arena_init(*proc_note_arena);
-    proc_notes = cast(*ProcNote) proc_note_arena.base;
-    grow_nodes();
+    parser_tables();
+    nodes = work_main.nodes;
+    proc_notes = work_main.proc_notes;
     bin_level[cast(s64) Tk.OROR] = 1;
     bin_level[cast(s64) Tk.ANDAND] = 2;
     bin_level[cast(s64) Tk.EQ] = 3;
@@ -78,28 +59,43 @@ parser_init :: () {
     bin_level[cast(s64) Tk.PERCENT] = 9;
 }
 
-// Commits memory for one more node and sets node_room.
-grow_nodes :: () {
-    arena_commit(*node_arena, (node_count + 1) * size_of(Node));
-    node_room = node_arena.committed / size_of(Node);
+// Makes the arenas of nodes and of notes on procedures of the Work of the
+// context.
+parser_tables :: () {
+    w := cast(*Work) context.user_data;
+    arena_init(*w.node_arena);
+    w.nodes = cast(*Node) w.node_arena.base;
+    w.node_count = 1;
+    arena_init(*w.proc_note_arena);
+    w.proc_notes = cast(*ProcNote) w.proc_note_arena.base;
+    grow_nodes(1);
+}
+
+// Commits memory for n more nodes and sets node_room.
+grow_nodes :: (n: s64) {
+    w := cast(*Work) context.user_data;
+    arena_commit(*w.node_arena, (w.node_count + n) * size_of(Node));
+    w.node_room = w.node_arena.committed / size_of(Node);
 }
 
 // Adds a node of kind kind at token t and gives back its index.
 new_node :: (kind: Nk, t: s64) -> u32 {
-    if node_count == node_room { grow_nodes(); }
-    n := *nodes[node_count];
+    w := cast(*Work) context.user_data;
+    if w.node_count == w.node_room { grow_nodes(1); }
+    n := *w.nodes[w.node_count];
     n.kind = kind;
     n.tok = cast(u32) t;
-    node_count += 1;
-    return cast(u32) (node_count - 1);
+    w.node_count += 1;
+    return cast(u32) (w.node_count - 1);
 }
 
 // Adds node x at the end of the list *first .. *last.
 append :: (first: *u32, last: *u32, x: u32) {
+    w := cast(*Work) context.user_data;
     if first.* == 0 {
         first.* = x;
     } else {
-        nodes[last.*].next = x;
+        w.nodes[last.*].next = x;
     }
     last.* = x;
 }
@@ -108,14 +104,16 @@ append :: (first: *u32, last: *u32, x: u32) {
 
 // Is the current token (ps_i) of kind k?
 at :: (k: Tk) -> bool {
-    return tk_kinds[ps_i] == k;
+    w := cast(*Work) context.user_data;
+    return w.tk_kinds[w.ps_i] == k;
 }
 
 // Returns the current token and moves to the next. It never moves past
 // the EOF token.
 advance :: () -> s64 {
-    t := ps_i;
-    if tk_kinds[t] != .EOF { ps_i += 1; }
+    w := cast(*Work) context.user_data;
+    t := w.ps_i;
+    if w.tk_kinds[t] != .EOF { w.ps_i += 1; }
     return t;
 }
 
@@ -123,12 +121,15 @@ advance :: () -> s64 {
 // if the parser is already failing, or if a lexer error is in the current
 // statement.
 ps_begin :: (t: s64, code: s64) {
-    if ps_failed || lexer_error_in(ps_stmt_start, t) {
-        err_quiet = true;
+    w := cast(*Work) context.user_data;
+    if w.part {
+        src_fail(w);
+    } else if w.ps_failed || lexer_error_in(w.ps_stmt_start, t) {
+        w.err_quiet = true;
     } else {
         err_begin(t, code);
     }
-    ps_failed = true;
+    w.ps_failed = true;
 }
 
 // A parse error with code and message at token t.
@@ -143,34 +144,41 @@ ps_error :: (t: s64, code: s64, message: *u8) {
 // counts only if the parse error is at a itself (b == a): the statement
 // then starts with what the lexer could not read.
 lexer_error_in :: (a: s64, b: s64) -> bool {
+    w := cast(*Work) context.user_data;
     first := 2 * a + 1;
     if b == a { first -= 1; }
     lo := 0;
-    hi := lx_err_count;
+    hi := w.lx_err_count;
     while lo < hi {
         mid := (lo + hi) / 2;
-        if cast(s64) lx_err_tokens[mid] < first { lo = mid + 1; } else { hi = mid; }
+        if cast(s64) w.lx_err_tokens[mid] < first { lo = mid + 1; } else { hi = mid; }
     }
-    return lo < lx_err_count && cast(s64) lx_err_tokens[lo] <= 2 * b + 1;
+    return lo < w.lx_err_count && cast(s64) w.lx_err_tokens[lo] <= 2 * b + 1;
 }
 
 // Enters one more level of nesting. Past MAX_NESTING it reports E0205
 // and returns false.
 nest_enter :: () -> bool {
-    if ps_depth == MAX_NESTING {
-        if !ps_failed { ps_error(ps_i, 205, "too deeply nested; at most 256 levels"); }
-        ps_failed = true;
-        ps_too_deep = true;
+    w := cast(*Work) context.user_data;
+    if w.ps_depth == MAX_NESTING {
+        if !w.ps_failed { ps_error(w.ps_i, 205, "too deeply nested; at most 256 levels"); }
+        w.ps_failed = true;
+        w.ps_too_deep = true;
         return false;
     }
-    ps_depth += 1;
+    w.ps_depth += 1;
     return true;
 }
 
 // "found 'x'" or "found end of file", then the end of the message.
 err_found :: (t: s64) {
+    w := cast(*Work) context.user_data;
+    if w.err_quiet {
+        err_finish();
+        return;
+    }
     err_text("found ");
-    if tk_kinds[t] == .EOF {
+    if w.tk_kinds[t] == .EOF {
         err_text("end of file");
     } else {
         err_text("'");
@@ -182,25 +190,27 @@ err_found :: (t: s64) {
 
 // Reports "expected <what>, found <token>".
 fail_expected :: (what: *u8) {
-    ps_begin(ps_i, 201);
+    w := cast(*Work) context.user_data;
+    ps_begin(w.ps_i, 201);
     err_text("expected ");
     err_text(what);
     err_text(", ");
-    err_found(ps_i);
+    err_found(w.ps_i);
 }
 
 // The current token if it is k, and moves on; otherwise an error, and the
 // parser stays where it is. After an error it does not move either, so
 // recovery starts where the error is.
 expect :: (k: Tk) -> s64 {
-    if ps_failed { return ps_i; }
-    if tk_kinds[ps_i] != k {
-        ps_begin(ps_i, 201);
+    w := cast(*Work) context.user_data;
+    if w.ps_failed { return w.ps_i; }
+    if w.tk_kinds[w.ps_i] != k {
+        ps_begin(w.ps_i, 201);
         err_text("expected '");
         err_bytes(tk_spelling(k));
         err_text("', ");
-        err_found(ps_i);
-        return ps_i;
+        err_found(w.ps_i);
+        return w.ps_i;
     }
     return advance();
 }
@@ -208,10 +218,11 @@ expect :: (k: Tk) -> s64 {
 // Like expect, but with the error "expected <what>", where what is
 // a description. Gives back the token index it reads.
 expect_kind :: (k: Tk, what: *u8) -> s64 {
-    if ps_failed { return ps_i; }
-    if tk_kinds[ps_i] != k {
+    w := cast(*Work) context.user_data;
+    if w.ps_failed { return w.ps_i; }
+    if w.tk_kinds[w.ps_i] != k {
         fail_expected(what);
-        return ps_i;
+        return w.ps_i;
     }
     return advance();
 }
@@ -220,13 +231,14 @@ expect_kind :: (k: Tk, what: *u8) -> s64 {
 // list (local) only "name ::" and "#load" count, since "name :" and
 // "name :=" may be local variables.
 is_decl_start :: (t: s64, local: bool) -> bool {
-    offset := cast(s64) tokens[t].start;
-    if offset > 0 && ps_text[offset - 1] != 10 { return false; }
-    k := tk_kinds[t];
+    w := cast(*Work) context.user_data;
+    offset := cast(s64) w.tokens[t].start;
+    if offset > 0 && w.ps_text[offset - 1] != 10 { return false; }
+    k := w.tk_kinds[t];
     if k == .LOAD { return true; }
     if k == .RUN || k == .STATIC_IF || k == .INSERT || k == .PRIVATE || k == .MODULE_PARAM || k == .ADD_CONTEXT { return !local; }
     if k != .NAME { return false; }
-    k1 := tk_kinds[t + 1];
+    k1 := w.tk_kinds[t + 1];
     if at_operator(t) { return true; }
     if local { return k1 == .COLON2; }
     return k1 == .COLON2 || k1 == .COLON || k1 == .DEFINE;
@@ -240,17 +252,19 @@ is_operator :: (op: Tk) -> bool {
 
 // Is token t the name "operator"? It is not a keyword.
 is_operator_name :: (t: s64) -> bool {
-    if tk_kinds[t] != .NAME { return false; }
-    nm := *names[tokens[t].val];
+    w := cast(*Work) context.user_data;
+    if w.tk_kinds[t] != .NAME { return false; }
+    nm := *w.names[w.tokens[t].val];
     return nm.len == 8 && same_bytes(nm.text, "operator", 8);
 }
 
 // Does the declaration of an operator start at token t: "operator + ::"?
 at_operator :: (t: s64) -> bool {
-    op := tk_kinds[t + 1];
+    w := cast(*Work) context.user_data;
+    op := w.tk_kinds[t + 1];
     if !is_operator(op) || !is_operator_name(t) { return false; }
-    if op == .LBRACKET { return tk_kinds[t + 2] == .RBRACKET && tk_kinds[t + 3] == .COLON2; }
-    return tk_kinds[t + 2] == .COLON2;
+    if op == .LBRACKET { return w.tk_kinds[t + 2] == .RBRACKET && w.tk_kinds[t + 3] == .COLON2; }
+    return w.tk_kinds[t + 2] == .COLON2;
 }
 
 // After an error in the statement that starts at token start: skips to
@@ -258,17 +272,18 @@ at_operator :: (t: s64) -> bool {
 // of the block around it or, in a switch case, a 'case'. Stops at a
 // declaration start with ps_abort set.
 skip_statement :: (start: s64, in_case: bool) {
+    w := cast(*Work) context.user_data;
     // The blocks the statement has opened before the error.
     depth := 0;
-    for i in start..<ps_i {
-        if tk_kinds[i] == .LBRACE { depth += 1; }
-        else if tk_kinds[i] == .RBRACE && depth > 0 { depth -= 1; }
+    for i in start..<w.ps_i {
+        if w.tk_kinds[i] == .LBRACE { depth += 1; }
+        else if w.tk_kinds[i] == .RBRACE && depth > 0 { depth -= 1; }
     }
     while true {
-        k := tk_kinds[ps_i];
+        k := w.tk_kinds[w.ps_i];
         if k == .EOF { return; }
-        if is_decl_start(ps_i, true) {
-            ps_abort = true;
+        if is_decl_start(w.ps_i, true) {
+            w.ps_abort = true;
             return;
         }
         if k == .SEMI && depth == 0 {
@@ -296,58 +311,67 @@ skip_statement :: (start: s64, in_case: bool) {
 // top-level declaration; the others follow through next.
 parse_file :: (index: s64) -> u32 {
     f := src_files[index];
-    ps_i = f.first_token;
-    ps_text = f.text;
-    ps_no_literal = false;
-    ps_failed = false;
-    ps_abort = false;
-    ps_too_deep = false;
-    ps_depth = 0;
-    ps_private = false;
-    ps_lifted_first = 0;
+    first, last := parse_tokens(f.first_token, f.text);
+    f.decls = first;
+    return first;
+}
+
+// Parses the tokens from first_token to the next EOF, of a file with the bytes
+// text. Returns the first and the last top-level declaration.
+parse_tokens :: (first_token: s64, text: *u8) -> u32, u32 {
+    w := cast(*Work) context.user_data;
+    w.ps_i = first_token;
+    w.ps_text = text;
+    w.ps_no_literal = false;
+    w.ps_failed = false;
+    w.ps_abort = false;
+    w.ps_too_deep = false;
+    w.ps_depth = 0;
+    w.ps_private = false;
+    w.ps_lifted_first = 0;
     first: u32 = 0;
     last: u32 = 0;
     while !at(.EOF) {
-        start := ps_i;
-        ps_stmt_start = start;
+        start := w.ps_i;
+        w.ps_stmt_start = start;
         if at(.PRIVATE) {
             // #private: the rest of the file is private to it (Joy-2).
             advance();
-            ps_private = true;
+            w.ps_private = true;
             continue;
         }
         d := parse_top_level();
-        if !ps_failed {
+        if !w.ps_failed {
             append(*first, *last, d);
             take_lifted(*first, *last);
             continue;
         }
-        ps_lifted_first = 0;
+        w.ps_lifted_first = 0;
         // Leave the declaration out and go on at the next one.
-        ps_failed = false;
-        ps_no_literal = false;
-        ps_depth = 0;
-        ps_too_deep = false;
-        if ps_abort {
-            ps_abort = false;
+        w.ps_failed = false;
+        w.ps_no_literal = false;
+        w.ps_depth = 0;
+        w.ps_too_deep = false;
+        if w.ps_abort {
+            w.ps_abort = false;
         } else {
-            if ps_i == start { advance(); }
-            while !at(.EOF) && !is_decl_start(ps_i, false) { advance(); }
+            if w.ps_i == start { advance(); }
+            while !at(.EOF) && !is_decl_start(w.ps_i, false) { advance(); }
         }
     }
-    f.decls = first;
-    return first;
+    return first, last;
 }
 
 // One declaration at top level. #private here, inside an #if, is
 // error E0207. In a private file it sets F_PRIVATE on the node.
 parse_top_level :: () -> u32 {
+    w := cast(*Work) context.user_data;
     if at(.PRIVATE) {
-        ps_error(ps_i, 207, "#private must be at the top level of a file, not inside #if");
+        ps_error(w.ps_i, 207, "#private must be at the top level of a file, not inside #if");
         return 0;
     }
     d := parse_top_level_one();
-    if ps_private && d != 0 { nodes[d].flags = nodes[d].flags | F_PRIVATE; }
+    if w.ps_private && d != 0 { w.nodes[d].flags = w.nodes[d].flags | F_PRIVATE; }
     return d;
 }
 
@@ -356,6 +380,7 @@ parse_top_level :: () -> u32 {
 // followed by '::' (a constant, procedure, struct, enum or library),
 // ':' or ':=' (a global), or an operator. Gives 0 after an error.
 parse_top_level_one :: () -> u32 {
+    w := cast(*Work) context.user_data;
     if at(.LOAD) {
         t := advance();
         expect_kind(.STRING, "a file name after #load");
@@ -365,7 +390,7 @@ parse_top_level_one :: () -> u32 {
     if at(.RUN) {
         // #run expression; at top level: run for its effects (Joy-2)
         n := new_node(.D_RUN, advance());
-        nodes[n].a = parse_expression(1);
+        w.nodes[n].a = parse_expression(1);
         expect(.SEMI);
         return n;
     }
@@ -373,7 +398,7 @@ parse_top_level_one :: () -> u32 {
     if at(.INSERT) {
         // #insert expression; at top level: its text becomes declarations
         n := new_node(.D_INSERT, advance());
-        nodes[n].a = parse_expression(1);
+        w.nodes[n].a = parse_expression(1);
         expect(.SEMI);
         return n;
     }
@@ -387,11 +412,11 @@ parse_top_level_one :: () -> u32 {
     if at(.COLON) {
         advance();
         n := new_node(.D_GLOBAL, name);
-        nodes[n].b = parse_type();
-        nodes[n].c = parse_align();
+        w.nodes[n].b = parse_type();
+        w.nodes[n].c = parse_align();
         if at(.ASSIGN) {
             advance();
-            nodes[n].a = parse_init_value();
+            w.nodes[n].a = parse_init_value();
         }
         expect(.SEMI);
         return n;
@@ -399,7 +424,7 @@ parse_top_level_one :: () -> u32 {
     if at(.DEFINE) {
         advance();
         n := new_node(.D_GLOBAL, name);
-        nodes[n].a = parse_expression(1);
+        w.nodes[n].a = parse_expression(1);
         expect(.SEMI);
         return n;
     }
@@ -411,49 +436,52 @@ parse_top_level_one :: () -> u32 {
 // "#param NAME :: value;" (Joy-2): a constant whose value an import of the
 // module can replace.
 parse_module_param :: () -> u32 {
+    w := cast(*Work) context.user_data;
     t := advance();
     name := expect_kind(.NAME, "the name of a constant after #param");
     expect(.COLON2);
     n := parse_top_value(name);
-    if ps_failed { return 0; }
-    if nodes[n].kind != .D_CONST {
+    if w.ps_failed { return 0; }
+    if w.nodes[n].kind != .D_CONST {
         ps_error(t, 208, "#param needs a constant, as in '#param NAME :: 10;'");
         return 0;
     }
-    nodes[n].flags = nodes[n].flags | F_PARAM;
+    w.nodes[n].flags = w.nodes[n].flags | F_PARAM;
     return n;
 }
 
 // "#add_context NAME :: struct { ... }" (Joy-2): a struct whose members the
 // module adds to the context.
 parse_add_context :: () -> u32 {
+    w := cast(*Work) context.user_data;
     t := advance();
     name := expect_kind(.NAME, "the name of a struct after #add_context");
-    if ps_failed { return 0; }
+    if w.ps_failed { return 0; }
     n: u32 = 0;
     if at(.COLON2) {
         advance();
         n = parse_top_value(name);
-        if ps_failed { return 0; }
+        if w.ps_failed { return 0; }
     }
-    if n == 0 || nodes[n].kind != .D_STRUCT || nodes[n].b != 0 || (nodes[n].flags & F_UNION) != 0 {
+    if n == 0 || w.nodes[n].kind != .D_STRUCT || w.nodes[n].b != 0 || (w.nodes[n].flags & F_UNION) != 0 {
         ps_error(t, 209, "#add_context needs a struct without parameters, as in '#add_context Settings :: struct { depth: s64; }'");
         return 0;
     }
-    nodes[n].flags = nodes[n].flags | F_CONTEXT;
+    w.nodes[n].flags = w.nodes[n].flags | F_CONTEXT;
     return n;
 }
 
 // "(NAME = value, ...)" after the folder of an #import (Joy-2): a NAMED
 // node for each parameter of the module that gets a value.
 parse_import_values :: () -> u32 {
+    w := cast(*Work) context.user_data;
     first: u32 = 0;
     last: u32 = 0;
     advance();
-    while !ps_failed {
+    while !w.ps_failed {
         v := new_node(.NAMED, expect_kind(.NAME, "the name of a parameter of the module"));
         expect(.ASSIGN);
-        nodes[v].a = parse_expression(1);
+        w.nodes[v].a = parse_expression(1);
         append(*first, *last, v);
         if !at(.COMMA) { break; }
         advance();
@@ -466,7 +494,8 @@ parse_import_values :: () -> u32 {
 // name: "operator + :: (a: V, b: V) -> V { ... }". The token gets a name no
 // program can write, "operator +".
 parse_operator :: (name: s64) -> u32 {
-    op := tk_kinds[ps_i];
+    w := cast(*Work) context.user_data;
+    op := w.tk_kinds[w.ps_i];
     if !is_operator(op) {
         fail_expected("'::', ':' or ':=', or one of + - * / == < [] for as the operator to declare");
         return 0;
@@ -474,12 +503,17 @@ parse_operator :: (name: s64) -> u32 {
     advance();
     if op == .LBRACKET { expect(.RBRACKET); }
     expect(.COLON2);
-    if !ps_failed && !(at(.LPAREN) && starts_procedure()) { fail_expected("a procedure"); }
-    if ps_failed { return 0; }
-    text := operator_text(op);
-    tokens[name].val = intern(text.data, text.count);
-    oper_names[cast(s64) op] = tokens[name].val;
+    if !w.ps_failed && !(at(.LPAREN) && starts_procedure()) { fail_expected("a procedure"); }
+    if w.ps_failed { return 0; }
+    if w.part { src_name_later(name, op); } else { name_operator(name, op); }
     return parse_procedure(name);
+}
+
+// Gives token t the name of operator op.
+name_operator :: (t: s64, op: Tk) {
+    text := operator_text(op);
+    tokens[t].val = intern(text.data, text.count);
+    oper_names[cast(s64) op] = tokens[t].val;
 }
 
 // The name of the procedures that declare operator op.
@@ -497,16 +531,17 @@ operator_text :: (op: Tk) -> string {
 // Puts the procedure literals of the declaration just parsed after it,
 // as declarations of their own.
 take_lifted :: (first: *u32, last: *u32) {
-    p := ps_lifted_first;
+    w := cast(*Work) context.user_data;
+    p := w.ps_lifted_first;
     while p != 0 {
-        if ps_private { nodes[p].flags = nodes[p].flags | F_PRIVATE; }
-        n := nodes[p].next;
-        nodes[p].next = 0;
+        if w.ps_private { w.nodes[p].flags = w.nodes[p].flags | F_PRIVATE; }
+        n := w.nodes[p].next;
+        w.nodes[p].next = 0;
         append(first, last, p);
         p = n;
     }
-    ps_lifted_first = 0;
-    ps_lifted_last = 0;
+    w.ps_lifted_first = 0;
+    w.ps_lifted_last = 0;
 }
 
 // A procedure literal in an expression, at "(": "(x: s64) -> s64 { }"
@@ -515,21 +550,27 @@ take_lifted :: (first: *u32, last: *u32) {
 // expression is a NAME node of that token. So its body sees no locals of
 // the procedure around it.
 parse_proc_literal :: () -> u32 {
-    t := ps_i;
+    w := cast(*Work) context.user_data;
+    t := w.ps_i;
     name_literal(t);
     proc := parse_procedure(t);
-    if ps_lifted_first == 0 {
-        ps_lifted_first = proc;
+    if w.ps_lifted_first == 0 {
+        w.ps_lifted_first = proc;
     } else {
-        nodes[ps_lifted_last].next = proc;
+        w.nodes[w.ps_lifted_last].next = proc;
     }
-    ps_lifted_last = proc;
+    w.ps_lifted_last = proc;
     return new_node(.NAME, t);
 }
 
 // Gives token t the name of the next procedure literal.
 name_literal :: (t: s64) {
-    ps_literal_count += 1;
+    w := cast(*Work) context.user_data;
+    if w.part {
+        src_name_later(t, .EOF);
+        return;
+    }
+    w.ps_literal_count += 1;
     text := arena_alloc(*misc, 40);
     nm := "procedure literal ";
     n := 0;
@@ -539,7 +580,7 @@ name_literal :: (t: s64) {
     }
     digits: [20]u8;
     d := 0;
-    v := ps_literal_count;
+    v := w.ps_literal_count;
     while true {
         digits[d] = cast(u8) (#char "0" + v % 10);
         d += 1;
@@ -551,107 +592,112 @@ name_literal :: (t: s64) {
         text[n] = digits[d];
         n += 1;
     }
-    tokens[t].val = intern(text, n);
+    w.tokens[t].val = intern(text, n);
 }
 
 // Does a short procedure literal with its parameters in parentheses start
 // at the '(' ahead: "(x, y) =>" or "() =>"?
 short_literal_ahead :: () -> bool {
-    i := ps_i + 1;
-    if tk_kinds[i] == .NAME {
+    w := cast(*Work) context.user_data;
+    i := w.ps_i + 1;
+    if w.tk_kinds[i] == .NAME {
         i += 1;
-        while tk_kinds[i] == .COMMA && tk_kinds[i + 1] == .NAME { i += 2; }
+        while w.tk_kinds[i] == .COMMA && w.tk_kinds[i + 1] == .NAME { i += 2; }
     }
-    return tk_kinds[i] == .RPAREN && tk_kinds[i + 1] == .FAT_ARROW;
+    return w.tk_kinds[i] == .RPAREN && w.tk_kinds[i + 1] == .FAT_ARROW;
 }
 
 // A short procedure literal (Joy-2), "x => expr" or "(x, y) => expr". Its
 // types come from the context, so the checker makes its procedure
 // (ck_lambda). The '=>' gets the literal's name.
 parse_lambda :: () -> u32 {
+    w := cast(*Work) context.user_data;
     first: u32 = 0;
     last: u32 = 0;
     while !at(.FAT_ARROW) {
-        if at(.NAME) { append(*first, *last, new_node(.D_PARAM, ps_i)); }
+        if at(.NAME) { append(*first, *last, new_node(.D_PARAM, w.ps_i)); }
         advance();
     }
     t := advance();
     name_literal(t);
-    result := new_node(.S_RETURN, ps_i);
-    nodes[result].a = parse_expression(1);
+    result := new_node(.S_RETURN, w.ps_i);
+    w.nodes[result].a = parse_expression(1);
     body := new_node(.S_BLOCK, t);
-    nodes[body].a = result;
-    nodes[body].b = cast(u32) (ps_i - 1);
+    w.nodes[body].a = result;
+    w.nodes[body].b = cast(u32) (w.ps_i - 1);
     proc := new_node(.D_PROC, t);
-    nodes[proc].a = first;
-    nodes[proc].c = body;
+    w.nodes[proc].a = first;
+    w.nodes[proc].c = body;
     n := new_node(.LAMBDA, t);
-    nodes[n].a = proc;
+    w.nodes[n].a = proc;
     return n;
 }
 
 // #if cond { declarations } [else { declarations } | else #if ...] at
 // top level (Joy-2). The branch not taken is parsed but not checked.
 parse_top_if :: () -> u32 {
+    w := cast(*Work) context.user_data;
     if !nest_enter() { return 0; }
     n := new_node(.D_IF, advance());
-    nodes[n].a = parse_head();
-    nodes[n].b = parse_top_block();
-    if !ps_failed && at(.ELSE) {
+    w.nodes[n].a = parse_head();
+    w.nodes[n].b = parse_top_block();
+    if !w.ps_failed && at(.ELSE) {
         advance();
         if at(.STATIC_IF) {
-            nodes[n].c = parse_top_if();
+            w.nodes[n].c = parse_top_if();
         } else {
-            nodes[n].c = parse_top_block();
+            w.nodes[n].c = parse_top_block();
         }
     }
-    ps_depth -= 1;
+    w.ps_depth -= 1;
     return n;
 }
 
 // '{' declarations '}': the first declaration; the others follow through
 // next. An error leaves out the whole #if (parse_file).
 parse_top_block :: () -> u32 {
+    w := cast(*Work) context.user_data;
     expect(.LBRACE);
     first: u32 = 0;
     last: u32 = 0;
-    while !ps_failed && !at(.RBRACE) {
+    while !w.ps_failed && !at(.RBRACE) {
         if at(.EOF) {
             fail_expected("'}'");
             break;
         }
         d := parse_top_level();
-        if !ps_failed {
+        if !w.ps_failed {
             append(*first, *last, d);
             take_lifted(*first, *last);
         }
     }
-    if !ps_failed { advance(); }
+    if !w.ps_failed { advance(); }
     return first;
 }
 
 // The statements of the text of an #insert in a body (file number index,
 // lexed): up to the end of the text. Stops at the first error.
 parse_text_statements :: (index: s64) -> u32 {
+    w := cast(*Work) context.user_data;
     f := src_files[index];
-    ps_i = f.first_token;
-    ps_text = f.text;
-    ps_no_literal = false;
-    ps_failed = false;
-    ps_abort = false;
-    ps_too_deep = false;
-    ps_depth = 0;
-    ps_lifted_first = 0;
+    w.ps_i = f.first_token;
+    w.ps_text = f.text;
+    w.ps_no_literal = false;
+    w.ps_failed = false;
+    w.ps_abort = false;
+    w.ps_too_deep = false;
+    w.ps_depth = 0;
+    w.ps_lifted_first = 0;
     first: u32 = 0;
     last: u32 = 0;
-    while !ps_failed && !at(.EOF) {
-        ps_stmt_start = ps_i;
+    while !w.ps_failed && !at(.EOF) {
+        w.ps_stmt_start = w.ps_i;
         if at(.RBRACE) {
             fail_expected("a statement");
             break;
         }
         st := parse_statement();
-        if !ps_failed { append(*first, *last, st); }
+        if !w.ps_failed { append(*first, *last, st); }
     }
     return first;
 }
@@ -660,14 +706,15 @@ parse_text_statements :: (index: s64) -> u32 {
 // procedure, a struct or union, an enum, #library or #import with a
 // file name, or else a constant with a value expression.
 parse_top_value :: (name: s64) -> u32 {
+    w := cast(*Work) context.user_data;
     if at(.LPAREN) && proc_type_ahead() {
         n := new_node(.D_CONST, name);
-        nodes[n].a = parse_type();
+        w.nodes[n].a = parse_type();
         expect(.SEMI);
         return n;
     }
     if at(.LPAREN) && starts_procedure() { return parse_procedure(name); }
-    if at(.STRUCT) || at(.UNION) || (at(.ENUM) && tk_kinds[ps_i + 1] == .UNION) { return parse_struct(name); }
+    if at(.STRUCT) || at(.UNION) || (at(.ENUM) && w.tk_kinds[w.ps_i + 1] == .UNION) { return parse_struct(name); }
     if at(.ENUM) || at(.ENUM_FLAGS) { return parse_enum(name); }
     if at(.LIBRARY) || at(.IMPORT) {
         kind := Nk.D_LIBRARY;
@@ -679,19 +726,19 @@ parse_top_value :: (name: s64) -> u32 {
         advance();
         expect_kind(.STRING, what);
         n := new_node(kind, name);
-        if kind == .D_IMPORT && at(.LPAREN) { nodes[n].a = parse_import_values(); }
+        if kind == .D_IMPORT && at(.LPAREN) { w.nodes[n].a = parse_import_values(); }
         expect(.SEMI);
         return n;
     }
     n := new_node(.D_CONST, name);
-    if at(.STRING) || at(.TRUE) || at(.FALSE) || at(.FLOAT) || (at(.MINUS) && tk_kinds[ps_i + 1] == .FLOAT) {
+    if at(.STRING) || at(.TRUE) || at(.FALSE) || at(.FLOAT) || (at(.MINUS) && w.tk_kinds[w.ps_i + 1] == .FLOAT) {
         // A constant that is no integer, "NAME :: "text";", is
         // "NAME :: #run "text";".
-        r := new_node(.RUN, ps_i);
-        nodes[r].a = parse_expression(1);
-        nodes[n].a = r;
+        r := new_node(.RUN, w.ps_i);
+        w.nodes[r].a = parse_expression(1);
+        w.nodes[n].a = r;
     } else {
-        nodes[n].a = parse_expression(1);
+        w.nodes[n].a = parse_expression(1);
     }
     expect(.SEMI);
     return n;
@@ -702,11 +749,12 @@ parse_top_value :: (name: s64) -> u32 {
 // '->' or '#c_abi', or the list is "()" and a ';' follows; and a ';'
 // comes before any '{' or '#foreign', so it is not a procedure.
 proc_type_ahead :: () -> bool {
-    if tk_kinds[ps_i + 1] == .NAME && tk_kinds[ps_i + 2] == .COLON { return false; }
-    i := ps_i;
+    w := cast(*Work) context.user_data;
+    if w.tk_kinds[w.ps_i + 1] == .NAME && w.tk_kinds[w.ps_i + 2] == .COLON { return false; }
+    i := w.ps_i;
     depth := 0;
     while true {
-        k := tk_kinds[i];
+        k := w.tk_kinds[i];
         if k == .EOF || k == .SEMI || k == .LBRACE { return false; }
         if k == .LPAREN { depth += 1; }
         if k == .RPAREN {
@@ -715,10 +763,10 @@ proc_type_ahead :: () -> bool {
         }
         i += 1;
     }
-    k1 := tk_kinds[i + 1];
-    if k1 != .ARROW && k1 != .C_ABI && k1 != .EXPORT && !(i == ps_i + 1 && k1 == .SEMI) { return false; }
+    k1 := w.tk_kinds[i + 1];
+    if k1 != .ARROW && k1 != .C_ABI && k1 != .EXPORT && !(i == w.ps_i + 1 && k1 == .SEMI) { return false; }
     while true {
-        k := tk_kinds[i];
+        k := w.tk_kinds[i];
         if k == .SEMI { return true; }
         if k == .EOF || k == .LBRACE || k == .FOREIGN { return false; }
         i += 1;
@@ -729,17 +777,19 @@ proc_type_ahead :: () -> bool {
 // The '(' ahead starts a parameter list: "()", "(NAME :", "($NAME :" or
 // "(using NAME :".
 starts_procedure :: () -> bool {
-    if tk_kinds[ps_i + 1] == .RPAREN { return true; }
-    if tk_kinds[ps_i + 1] == .USING { return tk_kinds[ps_i + 2] == .NAME && tk_kinds[ps_i + 3] == .COLON; }
-    if tk_kinds[ps_i + 1] == .DOLLAR { return tk_kinds[ps_i + 2] == .NAME && tk_kinds[ps_i + 3] == .COLON; }
-    return tk_kinds[ps_i + 1] == .NAME && tk_kinds[ps_i + 2] == .COLON;
+    w := cast(*Work) context.user_data;
+    if w.tk_kinds[w.ps_i + 1] == .RPAREN { return true; }
+    if w.tk_kinds[w.ps_i + 1] == .USING { return w.tk_kinds[w.ps_i + 2] == .NAME && w.tk_kinds[w.ps_i + 3] == .COLON; }
+    if w.tk_kinds[w.ps_i + 1] == .DOLLAR { return w.tk_kinds[w.ps_i + 2] == .NAME && w.tk_kinds[w.ps_i + 3] == .COLON; }
+    return w.tk_kinds[w.ps_i + 1] == .NAME && w.tk_kinds[w.ps_i + 2] == .COLON;
 }
 
 // Is token t the name "where"? It is a keyword only after a procedure's
 // signature (docs/plan/joyc-language.md, "Polymorphic procedures").
 at_where :: (t: s64) -> bool {
-    if tk_kinds[t] != .NAME { return false; }
-    nm := *names[tokens[t].val];
+    w := cast(*Work) context.user_data;
+    if w.tk_kinds[t] != .NAME { return false; }
+    nm := *w.names[w.tokens[t].val];
     return nm.len == 5 && nm.text[0] == #char "w" && nm.text[1] == #char "h" && nm.text[2] == #char "e"
         && nm.text[3] == #char "r" && nm.text[4] == #char "e";
 }
@@ -747,9 +797,10 @@ at_where :: (t: s64) -> bool {
 // A procedure declaration after "name ::", at "(": its parameters, its
 // results, its directives and notes, and a body or "#foreign".
 parse_procedure :: (name: s64) -> u32 {
+    w := cast(*Work) context.user_data;
     proc := new_node(.D_PROC, name);
     expect(.LPAREN);
-    if !at(.RPAREN) { nodes[proc].a = parse_parameters(proc); }
+    if !at(.RPAREN) { w.nodes[proc].a = parse_parameters(proc); }
     expect(.RPAREN);
     if at(.ARROW) {
         advance();
@@ -759,50 +810,51 @@ parse_procedure :: (name: s64) -> u32 {
             append(*rfirst, *rlast, parse_type());
             if at(.MUST_USE) {
                 advance();
-                nodes[proc].flags = nodes[proc].flags | F_MUST_USE;
+                w.nodes[proc].flags = w.nodes[proc].flags | F_MUST_USE;
             }
             if !at(.COMMA) { break; }
             advance();
         }
-        nodes[proc].b = rfirst;
+        w.nodes[proc].b = rfirst;
     }
-    if ps_failed { return proc; }
+    if w.ps_failed { return proc; }
     if !parse_proc_marks(proc) { return proc; }
     // "where expr" (Joy-2): kept as a RUN node in the body's c.
     cond: u32 = 0;
-    if at_where(ps_i) {
+    if at_where(w.ps_i) {
         cond = new_node(.RUN, advance());
-        nodes[cond].a = parse_head();
-        if ps_failed { return proc; }
+        w.nodes[cond].a = parse_head();
+        if w.ps_failed { return proc; }
         if at(.FOREIGN) {
-            ps_error(ps_i, 909, "a #foreign procedure cannot have a 'where' condition");
+            ps_error(w.ps_i, 909, "a #foreign procedure cannot have a 'where' condition");
             return proc;
         }
     }
     if at(.FOREIGN) {
-        if (nodes[proc].flags & F_EXPORT) != 0 {
-            ps_error(ps_i, 550, "a #foreign procedure cannot be #export: its code is not in this program");
+        if (w.nodes[proc].flags & F_EXPORT) != 0 {
+            ps_error(w.ps_i, 550, "a #foreign procedure cannot be #export: its code is not in this program");
             return proc;
         }
         advance();
         lib := expect_kind(.NAME, "a library name after #foreign");
-        nodes[proc].c = new_node(.T_NAME, lib);
-        nodes[proc].flags = nodes[proc].flags | F_FOREIGN;
+        w.nodes[proc].c = new_node(.T_NAME, lib);
+        w.nodes[proc].flags = w.nodes[proc].flags | F_FOREIGN;
         if at(.STRING) {
             advance();
-            nodes[proc].flags = nodes[proc].flags | F_FOREIGN_NAME;
+            w.nodes[proc].flags = w.nodes[proc].flags | F_FOREIGN_NAME;
         }
         expect(.SEMI);
         return proc;
     }
     body := parse_marked_block();
-    nodes[proc].c = body;
-    if body != 0 { nodes[body].c = cond; }
+    w.nodes[proc].c = body;
+    if body != 0 { w.nodes[body].c = cond; }
     return proc;
 }
 
 // The parameters of procedure node proc, up to ")": returns the first.
 parse_parameters :: (proc: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     first: u32 = 0;
     last: u32 = 0;
     while true {
@@ -813,22 +865,22 @@ parse_parameters :: (proc: u32) -> u32 {
         if ct { advance(); }
         t := expect_kind(.NAME, "a parameter name");
         p := new_node(.D_PARAM, t);
-        if ct { nodes[p].flags = nodes[p].flags | F_CT_PARAM; }
+        if ct { w.nodes[p].flags = w.nodes[p].flags | F_CT_PARAM; }
         if has_using {
-            nodes[p].flags = nodes[p].flags | F_USING;
-            nodes[proc].flags = nodes[proc].flags | F_USING;
+            w.nodes[p].flags = w.nodes[p].flags | F_USING;
+            w.nodes[proc].flags = w.nodes[proc].flags | F_USING;
         }
         expect(.COLON);
         // "args: ..T", varargs (Joy-2).
         if at(.RANGE) {
             advance();
-            nodes[p].flags = nodes[p].flags | F_VARARGS;
+            w.nodes[p].flags = w.nodes[p].flags | F_VARARGS;
         }
-        nodes[p].b = parse_type();
+        w.nodes[p].b = parse_type();
         // "= expr", a default value (Joy-2).
         if at(.ASSIGN) {
             advance();
-            nodes[p].a = parse_expression(1);
+            w.nodes[p].a = parse_expression(1);
         }
         append(*first, *last, p);
         if !at(.COMMA) { break; }
@@ -840,24 +892,25 @@ parse_parameters :: (proc: u32) -> u32 {
 // #c_abi, #export, #must_use and notes "@name" (Joy-2) of procedure node
 // proc, in any order. False after an error.
 parse_proc_marks :: (proc: u32) -> bool {
+    w := cast(*Work) context.user_data;
     while true {
         if at(.C_ABI) {
             advance();
-            nodes[proc].flags = nodes[proc].flags | F_C_ABI;
+            w.nodes[proc].flags = w.nodes[proc].flags | F_C_ABI;
         } else if at(.EXPORT) {
             advance();
-            nodes[proc].flags = nodes[proc].flags | F_EXPORT | F_C_ABI;
+            w.nodes[proc].flags = w.nodes[proc].flags | F_EXPORT | F_C_ABI;
         } else if at(.MUST_USE) {
             mt := advance();
-            if nodes[proc].b == 0 {
+            if w.nodes[proc].b == 0 {
                 ps_error(mt, 206, "#must_use needs a procedure that returns a value");
                 return false;
             }
-            nodes[proc].flags = nodes[proc].flags | F_MUST_USE;
+            w.nodes[proc].flags = w.nodes[proc].flags | F_MUST_USE;
         } else if at(.AT) {
             advance();
             nt := expect_kind(.NAME, "a note name after '@'");
-            if ps_failed { return false; }
+            if w.ps_failed { return false; }
             add_proc_note(proc, nt);
         } else {
             break;
@@ -869,53 +922,54 @@ parse_proc_marks :: (proc: u32) -> bool {
 // A struct, union or enum union declaration whose name is token name, at
 // the keyword.
 parse_struct :: (name: s64) -> u32 {
+    w := cast(*Work) context.user_data;
     tagged := at(.ENUM);
     if tagged { advance(); }
     is_union := at(.UNION);
     advance();
     n := new_node(.D_STRUCT, name);
     // Joy-2: "union { ... }", every member at offset 0.
-    if is_union { nodes[n].flags = nodes[n].flags | F_UNION; }
-    if tagged { nodes[n].flags = nodes[n].flags | F_TAGGED; }
+    if is_union { w.nodes[n].flags = w.nodes[n].flags | F_UNION; }
+    if tagged { w.nodes[n].flags = w.nodes[n].flags | F_TAGGED; }
     if at(.LPAREN) && (tagged || !is_union) { parse_struct_params(n); }
     all := parse_align();
-    if nodes[n].c == 0 { nodes[n].c = all; } else { nodes[nodes[n].c].next = all; }
+    if w.nodes[n].c == 0 { w.nodes[n].c = all; } else { w.nodes[w.nodes[n].c].next = all; }
     expect(.LBRACE);
     first: u32 = 0;
     last: u32 = 0;
-    while !at(.RBRACE) && !ps_failed {
+    while !at(.RBRACE) && !w.ps_failed {
         // Joy-2: "using name: T", the members of the member are members too.
         has_using := at(.USING);
         if has_using { advance(); }
         t := expect_kind(.NAME, "a member name or '}'");
         m := new_node(.D_MEMBER, t);
-        if has_using { nodes[m].flags = nodes[m].flags | F_USING; }
+        if has_using { w.nodes[m].flags = w.nodes[m].flags | F_USING; }
         // Joy-2: a member of an enum union can have no value.
         own: u32 = 0;
         if !(tagged && at(.SEMI)) {
             expect(.COLON);
-            nodes[m].b = parse_type();
+            w.nodes[m].b = parse_type();
             own = parse_align();
         }
         // Joy-2: "= value", a default value, or "= ---".
-        if at(.ASSIGN) && !ps_failed {
+        if at(.ASSIGN) && !w.ps_failed {
             advance();
-            nodes[m].a = parse_init_value();
+            w.nodes[m].a = parse_init_value();
         }
         // Joy-2: notes "@name" after the type, for type_info.
         nfirst: u32 = 0;
         nlast: u32 = 0;
-        while at(.AT) && !ps_failed {
+        while at(.AT) && !w.ps_failed {
             advance();
             append(*nfirst, *nlast, new_node(.NAME, expect_kind(.NAME, "a note name after '@'")));
         }
         if own != 0 { append(*nfirst, *nlast, own); }
-        nodes[m].c = nfirst;
+        w.nodes[m].c = nfirst;
         expect(.SEMI);
         append(*first, *last, m);
     }
-    nodes[n].a = first;
-    if ps_failed { return n; }
+    w.nodes[n].a = first;
+    if w.ps_failed { return n; }
     advance();
     return n;
 }
@@ -923,59 +977,62 @@ parse_struct :: (name: s64) -> u32 {
 // "#align N" (Joy-2) after the type of a variable, a global or a member, or
 // before the '{' of a struct: its node, or 0.
 parse_align :: () -> u32 {
-    if ps_failed || !at(.ALIGN) { return 0; }
+    w := cast(*Work) context.user_data;
+    if w.ps_failed || !at(.ALIGN) { return 0; }
     n := new_node(.ALIGNED, advance());
-    nodes[n].a = parse_head();
+    w.nodes[n].a = parse_head();
     return n;
 }
 
 // Joy-2: "struct (N: s64, T: Type) where cond {", a polymorphic struct,
 // node n. Its parameters are compile-time values with no '$'.
 parse_struct_params :: (n: u32) {
+    w := cast(*Work) context.user_data;
     advance();
     pfirst: u32 = 0;
     plast: u32 = 0;
-    while !ps_failed {
+    while !w.ps_failed {
         t := expect_kind(.NAME, "a parameter name");
         p := new_node(.D_PARAM, t);
-        nodes[p].flags = nodes[p].flags | F_CT_PARAM;
+        w.nodes[p].flags = w.nodes[p].flags | F_CT_PARAM;
         expect(.COLON);
-        nodes[p].b = parse_type();
+        w.nodes[p].b = parse_type();
         append(*pfirst, *plast, p);
         if !at(.COMMA) { break; }
         advance();
     }
-    nodes[n].b = pfirst;
+    w.nodes[n].b = pfirst;
     expect(.RPAREN);
-    if !ps_failed && at_where(ps_i) {
+    if !w.ps_failed && at_where(w.ps_i) {
         cond := new_node(.RUN, advance());
-        nodes[cond].a = parse_head();
-        nodes[n].c = cond;
+        w.nodes[cond].a = parse_head();
+        w.nodes[n].c = cond;
     }
 }
 
 // enum [type] { NAME [:: const_expr]; ... }, or enum_flags (Joy-2)
 parse_enum :: (name: s64) -> u32 {
+    w := cast(*Work) context.user_data;
     flags := at(.ENUM_FLAGS);
     advance();
     n := new_node(.D_ENUM, name);
-    if flags { nodes[n].flags = nodes[n].flags | F_FLAGS; }
-    if !at(.LBRACE) { nodes[n].b = parse_type(); }
+    if flags { w.nodes[n].flags = w.nodes[n].flags | F_FLAGS; }
+    if !at(.LBRACE) { w.nodes[n].b = parse_type(); }
     expect(.LBRACE);
     first: u32 = 0;
     last: u32 = 0;
-    while !at(.RBRACE) && !ps_failed {
+    while !at(.RBRACE) && !w.ps_failed {
         t := expect_kind(.NAME, "an enum value name or '}'");
         v := new_node(.D_ENUM_VALUE, t);
         if at(.COLON2) {
             advance();
-            nodes[v].a = parse_expression(1);
+            w.nodes[v].a = parse_expression(1);
         }
         expect(.SEMI);
         append(*first, *last, v);
     }
-    nodes[n].a = first;
-    if ps_failed { return n; }
+    w.nodes[n].a = first;
+    if w.ps_failed { return n; }
     advance();
     return n;
 }
@@ -984,12 +1041,13 @@ parse_enum :: (name: s64) -> u32 {
 // or "---" (Joy-2), no initial value. "---" is three '-' with nothing
 // between them and a ';' or '@' after them, which no Joy-1 expression is.
 parse_init_value :: () -> u32 {
-    i := ps_i;
-    if tk_kinds[i] == .MINUS && tk_kinds[i + 1] == .MINUS && tk_kinds[i + 2] == .MINUS
-            && tokens[i + 1].start == tokens[i].start + 1 && tokens[i + 2].start == tokens[i].start + 2
-            && (tk_kinds[i + 3] == .SEMI || tk_kinds[i + 3] == .AT) {
+    w := cast(*Work) context.user_data;
+    i := w.ps_i;
+    if w.tk_kinds[i] == .MINUS && w.tk_kinds[i + 1] == .MINUS && w.tk_kinds[i + 2] == .MINUS
+            && w.tokens[i + 1].start == w.tokens[i].start + 1 && w.tokens[i + 2].start == w.tokens[i].start + 2
+            && (w.tk_kinds[i + 3] == .SEMI || w.tk_kinds[i + 3] == .AT) {
         n := new_node(.UNINIT, i);
-        ps_i = i + 3;
+        w.ps_i = i + 3;
         return n;
     }
     return parse_expression(1);
@@ -997,12 +1055,13 @@ parse_init_value :: () -> u32 {
 
 // type_of(expression): a value of type Type, or a type.
 parse_type_of :: () -> u32 {
+    w := cast(*Work) context.user_data;
     n := new_node(.TYPE_OF, advance());
     expect(.LPAREN);
-    saved := ps_no_literal;
-    ps_no_literal = false;
-    nodes[n].a = parse_expression(1);
-    ps_no_literal = saved;
+    saved := w.ps_no_literal;
+    w.ps_no_literal = false;
+    w.nodes[n].a = parse_expression(1);
+    w.ps_no_literal = saved;
     expect(.RPAREN);
     return n;
 }
@@ -1011,21 +1070,23 @@ parse_type_of :: () -> u32 {
 //      | "[" "]" type | "(" [type {"," type}] ")" ["->" type]
 //      | "type_of" "(" expression ")"
 parse_type :: () -> u32 {
+    w := cast(*Work) context.user_data;
     if !nest_enter() { return 0; }
     n := parse_type_nested();
-    ps_depth -= 1;
+    w.ps_depth -= 1;
     return n;
 }
 
 // A type at ps_i: *T, an array or slice type, type_of, $T, a procedure
 // type, or a name, maybe qualified, maybe with arguments.
 parse_type_nested :: () -> u32 {
-    t := ps_i;
-    k := tk_kinds[t];
+    w := cast(*Work) context.user_data;
+    t := w.ps_i;
+    k := w.tk_kinds[t];
     if k == .STAR {
         advance();
         n := new_node(.T_POINTER, t);
-        nodes[n].a = parse_type();
+        w.nodes[n].a = parse_type();
         return n;
     }
     if k == .LBRACKET { return parse_type_bracket(t); }
@@ -1038,11 +1099,11 @@ parse_type_nested :: () -> u32 {
     if k == .NAME {
         advance();
         n := new_node(.T_NAME, t);
-        if at(.DOT) && tk_kinds[ps_i + 1] == .NAME {
+        if at(.DOT) && w.tk_kinds[w.ps_i + 1] == .NAME {
             advance();
-            q := new_node(.T_QUALIFIED, ps_i);
+            q := new_node(.T_QUALIFIED, w.ps_i);
             expect_kind(.NAME, "a name");
-            nodes[q].a = n;
+            w.nodes[q].a = n;
             n = q;
         }
         if at(.LPAREN) { return parse_type_args(n); }
@@ -1054,39 +1115,41 @@ parse_type_nested :: () -> u32 {
 
 // [..]T, []T or [N]T, with '[' at token t.
 parse_type_bracket :: (t: s64) -> u32 {
+    w := cast(*Work) context.user_data;
     advance();
-    if at(.RANGE) && tk_kinds[ps_i + 1] == .RBRACKET {
+    if at(.RANGE) && w.tk_kinds[w.ps_i + 1] == .RBRACKET {
         // [..]T (Joy-2): a resizable array.
         advance();
         advance();
         n := new_node(.T_RESIZABLE, t);
-        nodes[n].a = parse_type();
+        w.nodes[n].a = parse_type();
         return n;
     }
     if at(.RBRACKET) {
         advance();
         n := new_node(.T_SLICE, t);
-        nodes[n].a = parse_type();
+        w.nodes[n].a = parse_type();
         return n;
     }
     n := new_node(.T_ARRAY, t);
     if at(.DOLLAR) {
         // [$N]T in the type of a parameter: N is bound to the length.
         advance();
-        nodes[n].b = new_node(.T_POLY, expect_kind(.NAME, "a name after '$'"));
+        w.nodes[n].b = new_node(.T_POLY, expect_kind(.NAME, "a name after '$'"));
     } else {
-        saved := ps_no_literal;
-        ps_no_literal = false;
-        nodes[n].b = parse_expression(1);
-        ps_no_literal = saved;
+        saved := w.ps_no_literal;
+        w.ps_no_literal = false;
+        w.nodes[n].b = parse_expression(1);
+        w.ps_no_literal = saved;
     }
     expect(.RBRACKET);
-    nodes[n].a = parse_type();
+    w.nodes[n].a = parse_type();
     return n;
 }
 
 // A procedure type (T, U) -> R #c_abi, with '(' at token t.
 parse_proc_type :: (t: s64) -> u32 {
+    w := cast(*Work) context.user_data;
     advance();
     n := new_node(.T_PROC, t);
     first: u32 = 0;
@@ -1098,18 +1161,18 @@ parse_proc_type :: (t: s64) -> u32 {
             advance();
         }
     }
-    nodes[n].b = first;
+    w.nodes[n].b = first;
     expect(.RPAREN);
     if at(.ARROW) {
         advance();
-        nodes[n].a = parse_type();
+        w.nodes[n].a = parse_type();
     }
     if at(.C_ABI) {
         advance();
-        nodes[n].flags = nodes[n].flags | F_C_ABI;
+        w.nodes[n].flags = w.nodes[n].flags | F_C_ABI;
     }
     if at(.EXPORT) {
-        ps_error(ps_i, 550, "#export is for a procedure declaration, not a procedure type");
+        ps_error(w.ps_i, 550, "#export is for a procedure declaration, not a procedure type");
         return n;
     }
     return n;
@@ -1118,13 +1181,14 @@ parse_proc_type :: (t: s64) -> u32 {
 // "Name(args)", an instance of a polymorphic struct (Joy-2); the '(' is
 // next. The arguments are expressions; "$NAME" makes a T_POLY.
 parse_type_args :: (name_node: u32) -> u32 {
-    n := new_node(.T_INST, cast(s64) nodes[name_node].tok);
-    nodes[n].a = name_node;
+    w := cast(*Work) context.user_data;
+    n := new_node(.T_INST, cast(s64) w.nodes[name_node].tok);
+    w.nodes[n].a = name_node;
     advance();
-    saved := ps_no_literal;
-    ps_no_literal = false;
-    if !at(.RPAREN) { nodes[n].b = parse_expression_list(); }
-    ps_no_literal = saved;
+    saved := w.ps_no_literal;
+    w.ps_no_literal = false;
+    if !at(.RPAREN) { w.nodes[n].b = parse_expression_list(); }
+    w.ps_no_literal = saved;
     expect(.RPAREN);
     return n;
 }
@@ -1134,26 +1198,28 @@ parse_type_args :: (name_node: u32) -> u32 {
 // A block: '{' statements '}'. It gives an S_BLOCK node, or 0 after
 // a failed '{'.
 parse_block :: () -> u32 {
-    if ps_failed { return 0; }
+    w := cast(*Work) context.user_data;
+    if w.ps_failed { return 0; }
     open := expect(.LBRACE);
-    if ps_failed { return 0; }
+    if w.ps_failed { return 0; }
     b := new_node(.S_BLOCK, open);
-    nodes[b].a = parse_statements(false);
-    if ps_failed { return b; }
-    nodes[b].b = cast(u32) advance();
+    w.nodes[b].a = parse_statements(false);
+    if w.ps_failed { return b; }
+    w.nodes[b].b = cast(u32) advance();
     return b;
 }
 
 // A block that may have #no_bounds_check or #wrap before it (Joy-2): no
 // bounds checks in it, or no overflow checks.
 parse_marked_block :: () -> u32 {
+    w := cast(*Work) context.user_data;
     marks: u16 = 0;
     while at(.NO_BOUNDS_CHECK) || at(.WRAP) {
         if at(.WRAP) { marks = marks | F_WRAP; } else { marks = marks | F_NO_BOUNDS; }
         advance();
     }
     b := parse_block();
-    if b != 0 { nodes[b].flags = nodes[b].flags | marks; }
+    if b != 0 { w.nodes[b].flags = w.nodes[b].flags | marks; }
     return b;
 }
 
@@ -1161,61 +1227,65 @@ parse_marked_block :: () -> u32 {
 // error in a statement: skips the rest of it and goes on (see the top of
 // the file). Returns the first statement; the failed ones are left out.
 parse_statements :: (in_case: bool) -> u32 {
+    w := cast(*Work) context.user_data;
     first: u32 = 0;
     last: u32 = 0;
-    saved_start := ps_stmt_start;
-    while !ps_failed {
+    saved_start := w.ps_stmt_start;
+    while !w.ps_failed {
         if at(.RBRACE) || (in_case && at(.CASE)) { break; }
         if at(.EOF) {
             fail_expected("'}'");
             break;
         }
-        start := ps_i;
-        ps_stmt_start = start;
+        start := w.ps_i;
+        w.ps_stmt_start = start;
         st := parse_statement();
-        if !ps_failed {
+        if !w.ps_failed {
             append(*first, *last, st);
             continue;
         }
-        if ps_abort || ps_too_deep || at(.EOF) { break; }
+        if w.ps_abort || w.ps_too_deep || at(.EOF) { break; }
         if is_decl_start(start, true) {
-            ps_i = start;
-            ps_abort = true;
+            w.ps_i = start;
+            w.ps_abort = true;
             break;
         }
         skip_statement(start, in_case);
-        if ps_abort { break; }
-        ps_failed = false;
-        ps_no_literal = false;
+        if w.ps_abort { break; }
+        w.ps_failed = false;
+        w.ps_no_literal = false;
     }
-    ps_stmt_start = saved_start;
+    w.ps_stmt_start = saved_start;
     return first;
 }
 
 // An expression in the head of if, while, for or switch.
 parse_head :: () -> u32 {
-    saved := ps_no_literal;
-    ps_no_literal = true;
+    w := cast(*Work) context.user_data;
+    saved := w.ps_no_literal;
+    w.ps_no_literal = true;
     e := parse_expression(1);
-    ps_no_literal = saved;
+    w.ps_no_literal = saved;
     return e;
 }
 
 // One statement. It stops at too deep nesting; the work is in
 // parse_statement_nested.
 parse_statement :: () -> u32 {
+    w := cast(*Work) context.user_data;
     if !nest_enter() { return 0; }
     n := parse_statement_nested();
-    ps_depth -= 1;
+    w.ps_depth -= 1;
     return n;
 }
 
 // One statement, after nest_enter: a declaration, a statement that starts
 // with a keyword or "{", or a statement that starts with an expression.
 parse_statement_nested :: () -> u32 {
-    t := ps_i;
-    k := tk_kinds[t];
-    if k == .NAME && (tk_kinds[t + 1] == .COLON || tk_kinds[t + 1] == .DEFINE) {
+    w := cast(*Work) context.user_data;
+    t := w.ps_i;
+    k := w.tk_kinds[t];
+    if k == .NAME && (w.tk_kinds[t + 1] == .COLON || w.tk_kinds[t + 1] == .DEFINE) {
         return parse_local(t);
     }
     switch k {
@@ -1229,44 +1299,46 @@ parse_statement_nested :: () -> u32 {
 // A statement at token t that starts with "name:" or "name :=": a
 // labelled loop, or a local variable.
 parse_local :: (t: s64) -> u32 {
-    k1 := tk_kinds[t + 1];
-    k2 := tk_kinds[t + 2];
+    w := cast(*Work) context.user_data;
+    k1 := w.tk_kinds[t + 1];
+    k2 := w.tk_kinds[t + 2];
     if k1 == .COLON && (k2 == .WHILE || k2 == .FOR) {
         // A labelled loop, "name: while" or "name: for" (Joy-2).
-        ps_i += 2;
+        w.ps_i += 2;
         n := parse_statement_nested();
-        if n != 0 { nodes[n].flags = nodes[n].flags | F_LABEL; }
+        if n != 0 { w.nodes[n].flags = w.nodes[n].flags | F_LABEL; }
         return n;
     }
     if k1 == .COLON {
-        ps_i += 2;
+        w.ps_i += 2;
         n := new_node(.S_VAR, t);
-        nodes[n].b = parse_type();
-        nodes[n].c = parse_align();
+        w.nodes[n].b = parse_type();
+        w.nodes[n].c = parse_align();
         if at(.ASSIGN) {
             advance();
-            nodes[n].a = parse_init_value();
+            w.nodes[n].a = parse_init_value();
         }
         expect(.SEMI);
         return n;
     }
-    ps_i += 2;
+    w.ps_i += 2;
     n := new_node(.S_VAR, t);
-    nodes[n].a = parse_expression(1);
+    w.nodes[n].a = parse_expression(1);
     expect(.SEMI);
     return n;
 }
 
 // A statement at token t that starts with a keyword or "{".
 parse_keyword_statement :: (t: s64) -> u32 {
-    k := tk_kinds[t];
+    w := cast(*Work) context.user_data;
+    k := w.tk_kinds[t];
     switch k {
     case .IF: return parse_if();
     case .WHILE:
         advance();
         n := new_node(.S_WHILE, t);
-        nodes[n].a = parse_head();
-        nodes[n].b = parse_block();
+        w.nodes[n].a = parse_head();
+        w.nodes[n].b = parse_block();
         return n;
     case .BREAK, .CONTINUE:
         advance();
@@ -1276,7 +1348,7 @@ parse_keyword_statement :: (t: s64) -> u32 {
         if at(.NAME) {
             // "break name;": the loop with that label (Joy-2).
             advance();
-            nodes[n].flags = nodes[n].flags | F_LABEL;
+            w.nodes[n].flags = w.nodes[n].flags | F_LABEL;
         }
         expect(.SEMI);
         return n;
@@ -1284,13 +1356,13 @@ parse_keyword_statement :: (t: s64) -> u32 {
     case .RETURN:
         advance();
         n := new_node(.S_RETURN, t);
-        if !at(.SEMI) { nodes[n].a = parse_expression_list(); }
+        if !at(.SEMI) { w.nodes[n].a = parse_expression_list(); }
         expect(.SEMI);
         return n;
     case .DEFER:
         advance();
         n := new_node(.S_DEFER, t);
-        nodes[n].a = parse_statement();
+        w.nodes[n].a = parse_statement();
         return n;
     case .FOR: return parse_for();
     case .SWITCH: return parse_switch();
@@ -1299,7 +1371,7 @@ parse_keyword_statement :: (t: s64) -> u32 {
     case .INSERT:
         // #insert expression; in a body: its text becomes statements
         n := new_node(.S_INSERT, advance());
-        nodes[n].a = parse_expression(1);
+        w.nodes[n].a = parse_expression(1);
         expect(.SEMI);
         return n;
     }
@@ -1309,28 +1381,30 @@ parse_keyword_statement :: (t: s64) -> u32 {
 // A statement at token t that starts with an expression: "a, b := f();"
 // or "a, b = f();", an assignment, or the expression alone.
 parse_expression_statement :: (t: s64) -> u32 {
+    w := cast(*Work) context.user_data;
     e := parse_expression(1);
     if at(.COMMA) { return parse_multi(t, e); }
-    op := tk_kinds[ps_i];
+    op := w.tk_kinds[w.ps_i];
     if op == .ASSIGN || op == .ADD_EQ || op == .SUB_EQ || op == .MUL_EQ || op == .DIV_EQ {
         n := new_node(.S_ASSIGN, advance());
-        nodes[n].a = e;
-        if op == .ADD_EQ { nodes[n].op = .PLUS; }
-        else if op == .SUB_EQ { nodes[n].op = .MINUS; }
-        else if op == .MUL_EQ { nodes[n].op = .STAR; }
-        else if op == .DIV_EQ { nodes[n].op = .SLASH; }
-        nodes[n].b = parse_expression(1);
+        w.nodes[n].a = e;
+        if op == .ADD_EQ { w.nodes[n].op = .PLUS; }
+        else if op == .SUB_EQ { w.nodes[n].op = .MINUS; }
+        else if op == .MUL_EQ { w.nodes[n].op = .STAR; }
+        else if op == .DIV_EQ { w.nodes[n].op = .SLASH; }
+        w.nodes[n].b = parse_expression(1);
         expect(.SEMI);
         return n;
     }
     expect(.SEMI);
     n := new_node(.S_EXPR, t);
-    nodes[n].a = e;
+    w.nodes[n].a = e;
     return n;
 }
 
 // "a, b := f();" or "a, b = f();" at token t, after its first expression e.
 parse_multi :: (t: s64, e: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     n := new_node(.S_MULTI, t);
     first: u32 = 0;
     last: u32 = 0;
@@ -1339,39 +1413,40 @@ parse_multi :: (t: s64, e: u32) -> u32 {
         advance();
         append(*first, *last, parse_expression(1));
     }
-    nodes[n].b = first;
-    op := tk_kinds[ps_i];
+    w.nodes[n].b = first;
+    op := w.tk_kinds[w.ps_i];
     if op == .DEFINE {
         v := first;
         while v != 0 {
-            if nodes[v].kind != .NAME {
-                ps_error(cast(s64) nodes[v].tok, 202, "only names can be declared with ':='");
+            if w.nodes[v].kind != .NAME {
+                ps_error(cast(s64) w.nodes[v].tok, 202, "only names can be declared with ':='");
                 return n;
             }
-            v = nodes[v].next;
+            v = w.nodes[v].next;
         }
     } else if op != .ASSIGN {
         fail_expected("':=' or '='");
         return n;
     }
     advance();
-    nodes[n].op = op;
-    nodes[n].a = parse_expression(1);
+    w.nodes[n].op = op;
+    w.nodes[n].a = parse_expression(1);
     expect(.SEMI);
     return n;
 }
 
 // #if cond { statements } [else { statements } | else #if ...] in a body.
 parse_static_if :: () -> u32 {
+    w := cast(*Work) context.user_data;
     n := new_node(.S_STATIC_IF, advance());
-    nodes[n].a = parse_head();
-    nodes[n].b = parse_block();
-    if !ps_failed && at(.ELSE) {
+    w.nodes[n].a = parse_head();
+    w.nodes[n].b = parse_block();
+    if !w.ps_failed && at(.ELSE) {
         advance();
         if at(.STATIC_IF) {
-            nodes[n].c = parse_statement();
+            w.nodes[n].c = parse_statement();
         } else {
-            nodes[n].c = parse_block();
+            w.nodes[n].c = parse_block();
         }
     }
     return n;
@@ -1380,11 +1455,12 @@ parse_static_if :: () -> u32 {
 // with_context { name = value; module.name = value; ... } { body }: a NAMED
 // node per member.
 parse_with :: () -> u32 {
+    w := cast(*Work) context.user_data;
     n := new_node(.S_WITH, advance());
     expect(.LBRACE);
     first: u32 = 0;
     last: u32 = 0;
-    while !at(.RBRACE) && !ps_failed {
+    while !at(.RBRACE) && !w.ps_failed {
         t := expect_kind(.NAME, "a member of Context or '}'");
         module: u32 = 0;
         if at(.DOT) {
@@ -1393,16 +1469,16 @@ parse_with :: () -> u32 {
             t = expect_kind(.NAME, "a member that the module adds to the context");
         }
         m := new_node(.NAMED, t);
-        nodes[m].b = module;
+        w.nodes[m].b = module;
         expect(.ASSIGN);
-        nodes[m].a = parse_expression(1);
+        w.nodes[m].a = parse_expression(1);
         expect(.SEMI);
         append(*first, *last, m);
     }
-    nodes[n].a = first;
-    if ps_failed { return n; }
+    w.nodes[n].a = first;
+    if w.ps_failed { return n; }
     advance();
-    nodes[n].b = parse_block();
+    w.nodes[n].b = parse_block();
     return n;
 }
 
@@ -1420,19 +1496,20 @@ parse_expression_list :: () -> u32 {
 
 // An "else if" chain is parsed by a loop, so a long one needs no stack.
 parse_if :: () -> u32 {
+    w := cast(*Work) context.user_data;
     first := new_node(.S_IF, advance());
     n := first;
     while true {
-        nodes[n].a = parse_head();
-        nodes[n].b = parse_block();
+        w.nodes[n].a = parse_head();
+        w.nodes[n].b = parse_block();
         if !at(.ELSE) { break; }
         advance();
         if !at(.IF) {
-            nodes[n].c = parse_block();
+            w.nodes[n].c = parse_block();
             break;
         }
         m := new_node(.S_IF, advance());
-        nodes[n].c = m;
+        w.nodes[n].c = m;
         n = m;
     }
     return first;
@@ -1442,64 +1519,66 @@ parse_if :: () -> u32 {
 // the loop backward and '*' makes the variable a pointer to the element
 // (Joy-2).
 parse_for :: () -> u32 {
+    w := cast(*Work) context.user_data;
     n := new_node(.S_FOR, advance());
     if at(.LT) {
         advance();
-        nodes[n].flags = nodes[n].flags | F_FOR_REV;
+        w.nodes[n].flags = w.nodes[n].flags | F_FOR_REV;
     }
     if at(.STAR) {
         advance();
-        nodes[n].flags = nodes[n].flags | F_FOR_PTR;
+        w.nodes[n].flags = w.nodes[n].flags | F_FOR_PTR;
     }
     expect_kind(.NAME, "a loop variable name");
     if at(.COMMA) {
         advance();
         expect_kind(.NAME, "an index variable name");
-        nodes[n].flags = nodes[n].flags | F_INDEX;
+        w.nodes[n].flags = w.nodes[n].flags | F_INDEX;
     }
     if !at(.IN) {
         fail_expected("'in'");
         return n;
     }
     advance();
-    nodes[n].a = parse_head();
+    w.nodes[n].a = parse_head();
     if at(.RANGE_EX) || at(.RANGE) {
-        nodes[n].op = tk_kinds[advance()];
-        nodes[n].b = parse_head();
+        w.nodes[n].op = w.tk_kinds[advance()];
+        w.nodes[n].b = parse_head();
     }
-    nodes[n].c = parse_block();
+    w.nodes[n].c = parse_block();
     return n;
 }
 
 // switch expr { case values: statements ... } [#all_cases]
 parse_switch :: () -> u32 {
+    w := cast(*Work) context.user_data;
     n := new_node(.S_SWITCH, advance());
-    nodes[n].a = parse_head();
+    w.nodes[n].a = parse_head();
     expect(.LBRACE);
     first: u32 = 0;
     last: u32 = 0;
-    while !at(.RBRACE) && !ps_failed {
+    while !at(.RBRACE) && !w.ps_failed {
         if !at(.CASE) {
             fail_expected("'case' or '}'");
             break;
         }
-        ps_stmt_start = ps_i;
+        w.ps_stmt_start = w.ps_i;
         c := new_node(.S_CASE, advance());
-        if !at(.COLON) { nodes[c].a = parse_expression_list(); }
+        if !at(.COLON) { w.nodes[c].a = parse_expression_list(); }
         colon := expect(.COLON);
-        if ps_failed { break; }
+        if w.ps_failed { break; }
         body := new_node(.S_BLOCK, colon);
-        nodes[body].a = parse_statements(true);
-        nodes[body].b = cast(u32) ps_i;
-        nodes[c].b = body;
+        w.nodes[body].a = parse_statements(true);
+        w.nodes[body].b = cast(u32) w.ps_i;
+        w.nodes[c].b = body;
         append(*first, *last, c);
     }
-    nodes[n].b = first;
-    if ps_failed { return n; }
-    nodes[n].c = cast(u32) advance();
+    w.nodes[n].b = first;
+    if w.ps_failed { return n; }
+    w.nodes[n].c = cast(u32) advance();
     if at(.ALL_CASES) {
         advance();
-        nodes[n].flags = nodes[n].flags | F_ALL_CASES;
+        w.nodes[n].flags = w.nodes[n].flags | F_ALL_CASES;
     }
     return n;
 }
@@ -1508,20 +1587,21 @@ parse_switch :: () -> u32 {
 
 // Parses operators of binding power min_level and higher, left to right.
 parse_expression :: (min_level: s64) -> u32 {
+    w := cast(*Work) context.user_data;
     left := parse_unary();
     left_is_comparison := false;
     while true {
-        k := tk_kinds[ps_i];
+        k := w.tk_kinds[w.ps_i];
         level := cast(s64) bin_level[cast(s64) k];
         if level == 0 || level < min_level { return left; }
         if level == 3 && left_is_comparison {
-            ps_error(ps_i, 203, "comparisons do not chain; use && or parentheses");
+            ps_error(w.ps_i, 203, "comparisons do not chain; use && or parentheses");
             return left;
         }
         n := new_node(.BINARY, advance());
-        nodes[n].op = k;
-        nodes[n].a = left;
-        nodes[n].b = parse_expression(level + 1);
+        w.nodes[n].op = k;
+        w.nodes[n].a = left;
+        w.nodes[n].b = parse_expression(level + 1);
         left = n;
         left_is_comparison = level == 3;
     }
@@ -1531,9 +1611,10 @@ parse_expression :: (min_level: s64) -> u32 {
 // A unary expression. It stops at too deep nesting; the work is in
 // parse_unary_nested.
 parse_unary :: () -> u32 {
+    w := cast(*Work) context.user_data;
     if !nest_enter() { return 0; }
     n := parse_unary_nested();
-    ps_depth -= 1;
+    w.ps_depth -= 1;
     return n;
 }
 
@@ -1541,30 +1622,31 @@ parse_unary :: () -> u32 {
 // an expression, cast(type) or cast_checked(type) with its operand,
 // or else a primary expression with its suffixes.
 parse_unary_nested :: () -> u32 {
-    t := ps_i;
-    k := tk_kinds[t];
+    w := cast(*Work) context.user_data;
+    t := w.ps_i;
+    k := w.tk_kinds[t];
     if k == .MINUS || k == .TILDE || k == .BANG || k == .STAR {
         advance();
         n := new_node(.UNARY, t);
-        nodes[n].op = k;
-        nodes[n].a = parse_unary();
+        w.nodes[n].op = k;
+        w.nodes[n].a = parse_unary();
         return n;
     }
     if k == .RUN {
         // #run takes the whole expression after it (Joy-2).
         advance();
         n := new_node(.RUN, t);
-        nodes[n].a = parse_expression(1);
+        w.nodes[n].a = parse_expression(1);
         return n;
     }
     if k == .CAST || k == .CAST_CHECKED {
         advance();
         n := new_node(.CAST, t);
-        if k == .CAST_CHECKED { nodes[n].flags = nodes[n].flags | F_CHECKED; }
+        if k == .CAST_CHECKED { w.nodes[n].flags = w.nodes[n].flags | F_CHECKED; }
         expect(.LPAREN);
-        nodes[n].b = parse_type();
+        w.nodes[n].b = parse_type();
         expect(.RPAREN);
-        nodes[n].a = parse_unary();
+        w.nodes[n].a = parse_unary();
         return n;
     }
     return parse_postfix(parse_primary());
@@ -1573,66 +1655,69 @@ parse_unary_nested :: () -> u32 {
 // Can node e name a type before a literal's '{'? A name or module.name.
 // Notes "@name" on procedures, kept in proc_notes.
 add_proc_note :: (proc: u32, t: s64) {
-    if (proc_note_count + 1) * size_of(ProcNote) > proc_note_arena.committed {
-        arena_commit(*proc_note_arena, (proc_note_count + 1) * size_of(ProcNote));
+    w := cast(*Work) context.user_data;
+    if (w.proc_note_count + 1) * size_of(ProcNote) > w.proc_note_arena.committed {
+        arena_commit(*w.proc_note_arena, (w.proc_note_count + 1) * size_of(ProcNote));
     }
-    proc_notes[proc_note_count].proc = proc;
-    proc_notes[proc_note_count].tok = cast(u32) t;
-    proc_note_count += 1;
+    w.proc_notes[w.proc_note_count].proc = proc;
+    w.proc_notes[w.proc_note_count].tok = cast(u32) t;
+    w.proc_note_count += 1;
 }
 
 // Can node e name a type before a literal's '{'? A name or
 // module.name.
 names_type :: (e: u32) -> bool {
-    if nodes[e].kind == .NAME { return true; }
-    return nodes[e].kind == .FIELD && nodes[nodes[e].a].kind == .NAME;
+    w := cast(*Work) context.user_data;
+    if w.nodes[e].kind == .NAME { return true; }
+    return w.nodes[e].kind == .FIELD && w.nodes[w.nodes[e].a].kind == .NAME;
 }
 
 // The suffixes after expression start: call (args), index or slice
 // [a] or [a..<b], field .name, dereference .*, and a literal { } if
 // the node names a type and literals are allowed.
 parse_postfix :: (start: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     e := start;
-    saved := ps_no_literal;
+    saved := w.ps_no_literal;
     while true {
-        t := ps_i;
-        k := tk_kinds[t];
+        t := w.ps_i;
+        k := w.tk_kinds[t];
         if k == .LPAREN {
             advance();
-            ps_no_literal = false;
-            n := new_node(.CALL, cast(s64) nodes[e].tok);
-            nodes[n].a = e;
-            if !at(.RPAREN) { nodes[n].b = parse_call_args(); }
+            w.ps_no_literal = false;
+            n := new_node(.CALL, cast(s64) w.nodes[e].tok);
+            w.nodes[n].a = e;
+            if !at(.RPAREN) { w.nodes[n].b = parse_call_args(); }
             expect(.RPAREN);
-            ps_no_literal = saved;
+            w.ps_no_literal = saved;
             e = n;
         } else if k == .LBRACKET {
             advance();
-            ps_no_literal = false;
+            w.ps_no_literal = false;
             n := new_node(.INDEX, t);
-            nodes[n].a = e;
-            nodes[n].b = parse_expression(1);
+            w.nodes[n].a = e;
+            w.nodes[n].b = parse_expression(1);
             if at(.RANGE_EX) {
                 advance();
-                nodes[n].kind = .SLICING;
-                nodes[n].c = parse_expression(1);
+                w.nodes[n].kind = .SLICING;
+                w.nodes[n].c = parse_expression(1);
             }
             expect(.RBRACKET);
-            ps_no_literal = saved;
+            w.ps_no_literal = saved;
             e = n;
         } else if k == .DOT {
             advance();
             name := expect_kind(.NAME, "a field name after '.'");
             n := new_node(.FIELD, name);
-            nodes[n].a = e;
+            w.nodes[n].a = e;
             e = n;
         } else if k == .DEREF {
             advance();
             n := new_node(.DEREF, t);
-            nodes[n].a = e;
+            w.nodes[n].a = e;
             e = n;
-        } else if k == .LBRACE && !ps_no_literal && names_type(e) {
-            e = parse_literal(e, cast(s64) nodes[e].tok);
+        } else if k == .LBRACE && !w.ps_no_literal && names_type(e) {
+            e = parse_literal(e, cast(s64) w.nodes[e].tok);
         } else {
             return e;
         }
@@ -1643,17 +1728,18 @@ parse_postfix :: (start: u32) -> u32 {
 // The arguments of a call: expressions, "name = expr" (NAMED) and "..expr"
 // (SPREAD), Joy-2.
 parse_call_args :: () -> u32 {
+    w := cast(*Work) context.user_data;
     first: u32 = 0;
     last: u32 = 0;
     while true {
-        if at(.NAME) && tk_kinds[ps_i + 1] == .ASSIGN {
-            v := new_node(.NAMED, ps_i);
-            ps_i += 2;
-            nodes[v].a = parse_expression(1);
+        if at(.NAME) && w.tk_kinds[w.ps_i + 1] == .ASSIGN {
+            v := new_node(.NAMED, w.ps_i);
+            w.ps_i += 2;
+            w.nodes[v].a = parse_expression(1);
             append(*first, *last, v);
         } else if at(.RANGE) {
             v := new_node(.SPREAD, advance());
-            nodes[v].a = parse_expression(1);
+            w.nodes[v].a = parse_expression(1);
             append(*first, *last, v);
         } else {
             append(*first, *last, parse_expression(1));
@@ -1666,19 +1752,20 @@ parse_call_args :: () -> u32 {
 
 // type{values}: the '{' is next. type_node is 0 for .{}.
 parse_literal :: (type_node: u32, t: s64) -> u32 {
-    saved := ps_no_literal;
-    ps_no_literal = false;
+    w := cast(*Work) context.user_data;
+    saved := w.ps_no_literal;
+    w.ps_no_literal = false;
     n := new_node(.LITERAL, t);
-    nodes[n].b = type_node;
+    w.nodes[n].b = type_node;
     expect(.LBRACE);
     first: u32 = 0;
     last: u32 = 0;
     if !at(.RBRACE) {
         while true {
-            if at(.NAME) && tk_kinds[ps_i + 1] == .ASSIGN {
-                v := new_node(.NAMED, ps_i);
-                ps_i += 2;
-                nodes[v].a = parse_expression(1);
+            if at(.NAME) && w.tk_kinds[w.ps_i + 1] == .ASSIGN {
+                v := new_node(.NAMED, w.ps_i);
+                w.ps_i += 2;
+                w.nodes[v].a = parse_expression(1);
                 append(*first, *last, v);
             } else {
                 append(*first, *last, parse_expression(1));
@@ -1687,19 +1774,20 @@ parse_literal :: (type_node: u32, t: s64) -> u32 {
             advance();
         }
     }
-    nodes[n].a = first;
+    w.nodes[n].a = first;
     expect(.RBRACE);
-    ps_no_literal = saved;
+    w.ps_no_literal = saved;
     return n;
 }
 
 // A primary expression at ps_i: a name, a literal, a directive value,
 // size_of, a parenthesized expression, .name, .{...} or []T{...}.
 parse_primary :: () -> u32 {
-    t := ps_i;
-    switch tk_kinds[t] {
+    w := cast(*Work) context.user_data;
+    t := w.ps_i;
+    switch w.tk_kinds[t] {
     case .NAME:
-        if tk_kinds[t + 1] == .FAT_ARROW { return parse_lambda(); }
+        if w.tk_kinds[t + 1] == .FAT_ARROW { return parse_lambda(); }
         return parse_leaf(.NAME, t);
     case .INT: return parse_leaf(.INT, t);
     case .FLOAT: return parse_leaf(.FLOAT, t);
@@ -1717,9 +1805,9 @@ parse_primary :: () -> u32 {
     case .SIZE_OF, .ALIGN_OF:
         advance();
         n := new_node(.SIZE_OF, t);
-        if tk_kinds[t] == .ALIGN_OF { nodes[n].kind = .ALIGN_OF; }
+        if w.tk_kinds[t] == .ALIGN_OF { w.nodes[n].kind = .ALIGN_OF; }
         expect(.LPAREN);
-        nodes[n].b = parse_type();
+        w.nodes[n].b = parse_type();
         expect(.RPAREN);
         return n;
     case .TYPE_OF:
@@ -1728,10 +1816,10 @@ parse_primary :: () -> u32 {
         if short_literal_ahead() { return parse_lambda(); }
         if starts_procedure() { return parse_proc_literal(); }
         advance();
-        saved := ps_no_literal;
-        ps_no_literal = false;
+        saved := w.ps_no_literal;
+        w.ps_no_literal = false;
         e := parse_expression(1);
-        ps_no_literal = saved;
+        w.ps_no_literal = saved;
         expect(.RPAREN);
         return e;
     case .DOT:
@@ -1758,12 +1846,13 @@ parse_leaf :: (k: Nk, t: s64) -> u32 {
 
 // #char "c" at token t: an INT node of the one byte of the string.
 parse_char :: (t: s64) -> u32 {
+    w := cast(*Work) context.user_data;
     advance();
     s := expect_kind(.STRING, "a string after #char");
-    if !ps_failed && strings[tokens[s].val].len != 1 {
+    if !w.ps_failed && w.strings[w.tokens[s].val].len != 1 {
         ps_error(s, 204, "#char needs exactly one character or one escape");
     }
     n := new_node(.INT, t);
-    nodes[n].flags = F_CHAR;
+    w.nodes[n].flags = F_CHAR;
     return n;
 }
