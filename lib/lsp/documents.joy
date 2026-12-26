@@ -1,0 +1,286 @@
+// The files that the editor has open, places in their texts, and names of files.
+
+Document :: struct {
+    uri: string;            // as the editor names it
+    path: string;
+    text: string;
+    changed: bool;          // the file on the disk has another text, or there is none
+    copy: string;           // the file with its text for joy, or ""
+    copied: bool;           // the copy has this text
+    program: *Program;      // the program that it is in, or null when nobody looked
+}
+
+documents: [..]*Document;   // from heap, with all that is in them
+
+copies: string;             // the folder of the copies, or "" when there is none yet
+copy_count: s64;
+
+// The open document uri, or null.
+find_document :: (uri: string) -> *Document {
+    for d in documents { if str.equal(d.uri, uri) { return d; } }
+    return null;
+}
+
+// The open document of the file at path, or null.
+document_of_path :: (path: string) -> *Document {
+    for d in documents { if same_path(d.path, path) { return d; } }
+    return null;
+}
+
+// The editor has opened uri, with text.
+open_document :: (uri: string, text: string) {
+    if !str.starts_with(uri, "file://") { return; }
+    d := find_document(uri);
+    if d == null {
+        with_context { allocator = heap; } {
+            d = new(Document);
+            d.uri = str.copy(uri);
+            d.path = uri_path(uri);
+            array_add(*documents, d);
+        }
+    }
+    set_text(d, text);
+    saved, ok := os.read_file(d.path);
+    d.changed = !ok || !str.equal(saved, text);
+}
+
+// The new text of d.
+set_text :: (d: *Document, text: string) {
+    with_context { allocator = heap; } {
+        old := d.text;
+        d.text = str.copy(text);
+        free(old.data);
+    }
+    d.changed = true;
+    d.copied = false;
+}
+
+// The editor has changed uri: each change has the text for a range, or for all of it.
+change_document :: (uri: string, changes: json.Value) {
+    d := find_document(uri);
+    if d == null { return; }
+    for change in changes.items {
+        text := json.get(change, "text").text;
+        if json.has(change, "range") {
+            range := json.get(change, "range");
+            start := offset_of(d.text, json.get(range, "start"));
+            stop_at := offset_of(d.text, json.get(range, "end"));
+            if stop_at < start { stop_at = start; }
+            text = glue(d.text[0..<start], text, d.text[stop_at..<d.text.count]);
+        }
+        set_text(d, text);
+    }
+}
+
+// The editor has saved uri. Files can be in other programs now.
+save_document :: (uri: string) {
+    for d in documents {
+        d.program = null;
+        if !str.equal(d.uri, uri) { continue; }
+        saved, ok := os.read_file(d.path);
+        d.changed = !ok || !str.equal(saved, d.text);
+    }
+}
+
+// The editor has closed uri: the file on the disk counts again.
+close_document :: (uri: string) {
+    for d, i in documents {
+        if !str.equal(d.uri, uri) { continue; }
+        if d.copy.count > 0 { os.delete_file(d.copy); }
+        array_remove(*documents, i);
+        with_context { allocator = heap; } {
+            free(d.uri.data);
+            free(d.path.data);
+            free(d.text.data);
+            free(d.copy.data);
+            free(cast(*u8) d);
+        }
+        return;
+    }
+}
+
+// The file that has the text of d now, for joy.
+copy_of :: (d: *Document) -> string {
+    if d.copied { return d.copy; }
+    if copies.count == 0 {
+        with_context { allocator = heap; } {
+            name := glue("joy-lsp-", str.from_int(time.now_ns()));
+            copies = os.join(temporary_folder(), name);
+        }
+        os.make_directories(copies);
+    }
+    if d.copy.count == 0 {
+        copy_count += 1;
+        with_context { allocator = heap; } {
+            name := glue(str.from_int(copy_count), ".joy");
+            d.copy = os.join(copies, name);
+        }
+    }
+    d.copied = os.write_file(d.copy, d.text);
+    return d.copy;
+}
+
+// The folder of the system for files that do not stay.
+temporary_folder :: () -> string {
+    for name in str.split("TEMP TMPDIR", " ") {
+        folder, ok := os.get_env(name);
+        if ok && folder.count > 0 { return folder; }
+    }
+    return "/tmp";
+}
+
+// Deletes the copies.
+delete_copies :: () {
+    if copies.count > 0 { os.remove_tree(copies); }
+}
+
+// --- Places. The editor counts lines and characters from 0, characters in UTF-16 units.
+
+// How many UTF-16 units the character that starts with byte c has; 0 for a byte in
+// the middle of one.
+units :: (c: u8) -> s64 {
+    if c >= 0xF0 { return 2; }
+    if (c & 0xC0) == 0x80 { return 0; }
+    return 1;
+}
+
+// The number of member name of v.
+number :: (v: json.Value, name: string) -> s64 {
+    n, _ := json.as_int(json.get(v, name));
+    return n;
+}
+
+// The offset in text of a place of the editor.
+offset_of :: (text: string, place: json.Value) -> s64 {
+    character := number(place, "character");
+    offset := line_start(text, number(place, "line"));
+    seen := 0;
+    while offset < text.count && text[offset] != #char "\n" {
+        seen += units(text[offset]);
+        if seen > character { break; }
+        offset += 1;
+    }
+    // Not between "\r" and "\n".
+    if offset > 0 && offset < text.count && text[offset] == #char "\n" && text[offset - 1] == #char "\r" { offset -= 1; }
+    return offset;
+}
+
+// The offset of line line of text.
+line_start :: (text: string, line: s64) -> s64 {
+    offset := 0;
+    for i in 0..<line {
+        next := str.find_byte(text[offset..<text.count], #char "\n");
+        if next < 0 { return text.count; }
+        offset += next + 1;
+    }
+    return offset;
+}
+
+// The place of the editor for an offset in text.
+place_of :: (text: string, offset: s64) -> json.Value {
+    line := 0;
+    start := 0;
+    while true {
+        next := str.find_byte(text[start..<offset], #char "\n");
+        if next < 0 { break; }
+        start += next + 1;
+        line += 1;
+    }
+    character := 0;
+    for i in start..<offset { character += units(text[i]); }
+    return new_place(line, character);
+}
+
+// A place as the editor writes it.
+new_place :: (line: s64, character: s64) -> json.Value {
+    v := json.new_object();
+    json.set(*v, "line", json.from_int(line));
+    json.set(*v, "character", json.from_int(character));
+    return v;
+}
+
+// The range between two places.
+new_range :: (start: json.Value, stop_at: json.Value) -> json.Value {
+    v := json.new_object();
+    json.set(*v, "start", start);
+    json.set(*v, "end", stop_at);
+    return v;
+}
+
+// The parts, one after the other, in new memory.
+glue :: (parts: ..string) -> string { return str.join(parts, ""); }
+
+// Can c be in a name?
+in_name :: (c: u8) -> bool {
+    lower := c | 32;
+    return c == #char "_" || (lower >= #char "a" && lower <= #char "z") || (c >= #char "0" && c <= #char "9");
+}
+
+// --- Paths and URIs ---
+
+// The path of the file uri, "file:///c%3A/x/y.joy", in new memory.
+uri_path :: (uri: string) -> string {
+    s := uri;
+    if str.starts_with(s, "file://") { s = s[7..<s.count]; }
+    // "/c:/x" on Windows; a name of a computer stays as "//name/x".
+    if TARGET_OS == .WINDOWS && s.count > 0 && s[0] != #char "/" { s = uri[5..<uri.count]; }
+    b: str.Builder;
+    i := 0;
+    while i < s.count {
+        high := -1;
+        low := -1;
+        if s[i] == #char "%" && i + 2 < s.count {
+            high = str.digit_value(s[i + 1]);
+            low = str.digit_value(s[i + 2]);
+        }
+        if high >= 0 && high < 16 && low >= 0 && low < 16 {
+            str.append_byte(*b, cast(u8) (high * 16 + low));
+            i += 3;
+        } else {
+            str.append_byte(*b, s[i]);
+            i += 1;
+        }
+    }
+    path := str.to_string(*b);
+    if TARGET_OS == .WINDOWS && path.count > 2 && path[0] == #char "/" && path[2] == #char ":" {
+        short := str.copy(path[1..<path.count]);
+        free(path.data);
+        return short;
+    }
+    return path;
+}
+
+// The URI of the file at path: as the editor writes it when the file is open.
+path_uri :: (path: string) -> string {
+    d := document_of_path(path);
+    if d != null { return d.uri; }
+    b: str.Builder;
+    str.append(*b, "file://");
+    if path.count > 1 && path[1] == #char ":" { str.append(*b, "/"); }
+    for c, i in path {
+        if os.is_separator(c) && !(i < 2 && path.count > 1 && os.is_separator(path[1])) {
+            str.append(*b, "/");
+        } else if os.is_separator(c) {
+            if i == 1 { b.bytes.count = 7; }     // "\\name\x" is file://name/x
+        } else if in_name(c) || c == #char "-" || c == #char "." || c == #char "~" {
+            str.append_byte(*b, c);
+        } else {
+            str.append_byte(*b, #char "%");
+            str.append_byte(*b, str.digit_char(cast(s64) c >> 4));
+            str.append_byte(*b, str.digit_char(cast(s64) c & 15));
+        }
+    }
+    return str.to_string(*b);
+}
+
+// Do a and b name the same file? Windows has no case, and "/" is "\" there.
+same_path :: (a: string, b: string) -> bool {
+    if TARGET_OS != .WINDOWS { return str.equal(a, b); }
+    if a.count != b.count { return false; }
+    for c, i in a {
+        d := b[i];
+        if c == d || (os.is_separator(c) && os.is_separator(d)) { continue; }
+        if os.lower(c) != os.lower(d) { return false; }
+    }
+    return true;
+}

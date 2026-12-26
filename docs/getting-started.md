@@ -37,7 +37,7 @@ main :: () -> s64 {
 |---|---|
 | `joy run hello.joy` | Runs the program at once and writes no file. |
 | `joy build hello.joy` | Writes `hello.exe`, or `hello` on Linux. |
-| `joy check hello.joy` | Only looks for errors. |
+| `joy check hello.joy` | Only looks for errors. In a folder with a `build.joy` it needs no file name. |
 
 The program starts at `main`. The number it returns is the exit code, and 0 means that all went well.
 
@@ -721,4 +721,4 @@ joy build --target wasm32-wasi hello.joy       writes hello.wasm, for WebAssembl
 
 - `../tests/ports/` has complete small programs to read, such as `../tests/ports/exercism/`.
 - `language/spec.md` has all rules, with links to a test for each.
-- `../editors/vscode/README.md` sets up colors and error marks in VS Code.
+- `../editors/vscode/README.md` sets up VS Code, and tells how other editors use the language server.

@@ -1,14 +1,17 @@
 # Joy for VS Code
 
-Syntax coloring for Joy (`.joy` files), and the errors of `joy check` in the Problems panel.
+Colors for Joy (`.joy` files), and the help of the language server `joy lsp`: errors while you type, go to definition, hover, completion, references, outline and formatting.
 
 ## What it does
 
+- Marks errors while you type, also in files that you have not saved. The code of an error, such as `E0401`, is a link to its page.
+- Go to definition (F12), also into the standard library, and all references (Shift+F12).
+- Hover shows the declaration of a name and the comment above it.
+- Completion after a `.` and while you type a name: members, enum values, names of a module, locals.
+- An outline of the file, and Format Document (Shift+Alt+F), which does what `joy fmt` does.
 - Colors comments (also nested `/* */`), strings and their escapes (a bad escape is marked), `#string` texts, numbers, keywords, directives such as `#import` and `#run`, notes such as `@test`, built-in types, `$T`, and the names of declared procedures and types. The colors come from your color theme.
 - Comments with Ctrl+/, matching brackets, auto-closing of brackets and quotes, indentation after `{`.
 - A problem matcher, `$joy`, that turns each error line of `joy check`, `joy build` or `joy run` into an entry of the Problems panel, at its file, line and column; and `$joy-run`, for the `bounds check failed`, `cast check failed`, `integer overflow` and `the enum union holds another member` lines of a program that `joy run` runs.
-
-It has no language server: no go to definition, hover or completion yet.
 
 ## Install
 
@@ -19,7 +22,49 @@ joy run editors/vscode/pack.joy
 code --install-extension build/editor/joy-0.1.0.vsix
 ```
 
+The extension runs the `joy` on your PATH. The setting `joy.path` names another one.
+
+When `joy` checks a program, it runs the compile-time code of that program (`#run`). So in a folder that you do not trust, VS Code shows only colors.
+
+## Which program a file is in
+
+`joy lsp` looks for the program of each open file in this order:
+
+1. The nearest folder above it with a `build.joy`, when that program has the file.
+2. The file alone, when it has a `main`.
+3. The program of a file that has a `#load` of it, in the same folder or the one above.
+4. The program of another open file that imports it.
+5. All files of its folder together, as a module.
+
+## Other editors
+
+Every editor that speaks the Language Server Protocol can use `joy lsp`, over standard input and output. For Neovim 0.11 or newer:
+
+```lua
+vim.filetype.add({ extension = { joy = 'joy' } })
+vim.lsp.config('joy', { cmd = { 'joy', 'lsp' }, filetypes = { 'joy' }, root_markers = { 'build.joy', '.git' } })
+vim.lsp.enable('joy')
+```
+
+For Helix, in `languages.toml`:
+
+```toml
+[language-server.joy]
+command = "joy"
+args = ["lsp"]
+
+[[language]]
+name = "joy"
+scope = "source.joy"
+file-types = ["joy"]
+comment-token = "//"
+indent = { tab-width = 4, unit = "    " }
+language-servers = ["joy"]
+```
+
 ## Tasks
+
+You need no task to see errors. A task shows those of files that are not open.
 
 The Joy repository has `.vscode/tasks.json` with "joy check" (Ctrl+Shift+B: the current file as a program), "joy check folder" (all `.joy` files of the current file's folder as one module, such as `lib/std/str` or `src/joyc`, with `--obj` so no `main` is needed), "joy build" (into `build/`) and "joy run". In another project, put this in `.vscode/tasks.json` (with `joy` on your PATH, or its full path):
 
@@ -41,7 +86,9 @@ The Joy repository has `.vscode/tasks.json` with "joy check" (Ctrl+Shift+B: the 
 
 ## Limits
 
-- `joy check` counts a column in bytes, VS Code in characters. On a line with a non-ASCII character (in a string or comment) before the error, the mark is a few columns to the right.
+- References are those of one program: a module that several programs use has more.
+- In a generic procedure that nothing calls, only names with a written type have one.
+- The entries of a task count columns in bytes, VS Code in characters. On a line with a non-ASCII character (in a string or comment) before the error, the mark of a task is a few columns to the right. Those of the language server are right.
 - What a `#run` program writes before it fails (for example a failed `assert`) is not a Problems entry; the error at the `#run` is.
 - A file of a module (most files of `lib/` and `src/joyc/`) gives false errors with "joy check", which checks one file as a whole program; use "joy check folder".
 - A TextMate grammar sees text, not meaning: `int`, `float` and `Type` used as a plain variable (`if float {`) keep the type color, and a polymorphic struct with arguments (`Pair(s32, bool)`) has the color of a call.

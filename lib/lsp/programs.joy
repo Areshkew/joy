@@ -1,0 +1,322 @@
+// Which files form the program that a file is in, and the errors of a program.
+//
+// joy has no list of the files of a project, so the server tries in this order:
+//
+//     1. build.joy itself: that file alone
+//     2. the nearest folder above the file that has a build.joy, when its
+//        program has the file
+//     3. the file alone, when it declares main
+//     4. a file beside it, or in the folder above, that loads it: the program of that file
+//     5. the program of another open file, when it has the file: a module that it
+//        imports, or the runtime
+//     6. all files of its folder, as a module or as a program
+//     7. the file alone
+//
+// "Has the file" is a question to joy check --ask.
+
+Program :: struct {
+    folder: string;         // where joy check runs
+    words: [..]string;      // its options and files; no file: those of build.joy
+    shown: [..]string;      // the URIs that show errors of this program now
+    seen: bool;             // for check_programs
+}
+
+programs: [..]*Program;     // from heap, with all that is in them
+
+CHECK_TIMEOUT_MS :: 60000;
+MAX_SIBLINGS :: 200;        // how many files of a folder are read to look for a program
+
+// The systems that the name of a file can end in, and their targets.
+SUFFIXES :: "_windows.joy _linux.joy _macos.joy _wasi.joy";
+SUFFIX_TARGETS :: "windows-x64 linux-x64 macos-arm64 wasm32-wasi";
+
+// The target that the name of file path is for, or "" for every one.
+target_of :: (path: string) -> string {
+    for s, i in str.split(SUFFIXES, " ") { if str.ends_with(path, s) { return str.split(SUFFIX_TARGETS, " ")[i]; } }
+    return "";
+}
+
+// Runs joy check with options, the texts that are not saved, and the words of program p.
+run_check :: (p: *Program, options: ..string) -> os.ProcessResult {
+    w: [..]string;
+    array_add(*w, joy_path);
+    array_add(*w, "check");
+    for o in options { array_add(*w, o); }
+    for d in documents {
+        if !d.changed { continue; }
+        array_add(*w, "--text");
+        array_add(*w, d.path);
+        array_add(*w, copy_of(d));
+    }
+    for o in p.words { array_add(*w, o); }
+    r, _ := os.run_process(w, "", CHECK_TIMEOUT_MS, p.folder);
+    return r;
+}
+
+// Runs joy with words.
+run_joy :: (words: ..string) -> os.ProcessResult {
+    w: [..]string;
+    array_add(*w, joy_path);
+    for word in words { array_add(*w, word); }
+    r, _ := os.run_process(w, "", CHECK_TIMEOUT_MS);
+    return r;
+}
+
+// Has program p the file at path?
+has_file :: (p: *Program, path: string) -> bool {
+    r := run_check(p, "--ask", "outline", path, "1", "1");
+    return r.started && r.exit_code == 0;
+}
+
+// The program that joy check runs for in folder with words: one there is, or a new one.
+program_of :: (folder: string, words: ..string) -> *Program {
+    for p in programs {
+        if !same_path(p.folder, folder) || p.words.count != words.count { continue; }
+        same := true;
+        for word, i in words { if !str.equal(word, p.words[i]) { same = false; } }
+        if same { return p; }
+    }
+    with_context { allocator = heap; } {
+        p := new(Program);
+        p.folder = str.copy(folder);
+        for word in words { array_add(*p.words, str.copy(word)); }
+        array_add(*programs, p);
+        return p;
+    }
+    return null;
+}
+
+// The program of document d.
+document_program :: (d: *Document) -> *Program {
+    if d.program == null { d.program = find_program(d.path, d.text, 0); }
+    return d.program;
+}
+
+// The program of the file at path, which has text. depth: how many files loaded each other on
+// the way here.
+find_program :: (path: string, text: string, depth: s64) -> *Program {
+    folder := os.dir_name(path);
+    target := target_of(path);
+    if str.equal(os.base_name(path), "build.joy") { return program_of(folder, "--obj", path); }
+    root := build_folder(folder);
+    if root.count > 0 {
+        p := program_of(root);
+        if has_file(p, path) { return p; }
+        if target.count > 0 {
+            p = program_of(root, "--target", target);
+            if has_file(p, path) { return p; }
+        }
+    }
+    if has_main(text) { return program_of(folder, path); }
+    if depth < 5 {
+        loader, loader_text := find_loader(path);
+        if loader.count > 0 { return find_program(loader, loader_text, depth + 1); }
+    }
+    for d in documents {
+        if d.program != null && !same_path(d.path, path) && has_file(d.program, path) { return d.program; }
+    }
+    return folder_program(path, target);
+}
+
+// The nearest folder with a build.joy, from folder up, or "".
+build_folder :: (folder: string) -> string {
+    at := folder;
+    while true {
+        if os.exists(os.join(at, "build.joy")) { return at; }
+        up := os.dir_name(at);
+        if up.count == 0 || up.count >= at.count { return ""; }
+        at = up;
+    }
+    return "";
+}
+
+// Does text declare main, at the start of a line?
+has_main :: (text: string) -> bool {
+    from := 0;
+    while true {
+        i := str.find_from(text, "main ::", from);
+        if i < 0 { return false; }
+        if i == 0 || text[i - 1] == #char "\n" { return true; }
+        from = i + 1;
+    }
+    return false;
+}
+
+// A file beside the one at path, or in the folder above, that loads it, and its text;
+// or "".
+find_loader :: (path: string) -> string, string {
+    name := glue(os.base_name(path), "\";");
+    folder := os.dir_name(path);
+    for k in 0..<2 {
+        dir := folder;
+        if k == 1 { dir = os.dir_name(folder); }
+        for file in joy_files(dir) {
+            if same_path(file, path) { continue; }
+            text := text_of(file);
+            at := str.find(text, name);
+            if at < 0 { continue; }
+            // #load "name"; or #load "folder/name";
+            start := at;
+            while start > 0 && text[start] != #char "\n" { start -= 1; }
+            load := str.find(text[start..<at], "#load \"");
+            if load < 0 { continue; }
+            loaded := os.join(dir, text[start + load + 7..<at + name.count - 2]);
+            if same_path(loaded, path) { return file, text; }
+        }
+    }
+    return "", "";
+}
+
+// The files *.joy of folder, sorted, at most MAX_SIBLINGS.
+joy_files :: (folder: string) -> []string {
+    files: [..]string;
+    names, _ := os.list_directory(folder);
+    sort.sort(names);
+    for name in names {
+        if files.count < MAX_SIBLINGS && str.ends_with(name, ".joy") { array_add(*files, os.join(folder, name)); }
+    }
+    return files;
+}
+
+// The text of the file at path: that of the editor when it is open there.
+text_of :: (path: string) -> string {
+    d := document_of_path(path);
+    if d != null { return d.text; }
+    text, _ := os.read_file(path);
+    return text;
+}
+
+// The files of the folder of path as one module, or as one program when just one
+// of them has main. When more have it, each is a program of its own, and the file
+// stands alone.
+folder_program :: (path: string, target: string) -> *Program {
+    folder := os.dir_name(path);
+    mains := 0;
+    words: [..]string;
+    if target.count > 0 {
+        array_add(*words, "--target");
+        array_add(*words, target);
+    }
+    options := words.count;
+    for file in joy_files(folder) {
+        other := target_of(file);
+        host := TARGET_OS == .WINDOWS && str.equal(other, "windows-x64") || TARGET_OS == .LINUX && str.equal(other, "linux-x64") || TARGET_OS == .MACOS && str.equal(other, "macos-arm64");
+        fits := other.count == 0 || str.equal(other, target) || (target.count == 0 && host);
+        if !fits || str.equal(os.base_name(file), "build.joy") { continue; }
+        if has_main(text_of(file)) { mains += 1; }
+        array_add(*words, file);
+    }
+    if mains == 1 { return program_of(folder, ..words); }
+    if mains > 1 {
+        words.count = options;
+        array_add(*words, path);
+    }
+    array_add(*words, "--obj");
+    // Options come first.
+    last := words.count - 1;
+    while last > options {
+        words[last] = words[last - 1];
+        last -= 1;
+    }
+    words[options] = "--obj";
+    p := program_of(folder, ..words);
+    // The runtime is in every program, so any other one shows it.
+    if mains == 0 && str.equal(os.base_name(folder), "runtime") {
+        p = program_of(folder, "--obj", os.join(os.join(folder, "../std/atomic"), "atomic.joy"));
+        if has_file(p, path) { return p; }
+        return program_of(folder, ..words);
+    }
+    return p;
+}
+
+// --- Errors ---
+
+// The errors of one file.
+FileErrors :: struct {
+    uri: string;
+    path: string;
+    items: json.Value;
+}
+
+// Looks for the errors of each program that has an open file, and shows them.
+check_programs :: () {
+    for p in programs { p.seen = false; }
+    for d in documents {
+        p := document_program(d);
+        if p.seen { continue; }
+        p.seen = true;
+        show_errors(p, errors_of(p));
+    }
+    // Nobody has a file of these open now.
+    none: []FileErrors;
+    for p in programs { if !p.seen && p.shown.count > 0 { show_errors(p, none); } }
+}
+
+// The errors that joy check finds in program p.
+errors_of :: (p: *Program) -> []FileErrors {
+    files: [..]FileErrors;
+    r := run_check(p, "--json");
+    for line in str.split(r.errors, "\n") {
+        e, ok := json.parse(line);
+        if !ok || !json.has(e, "code") { continue; }
+        path := json.get(e, "file").text;
+        if !is_absolute(path) { path = os.join(p.folder, path); }
+        at := -1;
+        for f, i in files { if same_path(f.path, path) { at = i; } }
+        if at < 0 {
+            at = files.count;
+            array_add(*files, FileErrors{path_uri(path), path, json.new_array()});
+        }
+        json.add(*files[at].items, new_diagnostic(e, text_of(path)));
+    }
+    return files;
+}
+
+// Does path start at the root of a drive or of the system?
+is_absolute :: (path: string) -> bool {
+    return path.count > 0 && (os.is_separator(path[0]) || (path.count > 1 && path[1] == #char ":"));
+}
+
+// Error e of joy check --json in a file with text, for the editor.
+new_diagnostic :: (e: json.Value, text: string) -> json.Value {
+    start := line_start(text, number(e, "line") - 1) + number(e, "column") - 1;
+    if start > text.count { start = text.count; }
+    // The error is at a name or at another token, of which one character is marked.
+    stop_at := start;
+    while stop_at < text.count && in_name(text[stop_at]) { stop_at += 1; }
+    if stop_at == start && start < text.count && text[start] != #char "\n" { stop_at += 1; }
+    code := json.get(e, "code").text;
+    v := json.new_object();
+    json.set(*v, "range", new_range(place_of(text, start), place_of(text, stop_at)));
+    json.set(*v, "severity", json.from_int(1));
+    json.set(*v, "code", json.from_string(code));
+    page := json.new_object();
+    json.set(*page, "href", json.from_string(glue("https://joy.areshk.dev/errors/", code, ".html")));
+    json.set(*v, "codeDescription", page);
+    json.set(*v, "source", json.from_string("joy"));
+    json.set(*v, "message", json.from_string(json.get(e, "message").text));
+    return v;
+}
+
+// Shows files as the errors of program p, and takes away those that it showed before.
+show_errors :: (p: *Program, files: []FileErrors) {
+    for uri in p.shown {
+        still := false;
+        for f in files { if str.equal(f.uri, uri) { still = true; } }
+        if !still { show_file(uri, json.new_array()); }
+    }
+    with_context { allocator = heap; } {
+        for uri in p.shown { free(uri.data); }
+        p.shown.count = 0;
+        for f in files { array_add(*p.shown, str.copy(f.uri)); }
+    }
+    for f in files { show_file(f.uri, f.items); }
+}
+
+// Shows items as all errors of file uri.
+show_file :: (uri: string, items: json.Value) {
+    v := json.new_object();
+    json.set(*v, "uri", json.from_string(uri));
+    json.set(*v, "diagnostics", items);
+    send_notice("textDocument/publishDiagnostics", v);
+}

@@ -1,5 +1,5 @@
-// bld.joy: "joyc build" with no input files (docs/plan/joyc-language.md,
-// "build.joy (META-2)"; docs/language/spec.md, section 27).
+// bld.joy: "joyc build" and "joyc check" with no input files
+// (docs/plan/joyc-language.md, "build.joy (META-2)"; docs/language/spec.md, section 27).
 //
 // joyc reads build.joy in the current folder as module 0, adds a source
 // file "build.joy@configure" that holds "#run configure();", and checks
@@ -8,8 +8,8 @@
 // as foreign procedures of the library "joyc"; the host-call table
 // (ct.joy, ir_ct_classify) sends them here, and only in this mode. They
 // collect the files, the output and the #run limits. Then joyc starts
-// itself again with those files, "joyc build -o <out> <files>", and gives
-// back its exit code. So the program is built by the same code as a build
+// itself again with those files, "joyc build -o <out> <files>" or "joyc check
+// <files>", and gives back its exit code. So the program is built by the same code as a build
 // with input files, and the files are named as configure named them. When
 // build.joy declares check_program, the second joyc runs it (bld_rules.joy).
 
@@ -219,9 +219,10 @@ file_size_of :: (path: *u8) -> s64 {
     return size;
 }
 
-// "--target <target>", and "--no-check <group>" for each
-// group of run-time checks that is off (Check of lib/build: bounds,
-// casts, memory, escapes, overflow).
+// The options that build.joy gives both to a build and to a check: "--target
+// <target>", "--no-check <group>" for each group of run-time checks that is
+// off (Check of lib/build: bounds, casts, memory, escapes, overflow), the
+// kind of the output and the limits of #run.
 bld_check_words :: () {
     bld_word("--target");
     if bld_os == TARGET_LINUX && bld_arch == TARGET_X64 { bld_word("linux-x64"); }
@@ -239,9 +240,17 @@ bld_check_words :: () {
             if g == 4 { bld_word("overflow"); }
         }
     }
+    if out_kind == OUT_DLL { bld_word("--dll"); }
+    if out_kind == OUT_OBJ { bld_word("--obj"); }
+    if bld_steps > 0 {
+        bld_word("--run-steps");
+        bld_word(bld_dec(bld_steps));
+        bld_word("--run-memory");
+        bld_word(bld_dec(bld_bytes));
+    }
 }
 
-// The options of the second joyc.
+// The options that only a build has.
 bld_option_words :: (out: *u8, want_ir: bool, want_verify: bool, map_path: *u8) {
     if out != null {
         bld_word("-o");
@@ -265,9 +274,6 @@ bld_option_words :: (out: *u8, want_ir: bool, want_verify: bool, map_path: *u8) 
     if dbg_no_trace { bld_word("--no-trace"); }
     if cg_guard { bld_word("--guard"); }
     if race_on { bld_word("--race"); }
-    bld_check_words();
-    if out_kind == OUT_DLL { bld_word("--dll"); }
-    if out_kind == OUT_OBJ { bld_word("--obj"); }
     if pe_window { bld_word("--window"); }
     if rs_icon_path != null {
         bld_word("--icon");
@@ -281,12 +287,6 @@ bld_option_words :: (out: *u8, want_ir: bool, want_verify: bool, map_path: *u8) 
         bld_word("--map");
         bld_word(map_path);
     }
-    if bld_steps > 0 {
-        bld_word("--run-steps");
-        bld_word(bld_dec(bld_steps));
-        bld_word("--run-memory");
-        bld_word(bld_dec(bld_bytes));
-    }
     if cg_max_threads > 0 {
         bld_word("--threads");
         bld_word(bld_dec(cg_max_threads));
@@ -295,8 +295,43 @@ bld_option_words :: (out: *u8, want_ir: bool, want_verify: bool, map_path: *u8) 
 
 // joyc build [options] with no input files.
 bld_main :: (out: *u8, want_ir: bool, want_verify: bool, map_path: *u8) -> s64 {
+    code := bld_configure();
+    if code != 0 { return code; }
+    bld_words_init();
+    bld_word(exe_path());
+    bld_word("build");
+    if out == null { out = bld_output; }
+    bld_option_words(out, want_ir, want_verify, map_path);
+    return bld_again();
+}
+
+// joyc check [options] with no input files. The options are the words after
+// "check".
+bld_check :: () -> s64 {
+    asks := query_on;       // but not about build.joy
+    query_on = false;
+    code := bld_configure();
+    if code != 0 { return code; }
+    bld_words_init();
+    bld_word(exe_path());
+    bld_word("check");
+    for i in 2..<arg_count { bld_word(arg_words[i]); }
+    query_on = asks;
+    return bld_again();
+}
+
+// Writes an error of this command, joy build or joy check.
+bld_say :: (text: *u8) {
+    write_error("joy ");
+    write_error(arg_words[1]);
+    write_error(": error: ");
+    write_error(text);
+}
+
+// Reads build.joy and runs its configure. Returns 0, or the exit code after a message.
+bld_configure :: () -> s64 {
     if file_size_of("build.joy") < 0 {
-        write_error("joy build: error: no input files, and no build.joy in this folder\n");
+        bld_say("no input files, and no build.joy in this folder\n");
         return EXIT_FILE_ERROR;
     }
     bld_mode = true;
@@ -312,29 +347,28 @@ bld_main :: (out: *u8, want_ir: bool, want_verify: bool, map_path: *u8) -> s64 {
     check_program();
     if error_count > 0 { return EXIT_COMPILE_ERROR; }
     if bld_count == 0 {
-        write_error("joy build: error: configure in build.joy added no files\n");
+        bld_say("configure in build.joy added no files\n");
         return EXIT_COMPILE_ERROR;
     }
-    if out == null { out = bld_output; }
-
-    // The command line of the second joyc.
-    exe := exe_path();
-    if exe == null {
-        write_error("joy build: error: cannot find joy itself\n");
+    if exe_path() == null {
+        bld_say("cannot find joy itself\n");
         return EXIT_FILE_ERROR;
     }
-    bld_words_init();
-    bld_word(exe);
-    bld_word("build");
-    bld_option_words(out, want_ir, want_verify, map_path);
+    return 0;
+}
+
+// Runs the second joyc, with the words so far, what build.joy says for
+// both kinds of command, and the files. Returns its exit code.
+bld_again :: () -> s64 {
+    bld_check_words();
     if ck_scope_vals[ck_scope_slot(ck_scope_key(0, ck_intern("check_program")))] != 0 {
         bld_word("--rules");
         bld_word("build.joy");
     }
     for i in 0..<bld_count { bld_word(bld_files[i]); }
-    code := process_run(exe, bld_words, bld_nwords);
+    code := process_run(bld_words[0], bld_words, bld_nwords);
     if code < 0 {
-        write_error("joy build: error: cannot start joy again\n");
+        bld_say("cannot start joy again\n");
         return EXIT_FILE_ERROR;
     }
     return code;
@@ -383,7 +417,7 @@ BLD_MAX_WORDS :: 80;    // more than the options of a build
 
 // Starts a command line: no words yet.
 bld_words_init :: () {
-    bld_words = cast(**u8) arena_alloc(*misc, (BLD_MAX_WORDS + bld_count) * 8);
+    bld_words = cast(**u8) arena_alloc(*misc, (BLD_MAX_WORDS + arg_count + bld_count) * 8);
     bld_nwords = 0;
 }
 

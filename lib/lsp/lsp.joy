@@ -1,0 +1,247 @@
+// lsp: joy lsp, the language server of Joy. joy runs it in its interpreter.
+//
+// An editor starts it and speaks the Language Server Protocol 3.17 with it, over
+// standard input and output. It shows the errors of a program while it is
+// written, says what a name is and where it comes from, finds all its places,
+// lists the names that can stand at a place and the declarations of a file, and
+// lays files out.
+//
+// It knows nothing about Joy itself. For each answer it runs the compiler that
+// started it: joy check, joy check --ask (src/joyc/query.joy) and joy fmt, with
+// the texts that are not saved yet in files of their own (--text). So there is no
+// second reading of the language that could say something else than a build, and
+// nothing that has to be kept up to date: a check takes about as long as
+// a key press.
+//
+//     lsp.joy         messages: the reader, the queue, answers
+//     documents.joy   the open files, places in a text, paths and URIs
+//     programs.joy    which files form a program, and its errors
+//     answers.joy     what each request gives
+
+os :: #import "std/os";
+io :: #import "std/io";
+str :: #import "std/str";
+json :: #import "std/json";
+sort :: #import "std/sort";
+time :: #import "std/time";
+thread :: #import "std/thread";
+
+joy_path: string;           // the joy that runs this
+heap: Allocator;            // for what stays from one message to the next
+shutting_down: bool;        // the editor has sent shutdown
+
+// The messages that wait. A thread reads them, so that a cancel is seen in time and
+// so that errors are looked for only when no message comes.
+Queue :: struct {
+    lock: thread.Mutex;
+    more: thread.Condition;
+    messages: [..]string;
+    ended: bool;            // no more will come
+}
+queue: Queue;
+
+// When to look for errors: a time of time.monotonic_ns, or 0.
+check_at: s64;
+CHECK_DELAY_NS :: 200000000;
+
+// Codes of errors in answers.
+METHOD_NOT_FOUND :: -32601;
+INVALID_REQUEST :: -32600;
+PARSE_ERROR :: -32700;
+REQUEST_CANCELLED :: -32800;
+
+MAX_MESSAGE :: 268435456;   // bytes; more is not a message
+
+// joy gives the words "lsp" and its own path.
+main :: () -> s64 {
+    words := os.args();
+    if words.count != 3 { return 2; }
+    joy_path = words[2];
+    heap = context.allocator;
+    _, started := thread.start(read_messages, *queue);
+    if !started { return 2; }
+    with_context { allocator = context.temp_allocator; } {
+        while true {
+            text, there := next_message();
+            if there {
+                take_message(text);
+                with_context { allocator = heap; } { free(text.data); }
+            } else {
+                check_programs();
+            }
+            reset_temp();
+        }
+    }
+    return 0;
+}
+
+// The thread that puts each message into q.
+read_messages :: (q: *Queue) {
+    r := io.reader(io.standard_input());
+    while true {
+        text, ok := read_message(*r);
+        thread.lock(*q.lock);
+        if ok { array_add(*q.messages, text); } else { q.ended = true; }
+        thread.signal(*q.more);
+        thread.unlock(*q.lock);
+        if !ok { return; }
+    }
+}
+
+// The next message of r: lines of a header, an empty line, and as many bytes as the
+// header says.
+read_message :: (r: *io.Reader) -> string, bool {
+    size := -1;
+    while true {
+        line, ok := io.read_line(r);
+        if !ok { return "", false; }
+        if line.count == 0 { break; }
+        colon := str.find_byte(line, #char ":");
+        if colon < 0 { continue; }
+        name := str.to_lower(line[0..<colon]);
+        if str.equal(name, "content-length") {
+            n, is_number := str.to_int(str.trim(line[colon + 1..<line.count]));
+            if is_number { size = n; }
+        }
+        free(name.data);
+    }
+    if size < 0 || size > MAX_MESSAGE { return "", false; }
+    text := string{alloc(size + 1), size};
+    filled := 0;
+    while filled < size {
+        n := io.read(r, *text.data[filled], size - filled);
+        if n == 0 { return "", false; }
+        filled += n;
+    }
+    return text, true;
+}
+
+// The next message and true; or false when it is time to look for errors. Ends the
+// server when the editor is gone.
+next_message :: () -> string, bool {
+    thread.lock(*queue.lock);
+    defer thread.unlock(*queue.lock);
+    while queue.messages.count == 0 {
+        if queue.ended { stop(1); }
+        if check_at == 0 {
+            thread.wait(*queue.more, *queue.lock);
+            continue;
+        }
+        left := check_at - time.monotonic_ns();
+        if left <= 0 {
+            check_at = 0;
+            return "", false;
+        }
+        thread.wait_for(*queue.more, *queue.lock, left / 1000000 + 1);
+    }
+    text := queue.messages[0];
+    array_remove(*queue.messages, 0);
+    return text, true;
+}
+
+// Has the editor cancelled request id already?
+cancelled :: (id: json.Value) -> bool {
+    thread.lock(*queue.lock);
+    defer thread.unlock(*queue.lock);
+    for text in queue.messages {
+        if !str.contains(text, "$/cancelRequest") { continue; }
+        m, ok := json.parse(text);
+        other := json.get(json.get(m, "params"), "id");
+        if ok && other.kind == id.kind && str.equal(other.text, id.text) { return true; }
+    }
+    return false;
+}
+
+// Ends the server.
+stop :: (code: s64) {
+    delete_copies();
+    os.exit(code);
+}
+
+// Does what message text asks for.
+take_message :: (text: string) {
+    m, ok := json.parse(text);
+    nothing: json.Value;
+    if !ok {
+        send_error(nothing, PARSE_ERROR, "this is not JSON");
+        return;
+    }
+    method := json.get(m, "method").text;
+    params := json.get(m, "params");
+    if method.count == 0 { return; }        // an answer, but this server asks nothing
+    if !json.has(m, "id") {
+        take_notice(method, params);
+        return;
+    }
+    id := json.get(m, "id");
+    if shutting_down {
+        send_error(id, INVALID_REQUEST, "the server is shutting down");
+    } else if cancelled(id) {
+        send_error(id, REQUEST_CANCELLED, "cancelled");
+    } else {
+        result, known := answer(method, params);
+        if known { send_result(id, result); } else { send_error(id, METHOD_NOT_FOUND, method); }
+    }
+}
+
+// A message that wants no answer.
+take_notice :: (method: string, params: json.Value) {
+    document := json.get(params, "textDocument");
+    uri := json.get(document, "uri").text;
+    if str.equal(method, "exit") {
+        if shutting_down { stop(0); }
+        stop(1);
+    } else if str.equal(method, "textDocument/didOpen") {
+        open_document(uri, json.get(document, "text").text);
+    } else if str.equal(method, "textDocument/didChange") {
+        change_document(uri, json.get(params, "contentChanges"));
+    } else if str.equal(method, "textDocument/didSave") {
+        save_document(uri);
+    } else if str.equal(method, "textDocument/didClose") {
+        close_document(uri);
+    } else {
+        return;
+    }
+    check_at = time.monotonic_ns() + CHECK_DELAY_NS;
+}
+
+// --- What the server sends ---
+
+// Sends message m.
+send :: (m: *json.Value) {
+    json.set(m, "jsonrpc", json.from_string("2.0"));
+    text := json.write(m.*);
+    b: str.Builder;
+    str.append(*b, "Content-Length: ");
+    str.append_int(*b, text.count);
+    str.append(*b, "\r\n\r\n");
+    str.append(*b, text);
+    if !os.write_handle(io.standard_output(), str.to_string(*b)) { stop(1); }
+}
+
+// Answers request id with result.
+send_result :: (id: json.Value, result: json.Value) {
+    m := json.new_object();
+    json.set(*m, "id", id);
+    json.set(*m, "result", result);
+    send(*m);
+}
+
+// Answers request id with an error.
+send_error :: (id: json.Value, code: s64, message: string) {
+    e := json.new_object();
+    json.set(*e, "code", json.from_int(code));
+    json.set(*e, "message", json.from_string(message));
+    m := json.new_object();
+    json.set(*m, "id", id);
+    json.set(*m, "error", e);
+    send(*m);
+}
+
+// Tells the editor something it did not ask for.
+send_notice :: (method: string, params: json.Value) {
+    m := json.new_object();
+    json.set(*m, "method", json.from_string(method));
+    json.set(*m, "params", params);
+    send(*m);
+}

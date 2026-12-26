@@ -10,7 +10,8 @@
 //         (main_test). The exit code is 1 if a test fails.
 //     joyc check [--json] [--dll | --obj] [--rules <file>] <input.joy> [<input.joy> ...]
 //         load, lex, parse and check the program; errors only. --dll and
-//         --obj check it as joyc build does with them: it needs no main
+//         --obj check it as joyc build does with them: it needs no main.
+//         --ask and --text are for editors (query.joy)
 //     joyc parse <input.joy>          lex and parse one file; errors only
 //     joyc tree <input.joy>           print its syntax tree (tree.joy)
 //     joyc bench <input.joy> [lex]    time the steps (below)
@@ -54,6 +55,8 @@
 //     joy fmt [--check | --print] <file or folder> ...
 //         lays out source files (format.joy). --check only names those that
 //         would change, with exit code 1; --print writes the new text
+//     joy lsp
+//         the language server for editors: lib/lsp, run as joyc run does
 //
 // Exit codes: 0 no error, 1 compile errors, 2 a file named on the command
 // line cannot be read or the command line is wrong.
@@ -64,7 +67,7 @@
 // Ticks are QueryPerformanceCounter units; freq is ticks per second.
 // tokens does not count the EOF token; nodes does not count node 0.
 
-usage_text: *u8 = "usage: joy build [-o <out.exe>] [--ir] [--verify] [--time] [--map <file>] [--no-debug | --optimize | [--debugger] [--guard] [--race]] [--no-trace] [--no-check <group>] [--no-opt <step>] [--cpu <cpu>] [--dll | --obj] [--target <target>] [--run-steps <n> --run-memory <bytes>] [--window] [--icon <file.ico>] [--version-info <name>=<value>] [--rules <file>] [--threads <n>] [<input.joy> ...]\n       joy run [--no-check <group>] <input.joy> ... [-- <argument> ...]\n       joy test <input.joy> ...\n       joy check [--json] [--dll | --obj] [--target <target>] [--rules <file>] <input.joy> [<input.joy> ...]\n       joy get | update [--accept] [--min-age <days>] [<package> ...] | audit | vendor\n       joy bind <header.h> [-o <file.joy>] [--lib <name>] [-I <folder>] [-D <name>[=<value>]] [--target <target>]\n       joy fmt [--check | --print] <file or folder> ...\n       joy help\n       joy parse|tree|bench <input.joy> [lex]\n";
+usage_text: *u8 = "usage: joy build [-o <out.exe>] [--ir] [--verify] [--time] [--map <file>] [--no-debug | --optimize | [--debugger] [--guard] [--race]] [--no-trace] [--no-check <group>] [--no-opt <step>] [--cpu <cpu>] [--dll | --obj] [--target <target>] [--run-steps <n> --run-memory <bytes>] [--window] [--icon <file.ico>] [--version-info <name>=<value>] [--rules <file>] [--threads <n>] [<input.joy> ...]\n       joy run [--no-check <group>] <input.joy> ... [-- <argument> ...]\n       joy test <input.joy> ...\n       joy check [--json] [--no-check <group>] [--dll | --obj] [--target <target>] [--run-steps <n> --run-memory <bytes>] [--rules <file>] [<input.joy> ...]\n       joy get | update [--accept] [--min-age <days>] [<package> ...] | audit | vendor\n       joy bind <header.h> [-o <file.joy>] [--lib <name>] [-I <folder>] [-D <name>[=<value>]] [--target <target>]\n       joy fmt [--check | --print] <file or folder> ...\n       joy lsp\n       joy help\n       joy parse|tree|bench <input.joy> [lex]\n";
 
 // The parser, the checker and the tree printer recurse once per nesting
 // level; their limits (MAX_NESTING, CK_MAX_DEPTH, MAX_TREE_DEPTH) are set
@@ -82,6 +85,7 @@ joyc_main :: () -> s64 {
     arena_init(*misc);
     args_split();
     if arg_count >= 2 && same_cstr(arg_words[1], "check") { return main_check(); }
+    if arg_count == 2 && same_cstr(arg_words[1], "lsp") { return main_lsp(); }
     if arg_count >= 2 && same_cstr(arg_words[1], "build") { return main_build(); }
     if arg_count >= 2 && same_cstr(arg_words[1], "run") { return main_run(); }
     if arg_count >= 2 && same_cstr(arg_words[1], "test") { return main_test(); }
@@ -215,35 +219,64 @@ target_set :: (name: *u8) -> bool {
     return true;
 }
 
-// joyc check [--json] [--dll | --obj] [--target <target>] <input.joy> ...
+// joyc check [options] <input.joy> ..., or with no file what build.joy says (bld.joy).
 main_check :: () -> s64 {
     first := 2;
-    while arg_count > first && (same_cstr(arg_words[first], "--json") || same_cstr(arg_words[first], "--dll") || same_cstr(arg_words[first], "--obj") || same_cstr(arg_words[first], "--target") || same_cstr(arg_words[first], "--rules")) {
-        if same_cstr(arg_words[first], "--json") {
-            err_json = true;
-        } else if same_cstr(arg_words[first], "--dll") {
-            out_kind = OUT_DLL;
-        } else if same_cstr(arg_words[first], "--obj") {
-            out_kind = OUT_OBJ;
-        } else if same_cstr(arg_words[first], "--rules") {
-            first += 1;
-            if first < arg_count { rules_path = arg_words[first]; }
-        } else {
-            first += 1;
-            if first == arg_count || !target_set(arg_words[first]) { return EXIT_FILE_ERROR; }
-        }
-        first += 1;
+    while arg_count > first {
+        n := check_option(first);
+        if n < 0 { return EXIT_FILE_ERROR; }
+        if n == 0 { break; }
+        first += n;
     }
-    if arg_count <= first {
-        write_error(usage_text);
-        return EXIT_FILE_ERROR;
-    }
+    if arg_count <= first { return bld_check(); }
     lexer_init();
     parser_init();
     load_program(*arg_words[first], arg_count - first);
+    if query_on { return query_answer(); }
     if error_count > 0 { return EXIT_COMPILE_ERROR; }
     check_program();
     if error_count > 0 { return EXIT_COMPILE_ERROR; }
+    return 0;
+}
+
+// Takes the option of joyc check at word i, if there is one. Returns how many
+// words it has, 0 for a file, or -1 after a message.
+check_option :: (i: s64) -> s64 {
+    word := arg_words[i];
+    if same_cstr(word, "--json") {
+        err_json = true;
+        return 1;
+    }
+    if same_cstr(word, "--dll") {
+        out_kind = OUT_DLL;
+        return 1;
+    }
+    if same_cstr(word, "--obj") {
+        out_kind = OUT_OBJ;
+        return 1;
+    }
+    if same_cstr(word, "--rules") || same_cstr(word, "--run-steps") || same_cstr(word, "--run-memory") { return main_build_option(i); }
+    if same_cstr(word, "--target") && i + 1 < arg_count {
+        if !target_set(arg_words[i + 1]) { return -1; }
+        return 2;
+    }
+    if same_cstr(word, "--no-check") && i + 1 < arg_count {
+        if !main_no_check(i + 1) { return -1; }
+        return 2;
+    }
+    // For an editor (query.joy).
+    if same_cstr(word, "--text") && i + 2 < arg_count {
+        query_text(arg_words[i + 1], arg_words[i + 2]);
+        return 3;
+    }
+    if same_cstr(word, "--no-run") {
+        query_no_run = true;
+        return 1;
+    }
+    if same_cstr(word, "--ask") && i + 4 < arg_count {
+        query_ask(*arg_words[i + 1]);
+        return 5;
+    }
     return 0;
 }
 
@@ -502,7 +535,7 @@ main_run :: () -> s64 {
     return ir_run_program(stop);
 }
 
-// joy get, joy update [...], joy audit, joy vendor and joy bind: the tool in folder
+// joy get, joy update [...], joy audit, joy vendor, joy bind and joy lsp: the tool in folder
 // name of lib, a Joy program that this joyc runs in its interpreter as
 // "joyc run <the files of the folder> -- <command> ...".
 main_tool :: (name: *u8) -> s64 {
@@ -530,6 +563,21 @@ main_tool :: (name: *u8) -> s64 {
     arg_words = words;
     arg_count = n;
     return main_run();
+}
+
+// joy lsp: the tool gets the path of this joy, which it asks (query.joy).
+main_lsp :: () -> s64 {
+    words := cast(**u8) arena_alloc(*misc, 3 * 8);
+    words[0] = arg_words[0];
+    words[1] = arg_words[1];
+    words[2] = exe_path();
+    if words[2] == null {
+        write_error("joy lsp: error: cannot find joy itself\n");
+        return EXIT_FILE_ERROR;
+    }
+    arg_words = words;
+    arg_count = 3;
+    return main_tool("lsp");
 }
 
 // joy test <input.joy> ...

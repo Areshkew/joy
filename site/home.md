@@ -64,6 +64,7 @@ There is no release yet, and the language may still change.
 
 ## News
 
+- **26 December 2026**: `joy lsp` helps [your editor](../editors/vscode/README.md): errors while you type, go to definition, completion, and more. `joy fmt` lays out source files.
 - **26 December 2026**: the web server of the [library](../lib/std/README.md) shares a few threads between all connections, and `std/net` can wait for thousands of sockets at once.
 - **26 December 2026**: `#parallel for` runs the passes of a loop [on all processors](../docs/fast-programs.md). On 8 cores, a picture of the Mandelbrot set takes a thirteenth of the time.
 - **26 December 2026**: `joy build --optimize` uses the vector instructions of the processor for loops over arrays. Ten test programs need 1.09 times the time of C, before 1.21. A new guide tells [how to make a program fast](../docs/fast-programs.md).

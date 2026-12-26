@@ -1,0 +1,300 @@
+// Runs editors/vscode/extension.js in Node, with a small stand-in for VS Code, against
+// the real "joy lsp" (tests/editor/check_editor.joy starts it):
+//
+//     node editor_test.cjs <extension.js> <joy> <folder>
+//
+// folder is a copy of tests/editor/project. A line "FAIL ..." and exit code 1 say
+// what is wrong.
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const url = require('url');
+const Module = require('module');
+const child_process = require('child_process');
+
+const [extension_path, joy, folder] = process.argv.slice(2);
+let failed = 0;
+let passed = 0;
+
+// --- The stand-in ---
+
+class Position { constructor(line, character) { this.line = line; this.character = character; } }
+class Range {
+    constructor(a, b, c, d) { this.start = new Position(a, b); this.end = new Position(c, d); }
+}
+class Location { constructor(uri, range) { this.uri = uri; this.range = range; } }
+class Diagnostic { constructor(range, message, severity) { Object.assign(this, { range, message, severity }); } }
+class Hover { constructor(contents) { this.contents = contents; } }
+class MarkdownString { constructor(value) { this.value = value; } }
+class CompletionItem { constructor(label, kind) { this.label = label; this.kind = kind; } }
+class DocumentSymbol {
+    constructor(name, detail, kind, range, selectionRange) { Object.assign(this, { name, kind, range, selectionRange }); }
+}
+class TextEdit { constructor(range, newText) { this.range = range; this.newText = newText; } }
+class Uri {
+    // As VS Code: the ":" of a drive is "%3A" and its letter small.
+    static parse(s) { const u = new Uri(); u.text = s.replace(/^file:\/\/\/([A-Za-z])(:|%3A)/i, (m, d) => 'file:///' + d.toLowerCase() + '%3A'); u.scheme = 'file'; return u; }
+    static file(p) { return Uri.parse(url.pathToFileURL(p).href); }
+    toString() { return this.text; }
+}
+
+const listeners = {};
+const providers = {};
+const shown = new Map();        // the marks of each file
+const messages = [];
+const event = name => action => { listeners[name] = action; return { dispose() { } }; };
+const provider = name => (files, p) => { providers[name] = p; return { dispose() { } }; };
+let marks_changed = () => { };
+let joy_setting = joy;
+
+const vscode = {
+    Position, Range, Location, Diagnostic, Hover, MarkdownString, CompletionItem, DocumentSymbol, TextEdit, Uri,
+    DiagnosticSeverity: { Error: 0 },
+    languages: {
+        createDiagnosticCollection: () => ({
+            set(uri, list) { shown.set(uri.toString(), list); marks_changed(); },
+            clear() { shown.clear(); marks_changed(); },
+            dispose() { },
+        }),
+        registerDefinitionProvider: provider('definition'),
+        registerHoverProvider: provider('hover'),
+        registerReferenceProvider: provider('references'),
+        registerCompletionItemProvider: provider('completion'),
+        registerDocumentSymbolProvider: provider('symbols'),
+        registerDocumentFormattingEditProvider: provider('format'),
+    },
+    window: {
+        createOutputChannel: () => ({ append() { }, appendLine() { }, dispose() { } }),
+        showErrorMessage: m => { messages.push(m); },
+    },
+    workspace: {
+        isTrusted: true,
+        textDocuments: [],
+        getConfiguration: () => ({ get: () => joy_setting }),
+        onDidOpenTextDocument: event('open'),
+        onDidChangeTextDocument: event('change'),
+        onDidSaveTextDocument: event('save'),
+        onDidCloseTextDocument: event('close'),
+        onDidChangeConfiguration: event('configuration'),
+        onDidGrantWorkspaceTrust: event('trust'),
+    },
+};
+const load = Module._load;
+Module._load = (name, ...rest) => name === 'vscode' ? vscode : load(name, ...rest);
+
+// An open file of the editor.
+class Document {
+    constructor(name) {
+        this.file = path.join(folder, name);
+        this.uri = Uri.file(this.file);
+        this.languageId = 'joy';
+        this.version = 1;
+        this.text = fs.readFileSync(this.file, 'utf8');
+        vscode.workspace.textDocuments.push(this);
+        listeners.open(this);
+    }
+    getText() { return this.text; }
+    place(offset) {
+        const before = this.text.slice(0, offset).split('\n');
+        return new Position(before.length - 1, before[before.length - 1].length);
+    }
+    // The place of text a, of the part of it that starts at mark "|".
+    at(a) {
+        const i = this.text.indexOf(a.replace('|', ''));
+        if (i < 0) { throw new Error('"' + a + '" is not in ' + this.file); }
+        return this.place(i + Math.max(0, a.indexOf('|')));
+    }
+    // Text a becomes b, as if somebody had typed it.
+    change(a, b) {
+        const i = this.text.indexOf(a);
+        if (i < 0) { throw new Error('"' + a + '" is not in ' + this.file); }
+        const start = this.place(i);
+        const end = this.place(i + a.length);
+        this.text = this.text.slice(0, i) + b + this.text.slice(i + a.length);
+        this.version += 1;
+        const range = new Range(start.line, start.character, end.line, end.character);
+        listeners.change({ document: this, contentChanges: [{ range, text: b }] });
+    }
+    save() { fs.writeFileSync(this.file, this.text); listeners.save(this); }
+    close() {
+        vscode.workspace.textDocuments.splice(vscode.workspace.textDocuments.indexOf(this), 1);
+        listeners.close(this);
+    }
+}
+
+// --- Checks ---
+
+const token = { onCancellationRequested() { } };
+
+function check(what, got, want) {
+    if (got === want) { passed += 1; return; }
+    failed += 1;
+    console.log('FAIL ' + what + '\n  got:  ' + got + '\n  want: ' + want);
+}
+
+const place_text = (uri, r) => path.basename(uri.toString()) + ':' + (r.start.line + 1) + ':' + (r.start.character + 1) + '-' + (r.end.character + 1);
+const location_text = l => l === null ? 'null' : place_text(l.uri, l.range);
+
+async function definition(d, a) { return location_text(await providers.definition.provideDefinition(d, d.at(a), token)); }
+async function hover(d, a) {
+    const h = await providers.hover.provideHover(d, d.at(a), token);
+    return h === null ? 'null' : h.contents.value.replace(/\n/g, '~');
+}
+async function references(d, a, includeDeclaration) {
+    const list = await providers.references.provideReferences(d, d.at(a), { includeDeclaration }, token);
+    return list.map(location_text).join(' ');
+}
+async function names(d, a) {
+    const list = await providers.completion.provideCompletionItems(d, d.at(a), token);
+    return list.map(i => i.label).sort().join(' ');
+}
+
+// The marks of document d.
+function marks(d) {
+    return (shown.get(d.uri.toString()) || []).map(m => place_text(d.uri, m.range) + ' ' + m.code.value + ' ' + m.message).join('; ');
+}
+async function marks_become(what, d, want) {
+    const end = Date.now() + 20000;
+    while (marks(d) !== want && Date.now() < end) {
+        await new Promise(resolve => {
+            marks_changed = resolve;
+            setTimeout(resolve, 500);
+        });
+    }
+    check(what, marks(d), want);
+}
+
+async function project() {
+    const main = new Document('src/main.joy');
+    const shapes = new Document('src/shapes.joy');
+    check('definition in another file', await definition(main, 'are|a(list'), 'shapes.joy:10:1-5');
+    check('definition of a member', await definition(main, '|side = 2'), 'shapes.joy:6:5-9');
+    check('definition of a value', await definition(main, '.SQU|ARE'), 'shapes.joy:1:16-22');
+    check('definition of a local', await definition(main, 'total|, 3'), 'main.joy:7:16-21');
+    check('definition of a loop variable', await definition(main, '* |i;'), 'main.joy:8:16-17');
+    check('definition in a module', await definition(main, 'str.|from_int'), 'number.joy:57:1-9');
+    check('definition of an import', (await definition(main, '"std/|str"')).split(':')[1], '1');
+    check('definition of nothing', await definition(main, 'return| biggest'), 'null');
+    check('hover on a type', await hover(main, 'Sha|pe{'),
+        '```joy~Shape :: struct {~    kind: Kind;~    side: s64;      // of a circle: across it~}~```~~What can be drawn. Its \\*side is in mm.~');
+    check('hover on a member', await hover(main, '|side = 2'), '```joy~side: s64~```~~of a circle: across it~');
+    check('hover on a local', await hover(main, '|text)'), '```joy~text: []u8~```~~~');
+    check('hover on a parameter', await hover(shapes, 's|.kind'), '```joy~s: Shape~```~~~');
+    check('hover in a procedure that nothing calls', await hover(shapes, 'si|de := s'), '```joy~side: s64~```~~~');
+    check('references', await references(main, 'ar|ea(shape)', false), 'main.joy:7:25-29 main.joy:8:37-41');
+    check('references with the declaration', await references(shapes, 'side|: s64', true),
+        'main.joy:6:44-48 shapes.joy:6:5-9 shapes.joy:11:37-41 shapes.joy:11:46-50 shapes.joy:12:14-18 shapes.joy:12:23-27 shapes.joy:22:15-19');
+
+    const list = await providers.symbols.provideDocumentSymbols(shapes, token);
+    const text = s => s.name + ' ' + s.kind + ' ' + (s.range.start.line + 1) + '-' + (s.range.end.line + 1) + (s.children.length ? ' (' + s.children.map(text).join(', ') + ')' : '');
+    check('outline', list.map(text).join('; '),
+        'Kind 22 1-1 (SQUARE 21 1-1, CIRCLE 21 1-1); Shape 22 4-7 (kind 7 5-5, side 7 6-6); area 11 10-13; biggest 11 15-18; middle 11 21-24');
+
+    // Errors, in a text that is not saved, and what can stand in unfinished lines.
+    main.change('return biggest(total, 3);', 'return biggest(totl, 3);');
+    await marks_become('an error', main, 'main.joy:11:20-24 E0401 unknown name \'totl\'');
+    main.change('return biggest(totl, 3);', 'list[0].\n    return 0;');
+    check('members after a dot', await names(main, 'list[0].|'), 'kind side');
+    main.change('list[0].\n', 'list[0].kind = .\n');
+    check('values after a dot', await names(main, 'kind = .|\n'), 'CIRCLE SQUARE');
+    main.change('list[0].kind = .\n', 'to\n');
+    check('names at a place', (await names(main, '    to|\n')).split(' ').filter(n => /^t/.test(n)).join(' '), 'temp_alloc text total true type_info type_of');
+    main.change('to\n', 'str.from\n');
+    check('names of a module', await names(main, 'str.from|'), 'append_f64 find find_byte find_from find_last free_builder from_f64 from_int from_u64 to_f64');
+    main.change('    str.from\n', '');
+    await marks_become('no error', main, '');
+
+    // A change of one file gives errors in the other one.
+    shapes.change('area :: (s: Shape)', 'area :: (s: Shape, scale: s64)');
+    await marks_become('an error in the other file', main, 'main.joy:7:25-29 E0520 \'area\' takes 2 arguments, got 1');
+    shapes.change(', scale: s64', '');
+    await marks_become('no error in the other file', main, '');
+
+    // Layout: only the lines that are different change.
+    main.change('    print("%\\n", text);', '  print( "%\\n",text ) ;');
+    const edits = await providers.format.provideDocumentFormattingEdits(main, {}, token);
+    check('format', edits.map(e => place_text(main.uri, e.range) + ' ' + e.newText).join('; '), 'main.joy:10:1-23     print("%\\n", text)');
+    main.change('  print( "%\\n",text ) ;', '    print("%\\n", text);');
+    check('format of a file that is laid out', (await providers.format.provideDocumentFormattingEdits(main, {}, token)).length, 0);
+
+    // Saved: the text on the disk counts.
+    main.change('return 0;', 'return nix;');
+    main.save();
+    await marks_become('an error in a saved file', main, 'main.joy:11:12-15 E0401 unknown name \'nix\'');
+    main.close();
+    shapes.close();
+    await marks_become('no marks when nothing is open', main, '');
+}
+
+async function other_programs() {
+    const two = new Document('lone/part/two.joy');
+    check('a file that another one loads', await references(two, 'LIM|IT', true), 'one.joy:3:34-39 two.joy:1:1-6');
+    two.close();
+    const run = new Document('lone/run.joy');
+    await marks_become('a #run that fails', run, 'run.joy:2:9-10 E0805 this #run stopped: division by zero');
+    check('a definition where a #run fails', await definition(run, 'ten|th(10)'), 'run.joy:1:1-6');
+    check('members where a #run fails', await names(run, 'room.|count'), 'count data');
+    run.close();
+    const second = new Document('module/second.joy');
+    check('a module without a main', await definition(second, 'p.|a'), 'first.joy:1:18-19');
+    second.change('p.b', 'p.c');
+    await marks_become('an error in a module', second, 'second.joy:1:42-43 E0512 struct \'Pair\' has no member \'c\'');
+    second.close();
+    const linux = new Document('module/system_linux.joy');
+    const windows = new Document('module/system_windows.joy');
+    linux.change('4096', 'page');
+    windows.change('65536', 'pages');
+    await marks_become('a file for Linux', linux, 'system_linux.joy:1:33-37 E0401 unknown name \'page\'');
+    await marks_become('a file for Windows', windows, 'system_windows.joy:1:33-38 E0401 unknown name \'pages\'');
+    linux.close();
+    windows.close();
+}
+
+// The server itself, without the extension: what a wrong or a late message gives.
+function protocol() {
+    const p = child_process.spawn(joy, ['lsp']);
+    const send = m => {
+        const text = typeof m === 'string' ? m : JSON.stringify(m);
+        p.stdin.write('Content-Length: ' + Buffer.byteLength(text) + '\r\nContent-Type: x\r\n\r\n' + text);
+    };
+    let out = '';
+    p.stdout.on('data', d => { out += d; });
+    send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    send('{"id": 2, ');
+    send({ jsonrpc: '2.0', id: 'x', method: 'textDocument/rename', params: {} });
+    send({ jsonrpc: '2.0', method: '$/setTrace', params: {} });
+    send({ jsonrpc: '2.0', id: 4, method: 'textDocument/hover', params: { textDocument: { uri: 'file:///none.joy' }, position: { line: 0, character: 0 } } });
+    send({ jsonrpc: '2.0', id: 5, method: 'shutdown' });
+    send({ jsonrpc: '2.0', id: 6, method: 'textDocument/hover', params: {} });
+    send({ jsonrpc: '2.0', method: 'exit' });
+    return new Promise(resolve => p.on('exit', code => {
+        const answers = out.split(/Content-Length: \d+\r\n\r\n/).slice(1).map(t => JSON.parse(t));
+        check('answers', answers.map(a => a.id + ' ' + (a.error ? a.error.code : a.result && a.result.serverInfo ? a.result.serverInfo.name : a.result)).join('; '),
+            '1 joy; null -32700; x -32601; 4 null; 5 null; 6 -32600');
+        check('exit code', code, 0);
+        resolve();
+    }));
+}
+
+async function main() {
+    const extension = require(path.resolve(extension_path));
+    const context = { subscriptions: [] };
+    extension.activate(context);
+    await project();
+    await other_programs();
+    extension.deactivate();
+    await protocol();
+
+    // A joy that is not there: a message, and no answer that never comes.
+    joy_setting = path.join(folder, 'no-such-joy');
+    listeners.configuration({ affectsConfiguration: () => true });
+    const one = new Document('lone/one.joy');
+    check('no joy', await definition(one, 'twi|ce'), 'null');
+    check('its message', messages.length, 1);
+
+    console.log((failed ? 'FAIL ' : '') + (passed + failed) + ' checks, ' + failed + ' failed');
+    process.exit(failed ? 1 : 0);
+}
+
+main().catch(e => { console.log('FAIL ' + e.stack); process.exit(1); });
