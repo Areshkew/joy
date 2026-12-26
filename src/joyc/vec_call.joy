@@ -1,0 +1,284 @@
+// vec_call.joy: joyc's IR builder, the procedures of std/simd (lib/std/simd, spec
+// 39.11).
+//
+// They are Joy procedures, whose bodies say what they do. Where the target has
+// instructions for one, vec_call makes those in place of the call. Everything else, so
+// also joy run and #run, calls the body.
+//
+// A vector is a V128 or the address of its 32 bytes here, as in ir_vector.joy.
+
+// The module of std/simd, or VEC_NO_MODULE when the program does not import it.
+vec_module: u32;
+
+VEC_NO_MODULE :: 0xFFFFFFFF;
+
+// The procedures that vec_call knows.
+VecCall :: enum u8 { NONE; BITS_AS; MIN; MAX; ABS; SQRT; ADD; SUB; MASK_BITS; ANY; ALL; SUM; SHUFFLE; LOOKUP; }
+
+// The one that polymorph d of std/simd is.
+vec_call_of :: (d: u32) -> VecCall {
+    nm := names[ck_decls[d].name];
+    s := string{nm.text, cast(s64) nm.len};
+    if same_text(s, "bits_as") { return .BITS_AS; }
+    if same_text(s, "min") { return .MIN; }
+    if same_text(s, "max") { return .MAX; }
+    if same_text(s, "abs") { return .ABS; }
+    if same_text(s, "sqrt") { return .SQRT; }
+    if same_text(s, "add_saturated") { return .ADD; }
+    if same_text(s, "sub_saturated") { return .SUB; }
+    if same_text(s, "mask_bits") { return .MASK_BITS; }
+    if same_text(s, "any") { return .ANY; }
+    if same_text(s, "all") { return .ALL; }
+    if same_text(s, "sum") { return .SUM; }
+    if same_text(s, "shuffle") { return .SHUFFLE; }
+    if same_text(s, "lookup") { return .LOOKUP; }
+    return .NONE;
+}
+
+// Call e of an instance of polymorph d of std/simd, when instructions can take its
+// place: its value, and true.
+vec_call :: (e: u32, d: u32) -> u32, bool {
+    if !vec_on() || !ir_args_in_order(e) { return 0, false; }
+    call := vec_call_of(d);
+    a := nodes[e].b;
+    while a != 0 && ck_flag(a, F_CK_CTARG) { a = nodes[a].next; }
+    if call == .NONE || a == 0 { return 0, false; }
+    b := nodes[a].next;
+    elem := ty_table[node_type[a]].elem;
+    t := ir_ty_of(elem);
+    signed := is_float(elem) || ty_table[elem].signed;
+    if call == .BITS_AS || call == .ABS && !signed { return vec_same(a), true; }
+    if call == .MASK_BITS { return ir_emit(.ZEXT, .I64, vec_mask_bits(t, a), 0, 0), true; }
+    if call == .ANY { return tg_vec_any(t, vec_halves(.OR, t, a)), true; }
+    if call == .ALL { return tg_vec_all(t, vec_halves(.AND, t, a)), true; }
+    if call == .SUM { return vec_sum(t, vec_halves(.ADD, t, a)), true; }
+    if call == .SHUFFLE {
+        places: [32]u8;
+        if !vec_places(nodes[b].next, *places[0]) { return 0, false; }
+        return vec_shuffle_call(a, b, *places[0]), true;
+    }
+    op := VecOp.SQRT;
+    if call == .ABS { op = .ABS; }
+    if call == .LOOKUP { op = .TABLE; }
+    if call == .MIN { op = .MIN_S; }
+    if call == .MAX { op = .MAX_S; }
+    if call == .ADD { op = .ADD_S; }
+    if call == .SUB { op = .SUB_S; }
+    // Those for unsigned integers come behind the others.
+    if op >= .MIN_S && op <= .SUB_S && !signed { op = cast(VecOp) (cast(u8) op + 1); }
+    if !tg_vec_has(op, t) { return 0, false; }
+    return vec_call_parts(op, t, a, b), true;
+}
+
+// The vector of expression a as a new value.
+vec_same :: (a: u32) -> u32 {
+    t := node_type[a];
+    x := vec_operand(a);
+    if vec_in_reg(t) { return x; }
+    r := vec_temp(t);
+    ir_emit(.COPY, .NONE, r, x, cast(u32) ty_table[t].size);
+    return r;
+}
+
+// op on the vectors of expressions a and b, or on that of a alone when b is 0, with
+// elements of type t.
+vec_call_parts :: (op: VecOp, t: IrTy, a: u32, b: u32) -> u32 {
+    x: u32 = 0;
+    y: u32 = 0;
+    last := a;
+    if b == 0 {
+        x = vec_operand(a);
+    } else {
+        x = vec_first(a, b);
+        y = vec_operand(b);
+        last = b;       // the table of a lookup has 16 bytes, whatever its places have
+    }
+    rt := node_type[last];
+    if vec_in_reg(rt) { return tg_vec_do(op, t, x, y); }
+    r := vec_temp(rt);
+    for k in 0..<2 {
+        x1 := x;
+        if !vec_in_reg(node_type[a]) { x1 = ir_load(.V128, ir_ptr_add(x, 16 * k)); }
+        y1: u32 = 0;
+        if b != 0 { y1 = ir_load(.V128, ir_ptr_add(y, 16 * k)); }
+        ir_store(ir_ptr_add(r, 16 * k), tg_vec_do(op, t, x1, y1));
+    }
+    return r;
+}
+
+// The vector of expression a, or op of its two halves when it has 32 bytes.
+vec_halves :: (op: VecOp, t: IrTy, a: u32) -> u32 {
+    x := vec_operand(a);
+    if vec_in_reg(node_type[a]) { return x; }
+    return vec_two(op, t, ir_load(.V128, x), ir_load(.V128, ir_ptr_add(x, 16)));
+}
+
+// The top bits of the elements, of type t, of expression a, as an I32.
+vec_mask_bits :: (t: IrTy, a: u32) -> u32 {
+    x := vec_operand(a);
+    if vec_in_reg(node_type[a]) { return tg_vec_mask(t, x); }
+    low := tg_vec_mask(t, ir_load(.V128, x));
+    high := tg_vec_mask(t, ir_load(.V128, ir_ptr_add(x, 16)));
+    return ir_emit2(.OR, .I32, low, ir_emit2(.SHL, .I32, high, ir_const(.I32, cast(u64) (16 / ir_size_of_ty(t)))));
+}
+
+// Is a top bit of x set, or are they all, by the bits that tg_vec_mask gives?
+vec_mask_any :: (t: IrTy, x: u32) -> u32 { return ir_emit2(.NE, .I8, tg_vec_mask(t, x), ir_const(.I32, 0)); }
+
+// The same for all of them.
+vec_mask_all :: (t: IrTy, x: u32) -> u32 {
+    every := (cast(u64) 1 << cast(u64) (16 / ir_size_of_ty(t))) - 1;
+    return ir_emit2(.EQ, .I8, tg_vec_mask(t, x), ir_const(.I32, every));
+}
+
+// The upper 8 bytes of x in the lower half; the other half can be anything.
+vec_upper :: (x: u32) -> u32 { return vec_one(.TO, .F64, tg_vec_get(.F64, x, 1), 0); }
+
+// The sum of the elements of x, of type t: the upper half is added to the lower one until
+// one is left.
+vec_sum :: (t: IrTy, x: u32) -> u32 {
+    if tg_vec_has(.SUM_ALL, t) { return tg_vec_get(t, vec_one(.SUM_ALL, t, x, 0), 0); }
+    r := vec_two(.ADD, t, x, vec_upper(x));
+    bits := 32;
+    while bits >= ir_size_of_ty(t) * 8 {
+        r = vec_two(.ADD, t, r, vec_one(.SHRU_BY, .I64, r, bits));
+        bits = bits / 2;
+    }
+    return tg_vec_get(t, r, 0);
+}
+
+// --- shuffle ---
+
+// The places of a shuffle, from expression e to out, when they are constant: a literal of
+// constants, the same constant everywhere, or a constant from a #run.
+vec_places :: (e: u32, out: *u8) -> bool {
+    t := node_type[e];
+    n := cast(s64) ty_table[t].count;
+    nd := *nodes[e];
+    if ck_flag(e, F_CK_BLOB) {
+        for k in 0..<n { out[k] = strings[node_ref[e]].data[k * ty_table[ty_table[t].elem].size] & cast(u8) (2 * n - 1); }
+        return true;
+    }
+    if nd.kind != .LITERAL && nd.kind != .CAST { return false; }
+    v := nd.a;
+    for k in 0..<n {
+        out[k] = 0;
+        if v == 0 { continue; }
+        if !ck_flag(v, F_CK_CONST) { return false; }
+        c := ck_consts[node_ref[v]];
+        bits := c.bits;
+        if c.neg { bits = 0 - bits; }
+        out[k] = cast(u8) (bits & cast(u64) (2 * n - 1));
+        if nd.kind == .LITERAL { v = nodes[v].next; }
+    }
+    return true;
+}
+
+// The elements of expressions a and b at the places p.
+vec_shuffle_call :: (a: u32, b: u32, p: *u8) -> u32 {
+    t := node_type[a];
+    size := ty_table[ty_table[t].elem].size;
+    x := vec_first(a, b);
+    y := vec_operand(b);
+    if vec_in_reg(t) { return vec_shuffle(x, y, size, p); }
+    from: [4]u32;
+    for k in 0..<2 {
+        from[k] = ir_load(.V128, ir_ptr_add(x, 16 * k));
+        from[k + 2] = ir_load(.V128, ir_ptr_add(y, 16 * k));
+    }
+    r := vec_temp(t);
+    for k in 0..<2 { ir_store(ir_ptr_add(r, 16 * k), vec_shuffle_four(*from[0], size, *p[k * (16 / size)])); }
+    return r;
+}
+
+// The V128 of the elements at the places p of the four V128 from, one behind the other.
+vec_shuffle_four :: (from: *u32, size: s64, p: *u8) -> u32 {
+    n := 16 / size;
+    q: [16]u8;
+    first := cast(s64) p[0] / n;
+    second := first;
+    more := false;
+    for k in 0..<n {
+        s := cast(s64) p[k] / n;
+        q[k] = cast(u8) (cast(s64) p[k] % n);
+        if s == first { continue; }
+        if second == first { second = s; }
+        if s != second { more = true; }
+        q[k] += cast(u8) n;
+    }
+    if !more { return vec_shuffle(from[first], from[second], size, *q[0]); }
+    // Those of the first two, then those of the others, each at its place; then both.
+    for k in 0..<n { if cast(s64) p[k] < 2 * n { q[k] = p[k]; } else { q[k] = cast(u8) k; } }
+    low := vec_shuffle(from[0], from[1], size, *q[0]);
+    for k in 0..<n { if cast(s64) p[k] < 2 * n { q[k] = cast(u8) k; } else { q[k] = p[k] - cast(u8) (2 * n); } }
+    high := vec_shuffle(from[2], from[3], size, *q[0]);
+    for k in 0..<n {
+        q[k] = cast(u8) k;
+        if cast(s64) p[k] >= 2 * n { q[k] += cast(u8) n; }
+    }
+    return vec_shuffle(low, high, size, *q[0]);
+}
+
+// The V128 of the elements of size bytes at the places p of a, then b.
+vec_shuffle :: (a: u32, b: u32, size: s64, p: *u8) -> u32 {
+    n := 16 / size;
+    x := a;
+    y := b;
+    // The first element is one of x. y is x when all of them are.
+    turn := cast(s64) p[0] >= n;
+    if turn {
+        x = b;
+        y = a;
+    }
+    q: [16]u8;
+    alone := true;
+    same := true;
+    for k in 0..<16 {
+        s := cast(s64) p[k / size];
+        if turn { s = s ^ n; }
+        if x == y { s = s & (n - 1); }
+        if s >= n { alone = false; }
+        q[k] = cast(u8) (s * size + k % size);
+        if cast(s64) q[k] != k { same = false; }
+    }
+    if same { return x; }
+    if alone { y = x; }
+    if target_arch == TARGET_WASM32 { return wasm_vec_places(x, y, *q[0]); }
+    // The most bytes that stay together.
+    unit := 8;
+    while !vec_moves_units(*q[0], unit) { unit = unit / 2; }
+    if target_arch == TARGET_X64 { return x64_vec_shuffle(x, y, *q[0], unit); }
+    return a64_vec_shuffle(x, y, *q[0], unit);
+}
+
+// Do the bytes at the places q move in groups of unit?
+vec_moves_units :: (q: *u8, unit: s64) -> bool {
+    for k in 0..<16 {
+        first := cast(s64) q[k - k % unit];
+        if first % unit != 0 || cast(s64) q[k] != first + k % unit { return false; }
+    }
+    return true;
+}
+
+// Does op, of LOW, HIGH, EVEN, ODD or JOIN, put the bytes at the places q in units of
+// unit bytes? For JOIN the first place is that of the first byte.
+vec_is_shuffle :: (op: VecOp, x: u32, y: u32, q: *u8, unit: s64) -> bool {
+    n := 16 / unit;
+    for k in 0..<n {
+        s := cast(s64) q[0] / unit + k;
+        if op == .LOW { s = k / 2 + k % 2 * n; }
+        if op == .HIGH { s = n / 2 + k / 2 + k % 2 * n; }
+        if op == .EVEN { s = 2 * k; }
+        if op == .ODD { s = 2 * k + 1; }
+        if x == y { s = s & (n - 1); }
+        if cast(s64) q[k * unit] != s * unit { return false; }
+    }
+    return true;
+}
+
+// The V128 with the 16 bytes at p.
+vec_const_bytes :: (p: *u8) -> u32 {
+    half: [2]u64;
+    for k in 0..<16 { half[k / 8] = half[k / 8] | cast(u64) p[k] << cast(u64) (k % 8 * 8); }
+    return vec_const(half[0], half[1]);
+}

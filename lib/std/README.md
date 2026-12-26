@@ -413,6 +413,37 @@ A set of items that keeps the order they were added.
 | `operator for` | Goes over the items of a set. | `for x in s { print("%\n", x); }` |
 | `SetLoop` | The state of such a loop. | `l := set.SetLoop(string){*s, 0};` |
 
+## simd
+
+Vectors: many numbers in one operation. `#vector [4]f32` and the operators on it are part of the language (`../../docs/language/spec.md`, section 39). This module has what no operator does. The same program works on every system, with the vector instructions of its processor.
+
+A comparison of two vectors gives a mask: a vector of unsigned integers, in which all bits of an element are set or none. In the examples `a` and `b` are `F32x4`, `s` and `t` are `S16x8`, and `u` is a `U8x16`.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `F32x4`, `F64x2` | Vectors of floats with 16 bytes. | `simd.F32x4{1, 2, 3, 4}` |
+| `S8x16`, `S16x8`, `S32x4`, `S64x2` | Vectors of signed integers with 16 bytes. | `cast(simd.S32x4) 7` |
+| `U8x16`, `U16x8`, `U32x4`, `U64x2` | Vectors of unsigned integers with 16 bytes. | `simd.U8x16{}` |
+| `F32x8`, `F64x4` | Vectors of floats with 32 bytes. | `cast(simd.F32x8) 0.5` |
+| `S8x32`, `S16x16`, `S32x8`, `S64x4` | Vectors of signed integers with 32 bytes. | `simd.S64x4{1, 2, 3, 4}` |
+| `U8x32`, `U16x16`, `U32x8`, `U64x4` | Vectors of unsigned integers with 32 bytes. | `simd.U16x16{}` |
+| `load` | Reads a vector from a slice, from an element up. | `simd.load(simd.F32x4, list, 8)` |
+| `store` | Writes a vector to a slice, from an element up. | `simd.store(list, 8, a)` |
+| `bits_as` | Gives the same bytes as another vector type. | `simd.bits_as(simd.U32x4, a)` |
+| `min` | Takes the smaller number for each element. | `simd.min(a, b)` |
+| `max` | Takes the larger number for each element. | `simd.max(a, b)` |
+| `abs` | Takes away the sign of each element. | `simd.abs(a)` |
+| `sqrt` | Gives the square root of each element, for floats. | `simd.sqrt(a)` |
+| `add_saturated` | Adds, and stops at the limits of the type, for 8 and 16 bits. | `simd.add_saturated(s, t)` |
+| `sub_saturated` | Subtracts, and stops at the limits of the type. | `simd.sub_saturated(s, t)` |
+| `select` | Takes the bits of `a` where the mask is set, else those of `b`. | `simd.select(a < b, a, b)` |
+| `mask_bits` | Gives the top bit of each element as one integer. | `simd.mask_bits(a < b)` |
+| `any` | Says whether the mask is set in an element. | `simd.any(a < b)` |
+| `all` | Says whether the mask is set in all elements. | `simd.all(a < b)` |
+| `sum` | Adds all elements: the upper half to the lower one until one is left. | `simd.sum(a)` |
+| `shuffle` | Takes elements of two vectors by their places; fast when these are constant. | `simd.shuffle(a, b, simd.U32x4{0, 4, 1, 5})` |
+| `lookup` | Takes a byte of a table of 16 for each element. | `simd.lookup(u, u)` |
+
 ## sort
 
 A stable sort for slices and arrays, and binary search.

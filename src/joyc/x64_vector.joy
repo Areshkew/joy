@@ -1,5 +1,5 @@
 // x64_vector.joy: joyc's code generator for x64, the vectors of 16 bytes
-// (ir_vector.joy) with SSE2, which every x64 processor has.
+// (ir_vector.joy, vec_call.joy) with SSE2, which every x64 processor has.
 //
 // A VEC1 or VEC2 is one instruction. Where SSE2 has none for an operator, such as
 // the product of 32-bit integers, the procedures in the first half of this file make
@@ -152,6 +152,94 @@ x64_vec_get :: (t: IrTy, x: u32, k: s64) -> u32 {
     return ir_emit(.VEC1, t, v, 0, vec_code(.FROM, t, 0));
 }
 
+// The numbers of x without their sign, for signed integers.
+x64_vec_abs :: (t: IrTy, x: u32) -> u32 {
+    bits := ir_size_of_ty(t) * 8;
+    m: u32 = 0;     // all bits set where x is below 0
+    if bits == 8 { m = vec_two(.GTS, t, vec_all(t, 0), x); }
+    else if bits == 64 { m = vec_one(.SHUFFLE, .I32, vec_one(.SHRS_BY, .I32, x, 31), 0xF5); }
+    else { m = vec_one(.SHRS_BY, t, x, bits - 1); }
+    return vec_two(.SUB, t, vec_two(.XOR, t, x, m), m);
+}
+
+// vec_shuffle, for the bytes at the places q of x, then y, that move in groups of unit.
+// y is x when all of them are of x.
+x64_vec_shuffle :: (x: u32, y: u32, q: *u8, unit: s64) -> u32 {
+    t := ir_int_ty(unit);
+    if vec_is_shuffle(.LOW, x, y, q, unit) { return vec_two(.LOW, t, x, y); }
+    if vec_is_shuffle(.HIGH, x, y, q, unit) { return vec_two(.HIGH, t, x, y); }
+    if unit >= 4 { return x64_vec_pairs(x, y, q); }
+    if vec_is_shuffle(.JOIN, x, y, q, unit) {
+        k := cast(s64) q[0];
+        return vec_two(.OR, .I8, vec_one(.DOWN, .I8, x, k), vec_one(.UP, .I8, y, 16 - k));
+    }
+    odd := vec_is_shuffle(.ODD, x, y, q, unit);
+    if odd || vec_is_shuffle(.EVEN, x, y, q, unit) {
+        a := x64_vec_half(x, unit, odd);
+        b := a;
+        if y != x { b = x64_vec_half(y, unit, odd); }
+        if unit == 1 { return vec_two(.PACK_U, .I16, a, b); }
+        return vec_two(.PACK_S, .I32, a, b);
+    }
+    if unit == 2 && x == y {
+        // Each half in itself.
+        low := 0;
+        high := 0;
+        inside := true;
+        for k in 0..<4 {
+            low = low | (cast(s64) q[2 * k] / 2 & 3) << 2 * k;
+            high = high | (cast(s64) q[8 + 2 * k] / 2 & 3) << 2 * k;
+            if q[2 * k] >= 8 || q[8 + 2 * k] < 8 { inside = false; }
+        }
+        if inside { return vec_one(.SHUFFLE_HIGH, t, vec_one(.SHUFFLE_LOW, t, x, low), high); }
+    }
+    return x64_vec_by_memory(x, y, q, unit);
+}
+
+// The elements of x with an even or an odd number, of 1 or 2 bytes, each in twice its
+// size, as PACK_U or PACK_S takes them.
+x64_vec_half :: (x: u32, unit: s64, odd: bool) -> u32 {
+    if unit == 1 {
+        if odd { return vec_one(.SHRU_BY, .I16, x, 8); }
+        return vec_two(.AND, .I16, x, vec_all(.I16, 0xFF));
+    }
+    v := x;
+    if !odd { v = vec_one(.SHL_BY, .I32, x, 16); }
+    return vec_one(.SHRS_BY, .I32, v, 16);
+}
+
+// x64_vec_shuffle for groups of 4 bytes: the first two and the last two, then both.
+x64_vec_pairs :: (x: u32, y: u32, q: *u8) -> u32 {
+    a, ak := x64_vec_pair(x, y, cast(s64) q[0] / 4, cast(s64) q[4] / 4);
+    b, bk := x64_vec_pair(x, y, cast(s64) q[8] / 4, cast(s64) q[12] / 4);
+    if a == b { return vec_one(.SHUFFLE, .I32, a, ak | bk << 4); }
+    return vec_two_by(.PAIRS, .I32, a, b, ak | bk << 4);
+}
+
+// A vector with the groups i and j of x, then y, and the 4 bits that say where.
+x64_vec_pair :: (x: u32, y: u32, i: s64, j: s64) -> u32, s64 {
+    a := x;
+    b := x;
+    if i >= 4 { a = y; }
+    if j >= 4 { b = y; }
+    if a == b { return a, i & 3 | (j & 3) << 2; }
+    return vec_two_by(.PAIRS, .I32, a, b, (i & 3) * 5 | (j & 3) * 0x50), 8;
+}
+
+// x64_vec_shuffle through memory, one group after the other.
+x64_vec_by_memory :: (x: u32, y: u32, q: *u8, unit: s64) -> u32 {
+    from := ir_frame(32, 8);
+    to := ir_frame(16, 8);
+    ir_store(from, x);
+    if y != x { ir_store(ir_ptr_add(from, 16), y); }
+    k := 0;
+    while k < 16 {
+        ir_store(ir_ptr_add(to, k), ir_load(ir_int_ty(unit), ir_ptr_add(from, cast(s64) q[k])));
+        k += unit;
+    }
+    return ir_load(.V128, to);
+}
+
 // --- The instructions ---
 
 // The opcode of operation op of two vectors, with elements of type t, after 0F: in
@@ -173,6 +261,8 @@ x64_vec_opcode :: (op: VecOp, t: IrTy) -> s64 {
         if op == .LT { return p | 0x1100C2; }
         if op == .LE { return p | 0x2100C2; }
         if op == .UNEQ { return p | 0x4100C2; }
+        if op == .MIN_S { return p | 0x5D; }
+        if op == .MAX_S { return p | 0x5F; }
     }
     p = 0x6600;
     k := 0;     // the place of an element of this size in the row of an operation
@@ -190,8 +280,18 @@ x64_vec_opcode :: (op: VecOp, t: IrTy) -> s64 {
     if op == .SHRS { return p | (0xE0 + k); }
     if op == .LOW { if k == 3 { return p | 0x6C; } return p | (0x60 + k); }
     if op == .MUL_EVEN { return p | 0xF4; }
-    if op == .PACK_S { return p | 0x63; }
+    if op == .PACK_S { if k == 2 { return p | 0x6B; } return p | 0x63; }
     if op == .PACK_U { return p | 0x67; }
+    if op == .HIGH { if k == 3 { return p | 0x6D; } return p | (0x68 + k); }
+    if op == .PAIRS { return 0xC6; }
+    if op == .MIN_S { return p | 0xEA; }
+    if op == .MAX_S { return p | 0xEE; }
+    if op == .MIN_U { return p | 0xDA; }
+    if op == .MAX_U { return p | 0xDE; }
+    if op == .ADD_S { return p | (0xEC + k); }
+    if op == .ADD_U { return p | (0xDC + k); }
+    if op == .SUB_S { return p | (0xE8 + k); }
+    if op == .SUB_U { return p | (0xD8 + k); }
     cg_internal("a vector operation that x64 has not");
     return 0;
 }
@@ -217,6 +317,7 @@ x64_vec_two :: (i: s64, a0: s64, b0: s64, p: s64) {
     op := x64_vec_opcode(cast(VecOp) cast(u8) (code & 0xFF), cast(IrTy) cast(u8) (code >> 8 & 0xFF));
     x64_rr((op >> 8) & 0xFF, false, 0x0F00 | (op & 0xFF), d - CG_X0, rb - CG_X0, false, false);
     if op > 0xFFFF { obj_byte(op >> 20); }
+    if op == 0xC6 { obj_byte(code >> 16); }
     cg_def(i, d);
 }
 
@@ -228,16 +329,18 @@ x64_vec_one :: (i: s64, a: s64, p: s64) {
     t := cast(IrTy) cast(u8) (cast(s64) x.c >> 8 & 0xFF);
     k := cast(s64) x.c >> 16;
     float := cg_is_float(t);
-    if op == .SHL_BY || op == .SHRU_BY || op == .SHRS_BY || float && (op == .TO || op == .FROM) {
+    if op == .SHL_BY || op == .SHRU_BY || op == .SHRS_BY || op == .UP || op == .DOWN || float && (op == .TO || op == .FROM) {
         // In the register of a. A float is element 0 of its register already.
         d := cg_def_from(i, a, p);
         if !float {
             ext := 6;
             if op == .SHRU_BY { ext = 2; }
             if op == .SHRS_BY { ext = 4; }
+            if op == .UP { ext = 7; }
+            if op == .DOWN { ext = 3; }
             row := 0x0F71;
             if t == .I32 { row = 0x0F72; }
-            if t == .I64 { row = 0x0F73; }
+            if t == .I64 || ext == 7 || ext == 3 { row = 0x0F73; }
             x64_rr(0x66, false, row, ext, d - CG_X0, false, false);
             obj_byte(k);
         }
@@ -256,13 +359,34 @@ x64_vec_one :: (i: s64, a: s64, p: s64) {
     } else if op == .WORD {
         x64_rr(0x66, false, 0x0FC5, d, ra - CG_X0, false, false);
         obj_byte(k);
+    } else if op == .MASK {
+        x64_vec_mask(t, d, ra - CG_X0);
+    } else if op == .SQRT {
+        x64_rr(x64_vec_prefix(t), false, 0x0F51, d - CG_X0, ra - CG_X0, false, false);
+    } else if op == .TO_F {
+        x64_rr(0, false, 0x0F5B, d - CG_X0, ra - CG_X0, false, false);
+    } else if op == .TO_S {
+        x64_rr(0xF3, false, 0x0F5B, d - CG_X0, ra - CG_X0, false, false);
     } else {
         prefix := 0x66;
         if op == .SHUFFLE_LOW { prefix = 0xF2; }
+        if op == .SHUFFLE_HIGH { prefix = 0xF3; }
         x64_rr(prefix, false, 0x0F70, d - CG_X0, ra - CG_X0, false, false);
         obj_byte(k);
     }
     cg_def(i, d);
+}
+
+// The prefix of an instruction on the floats of type t, or on elements of their size.
+x64_vec_prefix :: (t: IrTy) -> s64 {
+    if ir_size_of_ty(t) == 8 { return 0x66; }
+    return 0;
+}
+
+// The top bits of the elements, of type t, of xmm register x into register d: pmovmskb,
+// movmskps or movmskpd.
+x64_vec_mask :: (t: IrTy, d: s64, x: s64) {
+    if t == .I8 { x64_rr(0x66, false, 0x0FD7, d, x, false, false); } else { x64_rr(x64_vec_prefix(t), false, 0x0F50, d, x, false, false); }
 }
 
 // The constant V128 with the 8 bytes of bits twice, into xmm register x, through r11.

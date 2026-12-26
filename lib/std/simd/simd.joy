@@ -1,0 +1,160 @@
+// std/simd: what the operators do not do for vectors (docs/language/spec.md,
+// section 39). The body of each procedure is what it does. In place of a call joyc puts
+// the instructions of the processor that do the same, where it has them (39.11).
+
+math :: #import "std/math";
+
+F32x4 :: #vector [4]f32;        // 16 bytes
+F64x2 :: #vector [2]f64;
+S8x16 :: #vector [16]s8;
+U8x16 :: #vector [16]u8;
+S16x8 :: #vector [8]s16;
+U16x8 :: #vector [8]u16;
+S32x4 :: #vector [4]s32;
+U32x4 :: #vector [4]u32;
+S64x2 :: #vector [2]s64;
+U64x2 :: #vector [2]u64;
+
+F32x8 :: #vector [8]f32;        // 32 bytes
+F64x4 :: #vector [4]f64;
+S8x32 :: #vector [32]s8;
+U8x32 :: #vector [32]u8;
+S16x16 :: #vector [16]s16;
+U16x16 :: #vector [16]u16;
+S32x8 :: #vector [8]s32;
+U32x8 :: #vector [8]u32;
+S64x4 :: #vector [4]s64;
+U64x4 :: #vector [4]u64;
+
+// --- Memory ---
+
+// The vector of type V whose bytes are in a, from element k up. a must have them all.
+load :: ($V: Type, a: []$T, k: s64) -> V #inline {
+    part := a[k..<k + size_of(V) / size_of(T)];
+    return (cast(*V) part.data).*;
+}
+
+// Puts the elements of v in a, from element k up. a must have room for them all.
+store :: (a: []$T, k: s64, v: #vector [$N]T) #inline {
+    part := a[k..<k + N];
+    (cast(*#vector [N]T) part.data).* = v;
+}
+
+// The vector of type V with the bytes of v.
+bits_as :: ($V: Type, v: $W) -> V where size_of(V) == size_of(W) {
+    copy := v;
+    return (cast(*V) *copy).*;
+}
+
+// --- Each element ---
+
+// The smaller of a and b, as math.min gives it: a when b is not smaller, so also when
+// one of them is a NaN.
+min :: (a: #vector [$N]$T, b: #vector [N]T) -> #vector [N]T #inline { return select(b < a, b, a); }
+
+// The larger of a and b, as math.max gives it: a when b is not larger.
+max :: (a: #vector [$N]$T, b: #vector [N]T) -> #vector [N]T #inline { return select(b > a, b, a); }
+
+// The numbers without their sign. The least integer of a type stays as it is.
+abs :: (v: #vector [$N]$T) -> #vector [N]T #inline {
+    #if T == f32 {
+        return bits_as(#vector [N]f32, bits_as(#vector [N]u32, v) & cast(#vector [N]u32) 0x7FFFFFFF);
+    } else #if T == f64 {
+        return bits_as(#vector [N]f64, bits_as(#vector [N]u64, v) & cast(#vector [N]u64) 0x7FFFFFFFFFFFFFFF);
+    } else {
+        return select(v < cast(#vector [N]T) 0, -v, v);
+    }
+}
+
+// The square roots of floats, as math.sqrt gives them.
+sqrt :: (v: #vector [$N]$T) -> #vector [N]T {
+    r := v;
+    for k in 0..<N { r[k] = cast(T) math.sqrt(cast(f64) v[k]); }
+    return r;
+}
+
+// a + b for integers of 8 or 16 bits. A sum that does not fit is the nearest number that
+// does.
+add_saturated :: (a: #vector [$N]$T, b: #vector [N]T) -> #vector [N]T where size_of(T) <= 2 {
+    r := a;
+    for k in 0..<N { r[k] = cast(T) math.clamp(cast(s64) a[k] + cast(s64) b[k], least(T), most(T)); }
+    return r;
+}
+
+// a - b in the same way.
+sub_saturated :: (a: #vector [$N]$T, b: #vector [N]T) -> #vector [N]T where size_of(T) <= 2 {
+    r := a;
+    for k in 0..<N { r[k] = cast(T) math.clamp(cast(s64) a[k] - cast(s64) b[k], least(T), most(T)); }
+    return r;
+}
+
+// --- Masks ---
+//
+// A comparison gives a mask: in each element all bits are set, or none.
+
+// The bits of a where those of the mask m are set, else the bits of b.
+select :: (m: #vector [$N]$M, a: #vector [N]$T, b: #vector [N]T) -> #vector [N]T #inline {
+    x := bits_as(#vector [N]M, a);
+    y := bits_as(#vector [N]M, b);
+    return bits_as(#vector [N]T, y ^ ((x ^ y) & m));
+}
+
+// The top bit of each element of m: that of element k is bit k of the result.
+mask_bits :: (m: #vector [$N]$T) -> u64 {
+    r: u64 = 0;
+    for k in 0..<N {
+        if (m[k] >> (size_of(T) * 8 - 1) & 1) != 0 { r = r | cast(u64) 1 << cast(u64) k; }
+    }
+    return r;
+}
+
+// Is the top bit of an element of m set?
+any :: (m: #vector [$N]$T) -> bool #inline { return mask_bits(m) != 0; }
+
+// Are the top bits of all elements of m set?
+all :: (m: #vector [$N]$T) -> bool #inline { return mask_bits(~m) == 0; }
+
+// --- Between elements ---
+
+// The sum of all elements: the upper half is added to the lower one until one is left.
+// So a sum of floats is the same on every processor, but not that of a loop. A sum of
+// integers wraps.
+sum :: (v: #vector [$N]$T) -> T #wrap {
+    r := v;
+    n := N;
+    while n > 1 {
+        n = n / 2;
+        for k in 0..<n { r[k] = r[k] + r[k + n]; }
+    }
+    return r[0];
+}
+
+// Element k of the result is the one at place places[k] of a and b, one behind the other:
+// 0 is the first of a, N the first of b. Only as many low bits of a place count as that
+// takes. It is fast when the places are a constant, as in
+//     shuffle(v, v, U32x4{3, 2, 1, 0})
+shuffle :: (a: #vector [$N]$T, b: #vector [N]T, places: #vector [N]$P) -> #vector [N]T {
+    r := a;
+    for k in 0..<N {
+        p := cast(s64) places[k] & (2 * N - 1);
+        if p < N { r[k] = a[p]; } else { r[k] = b[p - N]; }
+    }
+    return r;
+}
+
+// Element k of the result is table[places[k]]. Only the low 4 bits of a place count.
+lookup :: (table: U8x16, places: #vector [$N]u8) -> #vector [N]u8 {
+    r := places;
+    for k in 0..<N { r[k] = table[places[k] & 15]; }
+    return r;
+}
+
+#private
+
+// The least number of integer type T, of 8 or 16 bits.
+least :: ($T: Type) -> s64 {
+    #if T == s8 || T == s16 { return -(1 << (size_of(T) * 8 - 1)); } else { return 0; }
+}
+
+// The largest one.
+most :: ($T: Type) -> s64 { return least(T) + (1 << (size_of(T) * 8)) - 1; }

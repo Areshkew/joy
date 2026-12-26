@@ -1,0 +1,319 @@
+// exit: 0
+// spec: 39.4, 39.7, 39.11
+// Every procedure of std/simd against a loop over the elements, for every vector type,
+// on numbers of which many are at an edge of their type. joyc puts instructions in place
+// of the calls, joy run does not: both give the same.
+
+simd :: #import "std/simd";
+fmt :: #import "std/fmt";
+math :: #import "std/math";
+
+seed: u64;
+done: s64;
+wrong: s64;
+
+// The next random number.
+next :: () -> u64 #wrap {
+    seed = seed * 6364136223846793005 + 1442695040888963407;
+    return seed >> 13 ^ seed << 40;
+}
+
+// A random number of type T, often an edge.
+number :: ($T: Type) -> T #wrap {
+    kind := next() % 12;
+    r := next() >> 8;
+    #if T == f32 || T == f64 {
+        if kind == 0 { return 0; }
+        if kind == 1 { return -0.0; }
+        if kind == 2 { return cast(T) math.NAN; }
+        if kind == 3 { return cast(T) -math.INF; }
+        return cast(T) (cast(f64) (r % 2000) / 8.0 - 100.0);
+    } else {
+        top := cast(u64) 1 << cast(u64) (size_of(T) * 8 - 1);
+        if kind == 0 { return 0; }
+        if kind == 1 { return cast(T) top; }
+        if kind == 2 { return cast(T) (top - 1); }
+        if kind == 3 { return cast(T) (0 - cast(u64) 1); }
+        if kind < 7 { return cast(T) (r % 20); }
+        return cast(T) (r ^ r << 32);
+    }
+}
+
+numbers :: ($V: Type, $T: Type) -> V #no_inline {
+    r: V;
+    for k in 0..<size_of(V) / size_of(T) { r[k] = number(T); }
+    return r;
+}
+
+// Are a and b the same bits, or both a NaN?
+same :: (a: $T, b: T) -> bool {
+    if a != a && b != b { return true; }
+    x := a;
+    y := b;
+    p := cast(*u8) *x;
+    q := cast(*u8) *y;
+    for k in 0..<size_of(T) {
+        if p[k] != q[k] { return false; }
+    }
+    return true;
+}
+
+expect :: (what: string, got: $T, want: T) {
+    done += 1;
+    if same(got, want) { return; }
+    wrong += 1;
+    if wrong < 20 { print("% of %: % and not %\n", what, T, got, want); }
+}
+
+each_element :: (a: #vector [$N]$T, b: #vector [N]T) {
+    small := simd.min(a, b);
+    large := simd.max(a, b);
+    plain := simd.abs(a);
+    bytes := simd.bits_as(#vector [N * size_of(T)]u8, a);
+    copy := a;
+    for k in 0..<N {
+        x := a[k];
+        if b[k] < x { x = b[k]; }
+        expect("min", small[k], x);
+        x = a[k];
+        if b[k] > x { x = b[k]; }
+        expect("max", large[k], x);
+        x = a[k];
+        #if T == f32 || T == f64 {
+            if x == 0 { x = 0; }
+        }
+        if x < 0 { x = cast(T) (-cast(#vector [N]T) x)[0]; }
+        expect("abs", plain[k], x);
+        expect("bits_as", (cast(*T) *bytes[k * size_of(T)]).*, a[k]);
+    }
+    list: [N + 3]T;
+    simd.store(list, 1, a);
+    back := simd.load(#vector [N]T, list, 1);
+    for k in 0..<N {
+        expect("store", list[k + 1], copy[k]);
+        expect("load", back[k], copy[k]);
+    }
+    expect("store before", list[0], 0);
+    expect("store behind", list[N + 1], 0);
+}
+
+roots :: (a: #vector [$N]$T) {
+    r := simd.sqrt(a);
+    for k in 0..<N { expect("sqrt", r[k], cast(T) math.sqrt(cast(f64) a[k])); }
+}
+
+nearest :: (a: #vector [$N]$T, b: #vector [N]T) {
+    more := simd.add_saturated(a, b);
+    less := simd.sub_saturated(a, b);
+    low: s64 = 0;
+    high := (1 << (size_of(T) * 8)) - 1;
+    #if T == s8 || T == s16 {
+        low = -(high / 2) - 1;
+        high = high / 2;
+    }
+    for k in 0..<N {
+        expect("add_saturated", more[k], cast(T) math.clamp(cast(s64) a[k] + cast(s64) b[k], low, high));
+        expect("sub_saturated", less[k], cast(T) math.clamp(cast(s64) a[k] - cast(s64) b[k], low, high));
+    }
+}
+
+// m has the size of elements of a.
+masks :: (m: #vector [$N]$M, a: #vector [N]$T, b: #vector [N]T) {
+    bits: u64;
+    for k in 0..<N {
+        if m[k] >= cast(M) 1 << (size_of(M) * 8 - 1) { bits = bits | cast(u64) 1 << cast(u64) k; }
+    }
+    expect("mask_bits", simd.mask_bits(m), bits);
+    expect("any", simd.any(m), bits != 0);
+    expect("all", simd.all(m), bits == ~cast(u64) 0 >> cast(u64) (64 - N));
+    x := simd.bits_as(#vector [N]M, a);
+    y := simd.bits_as(#vector [N]M, b);
+    got := simd.bits_as(#vector [N]M, simd.select(m, a, b));
+    for k in 0..<N { expect("select", got[k], (x[k] & m[k]) | (y[k] & ~m[k])); }
+}
+
+sums :: (a: #vector [$N]$T) #wrap {
+    r := a;
+    n := N;
+    while n > 1 {
+        n = n / 2;
+        for k in 0..<n { r[k] = r[k] + r[k + n]; }
+    }
+    expect("sum", simd.sum(a), r[0]);
+}
+
+lookups :: (table: simd.U8x16, places: #vector [$N]u8) {
+    r := simd.lookup(table, places);
+    for k in 0..<N { expect("lookup", r[k], table[places[k] & 15]); }
+}
+
+// A cast of a vector casts each element.
+casts :: (a: #vector [$N]$S, $T: Type) {
+    r := cast(#vector [N]T) a;
+    for k in 0..<N { expect("cast", r[k], cast(T) a[k]); }
+}
+
+all_casts :: (whole: s64) {
+    b := numbers(simd.U8x16, u8);
+    c := numbers(simd.S8x16, s8);
+    casts(b, s8);
+    casts(b, u16);
+    casts(b, s16);
+    casts(c, s16);
+    casts(c, u16);
+    casts(numbers(simd.U8x32, u8), s8);
+    casts(numbers(simd.S16x16, s16), u8);
+    casts(numbers(simd.U16x16, u16), s8);
+    h := numbers(simd.S16x8, s16);
+    casts(h, s32);
+    casts(h, u32);
+    casts(h, f32);
+    casts(numbers(simd.U16x8, u16), s32);
+    casts(numbers(simd.S32x8, s32), u16);
+    casts(numbers(simd.S32x8, s32), f32);
+    casts(numbers(simd.U32x8, u32), f32);
+    i := numbers(simd.S32x4, s32);
+    casts(i, u32);
+    casts(i, f32);
+    casts(i, s64);
+    casts(i, u64);
+    casts(i, f64);
+    casts(numbers(simd.U32x4, u32), s64);
+    casts(numbers(simd.S64x4, s64), u32);
+    casts(numbers(simd.S64x4, s64), f64);
+    casts(numbers(simd.U64x4, u64), f32);
+    casts(numbers(simd.F64x4, f64) + numbers(simd.F64x4, f64), f32);
+    casts(numbers(simd.F32x4, f32), f64);
+    f := simd.F32x4{1.5, -2.75, cast(f32) whole, -0.5};
+    casts(f, s32);
+    casts(f, s64);
+    casts(f - cast(simd.F32x4) 7, s32);
+    casts(simd.F32x8{1.5, 2.75, -3, -0.5, cast(f32) whole, 100000, -100000.5, 0.99}, s32);
+    casts(simd.F64x4{1.5, -2.75, cast(f64) whole, -0.5}, s32);
+}
+
+// --- shuffle ---
+
+KINDS :: 40;
+
+// Place k of shuffle number kind of vectors of n elements, m of them in 16 bytes.
+place :: (kind: s64, n: s64, m: s64, k: s64) -> s64 #wrap {
+    if kind == 0 { return k; }
+    if kind == 1 { return n - 1 - k; }
+    if kind == 2 { return 0; }
+    if kind == 3 { return k / 2 + k % 2 * n; }
+    if kind == 4 { return n / 2 + k / 2 + k % 2 * n; }
+    if kind == 5 { return 2 * k; }
+    if kind == 6 { return 2 * k + 1; }
+    if kind == 7 { return k + 1; }
+    if kind == 8 { return k + n / 2; }
+    if kind == 9 { return k ^ 1; }
+    if kind == 10 { return k ^ n / 2; }
+    if kind == 11 { return k + k % 2 * n; }
+    if kind == 12 { return k - k % m + k % m / 2 + k % 2 * n; }
+    if kind == 13 { return n + k; }
+    if kind == 14 { return (k + 1) % n; }
+    if kind == 15 { return n - 1; }
+    if kind == 16 { return k - k % m + m / 2 + k % m / 2; }
+    if kind == 17 { return n + 2 * k + 1; }
+    if kind == 18 { return (k + 3) % m + k - k % m; }
+    if kind == 19 { return k ^ 3; }
+    if kind == 20 { return n + k / 2 + k % 2 * n; }
+    if kind == 21 { return k ^ m / 2; }
+    if kind == 22 { return k + 2 * n - 1; }
+    if kind == 23 { return 2 * k % n; }
+    r := cast(u64) (kind * 71 + k + 1) * 0x9E3779B97F4A7C15;
+    r = (r ^ r >> 29) * 0xBF58476D1CE4E5B9;
+    s := cast(s64) (r >> 40);
+    // Some move groups of elements, some stay in the first vector.
+    if kind >= 34 { return (cast(s64) (cast(u64) (kind * 37 + k / 2) * 0x9E3779B97F4A7C15 >> 40) & ~1) + k % 2; }
+    if kind >= 29 { return s % n; }
+    return s;
+}
+
+places_of :: ($U: Type, n: s64, kind: s64) -> U {
+    r: U;
+    for k in 0..<n { r[k] = cast(type_of(r[0])) (place(kind, n, 16 * n / size_of(U), k) & (2 * n - 1)); }
+    return r;
+}
+
+shuffles :: (a: #vector [$N]$T, b: #vector [N]T, $U: Type, $KIND: s64) {
+    places := places_of(U, N, KIND);
+    r := simd.shuffle(a, b, #run places_of(U, N, KIND));
+    one := simd.shuffle(a, a, #run places_of(U, N, KIND));
+    slow := simd.shuffle(a, b, places);
+    for k in 0..<N {
+        p := cast(s64) places[k];
+        x := a[p % N];
+        expect("shuffle of one", one[k], x);
+        if p >= N { x = b[p - N]; }
+        expect("shuffle", r[k], x);
+        expect("shuffle by the body", slow[k], x);
+    }
+}
+
+all_shuffles :: () -> string {
+    text := "";
+    for kind in 0..<KINDS { text = fmt.sprint("%shuffles(a, b, U, %);\n", text, kind); }
+    return text;
+}
+
+// --- All types ---
+
+check_type :: ($V: Type, $T: Type, $U: Type) {
+    for round in 0..<12 {
+        a := numbers(V, T);
+        b := numbers(V, T);
+        each_element(a, b);
+        each_element(a, a);
+        sums(a);
+        m := numbers(U, type_of(U{}[0]));
+        masks(m, a, b);
+        masks(a < b, a, b);
+        masks(m | ~m, a, b);
+        masks(m & ~m, a, b);
+        if round < 2 { #insert #run all_shuffles(); }
+    }
+}
+
+main :: () -> s64 {
+    check_type(simd.F32x4, f32, simd.U32x4);
+    check_type(simd.F64x2, f64, simd.U64x2);
+    check_type(simd.S8x16, s8, simd.U8x16);
+    check_type(simd.U8x16, u8, simd.U8x16);
+    check_type(simd.S16x8, s16, simd.U16x8);
+    check_type(simd.U16x8, u16, simd.U16x8);
+    check_type(simd.S32x4, s32, simd.U32x4);
+    check_type(simd.U32x4, u32, simd.U32x4);
+    check_type(simd.S64x2, s64, simd.U64x2);
+    check_type(simd.U64x2, u64, simd.U64x2);
+    check_type(simd.F32x8, f32, simd.U32x8);
+    check_type(simd.F64x4, f64, simd.U64x4);
+    check_type(simd.S8x32, s8, simd.U8x32);
+    check_type(simd.U8x32, u8, simd.U8x32);
+    check_type(simd.S16x16, s16, simd.U16x16);
+    check_type(simd.U16x16, u16, simd.U16x16);
+    check_type(simd.S32x8, s32, simd.U32x8);
+    check_type(simd.U32x8, u32, simd.U32x8);
+    check_type(simd.S64x4, s64, simd.U64x4);
+    check_type(simd.U64x4, u64, simd.U64x4);
+    for round in 0..<20 {
+        all_casts(round * 1000 - 3);
+        roots(numbers(simd.F32x4, f32));
+        roots(numbers(simd.F32x8, f32));
+        roots(numbers(simd.F64x2, f64));
+        roots(numbers(simd.F64x4, f64));
+        nearest(numbers(simd.S8x16, s8), numbers(simd.S8x16, s8));
+        nearest(numbers(simd.U8x16, u8), numbers(simd.U8x16, u8));
+        nearest(numbers(simd.S16x8, s16), numbers(simd.S16x8, s16));
+        nearest(numbers(simd.U16x8, u16), numbers(simd.U16x8, u16));
+        nearest(numbers(simd.S8x32, s8), numbers(simd.S8x32, s8));
+        nearest(numbers(simd.U8x32, u8), numbers(simd.U8x32, u8));
+        nearest(numbers(simd.S16x16, s16), numbers(simd.S16x16, s16));
+        nearest(numbers(simd.U16x16, u16), numbers(simd.U16x16, u16));
+        lookups(numbers(simd.U8x16, u8), numbers(simd.U8x16, u8));
+        lookups(numbers(simd.U8x16, u8), numbers(simd.U8x32, u8));
+    }
+    print("% compared, % wrong\n", done, wrong);
+    return 0;
+}

@@ -1,5 +1,5 @@
 // arm64_vector.joy: joyc's code generator for arm64, the vectors of 16 bytes
-// (ir_vector.joy) in the v registers. A VEC1 or VEC2 is one instruction.
+// (ir_vector.joy, vec_call.joy) in the v registers. A VEC1 or VEC2 is one instruction.
 
 // --- The operators, as instructions of the IR ---
 
@@ -19,6 +19,53 @@ a64_vec_shift :: (op: Tk, elem: u32, x: u32, n: u32) -> u32 {
     return vec_two(.SHL, t, x, c);
 }
 
+// The top bits of the elements of x, of type t, as an I32: each as its own bit, then
+// the sum.
+a64_vec_mask :: (t: IrTy, x: u32) -> u32 {
+    size := ir_size_of_ty(t);
+    m := vec_one(.SHRS_BY, t, x, size * 8 - 1);
+    if size == 1 {
+        // The halves side by side make elements of 2 bytes.
+        m = vec_two(.AND, t, m, vec_all(.I64, 0x8040201008040201));
+        m = vec_two(.LOW, t, m, vec_upper(m));
+        return tg_vec_get(.I32, vec_one(.SUM_ALL, .I16, m, 0), 0);
+    }
+    if size == 2 { m = vec_two(.AND, t, m, vec_const(0x0008000400020001, 0x0080004000200010)); }
+    if size == 4 { m = vec_two(.AND, t, m, vec_const(0x0000000200000001, 0x0000000800000004)); }
+    if size < 8 { return tg_vec_get(.I32, vec_one(.SUM_ALL, t, m, 0), 0); }
+    m = vec_two(.AND, t, m, vec_const(1, 2));
+    return tg_vec_get(.I32, vec_two(.OR, t, m, vec_upper(m)), 0);
+}
+
+// Is the top bit of the element that op, MAX_ALL or MIN_ALL, gives set?
+a64_vec_top :: (op: VecOp, t: IrTy, x: u32) -> u32 {
+    return ir_emit2(.LTS, .I8, tg_vec_get(t, vec_one(op, t, x, 0), 0), ir_const(t, 0));
+}
+
+// vec_shuffle, for the bytes at the places q of x, then y, that move in groups of unit.
+// y is x when all of them are of x.
+a64_vec_shuffle :: (x: u32, y: u32, q: *u8, unit: s64) -> u32 {
+    t := ir_int_ty(unit);
+    if vec_is_shuffle(.LOW, x, y, q, unit) { return vec_two(.LOW, t, x, y); }
+    if vec_is_shuffle(.HIGH, x, y, q, unit) { return vec_two(.HIGH, t, x, y); }
+    if vec_is_shuffle(.EVEN, x, y, q, unit) { return vec_two(.EVEN, t, x, y); }
+    if vec_is_shuffle(.ODD, x, y, q, unit) { return vec_two(.ODD, t, x, y); }
+    if vec_is_shuffle(.JOIN, x, y, q, unit) { return vec_two_by(.JOIN, .I8, x, y, cast(s64) q[0]); }
+    same := true;
+    first: [16]u8;
+    second: [16]u8;
+    for k in 0..<16 {
+        if cast(s64) q[k] != cast(s64) q[0] + k % unit { same = false; }
+        first[k] = 0xFF;
+        second[k] = 0xFF;
+        if q[k] < 16 { first[k] = q[k]; } else { second[k] = q[k] - 16; }
+    }
+    if same { return vec_one(.EVERY, t, x, cast(s64) q[0] / unit); }
+    r := vec_two(.TABLE, .I8, x, vec_const_bytes(*first[0]));
+    if y == x { return r; }
+    return vec_two(.OR, .I8, r, vec_two(.TABLE, .I8, y, vec_const_bytes(*second[0])));
+}
+
 // --- The instructions ---
 
 // The operation of a64_vvv for op on elements of type t.
@@ -26,7 +73,15 @@ a64_vec_opcode :: (op: VecOp, t: IrTy) -> s64 {
     if op == .AND { return A64_VAND; }
     if op == .OR { return A64_VORR; }
     if op == .XOR { return A64_VEOR; }
-    if op == .LOW { return A64_VZIP1 | a64_vec_size(ir_size_of_ty(t)); }
+    if op == .TABLE { return A64_VTBL; }
+    if op == .JOIN { return A64_VEXT; }
+    if op >= .HIGH && op <= .ODD || op == .LOW {
+        size := a64_vec_size(ir_size_of_ty(t));
+        if op == .HIGH { return size | A64_VZIP2; }
+        if op == .EVEN { return size | A64_VUZP1; }
+        if op == .ODD { return size | A64_VUZP2; }
+        return size | A64_VZIP1;
+    }
     if cg_is_float(t) {
         size := a64_double(ir_size_of_ty(t));
         if op == .ADD { return size | A64_VFADD; }
@@ -48,6 +103,14 @@ a64_vec_opcode :: (op: VecOp, t: IrTy) -> s64 {
         if op == .GEU { return size | A64_VCMHS; }
         if op == .SHL { return size | A64_VUSHL; }
         if op == .SHRS { return size | A64_VSSHL; }
+        if op == .MIN_S { return size | A64_VSMIN; }
+        if op == .MIN_U { return size | A64_VUMIN; }
+        if op == .MAX_S { return size | A64_VSMAX; }
+        if op == .MAX_U { return size | A64_VUMAX; }
+        if op == .ADD_S { return size | A64_VSQADD; }
+        if op == .ADD_U { return size | A64_VUQADD; }
+        if op == .SUB_S { return size | A64_VSQSUB; }
+        if op == .SUB_U { return size | A64_VUQSUB; }
     }
     cg_internal("a vector operation that arm64 has not");
     return 0;
@@ -61,6 +124,7 @@ a64_vec_two :: (i: s64, a: s64, b: s64, p: s64) {
     ra := cg_reg(a, p);
     rb := cg_reg(b, p);
     d := a64_dest(i, a, b, p);
+    if op == A64_VEXT { op = op | code >> 16 << 11; }
     a64_vvv(op, d, ra, rb);
     cg_def(i, d);
 }
@@ -87,7 +151,23 @@ a64_vec_one :: (i: s64, a: s64, p: s64) {
     } else if op == .GET {
         if float { a64_get_float(size, d, ra, k); } else { a64_get_int(size, d, ra, k); }
     } else if op == .SPLAT {
-        if float { a64_dup_float(size, d, ra); } else { a64_dup(size, d, ra); }
+        if float { a64_dup_float(size, d, ra, 0); } else { a64_dup(size, d, ra); }
+    } else if op == .EVERY {
+        a64_dup_float(size, d, ra, k);
+    } else if op == .SQRT {
+        a64_vv(A64_VFSQRT | a64_double(size), d, ra);
+    } else if op == .TO_F {
+        a64_vv(A64_VSCVTF, d, ra);
+    } else if op == .TO_S {
+        a64_vv(A64_VFCVTZS, d, ra);
+    } else if op == .ABS {
+        a64_vv(A64_VABS | a64_vec_size(size), d, ra);
+    } else if op == .SUM_ALL {
+        a64_vv(A64_VADDV | a64_vec_size(size), d, ra);
+    } else if op == .MAX_ALL {
+        a64_vv(A64_VUMAXV | a64_vec_size(size), d, ra);
+    } else if op == .MIN_ALL {
+        a64_vv(A64_VUMINV | a64_vec_size(size), d, ra);
     } else if op == .NOT {
         a64_vv(A64_VNOT, d, ra);
     } else if op == .NEG {

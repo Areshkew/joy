@@ -12,7 +12,7 @@
 // The operation of a VEC1 or VEC2, in the low 8 bits of its c. The type of the
 // elements is in the next 8 bits, and a constant operand in the 16 bits above. A
 // target has only some of them: its procedures for tg_vec_product to tg_vec_get
-// make the operators of those.
+// make the operators of those, and those for tg_vec_has to tg_vec_all what vec_call needs.
 VecOp :: enum u8 {
     NONE;
     // Of two vectors. EQ to UNEQ give all bits set where it is true; GTS and GES are
@@ -24,8 +24,17 @@ VecOp :: enum u8 {
     SHL; SHRU; SHRS;
     LOW;            // the elements of the low halves in turn: a0 b0 a1 b1 ...
     MUL_EVEN;       // the products of 64 bits of the elements 0 and 2, u32
-    PACK_S;         // the i16 of a, then those of b, as i8 with the nearest value
-    PACK_U;         // the same as u8
+    PACK_S;         // the i16 of a, then those of b, as i8 with the nearest value; or i32 as i16
+    PACK_U;         // the i16 as u8
+    // The larger or smaller elements, and the sum or difference with the nearest value.
+    // Of floats x64 gives b, and WebAssembly a, when none of them is smaller (larger).
+    MIN_S; MIN_U; MAX_S; MAX_U; ADD_S; ADD_U; SUB_S; SUB_U;
+    HIGH;           // as LOW, of the high halves
+    EVEN; ODD;      // the elements of a with an even (odd) number, then those of b
+    JOIN;           // the bytes of a, then b, from the one with the number of the constant up
+    PAIRS;          // two elements of 4 bytes of a, then two of b, by a constant as SHUFFLE has
+    TABLE;          // the bytes of a at the places in b, or 0 for a place above 15
+    PLACES;         // the bytes of a, then b, at the 16 places in ir_args (wasm_vec_places)
     // Of one
     TO;             // a number as element 0; the others can be anything
     FROM;           // element 0 as a number
@@ -36,6 +45,13 @@ VecOp :: enum u8 {
     SHUFFLE_LOW;    // the same for the four low elements of 2 bytes
     WORD;           // the element of 2 bytes with the number of the constant, as an i32
     SHL_BY; SHRU_BY; SHRS_BY;   // by the constant
+    SQRT; ABS;
+    TO_F; TO_S;     // each s32 as an f32, and the other way round
+    MASK;           // the top bits of the elements as an i32: that of element 0 is bit 0
+    SUM_ALL; MAX_ALL; MIN_ALL;  // the sum, the largest or the least element, unsigned, and zeros
+    EVERY;          // the element with the number of the constant everywhere
+    SHUFFLE_HIGH;   // as SHUFFLE_LOW, for the four high elements
+    UP; DOWN;       // all bytes by as many places as the constant says, with zeros
 }
 
 // Does the code have registers of 16 bytes for vectors: is it for a processor, or for
@@ -50,6 +66,9 @@ vec_code :: (op: VecOp, t: IrTy, k: s64) -> u32 { return cast(u32) (cast(s64) op
 
 // a op b on vectors with elements of type t.
 vec_two :: (op: VecOp, t: IrTy, a: u32, b: u32) -> u32 { return ir_emit(.VEC2, .V128, a, b, vec_code(op, t, 0)); }
+
+// The same with constant k.
+vec_two_by :: (op: VecOp, t: IrTy, a: u32, b: u32, k: s64) -> u32 { return ir_emit(.VEC2, .V128, a, b, vec_code(op, t, k)); }
 
 // op on vector a, with constant k.
 vec_one :: (op: VecOp, t: IrTy, a: u32, k: s64) -> u32 { return ir_emit(.VEC1, .V128, a, 0, vec_code(op, t, k)); }
@@ -304,6 +323,7 @@ vec_cast :: (e: u32) -> u32 {
     a := nodes[e].a;
     t := node_type[e];
     if node_type[a] == t { return vec_operand(a); }
+    if is_vector(node_type[a]) { return vec_cast_each(e); }
     elem := ty_table[t].elem;
     v := ir_cast_value(ir_expr(a), node_type[a], elem);
     if vec_on() { v = vec_splat(ir_ty_of(elem), v); }
@@ -316,6 +336,58 @@ vec_cast :: (e: u32) -> u32 {
         k += ir_size_of_ty(part);
     }
     return r;
+}
+
+// The same for a vector x with N elements: a cast of each.
+vec_cast_each :: (e: u32) -> u32 {
+    a := nodes[e].a;
+    from := node_type[a];
+    to := node_type[e];
+    s := ty_table[from].elem;
+    t := ty_table[to].elem;
+    if vec_on() {
+        v, done := vec_convert(a, s, t, to);
+        if done { return v; }
+    }
+    p := vec_operand(a);
+    if vec_in_reg(from) {
+        x := p;
+        p = vec_temp(from);
+        ir_store(p, x);
+    }
+    r := vec_temp(to);
+    for k in 0..<cast(s64) ty_table[to].count {
+        v := ir_load(ir_ty_of(s), ir_ptr_add(p, k * ty_table[s].size));
+        ir_store(ir_ptr_add(r, k * ty_table[t].size), ir_cast_value(v, s, t));
+    }
+    if vec_in_reg(to) { return ir_load(.V128, r); }
+    return r;
+}
+
+// The same with instructions for whole vectors, where there are some: the vector of type
+// to with the elements of expression a, of type s, as type t, and true.
+vec_convert :: (a: u32, s: u32, t: u32, to: u32) -> u32, bool {
+    lane := ir_ty_of(s);
+    if is_float(s) || is_float(t) {
+        // Of these only s32 and f32.
+        if s == ty_s32 && t == ty_f32 { return vec_call_parts(.TO_F, lane, a, 0), true; }
+        if s == ty_f32 && t == ty_s32 { return vec_call_parts(.TO_S, lane, a, 0), true; }
+        return 0, false;
+    }
+    if ty_table[s].size == ty_table[t].size { return vec_same(a), true; }
+    x := vec_operand(a);
+    if ty_table[s].size < ty_table[t].size {
+        // Each element with its upper bits behind it, 16 bytes as 32.
+        upper := vec_all(lane, 0);
+        if ty_table[s].signed { upper = vec_two(.GTS, lane, upper, x); }
+        r := vec_temp(to);
+        ir_store(r, vec_two(.LOW, lane, x, upper));
+        ir_store(ir_ptr_add(r, 16), vec_two(.HIGH, lane, x, upper));
+        return r, true;
+    }
+    even: [16]u8;
+    for k in 0..<16 { even[k] = cast(u8) (2 * k); }
+    return vec_shuffle(ir_load(.V128, x), ir_load(.V128, ir_ptr_add(x, 16)), ty_table[t].size, *even[0]), true;
 }
 
 // Literal e of a vector type: its values, or zeros.

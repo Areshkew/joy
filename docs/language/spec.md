@@ -789,10 +789,12 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 
 **39.6** Prefix `-` negates each element, and prefix `~` flips the bits of a vector of integers. `-` of the least integer is that integer again, and `-` of a float changes only its sign. Tests: `tests/joy2/lang/072_vector_operators.joy`
 
-**39.7** A literal `V{a, b, ...}` of a vector type has one value for each element, in order, and `V{}` has 0 in every element. Another number of values, and a value with a name, are errors (E0566). `cast(V) x`, where `x` is a number, gives each element the value `cast(T) x`. A constant `x` gets the type `T`. Tests: `tests/joy2/lang/073_vector_values.joy`, `tests/joy2/reject/lang_107_vector_literal.joy`, `tests/joy2/reject/lang_108_vector_names.joy`
+**39.7** A literal `V{a, b, ...}` of a vector type has one value for each element, in order, and `V{}` has 0 in every element. Another number of values, and a value with a name, are errors (E0566). `cast(V) x`, where `x` is a number, gives each element the value `cast(T) x`. A constant `x` gets the type `T`. When `x` is a vector with `N` elements, it casts each of them, so `cast(#vector [4]f32) v` makes floats of four integers. Tests: `tests/joy2/lang/073_vector_values.joy`, `tests/joy2/lang/075_simd.joy`, `tests/joy2/reject/lang_107_vector_literal.joy`, `tests/joy2/reject/lang_108_vector_names.joy`
 
 **39.8** `print` writes a vector as it writes an array. Its type info has the kind `VECTOR`, with `elem` and `count` (26.1). A `#run` can give a vector, or an array or struct with vectors, and such a constant can be used like any other. A global or a member of a vector type starts as 0 and cannot have a starting value (E0422, E0424). Tests: `tests/joy2/lang/073_vector_values.joy`
 
 **39.9** Between Joy procedures a vector of 16 bytes is passed and returned in a register, as a number is. One of 32 bytes is passed as a struct of its size. The code of a program cannot tell the difference. Tests: `tests/joy2/lang/073_vector_values.joy`
 
 **39.10** A vector, or a struct with one, cannot be passed to a C procedure by value, nor to a `#c_abi` or `#export` one, or returned from it (E0563). A pointer to one can. Tests: `tests/joy2/reject/lang_109_vector_to_c.joy`
+
+**39.11** The procedures of `std/simd` do what no operator does. Each is a Joy procedure whose body says what the result is, on every target. The compiler may put instructions of the processor in place of a call, when these give the same result. Tests: `tests/joy2/lang/075_simd.joy`
