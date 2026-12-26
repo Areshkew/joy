@@ -27,10 +27,7 @@ dwarf_make :: (places: *s64) {
 }
 
 // Appends the bytes of s and a zero byte to out.
-dwarf_text :: (out: *Arena, s: string) {
-    for c in s { obj_append(out, cast(s64) c, 1); }
-    obj_append(out, 0, 1);
-}
+dwarf_text :: (out: *Arena, s: string) { obj_append_text(out, s.data, s.count); }
 
 // Stores the length of the unit that starts at pos of out: the bytes
 // after the 4 of the length.
@@ -96,9 +93,8 @@ dwarf_procs :: (places: *s64) {
         obj_append(o, text + cast(s64) p.begin, 8);
         obj_append(o, cast(s64) p.end - cast(s64) p.begin, 8);
         if p.routine == 0 {
-            file, line := dbg_line_of(cast(s64) ck_tok(ck_decls[p.decl].node));
-            obj_leb(o, cast(u64) (file + 1));
-            obj_leb(o, cast(u64) line);
+            obj_leb(o, cast(u64) p.file + 1);
+            obj_leb(o, cast(u64) p.line);
             if dbg_vars { dwarf_proc_vars(i); }
         }
     }
@@ -129,19 +125,27 @@ dwarf_lines :: (text: s64) {
     }
     obj_append(o, 0, 1);
     obj_set(o.base, 6, o.used - 10, 4);
+    // The rows of dbg_tables, each sequence with the address of its procedure.
     for i in 0..<dbg_nlist {
-        if dbg_list[i].routine == 0 { dwarf_proc_lines(*dbg_list[i], text); }
+        p := *dbg_list[i];
+        if p.routine != 0 { continue; }
+        pos := o.used;
+        obj_append_bytes(o, *p.work.dbg_tables.base[p.rows], cast(s64) p.rows_size);
+        obj_set(o.base, pos + 3, text + cast(s64) p.begin, 8);
     }
+    cg_free_debug();
     dwarf_close(o, 0);
 }
 
-// The rows of procedure p.
-dwarf_proc_lines :: (p: *DbgProc, text: s64) {
+// The rows of procedure p, in dbg_tables. files and lines have the place of its
+// declaration, then those of its records.
+dwarf_proc_lines :: (p: *DbgProc, files: *s64, lines: *s64) {
     w := cast(*Work) context.user_data;
-    o := *dwarf_line;
-    file, line := dbg_line_of(cast(s64) ck_tok(ck_decls[p.decl].node));
+    o := *w.dbg_tables;
+    file := files[0];
+    line := lines[0];
     obj_append(o, 0x020900, 3);                 // DW_LNE_set_address
-    obj_append(o, text + cast(s64) p.begin, 8);
+    obj_append(o, 0, 8);                        // dwarf_lines
     dwarf_file(file);
     dwarf_row(0, line - 1);
     recs := cast(*DbgLine) w.dbg_lines.base;
@@ -153,7 +157,8 @@ dwarf_proc_lines :: (p: *DbgProc, text: s64) {
             stub = r.tok & DBG_STUB;
             obj_append(o, 6, 1);                // DW_LNS_negate_stmt
         }
-        f, l := dbg_line_of(cast(s64) (r.tok & (DBG_STUB - 1)));
+        f := files[k + 1];
+        l := lines[k + 1];
         if f != file { dwarf_file(f); }
         dwarf_row(cast(s64) r.offset - off, l - line);
         file = f;
@@ -167,14 +172,16 @@ dwarf_proc_lines :: (p: *DbgProc, text: s64) {
 
 // The next rows are in source file f.
 dwarf_file :: (f: s64) {
-    obj_append(*dwarf_line, 4, 1);              // DW_LNS_set_file
-    obj_leb(*dwarf_line, cast(u64) (f + 1));
+    w := cast(*Work) context.user_data;
+    obj_append(*w.dbg_tables, 4, 1);            // DW_LNS_set_file
+    obj_leb(*w.dbg_tables, cast(u64) (f + 1));
 }
 
 // A row bytes of code and lines after the one before: one special opcode
 // when it fits, else the two advances and DW_LNS_copy.
 dwarf_row :: (bytes: s64, lines: s64) {
-    o := *dwarf_line;
+    w := cast(*Work) context.user_data;
+    o := *w.dbg_tables;
     if lines >= -5 && lines <= 8 {
         op := (lines + 5) + 14 * bytes + 13;
         if op <= 255 {

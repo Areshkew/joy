@@ -2,8 +2,8 @@
 // docs/specs/pdb.md, whose sections the comments name). In a debug build
 // pe_write gives the .exe or .dll a CodeView debug entry (RSDS, a GUID
 // made from the program's bytes, age 1, the PDB's file name) and then
-// calls pdb_write, which writes the PDB next to it from the line records
-// of dbg.joy:
+// calls pdb_write, which writes the PDB next to it from the procedures of
+// dbg.joy:
 //
 //   stream 0 old directory (empty)     6 /names (the source paths)
 //          1 PDB info                  7 globals (S_PROCREF hash)
@@ -36,10 +36,7 @@ pdb_paths: **u8;                // per source file, as the PDB gives it
 pdb_int :: (s: s64, v: s64, n: s64) { obj_append(*pdb_s[s], v, n); }
 
 // Appends the n bytes at p to stream s, then a zero byte.
-pdb_cstr :: (s: s64, p: *u8, n: s64) {
-    for i in 0..<n { obj_append(*pdb_s[s], cast(s64) p[i], 1); }
-    obj_append(*pdb_s[s], 0, 1);
-}
+pdb_cstr :: (s: s64, p: *u8, n: s64) { obj_append_text(*pdb_s[s], p, n); }
 
 // Appends zero bytes to stream s up to a multiple of 4.
 pdb_pad :: (s: s64) {
@@ -74,44 +71,45 @@ pdb_hash :: (p: *u8, n: s64) -> s64 {
     return h ^ (h >> 16);
 }
 
-// The GUID: two FNV-1a hashes of the code, the data and the line records,
+// The GUID: two FNV-1a hashes of the code, the data and the lines (dbg_tables),
 // made before the debug entry is added to .rdata (section 9).
 pdb_make_guid :: () {
     w := cast(*Work) context.user_data;
     a: u64 = 0xCBF29CE484222325;
     b: u64 = 0x84222325CBF29CE4;
-    for k in 0..<4 {
-        p := w.obj_code.base;
-        n := w.obj_code.used;
-        if k == 1 {
-            p = obj_rdata.base;
-            n = obj_rdata.used;
-        } else if k == 2 {
-            p = obj_data.base;
-            n = obj_data.used;
-        } else if k == 3 {
-            p = w.dbg_lines.base;
-            n = w.dbg_nlines * size_of(DbgLine);
-        }
-        // 8 bytes at a time, then the last bytes one by one.
-        i := 0;
-        while i + 8 <= n {
-            u := (cast(*u64) *p[i]).*;
-            a = (a ^ u) * 0x100000001B3;
-            b = (b ^ u) * 0x100000001B3;
-            i += 8;
-        }
-        while i < n {
-            a = (a ^ cast(u64) p[i]) * 0x100000001B3;
-            b = (b ^ cast(u64) p[i]) * 0x100000001B3;
-            i += 1;
-        }
+    a, b = pdb_hash_more(a, b, w.obj_code.base, w.obj_code.used);
+    a, b = pdb_hash_more(a, b, obj_rdata.base, obj_rdata.used);
+    a, b = pdb_hash_more(a, b, obj_data.base, obj_data.used);
+    procs := cast(*DbgProc) w.dbg_procs.base;
+    for i in 0..<w.dbg_nprocs {
+        p := *procs[i];
+        if p.rows_size > 0 { a, b = pdb_hash_more(a, b, *p.work.dbg_tables.base[p.rows], cast(s64) p.rows_size); }
     }
     b = b | 1;      // GUID bytes 4 to 15 are never all zero
     for i in 0..<8 {
         pdb_guid[i] = cast(u8) ((a >> cast(u64) (8 * i)) & 255);
         pdb_guid[8 + i] = cast(u8) ((b >> cast(u64) (8 * i)) & 255);
     }
+}
+
+// The hashes a and b with the n bytes at p added: 8 bytes at a time, then the last
+// bytes one by one.
+pdb_hash_more :: (a: u64, b: u64, p: *u8, n: s64) -> u64, u64 {
+    x := a;
+    y := b;
+    i := 0;
+    while i + 8 <= n {
+        u := (cast(*u64) *p[i]).*;
+        x = (x ^ u) * 0x100000001B3;
+        y = (y ^ u) * 0x100000001B3;
+        i += 8;
+    }
+    while i < n {
+        x = (x ^ cast(u64) p[i]) * 0x100000001B3;
+        y = (y ^ cast(u64) p[i]) * 0x100000001B3;
+        i += 1;
+    }
+    return x, y;
 }
 
 // The source paths as the PDB gives them: those of dbg_path, with '\'
@@ -147,14 +145,7 @@ pdb_module :: (name_off: *s64, proc_off: *s64) -> s64, s64 {
         pdb_int(s, name_off[f], 4);
         pdb_int(s, 0, 4);
     }
-    // DEBUG_S_LINES per procedure but the start code and the probe.
-    most: u32;                                      // the records of a procedure, at most
-    for i in 2..<dbg_nlist { if dbg_list[i].count > most { most = dbg_list[i].count; } }
-    room := (cast(s64) most + 1) * 8;
-    offs := cast(*s64) arena_alloc(*misc, room);
-    files := cast(*s64) arena_alloc(*misc, room);
-    lines := cast(*s64) arena_alloc(*misc, room);
-    for i in 2..<dbg_nlist { pdb_proc_lines(*dbg_list[i], offs, files, lines); }
+    pdb_all_lines();
     c13_size := pdb_s[s].used - sym_size;
     pdb_int(s, 0, 4);                               // no global references
     return sym_size, c13_size;
@@ -208,54 +199,67 @@ pdb_module_symbols :: (proc_off: *s64) {
     }
 }
 
-// The DEBUG_S_LINES of procedure p: its declaration's line at its first
-// byte, then its records; a file block per run of one file. offs, files
-// and lines have room for its records. The top bit of a line: a statement
-// starts there. The code of failed checks gets no line: with one, cdb finds
-// the line at two places and takes no breakpoint on it.
-pdb_proc_lines :: (p: *DbgProc, offs: *s64, files: *s64, lines: *s64) {
+// DEBUG_S_LINES per procedure but the start code and the probe: those of
+// dbg_tables, each with the address of its procedure.
+pdb_all_lines :: () {
+    out := *pdb_s[PDB_MODULE];
+    for i in 2..<dbg_nlist {
+        p := *dbg_list[i];
+        pos := out.used;
+        obj_append_bytes(out, *p.work.dbg_tables.base[p.rows], cast(s64) p.rows_size);
+        obj_set(out.base, pos + 8, cast(s64) p.begin, 4);
+    }
+    cg_free_debug();
+}
+
+// The DEBUG_S_LINES of procedure p, in dbg_tables: its declaration's line at its
+// first byte, then its records; a file block per run of one file. files and lines
+// have the place of the declaration, then those of the records; this changes
+// them. The top bit of a line: a statement starts there. The code of failed
+// checks gets no line: with one, cdb finds the line at two places and takes no
+// breakpoint on it.
+pdb_proc_lines :: (p: *DbgProc, files: *s64, lines: *s64) {
     w := cast(*Work) context.user_data;
-    s := PDB_MODULE;
+    o := *w.dbg_tables;
     recs := cast(*DbgLine) w.dbg_lines.base;
-    file, line := dbg_line_of(cast(s64) ck_tok(ck_decls[p.decl].node));
-    offs[0] = 0;
-    files[0] = file;
-    lines[0] = line | 0x80000000;
+    offs := cg_words(cast(s64) p.count + 1);
+    lines[0] = lines[0] | 0x80000000;
     n := 1;
     for k in 0..<cast(s64) p.count {
         rec := *recs[cast(s64) p.first + k];
         stub := (rec.tok & DBG_STUB) != 0;
         if stub && lines[n - 1] == PDB_HIDDEN { continue; }
-        f, l := dbg_line_of(cast(s64) (rec.tok & (DBG_STUB - 1)));
-        o := cast(s64) (rec.offset - p.begin);
-        if o == offs[n - 1] { n -= 1; }
-        offs[n] = o;
+        f := files[k + 1];
+        l := lines[k + 1];
+        pos := cast(s64) (rec.offset - p.begin);
+        if pos == offs[n - 1] { n -= 1; }
+        offs[n] = pos;
         files[n] = f;
         lines[n] = l | 0x80000000;
         if stub { lines[n] = PDB_HIDDEN; }
         n += 1;
     }
-    start := pdb_s[s].used;
-    pdb_int(s, 0xF2, 4);
-    pdb_int(s, 0, 4);                               // length: below
-    pdb_int(s, cast(s64) p.begin, 4);
-    pdb_int(s, 1, 2);
-    pdb_int(s, 0, 2);                               // no columns
-    pdb_int(s, cast(s64) (p.end - p.begin), 4);
+    start := o.used;
+    obj_append(o, 0xF2, 4);
+    obj_append(o, 0, 4);                            // length: below
+    obj_append(o, 0, 4);                            // address: pdb_all_lines
+    obj_append(o, 1, 2);
+    obj_append(o, 0, 2);                            // no columns
+    obj_append(o, cast(s64) (p.end - p.begin), 4);
     k := 0;
     while k < n {
         m := k + 1;
         while m < n && files[m] == files[k] { m += 1; }
-        pdb_int(s, files[k] * 8, 4);
-        pdb_int(s, m - k, 4);
-        pdb_int(s, 12 + 8 * (m - k), 4);
+        obj_append(o, files[k] * 8, 4);
+        obj_append(o, m - k, 4);
+        obj_append(o, 12 + 8 * (m - k), 4);
         for j in k..<m {
-            pdb_int(s, offs[j], 4);
-            pdb_int(s, lines[j], 4);
+            obj_append(o, offs[j], 4);
+            obj_append(o, lines[j], 4);
         }
         k = m;
     }
-    pdb_set(s, start + 4, pdb_s[s].used - start - 8, 4);
+    obj_set(o.base, start + 4, o.used - start - 8, 4);
 }
 
 // /names (section 8): the source paths. Gives each file's offset in it.
@@ -315,14 +319,12 @@ pdb_gsi_before :: (i: s64, j: s64) -> bool {
     return false;
 }
 
-// A GSI hash table over the records of the first n symbols (pdb_symbol_name),
-// record i at offset off[i] of the symbol record stream (section 7). Gives
-// its size.
-pdb_gsi :: (s: s64, off: *s64, n: s64) -> s64 {
+// The first n symbols (pdb_symbol_name) in the order of a GSI hash table:
+// where each bucket starts, and the symbols (section 7).
+pdb_gsi_order :: (n: s64) -> *s64, *s64 {
     bucket := cast(*s64) arena_alloc(*misc, (n + 1) * 8);
     order := cast(*s64) arena_alloc(*misc, (n + 1) * 8);
     first := cast(*s64) arena_alloc(*misc, 4098 * 8);
-    for b in 0..<4098 { first[b] = 0; }
     for i in 0..<n {
         nm, nn := pdb_symbol_name(i);
         bucket[i] = pdb_hash(nm, nn) % 4096;
@@ -347,6 +349,13 @@ pdb_gsi :: (s: s64, off: *s64, n: s64) -> s64 {
             }
         }
     }
+    return first, order;
+}
+
+// A GSI hash table over the records of the first n symbols, record i at offset
+// off[i] of the symbol record stream, with the first and order of
+// pdb_gsi_order. Gives its size.
+pdb_gsi :: (s: s64, off: *s64, n: s64, first: *s64, order: *s64) -> s64 {
     used := 0;
     for b in 0..<4096 {
         if first[b + 1] > first[b] { used += 1; }
@@ -472,9 +481,11 @@ pdb_symbol_streams :: (proc_off: *s64) {
         pdb_end_record(9, rr);
     }
     pdb_global_vars(*ref_off[dbg_nlist]);
-    pdb_gsi(7, ref_off, dbg_nlist + dbg_nglobals);
+    first, order := pdb_gsi_order(dbg_nlist + dbg_nglobals);
+    pdb_gsi(7, ref_off, dbg_nlist + dbg_nglobals, first, order);
+    if dbg_nglobals > 0 { first, order = pdb_gsi_order(dbg_nlist); }
     pdb_int(8, 0, 28);
-    pdb_set(8, 0, pdb_gsi(8, pub_off, dbg_nlist), 4);
+    pdb_set(8, 0, pdb_gsi(8, pub_off, dbg_nlist, first, order), 4);
     pdb_set(8, 4, 4 * dbg_nlist, 4);
     for i in 0..<dbg_nlist { pdb_int(8, pub_off[i], 4); }
 }
