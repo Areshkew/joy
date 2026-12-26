@@ -501,6 +501,7 @@ Constants: `RUNE_ERROR`, `RUNE_MAX`.
 | `to_lower` | Gives a string with its ASCII letters as small letters. | `str.to_lower("ABC")` |
 | `put` | Writes a string's bytes to memory and gives how many. | `str.put(p, "ab")` |
 | `copy` | Copies a string into new memory. | `str.copy("a")` |
+| `copy_bytes` | Copies bytes to another place. Where the two overlap, the new place must be the lower one. | `str.copy_bytes(p, s.data, s.count)` |
 | `allocate` | Allocates zeroed memory with an allocator. | `str.allocate(context.allocator, 8)` |
 | `Builder` | A string made in parts. | `b: str.Builder;` |
 | `append` | Adds a string to a builder. | `str.append(*b, "x")` |
