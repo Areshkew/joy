@@ -105,6 +105,7 @@ Peer :: struct {
     state: s64;             // the number of its last wait times 4, and TAKEN, GOING or WAITS
     time_end: s64;          // when it has taken too long, or 0
     idle: bool;             // it waits for a request of which nothing has come
+    seen: s64;              // state when the keeper looked the last time
 
     from: net.Address;
     stream: Stream;
@@ -238,24 +239,35 @@ free_buffers :: (w: *Worker) {
     release(w.buffer);
 }
 
-// Ends the connections that have taken too long, and those without a request when others
-// wait for a place.
+// Ends the connections that have taken too long, and when others wait for a place also those
+// that had no request at the last look and have none now.
 end_old_peers :: (w: *Worker, now: s64) {
     s := w.server;
-    full := is_full(s);
+    others := is_full(s) && has_come(s.listener);
     for p in s.peers[0..<atomic.load(*s.peer_count)] {
         state := atomic.load(*p.state);
         end := atomic.load(*p.time_end, .RELAXED);
         idle := atomic.load(*p.idle, .RELAXED);
-        if state % 4 != WAITS || !((end > 0 && now >= end) || (idle && full)) { continue; }
+        same := state == p.seen;
+        p.seen = state;
+        if state % 4 != WAITS || !((end > 0 && now >= end) || (idle && others && same)) { continue; }
         // With the same state as before, all of this was of the same wait.
         if !atomic.compare_swap(*p.state, state, state - WAITS) { continue; }
+        // A request that no thread has seen yet: its event comes again.
+        if idle && has_come(p.stream.own) && wait_peer(w, p, false) { continue; }
         if idle || p.step == .SEND || p.step == .LINGER {
             close_peer(s, p);
         } else {
             work_on(w, p, refuse(w, p, 408));
         }
     }
+}
+
+// Has something come for s that nobody has read, or a connection that nobody has accepted?
+has_come :: (s: net.Socket) -> bool {
+    one: [1]s64;
+    one[0] = s.handle;
+    return net.system_wait(one, false, 0) == 0;
 }
 
 // Are as many connections open as can be, so that new ones must wait?
