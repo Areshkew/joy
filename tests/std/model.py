@@ -990,6 +990,7 @@ MODELS = {
     "atomic": model_atomic,
     "base64": model_base64,
     "compress": model_compress,
+    "cpu": lambda out, s=None: None,
     "fmt": model_fmt,
     "hash": model_hash,
     "http": model_http,

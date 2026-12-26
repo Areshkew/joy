@@ -91,7 +91,36 @@ The order is that of the manuals of Intel and ARM: the result comes first.
 
 ## Which processor runs the program
 
-The compiler takes every instruction below in every build. A program that uses one that not every processor has must ask the processor first. For x64 those are all after SSE2, for example `popcnt`, `pshufb` and every name with a `v` at its start.
+The compiler takes every instruction below in every build. A program that uses one that not every processor has must ask the processor first. For x64 those are all after SSE2, for example `popcnt`, `pshufb` and every name with a `v` at its start. `std/cpu` has the answer:
+
+```joy run
+cpu :: #import "std/cpu";
+
+// The number of bits of x that are 1.
+bits_plain :: (x: u64) -> u64 {
+    n: u64 = 0;
+    rest := x;
+    while rest != 0 {
+        rest &= rest - 1;
+        n += 1;
+    }
+    return n;
+}
+
+bits_fast :: (x: u64) -> u64
+#asm x64 { popcnt rax, x; }
+{ return bits_plain(x); }
+
+bits :: (x: u64) -> u64 {
+    if cpu.has(.POPCNT) { return bits_fast(x); }
+    return bits_plain(x);
+}
+
+main :: () -> s64 {
+    print("%\n", bits(255));       // 8
+    return 0;
+}
+```
 
 ## Instructions of x64
 

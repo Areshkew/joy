@@ -46,6 +46,15 @@ Makes bytes smaller, and gives them back, in the formats DEFLATE, zlib and gzip.
 | `Format` | `DEFLATE`, `ZLIB`, `GZIP`, or `MESSAGE` as in WebSockets. | `compress.Format.GZIP` |
 | `Error` | Why `unpack` failed: `BROKEN` or `TOO_LONG`. | `if error == .BROKEN { }` |
 
+## cpu
+
+What the processor that runs the program has beyond what every one has. Ask before you call a procedure with `#cpu`, or one in assembly whose instructions not every processor has.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `has` | Says whether the processor has a feature and the system lets programs use it. Always false in `joy run`, at compile time and in WebAssembly. | `if cpu.has(.AVX2) { }` |
+| `Feature` | The features of x64, such as `AVX2`, `SHA` and `X86_64_V3` (all that `#cpu "x86-64-v3"` needs), and those of arm64, such as `ARM_AES` and `ARM_CRC32`. | `cpu.Feature.FMA` |
+
 ## fmt
 
 Formats values as text, into a builder, a new string, or standard error.
@@ -68,7 +77,7 @@ Formats values as text, into a builder, a new string, or standard error.
 
 ## hash
 
-Utilities for hashing with FNV-1a, CRC-32, Adler-32, SHA-256 and SHA-1.
+Utilities for hashing with FNV-1a, CRC-32, Adler-32, SHA-256 and SHA-1. SHA-256 and CRC-32 use the instructions that the processor has for them, if it has them.
 
 Constants: `FNV64_OFFSET`, `FNV64_PRIME`, `FNV32_OFFSET`, `FNV32_PRIME`, `CRC32_TABLE`, `SHA256_K`.
 
