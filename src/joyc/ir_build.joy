@@ -214,7 +214,7 @@ ir_c_params :: (mode: s64, rt: u32) {
 // Counts a value of type t.
 ir_c_count :: (t: IrTy) {
     w := cast(*Work) context.user_data;
-    if t == .F32 || t == .F64 { w.ir_c_floats += 1; } else { w.ir_c_ints += 1; }
+    if cg_is_float(t) { w.ir_c_floats += 1; } else { w.ir_c_ints += 1; }
 }
 
 // The number of values that aggregate t is passed as, and their types; 0
@@ -237,8 +237,11 @@ ir_c_place :: (t: u32) -> s64, IrTy, IrTy {
 // The size of t in whole values of 8 bytes.
 ir_c_size :: (t: u32) -> u32 { return cast(u32) round_up(ty_table[t].size, 8); }
 
+// The alignment of t in the arguments of a call: 16 with a vector in it.
+ir_c_align :: (t: u32) -> u32 { return cast(u32) round_up(ty_table[t].align, 8); }
+
 // A frame object for t, with room for whole values of 8 bytes.
-ir_c_temp :: (t: u32) -> u32 { return ir_emit_in(1, .ALLOC, .PTR, ir_c_size(t), 8, 0); }
+ir_c_temp :: (t: u32) -> u32 { return ir_emit_in(1, .ALLOC, .PTR, ir_c_size(t), ir_c_align(t), 0); }
 
 // The aux of a call that returns aggregate t as a pair.
 ir_pair_aux :: (t: u32) -> u16 {
@@ -287,6 +290,23 @@ ir_c_args :: (base: s64, pt: u32, varargs: bool) {
     w.ir_nstk = first + w.ir_nstk - top;
 }
 
+// Does a procedure of type pt take the V128 of vector type t as the address of a copy?
+// A C procedure of Windows does.
+ir_by_address :: (pt: u32, t: u32) -> bool {
+    return target_os == TARGET_WINDOWS && ty_table[pt].c_abi && is_vector(t) && vec_in_reg(t);
+}
+
+// Puts such a copy in place of each V128 on ir_stk from base up.
+ir_c_addresses :: (base: s64) {
+    w := cast(*Work) context.user_data;
+    for i in base..<w.ir_nstk {
+        v := w.ir_stk[i];
+        if w.ir_ins[v].ty != .V128 { continue; }
+        w.ir_stk[i] = ir_frame(16, 16);
+        ir_store(w.ir_stk[i], v);
+    }
+}
+
 // Parameter index of type t of a procedure of type pt that is no aggregate,
 // or one that comes as an integer or an address: its value, and the index of
 // the next one.
@@ -295,6 +315,7 @@ ir_value_param :: (pt: u32, t: u32, index: u32) -> u32, u32 {
         v, after := a64_c_param(t, index);
         return v, after;
     }
+    if ir_by_address(pt, t) { return ir_load(.V128, ir_emit_in(1, .PARAM, .PTR, index, 0, 0)), index + 1; }
     ir_c_count(ir_param_ty(t));
     return ir_emit_in(1, .PARAM, ir_param_ty(t), index, 0, 0), index + 1;
 }
@@ -309,7 +330,7 @@ ir_c_param :: (t: u32, index: u32) -> u32, u32 {
     }
     n, p0, p1 := ir_c_place(t);
     if n == 0 {
-        p := ir_emit_in(1, .PARAM, .PTR, index, ir_c_size(t), 0);
+        p := ir_emit_in(1, .PARAM, .PTR, index, ir_c_size(t), ir_c_align(t));
         w.ir_ins[p].aux = IR_AUX_STACK;
         return p, index + 1;
     }
@@ -1191,6 +1212,18 @@ ir_call_here :: (e: u32, d: u32, pt: u32) -> u32, bool {
     return 0, true;
 }
 
+// joy run has no vector registers, so it cannot call machine code that takes or
+// returns a vector by value: call e of type pt ends joyc when it is one. direct: the
+// procedure, or 0 for a call through a value.
+ir_run_no_vector :: (e: u32, pt: u32, direct: u32) {
+    if !ty_table[pt].c_abi || (direct != 0 && ck_decls[direct].kind == .PROC) { return; }
+    f := ty_table[pt].fields;
+    while f != 0 && !ck_has_vector(ty_fields[f].ty) { f = ty_fields[f].next; }
+    if f == 0 && (ty_table[pt].ret == 0 || !ck_has_vector(ty_table[pt].ret)) { return; }
+    ck_fail(ck_tok(e), 563, "joy run cannot pass a vector to C by value or take one from it; use joy build");
+    exit(EXIT_COMPILE_ERROR);
+}
+
 // A call. Returns the value, 0 for none, or for an aggregate or several
 // values the address of memory with them.
 ir_call :: (e: u32) -> u32 {
@@ -1203,6 +1236,7 @@ ir_call :: (e: u32) -> u32 {
         d := node_ref[callee];
         if ck_decls[d].kind == .PROC || ck_decls[d].kind == .FOREIGN { direct = d; }
     }
+    if ir_run_mode { ir_run_no_vector(e, pt, direct); }
     if direct != 0 {
         v, done := ir_call_here(e, direct, pt);
         if done { return v; }
@@ -1222,6 +1256,7 @@ ir_call :: (e: u32) -> u32 {
     }
     ir_call_push_args(e, pt, false);
     if unix_c { ir_c_args(base, pt, direct != 0 && ck_c_varargs(direct)); }
+    else if ty_table[pt].c_abi && target_os == TARGET_WINDOWS { ir_c_addresses(base); }
     if mode == IR_RET_PAIR {
         res = ir_c_temp(rt);
         ir_stk_push(res);

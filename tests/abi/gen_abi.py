@@ -1,7 +1,8 @@
 """Generates the ABI-1 call tests (milestone 2.4.7, docs/plan/joyc-abi-debug.md).
 
 For each case n there is a signature: parameters of integer, bool, float,
-pointer, struct and struct-pointer types, and a return type (or none). The
+pointer, struct and struct-pointer types, and a return type (or none). One
+case in five has vectors of 16 bytes too, alone and in structs. The
 generator writes
 
   abi.h      the structs, the procedure types and the C prototypes
@@ -13,8 +14,9 @@ generator writes
   abi.joy    the Joy side: j_f<n> #export and j_call<n>(f) #export, the
              same as the C ones; main, which calls c_f<n>, c_call<n>(j_f<n>),
              j_call<n>(c_f<n>) and each c_v<n>; j_report
-  abi_run.joy  the same without c_call<n>(j_f<n>), for joy run: C cannot
-             call a procedure that the interpreter runs
+  abi_run.joy  the same without c_call<n>(j_f<n>) and the cases with
+             vectors, for joy run: C cannot call a procedure that the
+             interpreter runs, and joy run passes no vector to C
   driver.c   a C program that calls j_f<n>, j_call<n>(c_f<n>) and
              c_call<n>(j_f<n>), then both reports
   abi_joy.def  the exports of the Joy .dll, for its import library
@@ -44,6 +46,16 @@ class Prim:
         self.joy, self.c, self.size, self.align, self.kind = joy, c, size, size, kind
 
 
+class Vec:
+    """A vector of 16 bytes. In C, <name>_of makes one and <name>_at reads an element."""
+    size = align = 16
+    kind = "vec"
+
+    def __init__(self, name, elem, msvc):
+        self.joy = self.c = self.name = name
+        self.elem, self.n, self.msvc = elem, 16 // elem.size, msvc
+
+
 class Struct:
     def __init__(self, name, fields):
         self.name, self.fields = name, fields
@@ -66,11 +78,22 @@ class Ptr:
 
 
 PRIM_TYPES = [Prim(*p) for p in PRIMS]
+BY_NAME = {t.joy: t for t in PRIM_TYPES}
+VECS = [Vec("F4", BY_NAME["f32"], "__m128"), Vec("D2", BY_NAME["f64"], "__m128d"),
+        Vec("I4", BY_NAME["s32"], "__m128i"), Vec("B16", BY_NAME["u8"], "__m128i")]
+
+
+def has_vec(t):
+    if t.kind == "struct":
+        return any(has_vec(f) for f in t.fields)
+    return t.kind == "vec" or t.kind == "sptr" and has_vec(t.s)
 
 
 def value(rng, t):
     if t.kind == "struct":
         return [value(rng, f) for f in t.fields]
+    if t.kind == "vec":
+        return [value(rng, t.elem) for _ in range(t.n)]
     if t.kind == "sptr":
         return value(rng, t.s)
     if t.kind == "bool":
@@ -102,6 +125,8 @@ def joy_lit(t, v):
     k = t.kind
     if k == "struct":
         return t.name + "{" + ", ".join(joy_lit(f, x) for f, x in zip(t.fields, v)) + "}"
+    if k == "vec":
+        return t.name + "{" + ", ".join(joy_lit(t.elem, x) for x in v) + "}"
     if k == "bool":
         return "true" if v else "false"
     if k == "ptr":
@@ -114,6 +139,8 @@ def c_lit(t, v, top=True):
     if k == "struct":
         inner = "{" + ", ".join(c_lit(f, x, False) for f, x in zip(t.fields, v)) + "}"
         return f"({t.name}){inner}" if top else inner
+    if k == "vec":
+        return f"{t.name}_of(" + ", ".join(c_lit(t.elem, x) for x in v) + ")"
     if k == "bool":
         return "true" if v else "false"
     if k == "ptr":
@@ -138,6 +165,8 @@ def leaves(t, v, joy_path, c_path):
         for i, (f, x) in enumerate(zip(t.fields, v)):
             out += leaves(f, x, f"{joy_path}.f{i}", f"{c_path}.f{i}")
         return out
+    if t.kind == "vec":
+        return [(t.elem, x, f"{joy_path}[{i}]", f"{t.name}_at({c_path}, {i})") for i, x in enumerate(v)]
     return [(t, v, joy_path, c_path)]
 
 
@@ -166,6 +195,7 @@ class Case:
         self.result = None if ret is None else value(rng, ret)
         self.p = sum(nleaves(t, v) for t, v in zip(params, self.args))
         self.r = 0 if ret is None else nleaves(ret, self.result)
+        self.vec = any(has_vec(t) for t in params + ([ret] if ret else []))
 
 
 class VarCase:
@@ -199,7 +229,23 @@ def make_structs(rng, count):
     return structs
 
 
-def param_type(rng, structs):
+def make_vec_structs(rng, count):
+    """Structs with vectors: some of vectors alone (up to 5), some with other fields."""
+    structs = []
+    for i in range(count):
+        fields = [rng.choice(VECS) for _ in range(rng.randint(1, 5))]
+        if rng.random() < 0.5:
+            fields = [rng.choice(VECS)] + [rng.choice(PRIM_TYPES + VECS) for _ in range(rng.randint(1, 3))]
+            rng.shuffle(fields)
+        if structs and rng.random() < 0.2:
+            fields[0] = rng.choice(structs)
+        structs.append(Struct(f"V{i}", fields))
+    return structs
+
+
+def param_type(rng, structs, vecs=[]):
+    if vecs and rng.random() < 0.5:
+        return rng.choice(vecs)
     r = rng.random()
     if r < 0.6:
         return rng.choice(PRIM_TYPES)
@@ -208,13 +254,19 @@ def param_type(rng, structs):
     return Ptr(rng.choice(structs))
 
 
-def make_cases(rng, count, nvar, structs):
+def make_cases(rng, count, nvar, structs, vec_structs):
     cases = []
     for n in range(count):
+        vecs = VECS * 5 + vec_structs if n % 5 == 4 else []
         np_ = rng.choice([0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6, 7, 8, 10, 12, 16])
-        params = [param_type(rng, structs) for _ in range(np_)]
+        params = [param_type(rng, structs, vecs) for _ in range(np_)]
+        if n % 20 == 19:
+            # More vectors and numbers than fit in registers: both are on the stack.
+            params = [rng.choice(VECS if rng.random() < 0.6 else PRIM_TYPES) for _ in range(rng.randint(14, 24))]
         r = rng.random()
         ret = None if r < 0.15 else rng.choice(PRIM_TYPES) if r < 0.65 else rng.choice(structs)
+        if vecs and rng.random() < 0.6:
+            ret = rng.choice(vecs)
         cases.append(Case(n, params, ret, rng))
     var_cases = []
     for n in range(nvar):
@@ -240,7 +292,17 @@ def c_type_list(c):
 def write_h(out, structs, cases, var_cases):
     h = ["/* Generated by tests/abi/gen_abi.py. */", "#include <stdbool.h>", "#include <stdint.h>",
          "#if !defined(_WIN32)", "#define ABI_C", "#elif defined(ABI_C_BUILD)",
-         "#define ABI_C __declspec(dllexport)", "#else", "#define ABI_C __declspec(dllimport)", "#endif", ""]
+         "#define ABI_C __declspec(dllexport)", "#else", "#define ABI_C __declspec(dllimport)", "#endif", "",
+         "#include <string.h>", "#if defined(_MSC_VER)", "#include <emmintrin.h>", "#endif"]
+    for t in VECS:
+        e = t.elem.c
+        ps = ", ".join(f"{e} e{i}" for i in range(t.n))
+        h += ["#if defined(_MSC_VER)", f"typedef {t.msvc} {t.name};", "#else",
+              f"typedef {e} {t.name} __attribute__((vector_size(16)));", "#endif",
+              f"static inline {t.name} {t.name}_of({ps}) {{ {e} a[] = {{" + ", ".join(f"e{i}" for i in range(t.n))
+              + f"}}; {t.name} v; memcpy(&v, a, 16); return v; }}",
+              f"static inline {e} {t.name}_at({t.name} v, int i) {{ {e} a[{t.n}]; memcpy(a, &v, 16); return a[i]; }}"]
+    h.append("")
     for s in structs:
         h.append(f"typedef struct {s.name} {{ " + " ".join(f"{f.c} f{i};" for i, f in enumerate(s.fields)) + f" }} {s.name};")
     h.append("")
@@ -374,6 +436,8 @@ def write_joy(path, structs, cases, var_cases, callbacks):
          '        print("FAIL joy case % value %\\n", n, k);', "    }", "}", "",
          "j_report :: () #export {", '    print("joy: % checks, % failed\\n", checks, failed);', "}", "",
          "c_report :: () #foreign abi_c;", ""]
+    for t in VECS:
+        j.append(f"{t.name} :: #vector [{t.n}]{t.elem.joy};")
     for s in structs:
         j.append(f"{s.name} :: struct {{ " + " ".join(f"f{i}: {f.joy};" for i, f in enumerate(s.fields)) + " }")
     j.append("")
@@ -445,18 +509,23 @@ def expected_counts(cases, var_cases):
     p = sum(c.p for c in cases)
     r = sum(c.r for c in cases)
     v = sum(x.v for x in var_cases)
-    return {"exe": (p + 2 * r, 2 * p + r + v), "driver": (2 * p + r, p + 2 * r), "run": (2 * r, 2 * p + v)}
+    rp = sum(c.p for c in cases if not c.vec)
+    rr = sum(c.r for c in cases if not c.vec)
+    return {"exe": (p + 2 * r, 2 * p + r + v), "driver": (2 * p + r, p + 2 * r), "run": (2 * rr, 2 * rp + v)}
 
 
 def generate(out, count, nvar, seed):
     rng = random.Random(seed)
     structs = make_structs(rng, 120)
-    cases, var_cases = make_cases(rng, count, nvar, structs)
+    vec_structs = make_vec_structs(rng, 30)
+    cases, var_cases = make_cases(rng, count, nvar, structs, vec_structs)
+    plain = structs
+    structs = structs + vec_structs
     out.mkdir(parents=True, exist_ok=True)
     write_h(out, structs, cases, var_cases)
     write_c(out, cases, var_cases)
     write_joy(out / "abi.joy", structs, cases, var_cases, True)
-    write_joy(out / "abi_run.joy", structs, cases, var_cases, False)
+    write_joy(out / "abi_run.joy", plain, [c for c in cases if not c.vec], var_cases, False)
     write_driver(out, cases)
     return expected_counts(cases, var_cases)
 
