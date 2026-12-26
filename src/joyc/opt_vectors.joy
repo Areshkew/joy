@@ -1,0 +1,903 @@
+// opt_vectors.joy: the step vectors of an optimizing build (opt.joy). A loop that does
+// the same with each element of some arrays does it with 16 bytes of them at a time, or
+// with 32 in a procedure for x86-64-v3.
+//
+// The loop itself stays as it is. A new one, with vectors and without checks, comes
+// before it and does most of the passes. The old one does the rest, at least one pass,
+// so nothing changes in what comes after it. Three things are tested before the new
+// loop, and when one of them does not hold the old loop does all passes:
+//
+// - there are enough passes;
+// - every check of the old loop would hold in all passes of the new one. An index that
+//   is first in the first pass and grows by 1 stays below count for n passes when first
+//   is below count and n is not above count - first;
+// - no element that the loop writes is one that another pass reads or writes, when both
+//   are done at the same time: arrays start at the same address, or at ones that are a
+//   vector or more apart.
+//
+// The values of the old loop are of four kinds:
+//
+// - steady: a number or an address that grows by the same in each pass, or by 0. What
+//   it is in the first pass is worked out before the new loop;
+// - lanes: made of an element of each array. The new loop has a vector for it;
+// - a sum: a number that each pass adds lanes to. Its order can change for integers.
+//   Floats are added in the order of the program, so a loop with such a sum stays;
+// - other: a comparison, which only the branch behind it uses.
+
+VL_OTHER :: 0;
+VL_STEADY :: 1;
+VL_LANES :: 2;
+VL_SUM :: 3;
+
+VL_BLOCKS :: 24;        // the blocks of a loop, at most
+VL_PLACES :: 16;        // its reads and writes
+VL_CHECKS :: 16;        // its checks of an index that grows
+VL_SUMS :: 8;           // its sums
+VL_TESTS :: 12;         // the pairs of arrays that are compared
+VL_FEWEST :: 8;         // the passes of the old loop that the new one does, at least
+VL_SMALL :: 16;         // the instructions of a loop that does two vectors in a pass, at most
+VL_WIDEST :: 32;        // the bytes of a vector, at most
+VL_ANY :: 0x10000000000;    // a number of bytes that is more than any array has
+
+// A read or a write of the loop.
+VlPlace :: struct {
+    p: u32;             // its address
+    first: u32;         // that of the first pass
+    wide: u32;          // that in the new loop
+    size: s64;
+    moves: bool;        // the address grows by size in each pass
+    writes: bool;
+}
+
+// An index and what it is checked against, in the first pass.
+VlCheck :: struct {
+    first: u32;
+    count: u32;
+}
+
+// A sum: a phi of the old loop.
+VlSum :: struct {
+    phi: u32;
+    op: IrOp;           // ADD, AND, OR or XOR; NOP: not known yet
+    wide: u32;          // the phi of the new loop
+}
+
+// The step, after lo_hoist.
+opt_vectors :: () {
+    w := cast(*Work) context.user_data;
+    ir_number_blocks();
+    ir_dominators();
+    if !lo_find() { return; }
+    va_find_private();
+    n := w.ir_nins;
+    w.vl_kind = ir_tmp_alloc(n);
+    w.vl_late = ir_tmp_alloc(n);
+    w.vl_uses = cast(*u32) ir_tmp_alloc(n * 4);
+    w.vl_first = cast(*u32) ir_tmp_alloc(n * 4);
+    w.vl_wide = cast(*u32) ir_tmp_alloc(n * 4);
+    w.vl_wide_in = cast(*u32) ir_tmp_alloc(n * 4);
+    w.vl_grows = cast(*s64) ir_tmp_alloc(n * 8);
+    w.ir_k_front = true;
+    opt_constants_first();
+    made := w.vl_made;
+    for k in 0..<w.ir_rpo_count {
+        h := w.ir_rpo_list[k];
+        if w.lo_head[h] != h { continue; }
+        w.vl_seen += 1;
+        if vl_fits(h) {
+            vl_change();
+            w.vl_made += 1;
+        }
+    }
+    w.ir_k_front = false;
+    if w.vl_made == made { return; }
+    ir_finish();
+    opt_sweep();
+}
+
+// --- Which loops ---
+
+// Can the loop with head h be done with vectors? Notes what vl_change needs.
+vl_fits :: (h: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    w.vl_head = h;
+    w.vl_size = 0;
+    w.vl_nblocks = 0;
+    w.vl_nplaces = 0;
+    w.vl_nchecks = 0;
+    w.vl_nsums = 0;
+    w.vl_some_late = false;
+    if !vl_shape(h) || !vl_phis() { return false; }
+    for k in 0..<w.vl_nblocks {
+        blk := w.vl_blocks[k];
+        i := w.ir_blocks[blk].first;
+        while i != 0 {
+            if !vl_take(i) { return false; }
+            i = ir_next(i);
+        }
+        if k < w.vl_nblocks - 1 && w.ir_blocks[blk].term == .BR && !vl_branch(blk) { return false; }
+    }
+    if w.vl_size == 0 || vl_kind_of(w.vl_bound) != VL_STEADY || vl_growth(w.vl_bound) != 0 { return false; }
+    return vl_sums_end() && vl_apart();
+}
+
+// Is the loop a row of blocks, one after the other, with the test at the end?
+vl_shape :: (h: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    w.vl_way = lo_way_in(h);
+    if w.vl_way == 0 || w.ir_blocks[h].npreds != 2 || w.ir_blocks[w.ir_edges[w.vl_way].from].term != .JMP { return false; }
+    w.vl_way_at = 0;
+    if w.ir_blocks[h].pred != w.vl_way { w.vl_way_at = 1; }
+    blk := h;
+    while true {
+        b := *w.ir_blocks[blk];
+        if w.vl_nblocks == VL_BLOCKS || w.lo_head[blk] != h || blk != h && (b.npreds != 1 || b.phis != 0) { return false; }
+        w.vl_blocks[w.vl_nblocks] = blk;
+        w.vl_nblocks += 1;
+        if b.term == .BR && (b.t1 == h || b.t2 == h) { return vl_end(b, b.t1 == h); }
+        if b.term != .BR && (b.term != .JMP || b.t1 == h) { return false; }
+        next := b.t1;
+        if b.term == .BR && !lo_inside(next, h) { next = b.t2; }
+        if b.term == .BR && lo_inside(b.t1, h) && lo_inside(b.t2, h) { return false; }
+        blk = next;
+    }
+    return false;
+}
+
+// The branch at the end of the loop, that of block b: it goes on when the condition is
+// stay. It must compare the next value of a number that grows by 1 with a bound.
+vl_end :: (b: *IrBlock, stay: bool) -> bool {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[b.cond];
+    if x.op < .EQ || x.op > .GEU { return false; }
+    op := x.op;
+    if !stay { op = ir_opposite(op); }
+    next := x.a;
+    w.vl_bound = x.b;
+    if op == .GTS || op == .GES || op == .GTU || op == .GEU {
+        op = ir_turned(op);
+        next = x.b;
+        w.vl_bound = x.a;
+    }
+    if op == .EQ || op == .NE { return false; }
+    w.vl_until = op;
+    n := *w.ir_ins[next];
+    if n.op != .ADD || n.ty != .I64 && n.ty != .I32 || w.ir_ins[n.b].op != .CONST || cg_const_value(cast(s64) n.b) != 1 { return false; }
+    w.vl_index = n.a;
+    p := *w.ir_ins[n.a];
+    return p.op == .PHI && ir_blk(n.a) == w.vl_head && w.ir_phiops[vl_back(p)] == next;
+}
+
+// The place in ir_phiops of what phi p of the head gets from the pass before.
+vl_back :: (p: *IrIns) -> s64 {
+    w := cast(*Work) context.user_data;
+    return cast(s64) p.a + 1 - w.vl_way_at;
+}
+
+// The kinds of the phis of the head: numbers and addresses that grow, and sums.
+vl_phis :: () -> bool {
+    w := cast(*Work) context.user_data;
+    i := w.ir_blocks[w.vl_head].phis;
+    while i != 0 {
+        p := *w.ir_ins[i];
+        n := *w.ir_ins[w.ir_phiops[vl_back(p)]];
+        number := p.ty == .I64 || p.ty == .I32 || p.ty == .PTR;
+        if number && n.op == .ADD && n.a == i && w.ir_ins[n.b].op == .CONST {
+            w.vl_kind[i] = VL_STEADY;
+            w.vl_grows[i] = cg_const_value(cast(s64) n.b);
+        } else {
+            if !ir_is_int_ty(p.ty) || w.vl_nsums == VL_SUMS || !vl_lane(p.ty) { return false; }
+            w.vl_kind[i] = VL_SUM;
+            w.vl_grows[i] = w.vl_nsums;
+            s := *w.vl_sums[w.vl_nsums];
+            s.phi = i;
+            s.op = .NOP;
+            w.vl_nsums += 1;
+        }
+        i = ir_next(i);
+    }
+    return true;
+}
+
+// Is type t one that a vector can have here? All of a loop have one size.
+vl_lane :: (t: IrTy) -> bool {
+    w := cast(*Work) context.user_data;
+    if t == .NONE || t == .V128 || t == .V256 { return false; }
+    size := ir_size_of_ty(t);
+    if w.vl_size == 0 { w.vl_size = size; }
+    return w.vl_size == size;
+}
+
+// The kind of value v: from outside of the loop it is steady.
+vl_kind_of :: (v: u32) -> s64 {
+    w := cast(*Work) context.user_data;
+    if w.lo_head[ir_blk(v)] != w.vl_head { return VL_STEADY; }
+    return cast(s64) w.vl_kind[v];
+}
+
+// What steady value v grows by in each pass.
+vl_growth :: (v: u32) -> s64 {
+    w := cast(*Work) context.user_data;
+    if w.lo_head[ir_blk(v)] != w.vl_head { return 0; }
+    return w.vl_grows[v];
+}
+
+// Is v the same in each pass?
+vl_same :: (v: u32) -> bool { return vl_kind_of(v) == VL_STEADY && vl_growth(v) == 0; }
+
+// The kind of instruction i. False when the new loop cannot do it.
+vl_take :: (i: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    if x.op == .LINE || x.op >= .EQ && x.op <= .FGE { return true; }
+    if x.op == .LOAD { return vl_take_load(i, x); }
+    if x.op == .STORE { return vl_take_store(i, x); }
+    u := ir_uses(x.op);
+    a := VL_STEADY;
+    b := VL_STEADY;
+    if (u & 1) != 0 { a = vl_kind_of(x.a); }
+    if (u & 2) != 0 { b = vl_kind_of(x.b); }
+    if a == VL_OTHER || b == VL_OTHER { return false; }
+    if a == VL_STEADY && b == VL_STEADY { return vl_take_steady(i, x, u); }
+    if a == VL_SUM || b == VL_SUM { return vl_take_sum(i, x, a, b); }
+    w.vl_kind[i] = VL_LANES;
+    return vl_take_lanes(x, a, b);
+}
+
+// An operation x on steady values, i. One that gives the same in each pass can be any
+// that cannot stop the program.
+vl_take_steady :: (i: u32, x: *IrIns, u: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    ga := 0;
+    gb := 0;
+    if (u & 1) != 0 {
+        ga = vl_growth(x.a);
+        if vl_is_late(x.a) { w.vl_late[i] = 1; }
+    }
+    if (u & 2) != 0 {
+        gb = vl_growth(x.b);
+        if vl_is_late(x.b) { w.vl_late[i] = 1; }
+    }
+    w.vl_kind[i] = VL_STEADY;
+    if ga == 0 && gb == 0 { return lo_moves(i); }
+    if x.op == .SEXT || x.op == .ZEXT {
+        // The index stays in its type until the bound, if both are signed or both not.
+        w.vl_grows[i] = 1;
+        signed := w.vl_until == .LTS || w.vl_until == .LES;
+        return x.a == w.vl_index && x.ty == .I64 && (x.op == .SEXT) == signed;
+    }
+    if x.ty != .I64 && x.ty != .I32 && x.ty != .PTR { return false; }
+    k := 0;
+    if (u & 2) != 0 && w.ir_ins[x.b].op == .CONST { k = cg_const_value(cast(s64) x.b); }
+    if x.op == .ADD { w.vl_grows[i] = ga + gb; }
+    else if x.op == .SUB { w.vl_grows[i] = ga - gb; }
+    else if x.op == .MUL && k > 0 && k < 0x10000 { w.vl_grows[i] = ga * k; }
+    else if x.op == .SHL && k > 0 && k < 16 { w.vl_grows[i] = ga << cast(u64) k; }
+    else { return false; }
+    return w.vl_grows[i] > -0x40000000 && w.vl_grows[i] < 0x40000000;
+}
+
+// Was steady value v read, or made of what was read, behind a write of the loop? In the
+// first pass that write can change it.
+vl_is_late :: (v: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    return w.lo_head[ir_blk(v)] == w.vl_head && w.vl_late[v] != 0;
+}
+
+// LOAD i, x: of an element, or of something that is the same in each pass.
+vl_take_load :: (i: u32, x: *IrIns) -> bool {
+    w := cast(*Work) context.user_data;
+    size := ir_size_of_ty(x.ty);
+    if vl_kind_of(x.a) != VL_STEADY { return false; }
+    if vl_growth(x.a) == 0 {
+        // It moves before the writes: what they can change must not lead to it.
+        if vl_is_late(x.a) || w.vl_some_late { return false; }
+        for k in 0..<w.vl_nplaces { if w.vl_places[k].writes { w.vl_late[i] = 1; } }
+        w.vl_kind[i] = VL_STEADY;
+        return vl_place(i, x.a, size, false, false);
+    }
+    w.vl_kind[i] = VL_LANES;
+    return vl_growth(x.a) == size && vl_lane(x.ty) && vl_place(i, x.a, size, true, false);
+}
+
+// STORE i, x, of an element.
+vl_take_store :: (i: u32, x: *IrIns) -> bool {
+    w := cast(*Work) context.user_data;
+    t := w.ir_ins[x.b].ty;
+    size := ir_size_of_ty(t);
+    if vl_kind_of(x.a) != VL_STEADY || vl_growth(x.a) != size || !vl_lane(t) { return false; }
+    return (vl_kind_of(x.b) == VL_LANES || vl_same(x.b)) && vl_place(i, x.a, size, true, true);
+}
+
+// Notes the read or write i at address p.
+vl_place :: (i: u32, p: u32, size: s64, moves: bool, writes: bool) -> bool {
+    w := cast(*Work) context.user_data;
+    if w.vl_nplaces == VL_PLACES { return false; }
+    y := *w.vl_places[w.vl_nplaces];
+    y.p = p;
+    y.first = 0;
+    y.wide = 0;
+    y.size = size;
+    y.moves = moves;
+    y.writes = writes;
+    w.vl_wide[i] = cast(u32) w.vl_nplaces;
+    w.vl_nplaces += 1;
+    return true;
+}
+
+// Has a vector an operation for x, whose operands are of the kinds a and b?
+vl_take_lanes :: (x: *IrIns, a: s64, b: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    if x.ty == .PTR || !vl_lane(x.ty) { return false; }
+    if x.op >= .SHL && x.op <= .SHRU { return a == VL_LANES && w.ir_ins[x.b].op == .CONST; }
+    if a == VL_STEADY && !vl_same(x.a) || b == VL_STEADY && ir_uses(x.op) == 3 && !vl_same(x.b) { return false; }
+    // A product of 8 bytes takes more in a vector.
+    if x.op == .MUL { return x.ty != .I64; }
+    return x.op == .ADD || x.op == .SUB || x.op >= .AND && x.op <= .XOR || x.op == .NEG || x.op == .NOT
+        || x.op >= .FADD && x.op <= .FNEG || x.op == .SQRT;
+}
+
+// The next part i, x, of a sum: a or b is its kind.
+vl_take_sum :: (i: u32, x: *IrIns, a: s64, b: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    op := x.op;
+    if op == .SUB && a == VL_SUM { op = .ADD; }
+    if op != .ADD && op != .AND && op != .OR && op != .XOR || x.op == .SUB && b == VL_SUM || a == b { return false; }
+    before := x.a;
+    more := x.b;
+    if b == VL_SUM {
+        before = x.b;
+        more = x.a;
+    }
+    if vl_kind_of(more) == VL_STEADY && !vl_same(more) { return false; }
+    s := *w.vl_sums[w.vl_grows[before]];
+    if s.op == .NOP { s.op = op; }
+    w.vl_kind[i] = VL_SUM;
+    w.vl_grows[i] = w.vl_grows[before];
+    return s.op == op;
+}
+
+// The branch at the end of block blk, which is not the last: the comparison that stays
+// in the loop holds in each pass of the new loop when it is tested before.
+vl_branch :: (blk: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    op, a, b := vl_stays(blk);
+    if op == .NOP || vl_kind_of(a) != VL_STEADY || vl_kind_of(b) != VL_STEADY { return false; }
+    if vl_is_late(a) || vl_is_late(b) { w.vl_some_late = true; }
+    if vl_growth(a) == 0 && vl_growth(b) == 0 || vl_is_last(op, a, b) { return true; }
+    w.vl_nchecks += 1;
+    return (op == .LTU || op == .LEU) && w.ir_ins[a].ty == .I64 && vl_growth(a) == 1 && vl_growth(b) == 0 && w.vl_nchecks <= VL_CHECKS;
+}
+
+// The comparison of integers that holds when block blk goes on in the loop, with what
+// grows on the left side. NOP if it has none.
+vl_stays :: (blk: u32) -> IrOp, u32, u32 {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[blk];
+    x := *w.ir_ins[b.cond];
+    if x.op < .EQ || x.op > .GEU { return .NOP, 0, 0; }
+    op := x.op;
+    if !lo_inside(b.t1, w.vl_head) { op = ir_opposite(op); }
+    if vl_growth(x.a) == 0 && vl_growth(x.b) != 0 { return ir_turned(op), x.b, x.a; }
+    return op, x.a, x.b;
+}
+
+// Is it the test of "for i in 0..n" that leaves the loop in its last pass, before i
+// grows? The new loop does not do that pass.
+vl_is_last :: (op: IrOp, a: u32, b: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    return op == .NE && a == w.vl_index && b == w.vl_bound && (w.vl_until == .LES || w.vl_until == .LEU);
+}
+
+// Does each sum end as a sum, and is each part of it used once in the loop?
+vl_sums_end :: () -> bool {
+    w := cast(*Work) context.user_data;
+    if w.vl_nsums == 0 { return true; }
+    for k in 0..<w.vl_nblocks {
+        i := w.ir_blocks[w.vl_blocks[k]].first;
+        while i != 0 {
+            x := *w.ir_ins[i];
+            u := ir_uses(x.op);
+            if (u & 1) != 0 { w.vl_uses[x.a] += 1; }
+            if (u & 2) != 0 { w.vl_uses[x.b] += 1; }
+            i = ir_next(i);
+        }
+    }
+    for k in 0..<w.vl_nsums {
+        v := w.vl_sums[k].phi;
+        last := w.ir_phiops[vl_back(*w.ir_ins[v])];
+        if w.vl_sums[k].op == .NOP || vl_kind_of(last) != VL_SUM || w.vl_grows[last] != k || w.vl_uses[v] != 1 { return false; }
+        if w.vl_uses[last] != 0 { return false; }
+    }
+    // One in the middle is used by the next part.
+    for k in 0..<w.vl_nblocks {
+        i := w.ir_blocks[w.vl_blocks[k]].first;
+        while i != 0 {
+            if w.vl_kind[i] == VL_SUM && w.vl_uses[i] > 1 { return false; }
+            i = ir_next(i);
+        }
+    }
+    return true;
+}
+
+// Can all that is written be apart from the rest, with not too many tests?
+vl_apart :: () -> bool {
+    w := cast(*Work) context.user_data;
+    tests := 0;
+    for j in 0..<w.vl_nplaces {
+        for k in 0..<w.vl_nplaces {
+            if !vl_pair(j, k) { continue; }
+            y := *w.vl_places[j];
+            z := *w.vl_places[k];
+            v, m := va_split(y.p);
+            u, n := va_split(z.p);
+            if v == u { return false; }
+            tests += 1;
+        }
+    }
+    return tests <= VL_TESTS;
+}
+
+// Is j a write of what another pass may read or write at place k at the same time? Two
+// with one base are always as far apart as the constants say.
+vl_pair :: (j: s64, k: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    y := *w.vl_places[j];
+    z := *w.vl_places[k];
+    if !y.writes || j == k || z.writes && k < j { return false; }
+    v, m := va_split(y.p);
+    u, n := va_split(z.p);
+    if v == u && z.moves { return m != n && m - n > -VL_WIDEST && m - n < VL_WIDEST; }
+    return !va_apart(y.p, VL_ANY, z.p, VL_ANY);
+}
+
+// --- Before the new loop ---
+
+// Puts the new loop before the old one.
+vl_change :: () {
+    w := cast(*Work) context.user_data;
+    w.ir_cur = w.ir_edges[w.vl_way].from;
+    w.vl_slow = vl_block();
+    w.vl_bytes = 16;
+    if w.x64_v3 { w.vl_bytes = 32; }
+    w.vl_copies = 1;
+    if w.vl_bytes / w.vl_size <= 4 && !w.x64_v3 && vl_is_small() { w.vl_copies = 2; }
+    w.vl_per = w.vl_copies * w.vl_bytes / w.vl_size;
+    w.vl_nchecks = 0;
+    early := w.lo_head[ir_blk(w.vl_bound)] != w.vl_head;
+    if early { vl_count_passes(); }
+    for k in 0..<w.vl_nblocks {
+        blk := w.vl_blocks[k];
+        i := w.ir_blocks[blk].first;
+        while i != 0 {
+            vl_first_pass(i);
+            i = ir_next(i);
+        }
+        if k < w.vl_nblocks - 1 && w.ir_blocks[blk].term == .BR { vl_first_branch(blk); }
+    }
+    if !early { vl_count_passes(); }
+    for k in 0..<w.vl_nchecks {
+        c := *w.vl_checks[k];
+        vl_test(.LEU, w.vl_n, vl_make(.SUB, .I64, c.count, c.first));
+    }
+    bytes := vl_make(.SHL, .I64, w.vl_n, vl_int(in_power(cast(u64) w.vl_size)));
+    for j in 0..<w.vl_nplaces {
+        for k in 0..<w.vl_nplaces { if vl_pair(j, k) { vl_test_pair(j, k, bytes); } }
+    }
+    vl_loop();
+}
+
+// Does the new loop have so little to do that its own counting would be a large part?
+vl_is_small :: () -> bool {
+    w := cast(*Work) context.user_data;
+    count := 0;
+    for k in 0..<w.vl_nblocks {
+        i := w.ir_blocks[w.vl_blocks[k]].first;
+        while i != 0 {
+            op := w.ir_ins[i].op;
+            if w.vl_kind[i] == VL_LANES || w.vl_kind[i] == VL_SUM || op == .STORE { count += 1; }
+            i = ir_next(i);
+        }
+    }
+    return count <= VL_SMALL;
+}
+
+// A new block, whose edges are known when it is done.
+vl_block :: () -> u32 {
+    w := cast(*Work) context.user_data;
+    b := ir_new_block();
+    w.ir_blocks[b].sealed = true;
+    return b;
+}
+
+// Ends the current block: it goes to block to.
+vl_jump :: (to: u32) {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[w.ir_cur];
+    b.term = .JMP;
+    b.cond = 0;
+    b.t1 = to;
+    b.t2 = 0;
+    ir_add_edge(w.ir_cur, to);
+}
+
+// Ends the current block: it goes to block yes when condition c holds, else to no.
+vl_fork :: (c: u32, yes: u32, no: u32) {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[w.ir_cur];
+    b.term = .BR;
+    b.cond = c;
+    b.t1 = yes;
+    b.t2 = no;
+    ir_add_edge(w.ir_cur, yes);
+    ir_add_edge(w.ir_cur, no);
+}
+
+// The constant k, an I64.
+vl_int :: (k: s64) -> u32 { return ir_const(.I64, cast(u64) k); }
+
+// a op b in the current block, or a value that is there already.
+vl_make :: (op: IrOp, t: IrTy, a: u32, b: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    i := ir_new_ins(op, t, a, b, 0);
+    v := va_simple(i);
+    if v == i { ir_append(w.ir_cur, i); }
+    return v;
+}
+
+// Goes on in a new block when a op b holds, else with the old loop.
+vl_test :: (op: IrOp, a: u32, b: u32) {
+    w := cast(*Work) context.user_data;
+    c := vl_make(op, .I8, a, b);
+    if w.ir_ins[c].op == .CONST {
+        if cg_const_bits(cast(s64) c) != 0 { return; }
+        c = ir_emit2(op, .I8, a, b);
+    }
+    next := vl_block();
+    vl_fork(c, next, w.vl_slow);
+    w.ir_cur = next;
+}
+
+// Value v in the first pass.
+vl_at :: (v: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    if w.lo_head[ir_blk(v)] != w.vl_head { return v; }
+    if w.ir_ins[v].op == .PHI { return w.ir_phiops[cast(s64) w.ir_ins[v].a + w.vl_way_at]; }
+    return w.vl_first[v];
+}
+
+// The same as an I64, of the index or its bound.
+vl_long :: (v: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    x := vl_at(v);
+    if w.ir_ins[x].ty == .I64 { return x; }
+    if w.vl_until == .LTS || w.vl_until == .LES { return vl_make(.SEXT, .I64, x, 0); }
+    return vl_make(.ZEXT, .I64, x, 0);
+}
+
+// vl_n: the passes of the old loop that the new one does. All but the last one, and
+// then as many as there are in whole vectors. Tests that they are enough.
+vl_count_passes :: () {
+    w := cast(*Work) context.user_data;
+    from := vl_long(w.vl_index);
+    until := vl_long(w.vl_bound);
+    signed := w.vl_until == .LTS || w.vl_until == .LES;
+    less := 1;
+    if w.vl_until == .LES || w.vl_until == .LEU { less = 0; }
+    enough := VL_FEWEST + less;
+    if w.vl_per > VL_FEWEST { enough = w.vl_per + less; }
+    // until - from, less 1 for "<", are the passes before the last.
+    small := w.ir_ins[from].op == .CONST && cg_const_value(cast(s64) from) >= 0 && cg_const_value(cast(s64) from) < 0x100000;
+    ge := IrOp.GEU;
+    if signed { ge = .GES; }
+    if small {
+        vl_test(ge, until, vl_int(cg_const_value(cast(s64) from) + enough));
+    } else {
+        vl_test(ge, until, from);
+    }
+    all := vl_make(.SUB, .I64, until, from);
+    if !small { vl_test(.GEU, all, vl_int(enough)); }
+    w.vl_n = vl_make(.AND, .I64, vl_make(.SUB, .I64, all, vl_int(less)), vl_int(-w.vl_per));
+}
+
+// Works out what instruction i of the old loop gives in the first pass, if it is steady.
+vl_first_pass :: (i: u32) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    if x.op == .LOAD || x.op == .STORE { w.vl_places[w.vl_wide[i]].first = vl_at(x.a); }
+    if w.vl_kind[i] != VL_STEADY { return; }
+    u := ir_uses(x.op);
+    a := x.a;
+    b := x.b;
+    if (u & 1) != 0 { a = vl_at(a); }
+    if (u & 2) != 0 { b = vl_at(b); }
+    if x.op >= .ADD && x.op <= .XOR || x.op == .SHL {
+        w.vl_first[i] = vl_make(x.op, x.ty, a, b);
+        return;
+    }
+    n := ir_emit(x.op, x.ty, a, b, x.c);
+    w.ir_ins[n].aux = x.aux;
+    w.vl_first[i] = n;
+}
+
+// Tests the branch at the end of block blk of the old loop for the first pass, and notes
+// the check of an index that grows.
+vl_first_branch :: (blk: u32) {
+    w := cast(*Work) context.user_data;
+    op, a, b := vl_stays(blk);
+    if vl_is_last(op, a, b) { return; }
+    x := vl_at(a);
+    y := vl_at(b);
+    if vl_growth(a) == 0 {
+        vl_test(op, x, y);
+        return;
+    }
+    vl_test(.LTU, x, y);
+    c := *w.vl_checks[w.vl_nchecks];
+    c.first = x;
+    c.count = y;
+    w.vl_nchecks += 1;
+}
+
+// Tests that no pass of the new loop writes at place j what the same pass reads or
+// writes for another element at place k. If k is the same in each pass, it must be apart
+// from the bytes bytes that all passes write.
+vl_test_pair :: (j: s64, k: s64, bytes: u32) {
+    w := cast(*Work) context.user_data;
+    y := *w.vl_places[j];
+    z := *w.vl_places[k];
+    if y.first == z.first && z.moves { return; }
+    far := vl_make(.SUB, .I64, vl_make(.BITS, .I64, z.first, 0), vl_make(.BITS, .I64, y.first, 0));
+    if !z.moves {
+        // z ends before y starts, or starts behind it.
+        less := vl_int(z.size - 1);
+        vl_test(.GEU, vl_make(.ADD, .I64, far, less), vl_make(.ADD, .I64, bytes, less));
+        return;
+    }
+    // Not from 1 less than a vector before y to as much behind it, but for y itself.
+    next := vl_block();
+    same := vl_block();
+    vl_fork(ir_emit2(.GEU, .I8, vl_make(.ADD, .I64, far, vl_int(w.vl_bytes - 1)), vl_int(2 * w.vl_bytes - 1)), next, same);
+    w.ir_cur = same;
+    vl_fork(ir_emit2(.EQ, .I8, far, vl_int(0)), next, w.vl_slow);
+    w.ir_cur = next;
+}
+
+// --- The new loop ---
+
+// Makes it behind the current block, and leads both ways to the old one.
+vl_loop :: () {
+    w := cast(*Work) context.user_data;
+    w.vl_before = w.ir_cur;
+    blk := vl_block();
+    after := vl_block();
+    if w.x64_v3 {
+        w.x64_wide = true;
+        w.vec_ty = .V256;
+    }
+    for k in 0..<w.vl_nsums {
+        s := *w.vl_sums[k];
+        start: u64 = 0;
+        if s.op == .AND { start = X64_ALL; }
+        s.wide = vl_phi(blk, w.vec_ty, ir_const(w.vec_ty, start));
+        w.vl_wide[s.phi] = s.wide;
+    }
+    done := vl_phi(blk, .I64, vl_int(0));
+    vl_jump(blk);
+    w.ir_cur = blk;
+    vl_line();
+    offset := done;
+    if w.vl_size > 1 { offset = ir_emit2(.SHL, .I64, done, vl_int(in_power(cast(u64) w.vl_size))); }
+    for q in 0..<w.vl_copies { vl_do_all(offset, q * w.vl_bytes); }
+    more := ir_emit2(.ADD, .I64, done, vl_int(w.vl_per));
+    w.ir_phiops[cast(s64) w.ir_ins[done].a + 1] = more;
+    for k in 0..<w.vl_nsums {
+        s := *w.vl_sums[k];
+        w.ir_phiops[cast(s64) w.ir_ins[s.wide].a + 1] = w.vl_wide[s.phi];
+        s.wide = w.vl_wide[s.phi];
+    }
+    vl_fork(ir_emit2(.LTU, .I8, more, w.vl_n), blk, after);
+    w.ir_cur = after;
+    vl_go_on();
+    w.vec_ty = .V128;
+}
+
+// A phi of block blk with the value first and one that is not known yet.
+vl_phi :: (blk: u32, t: IrTy, first: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    p := ir_new_phi(blk, ir_new_var(t));
+    start := w.ir_nphiops;
+    ir_room(*w.ir_phiop_arena, start + 2, 4);
+    w.ir_nphiops = start + 2;
+    w.ir_phiops[start] = first;
+    w.ir_phiops[start + 1] = first;
+    w.ir_ins[p].a = cast(u32) start;
+    w.ir_ins[p].b = 2;
+    return p;
+}
+
+// The new loop is at the first line of the old one.
+vl_line :: () {
+    w := cast(*Work) context.user_data;
+    for k in 0..<w.vl_nblocks {
+        i := w.ir_blocks[w.vl_blocks[k]].first;
+        while i != 0 {
+            x := *w.ir_ins[i];
+            if x.op == .LINE {
+                n := ir_emit(.LINE, .NONE, x.a, x.b, x.c);
+                w.ir_ins[n].aux = x.aux;
+                return;
+            }
+            i = ir_next(i);
+        }
+    }
+}
+
+// Does a pass of the old loop with vectors, for the elements that are offset + disp bytes
+// from the first ones.
+vl_do_all :: (offset: u32, disp: s64) {
+    w := cast(*Work) context.user_data;
+    for k in 0..<w.vl_nplaces { w.vl_places[k].wide = 0; }
+    for k in 0..<w.vl_nblocks {
+        i := w.ir_blocks[w.vl_blocks[k]].first;
+        while i != 0 {
+            vl_do(i, offset, disp);
+            i = ir_next(i);
+        }
+    }
+    // The next pass adds to the sums of this one.
+    for k in 0..<w.vl_nsums {
+        phi := w.vl_sums[k].phi;
+        w.vl_wide[phi] = w.vl_wide[w.ir_phiops[vl_back(*w.ir_ins[phi])]];
+    }
+}
+
+// Does instruction i of the old loop in vl_do_all.
+vl_do :: (i: u32, offset: u32, disp: s64) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    if x.op == .STORE {
+        v := vl_vector(x.b);
+        ir_store(vl_address(cast(s64) w.vl_wide[i], offset, disp), v);
+        return;
+    }
+    if w.vl_kind[i] != VL_LANES && w.vl_kind[i] != VL_SUM { return; }
+    if x.op == .LOAD {
+        w.vl_first[i] = ir_load(w.vec_ty, vl_address(cast(s64) w.vl_wide[i], offset, disp));
+        return;
+    }
+    a := vl_vector(x.a);
+    b: u32 = 0;
+    if ir_uses(x.op) == 3 && (x.op < .SHL || x.op > .SHRU) { b = vl_vector(x.b); }
+    w.vl_wide[i] = vl_operation(x, a, b);
+}
+
+// The address of place k in the new loop: one for all with the same first element.
+vl_address :: (k: s64, offset: u32, disp: s64) -> u32 {
+    w := cast(*Work) context.user_data;
+    y := *w.vl_places[k];
+    for j in 0..<k {
+        z := *w.vl_places[j];
+        if z.first == y.first && z.wide != 0 { y.wide = z.wide; }
+    }
+    if y.wide == 0 { y.wide = ir_ptr_add(ir_emit2(.ADD, .PTR, y.first, offset), disp); }
+    return y.wide;
+}
+
+// The vector for operand v: one that is the same in each pass is in every element of a
+// vector that is made before the new loop.
+vl_vector :: (v: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    if vl_kind_of(v) != VL_STEADY {
+        // vl_wide has the number of a read.
+        if w.ir_ins[v].op == .LOAD { return w.vl_first[v]; }
+        return w.vl_wide[v];
+    }
+    if w.vl_wide_in[v] == w.vl_head { return w.vl_wide[v]; }
+    here := w.ir_cur;
+    w.ir_cur = w.vl_before;
+    x := vl_at(v);
+    t := w.ir_ins[x].ty;
+    if t == .PTR {
+        t = ir_int_ty(target_ptr);
+        x = ir_emit(.BITS, t, x, 0, 0);
+    }
+    w.vl_wide[v] = vec_splat(t, x);
+    w.vl_wide_in[v] = w.vl_head;
+    w.ir_cur = here;
+    return w.vl_wide[v];
+}
+
+// Operation x on the vectors a and b.
+vl_operation :: (x: *IrIns, a: u32, b: u32) -> u32 {
+    t := x.ty;
+    if x.op == .ADD || x.op == .FADD { return vec_two(.ADD, t, a, b); }
+    if x.op == .SUB || x.op == .FSUB { return vec_two(.SUB, t, a, b); }
+    if x.op == .MUL || x.op == .FMUL { return tg_vec_product(t, a, b); }
+    if x.op == .FDIV { return vec_two(.DIV, t, a, b); }
+    if x.op == .AND { return vec_two(.AND, t, a, b); }
+    if x.op == .OR { return vec_two(.OR, t, a, b); }
+    if x.op == .XOR { return vec_two(.XOR, t, a, b); }
+    if x.op == .SQRT { return vec_one(.SQRT, t, a, 0); }
+    if x.op == .NOT { return tg_vec_unary(.TILDE, vl_element(t, false), a); }
+    if x.op == .NEG || x.op == .FNEG { return tg_vec_unary(.MINUS, vl_element(t, true), a); }
+    n := cg_const_bits(cast(s64) x.b) & 63;
+    if n == 0 { return a; }
+    if x.op == .SHL { return tg_vec_shift_by(.SHL, vl_element(t, false), a, n); }
+    return tg_vec_shift_by(.SHR, vl_element(t, x.op == .SHRS), a, n);
+}
+
+// The type of the elements of IR type t.
+vl_element :: (t: IrTy, signed: bool) -> u32 {
+    if t == .F32 { return ty_f32; }
+    if t == .F64 { return ty_f64; }
+    if signed {
+        if t == .I8 { return ty_s8; }
+        if t == .I16 { return ty_s16; }
+        if t == .I32 { return ty_s32; }
+        return ty_s64;
+    }
+    if t == .I8 { return ty_u8; }
+    if t == .I16 { return ty_u16; }
+    if t == .I32 { return ty_u32; }
+    return ty_u64;
+}
+
+// --- Behind it ---
+
+// Leads both ways to the old loop: from the current block, behind the new loop, with
+// what its phis are after vl_n passes, and from vl_slow with what they were.
+vl_go_on :: () {
+    w := cast(*Work) context.user_data;
+    both := vl_block();
+    p := w.ir_blocks[w.vl_head].phis;
+    while p != 0 {
+        x := *w.ir_ins[p];
+        first := cast(s64) x.a + w.vl_way_at;
+        now := w.ir_phiops[first];
+        if w.vl_kind[p] == VL_SUM {
+            now = vl_total(*w.vl_sums[w.vl_grows[p]], now, x.ty);
+        } else {
+            passed := vl_make(.MUL, .I64, w.vl_n, vl_int(w.vl_grows[p]));
+            if x.ty == .I32 { passed = vl_make(.TRUNC, .I32, passed, 0); }
+            now = vl_make(.ADD, x.ty, now, passed);
+        }
+        n := vl_phi(both, x.ty, w.ir_phiops[first]);
+        w.ir_phiops[cast(s64) w.ir_ins[n].a + 1] = now;
+        w.ir_phiops[first] = n;
+        p = ir_next(p);
+    }
+    after := w.ir_cur;
+    w.ir_cur = w.vl_slow;
+    vl_jump(both);
+    w.ir_cur = after;
+    vl_jump(both);
+    // The edge into the old loop comes from here now.
+    b := *w.ir_blocks[both];
+    b.term = .JMP;
+    b.t1 = w.vl_head;
+    w.ir_edges[w.vl_way].from = both;
+}
+
+// start and all elements of the vector of sum s, of type t.
+vl_total :: (s: *VlSum, start: u32, t: IrTy) -> u32 {
+    w := cast(*Work) context.user_data;
+    v := s.wide;
+    if w.vec_ty == .V256 {
+        w.vec_ty = .V128;
+        low := vec_one(.HALF, .I64, v, 0);
+        high := vec_one(.HALF, .I64, v, 1);
+        x: IrIns;
+        x.op = s.op;
+        x.ty = t;
+        v = vl_operation(*x, low, high);
+        w.vec_ty = .V256;
+    }
+    // The elements are taken out of a V128.
+    wide := w.vec_ty;
+    w.vec_ty = .V128;
+    r := start;
+    for k in 0..<16 / w.vl_size { r = ir_emit2(s.op, t, r, tg_vec_get(t, v, k)); }
+    w.vec_ty = wide;
+    return r;
+}

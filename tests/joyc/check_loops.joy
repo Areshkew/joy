@@ -1,0 +1,363 @@
+// check_loops: random loops over arrays do the same with vectors as without them
+// (docs/language/spec.md, 31.19).
+//
+// Each program has 40 procedures with a loop over three slices or pointers of one type.
+// The loops have indexes of several forms and types, one to three writes, sums, tests
+// that leave the loop, pointers that walk, slices that are read again in each pass, and
+// numbers that the loop may write while it reads them. Each procedure is called with every kind of
+// length from 0 to 70, with slices that are apart, the same, or some elements apart, and
+// often with the last element used being the last one of the slice. The program writes a
+// number made of all bytes around the arrays, so a write behind the end is seen. Then it
+// is run once for each of some calls with slices that are too short: the message must be
+// the same. In these calls, and in some of the others, one of the slices ends where a page
+// starts that nothing can read or write.
+//
+// The builds are one without the step vectors, one with it, and on x64 one for
+// x86-64-v3. joy run must say the same too. Enough of the loops must have become vector
+// code, or the test says nothing.
+//
+// Usage: joy run tests/joyc/check_loops.joy [-- [--joyc <exe>] [--target <name>] [--count N] [--seed S]]
+// Work files go to tests/work/check_loops/, check_loops-linux/ and so on.
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+random :: #import "std/random";
+
+PROCEDURES :: 40;
+CALLS :: 40;        // of each procedure
+SHORT :: 40;        // the calls with slices that are too short, of a program
+FEWEST :: 20;       // the loops of a program that must have vectors, and few are of std
+
+r: random.Random;
+b: str.Builder;
+elem: string;       // the type of the elements of the procedure that is made
+is_float: bool;
+unsigned: bool;
+size: s64;
+index: string;      // the type of the index
+pointers: bool;     // are the arrays pointers, with no checks?
+walking: bool;      // and does each of them go to the next element in a pass?
+held: bool;         // are the slices in a struct, which the loop reads each time?
+most: s64;          // the largest number that is added to the index
+
+chance :: (percent: s64) -> bool { return random.below(*r, 100) < percent; }
+below :: (n: s64) -> s64 { return random.below(*r, n); }
+pick :: (list: ..string) -> string { return random.choice(*r, list); }
+out :: (text: string) { str.append(*b, text); }
+
+// An element of one of the arrays.
+element :: (names: ..string) -> string {
+    name := pick(..names);
+    if held { name = fmt.sprint("t.%", name); }
+    k := 0;
+    if chance(35) {
+        k = 1 + below(5);
+        if chance(15) { k = 17; }
+    }
+    if k > most { most = k; }
+    if walking {
+        if k == 0 { return fmt.sprint("p%.*", name); }
+        return fmt.sprint("p%[%]", name, k);
+    }
+    if k == 0 { return fmt.sprint("%[i]", name); }
+    if chance(50) && str.equal(index, "s64") { return fmt.sprint("%[% + i]", name, k); }
+    if str.equal(index, "s64") { return fmt.sprint("%[i + %]", name, k); }
+    return fmt.sprint("%[cast(s64) i + %]", name, k);
+}
+
+// The parameter x, what is at the parameter y, or a number with its type: two plain
+// numbers would be a constant.
+number :: () -> string {
+    if chance(30) { return "x"; }
+    if chance(30) { return "y.*"; }
+    if is_float { return fmt.sprint("(cast(%) %)", elem, pick("0.5", "3.0", "-1.25", "100.0")); }
+    if unsigned { return fmt.sprint("(cast(%) %)", elem, pick("1", "3", "7", "100")); }
+    return fmt.sprint("(cast(%) %)", elem, pick("1", "3", "-7", "100"));
+}
+
+expression :: (depth: s64) -> string {
+    if depth == 0 || chance(20) {
+        if chance(75) { return element("a", "b", "c", "b", "c"); }
+        return number();
+    }
+    if is_float {
+        if chance(8) { return fmt.sprint("(-%)", expression(depth - 1)); }
+        return fmt.sprint("(% % %)", expression(depth - 1), pick("+", "-", "*", "*", "/"), expression(depth - 1));
+    }
+    if chance(8) { return fmt.sprint("(~%)", expression(depth - 1)); }
+    if chance(8) && !unsigned { return fmt.sprint("(-%)", expression(depth - 1)); }
+    if chance(18) { return fmt.sprint("(% % %)", expression(depth - 1), pick("<<", ">>"), below(size * 8)); }
+    return fmt.sprint("(% % %)", expression(depth - 1), pick("+", "+", "-", "*", "&", "|", "^"), expression(depth - 1));
+}
+
+// The statements of a body.
+body :: (sums: s64) {
+    writes := below(3);
+    if sums == 0 { writes += 1; }
+    for k in 0..<writes {
+        out(fmt.sprint("        % % %;\n", element("a", "a", "a", "c"), pick("=", "=", "+=", "-="), expression(1 + below(3))));
+    }
+    for k in 0..<sums {
+        op := pick("+", "+", "-", "^", "|", "&");
+        if is_float { op = "+"; }
+        out(fmt.sprint("        s% = s% % %;\n", k, k, op, expression(below(3))));
+    }
+    if chance(4) { out("        if i == 9 { break; }\n"); }
+    if chance(6) { out(fmt.sprint("        if x > 3 { % = %; }\n", element("a"), number())); }
+    if walking { out("        pa = *pa[1];\n        pb = *pb[1];\n        pc = *pc[1];\n"); }
+}
+
+procedure :: (n: s64) {
+    elem = pick("u8", "s8", "u16", "s16", "u32", "s32", "s32", "s64", "u64", "f32", "f64", "f64");
+    is_float = str.starts_with(elem, "f");
+    unsigned = str.starts_with(elem, "u");
+    bits, ok := str.to_int(elem[1..<elem.count]);
+    size = bits / 8;
+    index = pick("s64", "s64", "s64", "s32", "u32", "u64");
+    pointers = chance(25);
+    walking = pointers && chance(50);
+    held = !pointers && chance(30);
+    most = 0;
+    array := fmt.sprint("[]%", elem);
+    if pointers { array = fmt.sprint("*%", elem); }
+    sums := 0;
+    if chance(35) { sums = 1 + below(2); }
+    out(fmt.sprint("T% :: struct { a: %; b: %; c: %; }\n", n, array, array, array));
+    out(fmt.sprint("p% :: (a: %, b: %, c: %, t: *T%, n0: s64, x: %, y: *%) -> % #wrap {\n", n, array, array, array, n, elem, elem, elem));
+    out(fmt.sprint("    n := cast(%) n0;\n", index));
+    if walking { out("    pa := a;\n    pb := b;\n    pc := c;\n"); }
+    for k in 0..<sums { out(fmt.sprint("    s%: % = %;\n", k, elem, pick("0", "5"))); }
+    form := below(10);
+    if form < 5 {
+        out(fmt.sprint("    for i in cast(%) %..<n {\n", index, pick("0", "0", "0", "1", "3")));
+        body(sums);
+        out("    }\n");
+    } else if form < 7 {
+        out(fmt.sprint("    if n == 0 { return 0; }\n    for i in cast(%) 0..n - 1 {\n", index));
+        body(sums);
+        out("    }\n");
+    } else {
+        out(fmt.sprint("    i: % = %;\n    while i < n {\n", index, pick("0", "0", "2")));
+        body(sums);
+        out("        i += 1;\n    }\n");
+    }
+    if sums == 0 { out("    return 0;\n}\n"); }
+    else if sums == 1 { out("    return s0;\n}\n"); }
+    else { out("    return s0 + s1 * 3;\n}\n"); }
+    caller(n);
+}
+
+// The procedure that calls procedure n for call k, with the last short elements missing.
+caller :: (n: s64) {
+    text := #string END
+call% :: (k: s64, short: s64) {
+    fill(k);
+    n := lengths(k);
+    all := cast(*%) *room.bytes[0];
+    x: % = cast(%) (k % 9 + 1);
+    spare := k / 2 % 2 * 4;
+    if short > 0 { spare = -short; }
+    m := n + % + spare;
+    if m < 0 { m = 0; }
+END;
+    out(fmt.sprint(text, n, elem, elem, elem, "%", "%", most));
+    for name, k in kit.words("a", "b", "c") {
+        if pointers {
+            out(fmt.sprint("    % := *all[place(k, %)];\n", name, k));
+        } else {
+            out(fmt.sprint("    % := []%{*all[place(k, %)], m};\n", name, elem, k));
+            out(fmt.sprint("    if (short > 0 || k % 8 == 7) && k % 3 == % { %.data = cast(*%) before_wall(m * %); }\n", "%", "%", k, name, elem, size));
+        }
+    }
+    out(fmt.sprint("    t := T%{a, b, c};\n    s := p%(a, b, c, *t, n, x, *all[place(k + 1, k % 3) + k * 5 % 41]);\n", n, n, "%", "%"));
+    // The bits of 0.0 / 0.0 are not the same on all processors.
+    if is_float { out(fmt.sprint("    for i in 0..<% { if all[i] != all[i] { all[i] = 0.0; } }\n    if s != s { s = 0.0; }\n", 4096 / size)); }
+    out(fmt.sprint("    show(%, k, *s, %);\n}\n", n, size));
+}
+
+HEAD :: () -> string {
+    return #string END
+os :: #import "std/os";
+str :: #import "std/str";
+Room :: struct { bytes: [4096]u8; align: s64; }
+room: Room;
+PAGE :: 16384;
+pages: [PAGE * 3]u8;
+#if TARGET_OS == .WINDOWS {
+    kernel32 :: #library "kernel32";
+    VirtualProtect :: (p: *u8, size: s64, protect: u32, old: *u32) -> s32 #foreign kernel32;
+    forbid :: (p: *u8) { old: u32; VirtualProtect(p, PAGE, 1, *old); }
+} else #if TARGET_OS == .LINUX {
+    linux :: #library "linux";
+    mprotect :: (p: *u8, size: s64, protect: s64) -> s64 #foreign linux;
+    forbid :: (p: *u8) { mprotect(p, PAGE, 0); }
+} else #if TARGET_OS == .MACOS {
+    system :: #library "System";
+    mprotect :: (p: *u8, size: s64, protect: s32) -> s32 #foreign system;
+    forbid :: (p: *u8) { mprotect(p, PAGE, 0); }
+} else {
+    forbid :: (p: *u8) { }
+}
+// The address of n bytes that end where a page without access starts.
+before_wall :: (n: s64) -> *u8 {
+    start := cast(s64) *pages[0];
+    wall := *pages[(start + PAGE * 2 - 1) / PAGE * PAGE - start];
+    forbid(wall);
+    for i in 1..1024 { wall[-i] = cast(u8) (i * 13 & 63); }
+    return *wall[-n];
+}
+// Bytes of small numbers, so that no float is far from the others.
+fill :: (k: s64) #wrap {
+    v: u64 = cast(u64) k * 77 + 1;
+    for i in 0..<4096 {
+        v = v * 6364136223846793005 + 1442695040888963407;
+        room.bytes[i] = cast(u8) ((v >> 33) & 0xFF);
+    }
+}
+lengths :: (k: s64) -> s64 {
+    if k < 20 { return k; }
+    return 20 + (k * 7) % 51;
+}
+// Where array j starts: far from the others, at the same place, or near.
+place :: (k: s64, j: s64) -> s64 {
+    if j == 0 { return 40; }
+    way := (k / 3 + j) % 6;
+    if way < 3 { return 40 + j * 100; }
+    if way == 3 { return 40; }
+    if way == 4 { return 40 + (k * j) % 19; }
+    return 40 - (k + j) % 23;
+}
+show :: (n: s64, k: s64, s: *$T, size: s64) #wrap {
+    h: u64 = 14695981039346656037;
+    for i in 0..<4096 { h = (h ^ cast(u64) room.bytes[i]) * 1099511628211; }
+    p := cast(*u8) s;
+    for i in 0..<size { h = (h ^ cast(u64) p[i]) * 1099511628211; }
+    print("% % %\n", n, k, h);
+}
+END;
+}
+
+program :: (seed: s64) -> string {
+    random.set_seed(*r, seed);
+    b = str.Builder{};
+    out(HEAD());
+    for n in 0..<PROCEDURES { procedure(n); }
+    out("call :: (n: s64, k: s64, short: s64) {\n    switch n {\n");
+    for n in 0..<PROCEDURES { out(fmt.sprint("        case %: call%(k, short);\n", n, n)); }
+    out("    }\n}\nmain :: () -> s64 {\n    args := os.args(context.temp_allocator);\n    if args.count > 3 {\n");
+    out("        n, a := str.to_int(args[1]);\n        k, c := str.to_int(args[2]);\n        short, d := str.to_int(args[3]);\n");
+    out(fmt.sprint("        call(n, k, short);\n        return 0;\n    }\n    for n in 0..<% { for k in 0..<% { call(n, k, 0); } }\n    return 0;\n}\n", PROCEDURES, CALLS));
+    return str.to_string(*b);
+}
+
+// --- Runs ---
+
+// The most elements that are missing in short call k.
+pick_most :: (k: s64) -> s64 { if k % 4 == 0 { return 40; } return 9; }
+
+// The options of build k.
+way :: (k: s64) -> [..]string {
+    if k == 0 { return kit.words("--optimize", "--verify", "--no-opt", "vectors"); }
+    if k == 1 { return kit.words("--optimize", "--verify", "--time"); }
+    return kit.words("--optimize", "--verify", "--cpu", "x86-64-v3");
+}
+
+main :: () -> s64 {
+    root := kit.root();
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(root, "build", "joyc", kit.exe_name("joyc"))));
+    count := kit.int_option(*o, "--count", 8);
+    seed := kit.int_option(*o, "--seed", 1);
+    system := kit.target_option(*o);
+    kit.rest(*o);
+    work := kit.path(root, "tests", "work", fmt.sprint("check_loops%", kit.target_suffix(system)));
+    kit.remove_tree(work);
+
+    ways := 2;
+    if str.ends_with(kit.target_name(system), "x64") { ways = 3; }
+    builds: [..]os.Command;
+    runs: [..]os.Command;
+    for i in 0..<count {
+        folder := kit.path(work, fmt.sprint("s%", seed + i));
+        kit.make_dirs(folder);
+        source := kit.path(folder, "p.joy");
+        kit.write(source, program(seed + i));
+        shorts: [SHORT * 3]string;
+        for k in 0..<SHORT {
+            shorts[k * 3] = fmt.sprint("%", below(PROCEDURES));
+            shorts[k * 3 + 1] = fmt.sprint("%", 4 + below(CALLS - 4));
+            shorts[k * 3 + 2] = fmt.sprint("%", 1 + below(pick_most(k)));
+        }
+        for k in 0..<ways {
+            exe := kit.path(folder, kit.exe_name(fmt.sprint("k%", k)));
+            w := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe);
+            for option in way(k) { array_add(*w, option); }
+            array_add(*w, source);
+            array_add(*builds, os.Command{words = w, timeout_ms = 60000});
+            array_add(*runs, os.Command{words = kit.program(exe, system), timeout_ms = 60000});
+            for j in 0..<SHORT {
+                run := kit.program(exe, system);
+                for q in 0..<3 { array_add(*run, shorts[j * 3 + q]); }
+                array_add(*runs, os.Command{words = run, timeout_ms = 60000});
+            }
+        }
+        array_add(*runs, os.Command{words = kit.words(joyc, "run", source), timeout_ms = 60000});
+    }
+    failed := 0;
+    seen := 0;
+    made := 0;
+    for one, i in os.run_processes(builds) {
+        if one.exit_code != 0 {
+            failed += 1;
+            print("FAIL % does not build with %: %\n", builds[i].words[builds[i].words.count - 1], kit.join(way(i % ways), " "), one.errors[0..<smaller(one.errors.count, 600)]);
+        }
+        for line in kit.lines(one.errors) {
+            if !str.starts_with(line, "loops: ") { continue; }
+            words := str.split(line, " ");
+            all, x := str.to_int(words[1]);
+            some, y := str.to_int(words[4]);
+            seen += all;
+            made += some;
+        }
+    }
+    if failed > 0 { return 1; }
+    results := os.run_processes(runs);
+    each := ways * (SHORT + 1) + 1;
+    stopped := 0;
+    for one, i in results {
+        k := i % each;
+        want := results[i - k];
+        what := "joy run";
+        if k < each - 1 {
+            want = results[i - k + k % (SHORT + 1)];
+            what = fmt.sprint("% %", kit.join(way(k / (SHORT + 1)), " "), kit.join(runs[i].words, " "));
+            if k % (SHORT + 1) != 0 && k < SHORT + 1 && one.exit_code != 0 { stopped += 1; }
+        }
+        if one.exit_code == want.exit_code && str.equal(one.output, want.output) && str.equal(one.errors, want.errors) && (k != 0 || one.exit_code == 0) { continue; }
+        failed += 1;
+        print("FAIL program % with %: exit %, not %, and line % differs\n%\n", seed + i / each, what, one.exit_code, want.exit_code,
+            first_difference(one.output, want.output), one.errors[0..<smaller(one.errors.count, 300)]);
+        kit.write(kit.path(work, fmt.sprint("s%", seed + i / each), fmt.sprint("k%.txt", k)), one.output);
+        kit.write(kit.path(work, fmt.sprint("s%", seed + i / each), fmt.sprint("k%.txt", k % (SHORT + 1))), want.output);
+    }
+    print("check_loops: % random programs, % of their % loops have vectors, % short calls stopped, % failed\n", count, made, seen, stopped, failed);
+    if made < count * FEWEST || stopped == 0 {
+        print("check_loops: too few of the loops say something\n");
+        return 1;
+    }
+    if failed > 0 { return 1; }
+    return 0;
+}
+
+// The number of the first line in which two texts differ.
+first_difference :: (a: string, c: string) -> s64 {
+    x := kit.lines(a);
+    y := kit.lines(c);
+    i := 0;
+    while i < x.count && i < y.count && str.equal(x[i], y[i]) { i += 1; }
+    return i + 1;
+}
+
+smaller :: (a: s64, c: s64) -> s64 { if a < c { return a; } return c; }
