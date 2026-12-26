@@ -978,12 +978,12 @@ def model_atomic(out, s=None):
                 return v - (1 << bits) if signed and v >> (bits - 1) else v
             cells = [cut(r.next()) for _ in range(3)]
             for _ in range(200):
-                op = r.below(5)
+                op = r.below(9)
                 v = cut(r.next())
                 now = cells[1]
-                if op == 0:
+                if op in (0, 5, 6):
                     out.append("load %d" % now)
-                elif op == 1:
+                elif op in (1, 7, 8):
                     cells[1] = v
                 elif op == 2:
                     out.append("swap %d" % now)

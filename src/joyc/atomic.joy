@@ -7,13 +7,19 @@
 //   add(p, v)               adds v to the value at p, and gives what was there
 //   compare_swap(p, a, v)   v to p if a is there; gives what was there
 // Each is one step for every other thread, and all threads see these steps
-// in the same order. std/atomic is made of them.
+// in the same order. A load with "_relaxed" behind the size, a store with it and
+// one with "_release" do not wait for that order. std/atomic is made of them.
+//
+// Loads and stores are instructions of the IR (ALOAD, ASTORE), the others calls.
+// So are all in joy run and in WebAssembly, where one thread runs.
 
 ATOM_LOAD :: 0;
 ATOM_STORE :: 1;
 ATOM_SWAP :: 2;
 ATOM_ADD :: 3;
 ATOM_CAS :: 4;
+ATOM_RELEASE :: 256;    // in an atom_code
+ATOM_RELAXED :: 512;
 ATOM_KIND :: 128;       // ir_fkind of an atomic procedure: this and its atom_code
 
 // Is #foreign procedure d one of the library "atomic"?
@@ -22,7 +28,8 @@ atom_is :: (d: s64) -> bool {
     return ir_dll_exact(dll, "atomic");
 }
 
-// What atomic procedure d does: 16 times its operation, and its size.
+// What atomic procedure d does: 16 times its operation, its size, and ATOM_RELEASE or
+// ATOM_RELAXED.
 // Stops for a name that is not in the list.
 atom_code :: (d: s64) -> s64 {
     dll, name := ir_foreign_names(cast(u32) d);
@@ -35,19 +42,39 @@ atom_code :: (d: s64) -> s64 {
     for op in 0..<5 {
         n := 0;
         while list[op][n] != 0 && list[op][n] == name[n] { n += 1; }
-        if list[op][n] != 0 || name[n] == 0 || name[n + 1] != 0 { continue; }
+        if list[op][n] != 0 || name[n] == 0 { continue; }
         size := cast(s64) name[n] - 48;
-        if size == 1 || size == 2 || size == 4 || size == 8 { return op * 16 + size; }
+        order := *name[n + 1];
+        if size != 1 && size != 2 && size != 4 && size != 8 { continue; }
+        if order[0] == 0 { return op * 16 + size; }
+        if op <= ATOM_STORE && same_cstr(order, "_relaxed") { return ATOM_RELAXED + op * 16 + size; }
+        if op == ATOM_STORE && same_cstr(order, "_release") { return ATOM_RELEASE + op * 16 + size; }
     }
     write_error(pkg_cat(pkg_cat("joy: error: the library \"atomic\" has no '", name), "'\n"));
     exit(EXIT_COMPILE_ERROR);
     return 0;
 }
 
+// Call e of atomic procedure d of type pt, when it is an instruction of the IR: its value,
+// and true.
+atom_call :: (e: u32, d: u32, pt: u32) -> u32, bool {
+    w := cast(*Work) context.user_data;
+    if !vec_on() || target_arch == TARGET_WASM32 { return 0, false; }
+    code := atom_code(cast(s64) d);
+    op := code >> 4 & 15;
+    if op > ATOM_STORE || !ir_args_in_order(e) { return 0, false; }
+    p := nodes[e].b;
+    a := ir_expr(p);
+    v: u32 = 0;
+    if op == ATOM_LOAD { v = ir_emit(.ALOAD, ir_ret_ty(pt), a, 0, 0); } else { v = ir_emit(.ASTORE, .NONE, a, ir_expr(nodes[p].next), 0); }
+    w.ir_ins[v].aux = cast(u16) (code & (ATOM_RELEASE | ATOM_RELAXED));
+    return v, true;
+}
+
 // Does atomic procedure d (code: its atom_code) with the arguments v for the
 // interpreter, where one thread runs at a time.
 atom_run :: (d: u32, code: s64, v: *u64) -> u64 {
-    op := code >> 4;
+    op := code >> 4 & 15;
     size := code & 15;
     if ir_ct_mode { ir_ct_host_access(d, v[0], size, op != ATOM_LOAD); }
     t := ir_int_ty(size);

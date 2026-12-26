@@ -12,6 +12,8 @@
 // What a thread did before it changes a value comes before what another does
 // after it has read that. joy build --race hears of it with rt_race_give and
 // rt_race_take (lib/runtime/runtime_race.joy).
+//
+// load and store can do less, which is faster (Order).
 
 own :: #library "atomic";       // joyc's own code, no file
 
@@ -23,6 +25,18 @@ store1 :: (p: *u8, v: u8) #foreign own "store1";
 store2 :: (p: *u8, v: u16) #foreign own "store2";
 store4 :: (p: *u8, v: u32) #foreign own "store4";
 store8 :: (p: *u8, v: u64) #foreign own "store8";
+load1_relaxed :: (p: *u8) -> u8 #foreign own "load1_relaxed";
+load2_relaxed :: (p: *u8) -> u16 #foreign own "load2_relaxed";
+load4_relaxed :: (p: *u8) -> u32 #foreign own "load4_relaxed";
+load8_relaxed :: (p: *u8) -> u64 #foreign own "load8_relaxed";
+store1_release :: (p: *u8, v: u8) #foreign own "store1_release";
+store2_release :: (p: *u8, v: u16) #foreign own "store2_release";
+store4_release :: (p: *u8, v: u32) #foreign own "store4_release";
+store8_release :: (p: *u8, v: u64) #foreign own "store8_release";
+store1_relaxed :: (p: *u8, v: u8) #foreign own "store1_relaxed";
+store2_relaxed :: (p: *u8, v: u16) #foreign own "store2_relaxed";
+store4_relaxed :: (p: *u8, v: u32) #foreign own "store4_relaxed";
+store8_relaxed :: (p: *u8, v: u64) #foreign own "store8_relaxed";
 swap1 :: (p: *u8, v: u8) -> u8 #foreign own "swap1";
 swap2 :: (p: *u8, v: u16) -> u16 #foreign own "swap2";
 swap4 :: (p: *u8, v: u32) -> u32 #foreign own "swap4";
@@ -36,8 +50,17 @@ compare_swap2 :: (p: *u8, old: u16, v: u16) -> u16 #foreign own "compare_swap2";
 compare_swap4 :: (p: *u8, old: u32, v: u32) -> u32 #foreign own "compare_swap4";
 compare_swap8 :: (p: *u8, old: u64, v: u64) -> u64 #foreign own "compare_swap8";
 
+// What a load or store does for the rest of the memory.
+//   SEQUENTIAL   all threads see all of these operations in the same order. A load or
+//                store with no order is one.
+//   ACQUIRE      only of a load: it sees what the other thread did before it stored the
+//                value with RELEASE or SEQUENTIAL.
+//   RELEASE      only of a store. A later load of another value can come before it.
+//   RELAXED      nothing: only the value itself is written or read in one step.
+Order :: enum u8 { SEQUENTIAL; ACQUIRE; RELEASE; RELAXED; }
+
 // The value at p.
-load :: (p: *$T) -> T where size_of(T) == 1 || size_of(T) == 2 || size_of(T) == 4 || size_of(T) == 8 {
+load :: (p: *$T) -> T #inline where size_of(T) == 1 || size_of(T) == 2 || size_of(T) == 4 || size_of(T) == 8 {
     v: T;
     a := cast(*u8) p;
     #if size_of(T) == 1 { (cast(*u8) *v).* = load1(a); }
@@ -48,8 +71,23 @@ load :: (p: *$T) -> T where size_of(T) == 1 || size_of(T) == 2 || size_of(T) == 
     return v;
 }
 
+// The value at p, with an order: load(*n, .RELAXED).
+load :: (p: *$T, $order: Order) -> T #inline where order != .RELEASE && (size_of(T) == 1 || size_of(T) == 2 || size_of(T) == 4 || size_of(T) == 8) {
+    #if order == .RELAXED {
+        v: T;
+        a := cast(*u8) p;
+        #if size_of(T) == 1 { (cast(*u8) *v).* = load1_relaxed(a); }
+        #if size_of(T) == 2 { (cast(*u16) *v).* = load2_relaxed(a); }
+        #if size_of(T) == 4 { (cast(*u32) *v).* = load4_relaxed(a); }
+        #if size_of(T) == 8 { (cast(*u64) *v).* = load8_relaxed(a); }
+        return v;
+    } else {
+        return load(p);
+    }
+}
+
 // Puts value at p.
-store :: (p: *$T, value: T) where size_of(T) == 1 || size_of(T) == 2 || size_of(T) == 4 || size_of(T) == 8 {
+store :: (p: *$T, value: T) #inline where size_of(T) == 1 || size_of(T) == 2 || size_of(T) == 4 || size_of(T) == 8 {
     v := value;
     a := cast(*u8) p;
     #if RACE_CHECKS == 1 { rt_race_give(a); }
@@ -57,6 +95,26 @@ store :: (p: *$T, value: T) where size_of(T) == 1 || size_of(T) == 2 || size_of(
     #if size_of(T) == 2 { store2(a, (cast(*u16) *v).*); }
     #if size_of(T) == 4 { store4(a, (cast(*u32) *v).*); }
     #if size_of(T) == 8 { store8(a, (cast(*u64) *v).*); }
+}
+
+// Puts value at p, with an order: store(*ready, true, .RELEASE).
+store :: (p: *$T, value: T, $order: Order) #inline where order != .ACQUIRE && (size_of(T) == 1 || size_of(T) == 2 || size_of(T) == 4 || size_of(T) == 8) {
+    v := value;
+    a := cast(*u8) p;
+    #if order == .SEQUENTIAL {
+        store(p, value);
+    } else #if order == .RELAXED {
+        #if size_of(T) == 1 { store1_relaxed(a, (cast(*u8) *v).*); }
+        #if size_of(T) == 2 { store2_relaxed(a, (cast(*u16) *v).*); }
+        #if size_of(T) == 4 { store4_relaxed(a, (cast(*u32) *v).*); }
+        #if size_of(T) == 8 { store8_relaxed(a, (cast(*u64) *v).*); }
+    } else {
+        #if RACE_CHECKS == 1 { rt_race_give(a); }
+        #if size_of(T) == 1 { store1_release(a, (cast(*u8) *v).*); }
+        #if size_of(T) == 2 { store2_release(a, (cast(*u16) *v).*); }
+        #if size_of(T) == 4 { store4_release(a, (cast(*u32) *v).*); }
+        #if size_of(T) == 8 { store8_release(a, (cast(*u64) *v).*); }
+    }
 }
 
 // Puts value at p, and gives what was there.

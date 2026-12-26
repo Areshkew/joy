@@ -5,6 +5,7 @@
 #load "common/common.joy";
 thread :: #import "std/thread";
 atomic :: #import "std/atomic";
+os :: #import "std/os";
 time :: #import "std/time";
 
 THREADS :: 16;
@@ -55,6 +56,77 @@ test_index :: () @test {
         for b in 0..<a { assert(jobs[a].index != jobs[b].index, "two threads with one index"); }
     }
     assert(context.thread_index == 0, "the index of main after threads");
+}
+
+// --- The order of loads and stores ---
+
+ROUNDS :: 200000;
+
+Shared :: struct {
+    ready: s64;
+    gap: [64]u8;        // the others are in another line of the cache
+    data: s64;
+    gap2: [64]u8;
+    wants: [2]bool;
+    turn: s64;
+    count: s64;         // changed only with the lock of the two flags
+    behind: s64;        // how often data was older than ready
+}
+
+write_data :: (s: *Shared) {
+    for n in 1..ROUNDS {
+        atomic.store(*s.data, n, .RELAXED);
+        atomic.store(*s.ready, n, .RELEASE);
+    }
+}
+
+read_data :: (s: *Shared) {
+    n := 0;
+    while n < ROUNDS {
+        n = atomic.load(*s.ready, .ACQUIRE);
+        if atomic.load(*s.data, .RELAXED) < n { s.behind += 1; }
+    }
+}
+
+test_release :: () @test {
+    s: Shared;
+    reader, ok := thread.start(read_data, *s);
+    writer, ok2 := thread.start(write_data, *s);
+    assert(ok && ok2, "a thread does not start");
+    thread.join(writer);
+    thread.join(reader);
+    assert(s.behind == 0, "RELEASE and ACQUIRE pass on what was stored before");
+}
+
+// A lock for two threads of loads and stores alone (Peterson). It is one only when each
+// thread's store comes before its load of the other flag, for both threads.
+Side :: struct { s: *Shared; me: s64; }
+
+count_by_flags :: (a: *Side) {
+    s := a.s;
+    for _ in 0..<ROUNDS {
+        atomic.store(*s.wants[a.me], true);
+        atomic.store(*s.turn, 1 - a.me);
+        while atomic.load(*s.wants[1 - a.me]) && atomic.load(*s.turn) != a.me { }
+        s.count += 1;
+        atomic.store(*s.wants[a.me], false, .RELEASE);
+    }
+}
+
+test_sequential :: () @test {
+    // qemu lets a load of arm64 pass a store before it on an x86-64 computer, also in a
+    // program of C.
+    text, emulated := os.get_env("JOY_TEST_EMULATED", context.temp_allocator);
+    if emulated { return; }
+    s: Shared;
+    a := Side{*s, 0};
+    b := Side{*s, 1};
+    first, ok := thread.start(count_by_flags, *a);
+    second, ok2 := thread.start(count_by_flags, *b);
+    assert(ok && ok2, "a thread does not start");
+    thread.join(first);
+    thread.join(second);
+    assert(s.count == 2 * ROUNDS, "a lock of sequential loads and stores");
 }
 
 #add_context Settings :: struct { level: s64 = 5; }
@@ -336,6 +408,8 @@ main :: () -> s64 {
     test_finished();
     test_mutex();
     test_try_lock();
+    test_release();
+    test_sequential();
     test_queue();
     test_broadcast();
     test_wait_for();

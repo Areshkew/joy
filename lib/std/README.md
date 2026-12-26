@@ -22,6 +22,7 @@ Values that several threads use with no lock. Each operation is one step for eve
 | --- | --- | --- |
 | `load` | Gives the value at an address. | `atomic.load(*n)` |
 | `store` | Puts a value at an address. | `atomic.store(*n, 1)` |
+| `Order` | What a `load` or `store` does for the rest of the memory: `SEQUENTIAL` (as with no order), `ACQUIRE` (only `load`), `RELEASE` (only `store`) or `RELAXED`. | `atomic.store(*ready, true, .RELEASE)` |
 | `swap` | Puts a value at an address and gives the old one. | `atomic.swap(*n, 1)` |
 | `add` | Adds to an integer and gives the old value. | `atomic.add(*n, 1)` |
 | `compare_swap` | Puts a value at an address if another is there. | `atomic.compare_swap(*n, 0, 1)` |
