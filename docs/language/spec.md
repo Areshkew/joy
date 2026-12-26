@@ -693,13 +693,15 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 
 **32.3** A test that leaks (31.8) fails with exit code 1 when its exit code would be 0, after its leak report; a test procedure also noted `@leaks` may leak and pass, and its report is still written. Tests: `tests/mem/run_mem.joy`
 
-## 33. joy run and joy check
+## 33. joy run, joy check and joy fmt
 
 **33.1** `joy run [--no-check <group>] <input.joy> ... [-- <word> ...]` checks the program made of the files before `--`, as `joy build` does, and runs its `#run` code. It then runs `main` in the interpreter and writes no `.exe`. `os.args()` gives the first input file, as it was given, and then the words after `--`. The program may call foreign procedures, so it may read and write files; 31.4 has the one limit. The exit code is the result of `main`. Tests: `tests/cli/check_cli.joy`
 
 **33.2** `joy run` has no limit on steps or memory, as a built program has none. A failure writes the message and stack trace of 31.2 and exits with the same code, except for a stack overflow (31.2). There is no leak report (31.8) and no check of 31.9. A compile error gives exit code 1, and a file that cannot be read gives exit code 2. Tests: `tests/cli/check_cli.joy`, `tests/joy2/trace/002_bounds.joy`
 
 **33.3** `joy check <input.joy> ...` checks the program as `joy build` does and runs its `#run` code. It writes no file, and nothing when there is no error. The program needs a `main` (E0414), except with `--dll` or `--obj` (31.5, 31.6). The exit code is 0 when there is no error, 1 when there is one, and 2 when a file cannot be read. With `--json` each error is one line on standard error: a JSON object with the keys `code`, `file`, `line`, `column` and `message`. Tests: `tests/cli/check_cli.joy`
+
+**33.4** `joy fmt <file or folder> ...` lays out source files in one way and writes the name of each file that it changes. A folder stands for the `.joy` files in it. It sets the indentation, with 4 spaces for each open block, the spaces between the tokens of a line, and at most one empty line between two others. It keeps the line ends of the writer and all comments. A new file has the same tokens as the old one, and a second run changes nothing. A file with a syntax error stays as it is, with exit code 1. `--check` changes no file, and gives exit code 1 when one would change. `--print` writes the new text to standard output. Tests: `tests/joyc/check_format.joy`
 
 ## 34. Programs on Linux
 

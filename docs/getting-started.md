@@ -577,6 +577,19 @@ PASS area_of_nothing
 
 A test fails when an `assert` in it is false, when it crashes, or when it does not give its memory back.
 
+## The layout of the source
+
+`joy fmt` gives source files one layout, so nobody has to do it by hand or talk about it:
+
+```text
+> joy fmt area.joy src
+area.joy
+```
+
+It writes the names of the files that it changed. A folder stands for the `.joy` files in it. `joy fmt` sets the indentation and the spaces inside a line, and leaves at most one empty line between two others. Where a line ends is up to you. A comment at the end of a line keeps its column when there is room.
+
+`joy fmt --check src` changes nothing and gives exit code 1 when a file has another layout, which is of use in a script. An editor can use `joy fmt --print <file>`, which writes the new text to standard output.
+
 ## A debugger
 
 `--debugger` makes a program that a debugger can show in full, with the values of its variables. Save this as `area.joy`:

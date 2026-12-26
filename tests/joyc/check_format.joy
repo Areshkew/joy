@@ -1,0 +1,195 @@
+// check_format: checks joy fmt (src/joyc/format.joy).
+//
+// - format/<name>.joy laid out must be format/<name>.out, and that must stay
+//   as it is.
+// - The sources of lib, src/joyc, tests and site must be laid out already. The
+//   files of KEEP are about odd layouts, or came from others.
+// - The same sources, with each line moved to the right, and with no spaces at
+//   the start of a line, must come back.
+// - Exit codes, --check, line ends, and files with an error.
+//
+// Usage: joy run tests/joyc/check_format.joy [-- --joyc build/joyc/joyc.exe]
+// Work files go to tests/work/check_format/.
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+
+KEEP :: "tests/work/ tests/ports/ tests/joy0/ tests/joy1/ tests/joyc/format/ tests/joyc/recovery/ tests/joyc/tree tests/editor/ tests/joy2/reject/ tests/real/";
+
+failures := 0;
+joyc: string;
+
+fail :: (what: string, detail: string) {
+    failures += 1;
+    if failures <= 20 { print("FAIL %: %\n", what, detail); }
+}
+
+main :: () -> s64 {
+    root := kit.root();
+    o := kit.options();
+    joyc = kit.option(*o, "--joyc", kit.path(root, "build", "joyc", kit.exe_name("joyc")));
+    kit.rest(*o);
+    work := kit.path(root, "tests", "work", "check_format");
+    kit.remove_tree(work);
+    kit.make_dirs(work);
+
+    folder := kit.path(root, "tests", "joyc", "format");
+    for name in kit.names(folder, ".joy") {
+        want := kit.read(kit.path(folder, fmt.sprint("%.out", name[0..<name.count - 4])));
+        check_text(name, kit.read(kit.path(folder, name)), want, work);
+        check_text(fmt.sprint("% again", name), want, want, work);
+        // The line ends of the first line are those of all.
+        check_text(fmt.sprint("% with CRLF", name), kit.replace(kit.read(kit.path(folder, name)), "\n", "\r\n"), kit.replace(want, "\n", "\r\n"), work);
+    }
+
+    files: [..]string;
+    for part in kit.words("lib", "src/joyc", "tests", "site", "editors") {
+        for p in kit.files_under(kit.path(root, part), ".joy") {
+            if !is_kept(p, root) { array_add(*files, p); }
+        }
+    }
+    check_sources(files);
+    check_moved(files, work);
+    check_command(work);
+    if failures > 0 {
+        print("check_format: % failures\n", failures);
+        return 1;
+    }
+    print("check_format: % files, all as joy fmt lays them out\n", files.count);
+    return 0;
+}
+
+is_kept :: (p: string, root: string) -> bool {
+    name := kit.replace(p[root.count + 1..<p.count], "\\", "/");
+    for k in str.split(KEEP, " ") {
+        if str.starts_with(name, k) { return true; }
+    }
+    return false;
+}
+
+// Does joy fmt make want of text?
+check_text :: (what: string, text: string, want: string, work: string) {
+    path := kit.path(work, "text.joy");
+    kit.write(path, text);
+    r := kit.run(kit.words(joyc, "fmt", "--print", path));
+    if r.exit_code != 0 {
+        fail(what, fmt.sprint("exit code %: %", r.exit_code, r.errors));
+    } else if !str.equal(r.output, want) {
+        fail(what, first_difference(r.output, want));
+    }
+}
+
+first_difference :: (got: string, want: string) -> string {
+    a := kit.lines(got);
+    b := kit.lines(want);
+    for x, i in a {
+        if i >= b.count || !str.equal(x, b[i]) {
+            other := "nothing";
+            if i < b.count { other = b[i]; }
+            return fmt.sprint("line %\n  got  %\n  want %", i + 1, x, other);
+        }
+    }
+    return fmt.sprint("% lines, want %", a.count, b.count);
+}
+
+PART :: 200;    // files for one command line, which has a limit on Windows
+
+// joy fmt --check must find nothing to do.
+check_sources :: (files: []string) {
+    k := 0;
+    while k < files.count {
+        w := kit.words(joyc, "fmt", "--check");
+        for i in k..<files.count {
+            if i == k + PART { break; }
+            array_add(*w, files[i]);
+        }
+        r := kit.run(w);
+        if r.exit_code != 0 { fail("joy fmt --check", fmt.sprint("% %", r.output, r.errors)); }
+        k += PART;
+    }
+}
+
+// Moves the lines of files, in copies, and lays them out again.
+check_moved :: (files: []string, work: string) {
+    right := kit.path(work, "right");
+    none := kit.path(work, "none");
+    kit.make_dirs(right);
+    kit.make_dirs(none);
+    originals: [..]string;
+    for p in files {
+        text := kit.read(p);
+        // Lines of a #string and of a comment stay where they are.
+        if str.find(text, "#string") >= 0 || str.find(text, "/*") >= 0 { continue; }
+        name := fmt.sprint("%.joy", originals.count);
+        array_add(*originals, p);
+        a: str.Builder;
+        b: str.Builder;
+        for line, i in str.split(text, "\n") {
+            if i > 0 {
+                str.append(*a, "\n");
+                str.append(*b, "\n");
+            }
+            if str.trim(line).count > 0 { str.append(*a, "   "); }
+            str.append(*a, line);
+            n := 0;
+            while n < line.count && line[n] == #char " " { n += 1; }
+            str.append(*b, line[n..<line.count]);
+        }
+        kit.write(kit.path(right, name), str.to_string(*a));
+        kit.write(kit.path(none, name), str.to_string(*b));
+    }
+    for d in kit.words(right, none) {
+        r := kit.run(kit.words(joyc, "fmt", d));
+        if r.exit_code != 0 { fail(d, r.errors); }
+    }
+    for p, i in originals {
+        name := fmt.sprint("%.joy", i);
+        text := kit.read(p);
+        got := kit.read(kit.path(right, name));
+        if !str.equal(got, text) { fail(fmt.sprint("% moved to the right", p), first_difference(got, text)); }
+        // What goes on with a statement has lost its place, so only the texts are compared.
+        a := kit.lines(kit.read(kit.path(none, name)));
+        b := kit.lines(text);
+        same := a.count == b.count;
+        starts := 0;
+        for x, k in a {
+            if same && !str.equal(str.trim(x), str.trim(b[k])) { same = false; }
+            if same && str.equal(x, b[k]) { starts += 1; }
+        }
+        if !same { fail(fmt.sprint("% without spaces", p), first_difference(kit.join(a, "\n"), text)); }
+        if starts * 10 < a.count * 7 { fail(fmt.sprint("% without spaces", p), fmt.sprint("% of % lines are where they were", starts, a.count)); }
+    }
+}
+
+check_command :: (work: string) {
+    dir := kit.path(work, "command");
+    kit.make_dirs(dir);
+    good := kit.path(dir, "good.joy");
+    odd := kit.path(dir, "odd_linux.joy");
+    wrong := kit.path(dir, "wrong.joy");
+    kit.write(good, "x :: 1;\n");
+    kit.write(odd, "x::1;");
+    r := kit.run(kit.words(joyc, "fmt", "--check", good));
+    if r.exit_code != 0 || r.output.count > 0 { fail("--check of a good file", r.output); }
+    r = kit.run(kit.words(joyc, "fmt", "--check", dir));
+    if r.exit_code != 1 || !str.equal(str.trim(kit.replace(r.output, "\\", "/")), kit.replace(odd, "\\", "/")) { fail("--check of a folder", r.output); }
+    if !str.equal(kit.read(odd), "x::1;") { fail("--check", "it changed the file"); }
+    r = kit.run(kit.words(joyc, "fmt", dir));
+    if r.exit_code != 0 || !str.equal(kit.read(odd), "x :: 1;\n") { fail("a folder", kit.read(odd)); }
+    r = kit.run(kit.words(joyc, "fmt", dir));
+    if r.exit_code != 0 || r.output.count > 0 { fail("a folder again", r.output); }
+    kit.write(wrong, "x::;");
+    kit.write(odd, "x::1;");
+    r = kit.run(kit.words(joyc, "fmt", dir));
+    if r.exit_code != 1 || str.find(r.errors, "wrong.joy:1:4: error E0201") < 0 { fail("a file with an error", r.errors); }
+    if !str.equal(kit.read(wrong), "x::;") || !str.equal(kit.read(odd), "x :: 1;\n") { fail("a file with an error", "it changed, or the other one did not"); }
+    r = kit.run(kit.words(joyc, "fmt", kit.path(dir, "missing.joy")));
+    if r.exit_code != 2 || str.find(r.errors, "cannot read file") < 0 { fail("a missing file", r.errors); }
+    r = kit.run(kit.words(joyc, "fmt"));
+    if r.exit_code != 2 || str.find(r.errors, "usage: ") < 0 { fail("no file", r.errors); }
+    check_text("an empty file", "", "", work);
+    check_text("only a comment", "\n\n  // a\n\n\n", "// a\n", work);
+    check_text("no line end", "/* a */", "/* a */\n", work);
+}

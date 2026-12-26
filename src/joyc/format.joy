@@ -1,0 +1,559 @@
+// format.joy: joy fmt lays out source files in one way (docs/getting-started.md).
+//
+// It decides the indentation, the spaces between the tokens of a line, and
+// the empty lines. Where a line ends is up to the writer, and so are the
+// texts of comments, #string texts and the operands in #asm blocks.
+//
+// The parser tells which '*' and '-' stand before an operand, and which '{'
+// opens a literal. So a file with a syntax error stays as it is. At the end
+// the new text is read again: it must have the same tokens as the old one,
+// and the same bytes but for spaces and line ends.
+
+FM_INDENT :: 4;
+
+// Marks of a token.
+FM_PREFIX :: 1;         // no space after it: the '-' of -x, the ']' of []T
+FM_LITERAL :: 2;        // a '{' or '}' of a literal
+FM_ASM :: 4;            // inside an #asm block
+FM_CAST :: 8;           // the ')' of a cast
+
+// An open bracket.
+FmOpen :: struct {
+    block: bool;        // of statements or declarations, not of values
+    hang: bool;         // its first value is on a new line
+    line_indent: s64;   // the indentation of the line that it is in
+    base: s64;          // a block: the indentation of its '}' and its cases
+    indent: s64;        // these two are those of the statement around it
+    column: s64;
+}
+
+// The layout of one file.
+Format :: struct {
+    text: *u8;          // the source
+    len: s64;
+    first: s64;         // its tokens: first ..< stop, with the EOF token last
+    stop: s64;
+    marks: *u8;         // for each of them
+
+    out: *u8;           // the new text
+    used: s64;
+    crlf: bool;         // a line ends with a carriage return too
+    line: s64;          // where the line that it writes starts in out
+    line_indent: s64;   // and its indentation
+    line_column: s64;   // and that of its line in the source
+    note: s64;          // the column of the comment at its end, or -1
+    note_column: s64;   // and in the source
+
+    open: *FmOpen;      // the brackets that are open, the outermost first
+    depth: s64;
+    fresh: bool;        // a statement starts at the next token
+    label: bool;        // the statement is "case ...", up to its ':'
+    indent: s64;        // the indentation of the first line of the statement
+    column: s64;        // and in the source
+}
+
+// joy fmt [--check | --print] <file or folder> ...
+main_format :: () -> s64 {
+    first := 2;
+    check := false;
+    show := false;
+    if arg_count > first {
+        check = same_cstr(arg_words[first], "--check");
+        show = same_cstr(arg_words[first], "--print");
+        if check || show { first += 1; }
+    }
+    if arg_count <= first || arg_words[first][0] == #char "-" {
+        write_error(usage_text);
+        return EXIT_FILE_ERROR;
+    }
+    lexer_init();
+    parser_init();
+    module_count = 1;
+    all_targets = true;
+    o: Out;
+    out_init(*o, STD_OUTPUT);
+    changed := 0;
+    for i in first..<arg_count {
+        paths, count := list_joy_files(arg_words[i]);
+        if count < 0 {
+            if fm_file(arg_words[i], check, show, *o) { changed += 1; }
+        }
+        for k in 0..<count {
+            if fm_file(paths[k], check, show, *o) { changed += 1; }
+        }
+    }
+    out_flush(*o);
+    if error_count > 0 || (check && changed > 0) { return EXIT_COMPILE_ERROR; }
+    return 0;
+}
+
+// Lays out the file at path, and writes it when it changes: to o with show,
+// and only its name with check. Did it change? A file with an error does not.
+fm_file :: (path: *u8, check: bool, show: bool, o: *Out) -> bool {
+    f := cast(*SrcFile) arena_alloc(*misc, size_of(SrcFile));
+    f.path = path;
+    f.full = path;
+    f.text, f.len = file_read(path);
+    if f.text == null { fail_read(path); }
+    if src_count == MAX_FILES { too_many_files(); }
+    src_files[src_count] = f;
+    src_count += 1;
+    errors := error_count;
+    node := work_main.node_count;
+    lex_file(src_count - 1);
+    parse_file(src_count - 1);
+    if error_count > errors { return false; }
+    m: Format;
+    fm_begin(*m, f);
+    for n in node..<work_main.node_count { fm_mark_node(*m, *nodes[n]); }
+    fm_write(*m);
+    if !fm_same(*m, f) {
+        write_error("joy fmt: internal error: the new text would be another program; the file stays as it is: ");
+        write_error(path);
+        write_error("\n");
+        error_count += 1;
+        return false;
+    }
+    differs := m.used != f.len || !same_bytes(m.out, f.text, f.len);
+    if show {
+        out_bytes(o, []u8{m.out, m.used});
+    } else if differs {
+        out_cstr(o, path);
+        out_cstr(o, "\n");
+        if !check && !pe_write_file(path, m.out, m.used) {
+            pe_write_file(path, f.text, f.len);
+            write_error("joy fmt: error: cannot write ");
+            write_error(path);
+            write_error("\n");
+            error_count += 1;
+        }
+    }
+    return differs;
+}
+
+// Makes m ready for file f, whose tokens are read.
+fm_begin :: (m: *Format, f: *SrcFile) {
+    m.text = f.text;
+    m.len = f.len;
+    m.first = f.first_token;
+    m.stop = f.first_token + f.token_count;
+    m.marks = arena_alloc(*misc, f.token_count + 4);
+    m.open = cast(*FmOpen) arena_alloc(*misc, (f.token_count + 1) * size_of(FmOpen));
+    m.fresh = true;
+    // Each byte gives at most itself and the start of a line; a line has no
+    // more indentation than FM_INDENT for each bracket and its own.
+    lines := 1;
+    depth := 0;
+    deepest := 0;
+    for i in 0..<f.len {
+        if f.text[i] == 10 { lines += 1; }
+        if i > 0 && f.text[i] == 10 && lines == 2 { m.crlf = f.text[i - 1] == 13; }
+    }
+    for t in m.first..<m.stop {
+        k := tk_kinds[t];
+        if k == .LBRACE || k == .LPAREN || k == .LBRACKET { depth += 1; }
+        if k == .RBRACE || k == .RPAREN || k == .RBRACKET { depth -= 1; }
+        if depth > deepest { deepest = depth; }
+    }
+    widest := (deepest + 2) * FM_INDENT + fm_widest(m) + 2;
+    m.out = arena_alloc(*misc, f.len * 2 + lines * widest + 16);
+}
+
+// The most spaces and tabs at the start of a line of the source, a tab as
+// FM_INDENT.
+fm_widest :: (m: *Format) -> s64 {
+    most := 0;
+    i := 0;
+    while i < m.len {
+        n := fm_column(m, i);
+        if n > most { most = n; }
+        while i < m.len && m.text[i] != 10 { i += 1; }
+        i += 1;
+    }
+    return most;
+}
+
+// The column of the first byte that is no space or tab in the line that starts
+// at byte i of the source.
+fm_column :: (m: *Format, i: s64) -> s64 {
+    n := 0;
+    k := i;
+    while m.text[k] == #char " " || m.text[k] == 9 {
+        if m.text[k] == 9 { n = (n / FM_INDENT + 1) * FM_INDENT; } else { n += 1; }
+        k += 1;
+    }
+    return n;
+}
+
+// --- Marks ---
+
+// Marks the tokens of node n that are not what they look like.
+fm_mark_node :: (m: *Format, n: *Node) {
+    t := cast(s64) n.tok;
+    if n.kind == .UNARY || n.kind == .T_POINTER || n.kind == .SPREAD {
+        fm_mark(m, t, FM_PREFIX);
+    } else if n.kind == .UNINIT {
+        fm_mark(m, t, FM_PREFIX);
+        fm_mark(m, t + 1, FM_PREFIX);
+    } else if n.kind == .CAST {
+        fm_mark(m, fm_close(m, t), FM_CAST);
+    } else if n.kind == .T_SLICE || n.kind == .T_ARRAY || n.kind == .T_RESIZABLE {
+        fm_mark(m, fm_close(m, t), FM_PREFIX);
+    } else if n.kind == .LITERAL {
+        while tk_kinds[t] != .LBRACE {
+            if tk_kinds[t] == .LPAREN || tk_kinds[t] == .LBRACKET { t = fm_close(m, t); }
+            t += 1;
+        }
+        fm_mark(m, t, FM_LITERAL);
+        fm_mark(m, fm_close(m, t), FM_LITERAL);
+    } else if n.kind == .ASM {
+        while tk_kinds[t] != .LBRACE { t += 1; }
+        for i in t + 1..<fm_close(m, t) { fm_mark(m, i, FM_ASM); }
+    } else if n.kind == .S_FOR && (n.flags & F_FOR_PTR) != 0 {
+        while tk_kinds[t] != .STAR { t += 1; }
+        fm_mark(m, t, FM_PREFIX);
+    }
+}
+
+// Gives token t the mark.
+fm_mark :: (m: *Format, t: s64, mark: u8) { m.marks[t - m.first] = m.marks[t - m.first] | mark; }
+
+// Does token t have the mark?
+fm_has :: (m: *Format, t: s64, mark: u8) -> bool { return (m.marks[t - m.first] & mark) != 0; }
+
+// The token that closes the bracket at token t.
+fm_close :: (m: *Format, t: s64) -> s64 {
+    depth := 0;
+    for i in t..<m.stop {
+        k := tk_kinds[i];
+        if k == .LBRACE || k == .LPAREN || k == .LBRACKET { depth += 1; }
+        if k == .RBRACE || k == .RPAREN || k == .RBRACKET {
+            depth -= 1;
+            if depth == 0 { return i; }
+        }
+    }
+    return m.stop - 1;
+}
+
+// --- The new text ---
+
+// Writes all tokens, with the comments between them.
+fm_write :: (m: *Format) {
+    end := 0;           // of what is written, in the source
+    for t in m.first..<m.stop {
+        start := cast(s64) tokens[t].start;
+        last := t == m.stop - 1;
+        if last { start = m.len; }
+        lines := 0;     // line ends since what was written
+        i := end;
+        while i < start {
+            c := m.text[i];
+            if c != #char "/" {
+                if c == 10 { lines += 1; }
+                i += 1;
+                continue;
+            }
+            stop := fm_comment_end(m, i);
+            fm_comment(m, t, end, i, stop, lines);
+            lines = 0;
+            end = stop;
+            i = stop;
+        }
+        if last { break; }
+        if lines > 0 || t == m.first {
+            fm_line(m, lines, start, fm_token_indent(m, t, start));
+        } else if fm_space(m, t, end, start) {
+            fm_byte(m, #char " ");
+        }
+        end = start + fm_token_size(m, t);
+        fm_bytes(m, start, end);
+        fm_after(m, t);
+    }
+    if m.used > 0 { fm_line_end(m); }
+}
+
+// The end of the comment at byte i of the source.
+fm_comment_end :: (m: *Format, i: s64) -> s64 {
+    k := i;
+    if m.text[i + 1] == #char "/" {
+        while k < m.len && m.text[k] != 10 { k += 1; }
+        while m.text[k - 1] == 13 || m.text[k - 1] == #char " " || m.text[k - 1] == 9 { k -= 1; }
+        return k;
+    }
+    depth := 0;
+    while true {
+        if m.text[k] == #char "/" && m.text[k + 1] == #char "*" {
+            depth += 1;
+            k += 2;
+        } else if m.text[k] == #char "*" && m.text[k + 1] == #char "/" {
+            depth -= 1;
+            k += 2;
+            if depth == 0 { return k; }
+        } else {
+            k += 1;
+        }
+    }
+    return k;
+}
+
+// Writes the comment from start to stop, which is before token t. end is the end
+// of what is before it, lines the number of line ends between the two.
+fm_comment :: (m: *Format, t: s64, end: s64, start: s64, stop: s64, lines: s64) {
+    if lines > 0 || m.used == 0 {
+        column := fm_column(m, fm_line_start(m, start));
+        note := m.note;
+        indent := fm_comment_indent(m, t, start, lines);
+        fm_line(m, lines, start, indent);
+        if note >= 0 && indent == note {
+            m.note = note;
+            m.note_column = column;
+        }
+    } else {
+        // In a line of code it stays in its column, if there is room.
+        gap := 1;
+        width := fm_width(m.out, m.line, m.used);
+        from := fm_width(m.text, fm_line_start(m, start), start);
+        if m.text[start + 1] == #char "/" { gap = from - m.line_column - (width - m.line_indent); }
+        if gap < 1 { gap = 1; }
+        m.note = width + gap;
+        m.note_column = from;
+        for i in 0..<gap { fm_byte(m, #char " "); }
+    }
+    fm_bytes(m, start, stop);
+}
+
+// How many columns the bytes from ..< to of p take: a character of several bytes
+// is one, a tab FM_INDENT.
+fm_width :: (p: *u8, from: s64, to: s64) -> s64 {
+    n := 0;
+    for i in from..<to {
+        if p[i] == 9 { n = (n / FM_INDENT + 1) * FM_INDENT; } else if (p[i] & 0xC0) != 0x80 { n += 1; }
+    }
+    return n;
+}
+
+// Where the line of byte i of the source starts.
+fm_line_start :: (m: *Format, i: s64) -> s64 {
+    k := i;
+    while k > 0 && m.text[k - 1] != 10 { k -= 1; }
+    return k;
+}
+
+// Ends the line, with one empty line if there were some, and starts the next one
+// with indent spaces. It is for byte start of the source.
+fm_line :: (m: *Format, lines: s64, start: s64, indent: s64) {
+    if m.used > 0 {
+        fm_line_end(m);
+        if lines > 1 { fm_line_end(m); }
+    }
+    m.line = m.used;
+    m.note = -1;
+    m.line_indent = indent;
+    m.line_column = fm_column(m, fm_line_start(m, start));
+    for i in 0..<indent { fm_byte(m, #char " "); }
+}
+
+// Writes a line end.
+fm_line_end :: (m: *Format) {
+    if m.crlf { fm_byte(m, 13); }
+    fm_byte(m, 10);
+}
+
+// Writes byte c.
+fm_byte :: (m: *Format, c: u8) {
+    m.out[m.used] = c;
+    m.used += 1;
+}
+
+// Writes the bytes from ..< to of the source.
+fm_bytes :: (m: *Format, from: s64, to: s64) {
+    for i in from..<to { fm_byte(m, m.text[i]); }
+}
+
+// The size of token t in the source.
+fm_token_size :: (m: *Format, t: s64) -> s64 {
+    start := cast(s64) tokens[t].start;
+    if tk_kinds[t] != .STRING || m.text[start] != #char "#" { return token_text(t).count; }
+    // A #string goes up to its end name: back over what is before the next token.
+    stop := cast(s64) tokens[t + 1].start;
+    if t + 1 == m.stop - 1 { stop = m.len; }
+    word := token_text(t);
+    n := 0;
+    while char_class[word[word.count - 1 - n]] != 0 { n += 1; }
+    i := start + word.count;
+    while true {
+        while m.text[i] != 10 { i += 1; }
+        i += 1;
+        while m.text[i] == #char " " || m.text[i] == 9 { i += 1; }
+        if same_bytes(*m.text[i], *word.data[word.count - n], n) && char_class[m.text[i + n]] == 0 { break; }
+        if i >= stop { break; }
+    }
+    return i + n - start;
+}
+
+// --- Indentation ---
+
+// The indentation of token t, the first one of a line; it is at byte start of
+// the source. Notes where a statement starts.
+fm_token_indent :: (m: *Format, t: s64, start: s64) -> s64 {
+    k := tk_kinds[t];
+    column := fm_column(m, fm_line_start(m, start));
+    top := *m.open[m.depth];
+    if k == .RBRACE || k == .RPAREN || k == .RBRACKET {
+        if top.block { return top.base; }
+        return top.line_indent;
+    }
+    if m.fresh {
+        indent := fm_content(m);
+        if k == .CASE { indent = top.base; }
+        if fm_has(m, t, FM_ASM) && k == .NAME && tk_kinds[t + 1] == .COLON && fm_breaks(m, t + 1) { indent = top.base; }
+        m.indent = indent;
+        m.column = column;
+        return indent;
+    }
+    if k == .ASM || k == .SEMI || (k == .LBRACE && !fm_has(m, t, FM_LITERAL)) { return m.indent; }
+    return fm_go_on(m, column);
+}
+
+// The indentation of what goes on with a statement, and is at column of the source.
+fm_go_on :: (m: *Format, column: s64) -> s64 {
+    top := *m.open[m.depth];
+    if m.depth > 0 && !top.block && top.hang { return top.line_indent + FM_INDENT; }
+    more := column - m.column;
+    if more < FM_INDENT { more = FM_INDENT; }
+    return m.indent + more;
+}
+
+// The indentation of the statements in the innermost bracket.
+fm_content :: (m: *Format) -> s64 {
+    if m.depth == 0 { return 0; }
+    return m.open[m.depth].base + FM_INDENT;
+}
+
+// The indentation of a comment at byte start of the source, which is alone in
+// its line. t is the token after it, lines the number of line ends before it.
+fm_comment_indent :: (m: *Format, t: s64, start: s64, lines: s64) -> s64 {
+    column := fm_column(m, fm_line_start(m, start));
+    // One below the comment at the end of a line goes on with that.
+    if lines == 1 && m.note >= 0 && column == m.note_column { return m.note; }
+    if !m.fresh { return fm_go_on(m, column); }
+    // One in the column of the next case is about that one.
+    if tk_kinds[t] == .CASE && m.depth > 0 && column == fm_column(m, fm_line_start(m, cast(s64) tokens[t].start)) {
+        return m.open[m.depth].base;
+    }
+    return fm_content(m);
+}
+
+// Is there a line end after token t?
+fm_breaks :: (m: *Format, t: s64) -> bool {
+    for i in cast(s64) tokens[t].start..<cast(s64) tokens[t + 1].start {
+        if m.text[i] == 10 { return true; }
+    }
+    return false;
+}
+
+// Follows the brackets and statements over token t, which is written now.
+fm_after :: (m: *Format, t: s64) {
+    k := tk_kinds[t];
+    if m.fresh && k != .RBRACE {
+        m.fresh = false;
+        m.label = k == .CASE;
+    }
+    if k == .LBRACE || k == .LPAREN || k == .LBRACKET {
+        // A block in the arguments of a call belongs to its line, any other
+        // one to its statement.
+        in_values := m.depth > 0 && !m.open[m.depth].block;
+        m.depth += 1;
+        x := *m.open[m.depth];
+        x.block = k == .LBRACE && !fm_has(m, t, FM_LITERAL);
+        x.hang = fm_breaks(m, t);
+        x.line_indent = m.line_indent;
+        x.base = m.indent;
+        if in_values { x.base = m.line_indent; }
+        x.indent = m.indent;
+        x.column = m.column;
+        if x.block { m.fresh = true; }
+    } else if k == .RBRACE || k == .RPAREN || k == .RBRACKET {
+        x := *m.open[m.depth];
+        m.depth -= 1;
+        m.indent = x.indent;
+        m.column = x.column;
+        m.fresh = x.block && (m.depth == 0 || m.open[m.depth].block);
+        m.label = false;
+    } else if k == .SEMI || k == .PRIVATE || k == .ALL_CASES {
+        m.fresh = true;
+    } else if k == .COLON && (m.label || fm_has(m, t, FM_ASM)) && (m.depth == 0 || m.open[m.depth].block) {
+        m.fresh = m.label || fm_breaks(m, t);
+        m.label = false;
+    }
+}
+
+// --- Spaces ---
+
+// Is there a space before token t, in the same line as the one before it, which
+// ends at byte end of the source? t starts at byte start.
+fm_space :: (m: *Format, t: s64, end: s64, start: s64) -> bool {
+    if t == m.first { return false; }
+    a := tk_kinds[t - 1];
+    b := tk_kinds[t];
+    if b == .SEMI || b == .COMMA || b == .RPAREN || b == .RBRACKET || b == .COLON || b == .DEREF { return false; }
+    if fm_has(m, t, FM_ASM) && fm_has(m, t - 1, FM_ASM) { return start > end; }
+    if fm_has(m, t - 1, FM_PREFIX) || a == .LPAREN || a == .LBRACKET || a == .DOLLAR || a == .AT || a == .DOT { return false; }
+    if fm_has(m, t, FM_LITERAL) { return false; }
+    if fm_has(m, t - 1, FM_LITERAL) && a == .LBRACE { return false; }
+    if a == .RANGE || a == .RANGE_EX { return false; }
+    operand := a == .NAME || a == .INT || a == .FLOAT || a == .STRING || a == .RPAREN || a == .RBRACKET || a == .DEREF ||
+            (a == .RBRACE && fm_has(m, t - 1, FM_LITERAL));
+    if b == .RANGE || b == .RANGE_EX || b == .DOT { return !operand; }
+    if b == .LBRACKET && a == .NAME && tk_kinds[t + 1] == .RBRACKET { return true; }        // operator []
+    if b == .LPAREN && a == .STRING { return true; }
+    if b == .LPAREN || b == .LBRACKET {
+        call := a == .CAST || a == .CAST_CHECKED || a == .SIZE_OF || a == .TYPE_OF || a == .ALIGN_OF || a == .ALIGN;
+        return !(operand || call) || fm_has(m, t - 1, FM_CAST);
+    }
+    return true;
+}
+
+// --- The check ---
+
+// Has the new text the bytes of file f but for spaces and line ends, and
+// the same tokens?
+fm_same :: (m: *Format, f: *SrcFile) -> bool {
+    i := 0;
+    k := 0;
+    while true {
+        while i < f.len && fm_blank(f.text[i]) { i += 1; }
+        while k < m.used && fm_blank(m.out[k]) { k += 1; }
+        if i == f.len || k == m.used { break; }
+        if f.text[i] != m.out[k] { return false; }
+        i += 1;
+        k += 1;
+    }
+    if i != f.len || k != m.used { return false; }
+    w := cast(*Work) context.user_data;
+    from := w.tk_count;
+    lex_text(m.out, m.used, 0, m.used);
+    if w.tk_count - 3 - from != f.token_count { return false; }
+    for n in 0..<f.token_count {
+        a := m.first + n;
+        b := from + n;
+        kind := tk_kinds[a];
+        if kind != tk_kinds[b] { return false; }
+        if kind == .NAME && !fm_same_name(*m.text[cast(s64) tokens[a].start], *m.out[cast(s64) tokens[b].start]) { return false; }
+        if kind == .INT && int_values[tokens[a].val] != int_values[tokens[b].val] { return false; }
+        if kind == .FLOAT && tokens[a].val != tokens[b].val { return false; }
+        if kind == .STRING && !same_text([]u8{strings[tokens[a].val].data, strings[tokens[a].val].len}, []u8{strings[tokens[b].val].data, strings[tokens[b].val].len}) { return false; }
+    }
+    return true;
+}
+
+// Is there the same name at a and at b? The parser gives the name before the sign of an
+// operator another index, so it cannot tell.
+fm_same_name :: (a: *u8, b: *u8) -> bool {
+    n := 0;
+    while a[n] == b[n] && char_class[a[n]] != 0 { n += 1; }
+    return char_class[a[n]] == 0 && char_class[b[n]] == 0;
+}
+
+// Is c a space, a tab or a part of a line end?
+fm_blank :: (c: u8) -> bool { return c == #char " " || c == 9 || c == 10 || c == 13; }
