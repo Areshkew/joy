@@ -781,6 +781,7 @@ IR_CAST_FAIL :: 0x40000000;
 IR_FRAME_FAIL :: 0x20000000;    // a returned pointer into the frame (ir_frame_check)
 IR_MEMBER_FAIL :: 0x10000000;   // an enum union holds another member (ir_member_check)
 IR_OVER_FAIL :: 0x08000000;     // integer overflow (ir_over)
+IR_ALIAS_FAIL :: 0x80000000;    // a parameter with #no_alias overlaps (ir_apart_check)
 IR_FAIL_TOKEN :: 0x07FFFFFF;    // the token
 
 // What the check at pos, a token with one of these flags or none, says when
@@ -792,6 +793,7 @@ ir_fail_text :: (pos: s64) -> *u8 {
     if kind == 2 { return "return of a pointer into the frame"; }
     if kind == 3 { return "the enum union holds another member"; }
     if kind == 4 { return "integer overflow"; }
+    if kind == 5 { return "a #no_alias parameter overlaps another"; }
     return "bounds check failed";
 }
 
@@ -801,6 +803,7 @@ ir_fail_kind :: (pos: s64) -> s64 {
     if (pos & IR_FRAME_FAIL) != 0 { return 2; }
     if (pos & IR_MEMBER_FAIL) != 0 { return 3; }
     if (pos & IR_OVER_FAIL) != 0 { return 4; }
+    if (pos & IR_ALIAS_FAIL) != 0 { return 5; }
     return 0;
 }
 
@@ -2128,6 +2131,7 @@ ir_params :: (n: u32, first: u32) {
         }
         pv: u32 = 0;
         pv, index = ir_value_param(pt, t, index);
+        if ck_flag(p, F_NO_ALIAS) && w.ir_ins[pv].op == .PARAM { w.ir_ins[pv].b = 1; }
         if is_aggregate(t) && !ir_in_reg(t) {
             w.ir_decl_mem[pd] = w.ir_decl_mem[pd] | IR_IN_MEMORY;
             w.ir_decl_val[pd] = pv;   // the caller's copy
@@ -2143,6 +2147,53 @@ ir_params :: (n: u32, first: u32) {
         if dbg_vars { ir_describe(pd); }
         p = nodes[p].next;
     }
+}
+
+// The checks of the parameters of procedure node n with #no_alias, in a debug build: the
+// memory of each is apart from that of every other pointer, slice and [..]T.
+ir_apart_checks :: (n: u32) {
+    w := cast(*Work) context.user_data;
+    if !dbg_on && !ir_ct_mode && !ir_run_mode { return; }
+    p := nodes[n].a;
+    while p != 0 {
+        q := nodes[n].a;
+        while ck_flag(p, F_NO_ALIAS) && q != 0 {
+            kind := TyKind.NONE;
+            if q != p && !ck_flag(q, F_CT_PARAM) { kind = ty_table[ck_decls[node_ref[q]].ty].kind; }
+            if kind == .POINTER || kind == .SLICE || kind == .RESIZABLE { ir_apart_check(p, q); }
+            q = nodes[q].next;
+        }
+        p = nodes[p].next;
+    }
+}
+
+// The address of the memory that parameter p leads to, as a number, and its size.
+ir_param_memory :: (p: u32) -> u32, u32 {
+    w := cast(*Work) context.user_data;
+    d := node_ref[p];
+    t := *ty_table[ck_decls[d].ty];
+    size := ir_const(.I64, cast(u64) ty_table[t.elem].size);
+    place := w.ir_decl_val[d];
+    if t.kind != .POINTER {
+        count := ir_load(.I64, ir_ptr_add(place, 8));
+        return ir_emit(.BITS, .I64, ir_load(.PTR, place), 0, 0), ir_emit2(.MUL, .I64, count, size);
+    }
+    v: u32 = 0;
+    if (w.ir_decl_mem[d] & IR_IN_MEMORY) != 0 { v = ir_load(.PTR, place); } else { v = ir_get(place); }
+    return ir_emit(.BITS, .I64, v, 0, 0), size;
+}
+
+// Goes to the fail block when the memory of parameters p and q overlaps. No memory
+// overlaps with null or with nothing.
+ir_apart_check :: (p: u32, q: u32) {
+    a, m := ir_param_memory(p);
+    b, n := ir_param_memory(q);
+    zero := ir_const(.I64, 0);
+    far := ir_emit2(.SUB, .I64, b, a);
+    ok := ir_emit2(.AND, .I8, ir_emit2(.GEU, .I8, far, m), ir_emit2(.GEU, .I8, ir_emit2(.SUB, .I64, a, b), n));
+    ok = ir_emit2(.OR, .I8, ok, ir_emit2(.EQ, .I8, ir_emit2(.MUL, .I64, m, n), zero));
+    ok = ir_emit2(.OR, .I8, ok, ir_emit2(.OR, .I8, ir_emit2(.EQ, .I8, a, zero), ir_emit2(.EQ, .I8, b, zero)));
+    ir_bounds(ok, ck_tok(p) | IR_ALIAS_FAIL);
 }
 
 // Builds the IR of procedure declaration node n (a D_PROC with a body).
@@ -2182,6 +2233,7 @@ ir_build_proc :: (n: u32) {
     } else {
         if dbg_vars { dbg_enter(nodes[n].c); }
         ir_params(n, index);
+        ir_apart_checks(n);
         if out_kind != OUT_EXE && ck_flag(n, F_EXPORT) { ir_lazy_init(); }
         ir_block(nodes[n].c);
         if w.ir_cur != 0 { ir_return(0); }

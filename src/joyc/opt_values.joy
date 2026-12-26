@@ -136,23 +136,53 @@ va_split :: (p: u32) -> u32, s64 {
 }
 
 // The value that address p was made from: a frame object, a global, a string, or
-// any other address.
+// any other address. For the elements of a slice with #no_alias, that is the parameter,
+// as each read of its data address is another value.
 va_origin :: (p: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    v := va_base_of(p);
+    if w.ir_ins[v].op == .LOAD && w.ir_ins[v].ty == .PTR {
+        from := ir_find(w.ir_ins[v].a);
+        if va_is_list(from) { return from; }
+    }
+    return v;
+}
+
+// Address p without what is added to it.
+va_base_of :: (p: u32) -> u32 {
     w := cast(*Work) context.user_data;
     v := ir_find(p);
     while w.ir_ins[v].op == .ADD && w.ir_ins[v].ty == .PTR { v = ir_find(w.ir_ins[v].a); }
     return v;
 }
 
+// Is v the address of a parameter that is a slice with #no_alias (ir_params)?
+va_is_list :: (v: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[v];
+    return x.op == .PARAM && x.b == 1 && x.c != 0;
+}
+
+// The operand of instruction x that is such a slice when x gets the data address out of it
+// in another way than by a read of that address, or 0.
+va_takes_data :: (x: *IrIns) -> u32 {
+    if x.op == .COPY && va_is_list(va_base_of(x.b)) { return x.b; }
+    if x.op != .LOAD || x.ty == .PTR { return 0; }
+    v, offset := va_split(x.a);
+    if va_is_list(v) && offset != 8 { return x.a; }
+    return 0;
+}
+
 // va_private: 1 for each frame object whose address is only used to read and
-// write it. Then no other address leads to it.
+// write it. Then no other address leads to it. So it is with the memory of a parameter
+// with #no_alias.
 va_find_private :: () {
     w := cast(*Work) context.user_data;
     w.va_known = w.ir_nins;
     w.va_private = ir_tmp_alloc(w.va_known);
     i := w.ir_blocks[1].first;
     while i != 0 {
-        if w.ir_ins[i].op == .ALLOC && w.ir_ins[i].aux == 0 { w.va_private[i] = 1; }
+        if w.ir_ins[i].op == .ALLOC && w.ir_ins[i].aux == 0 || w.ir_ins[i].op == .PARAM && w.ir_ins[i].b == 1 { w.va_private[i] = 1; }
         i = ir_next(i);
     }
     for k in 0..<w.ir_rpo_count {
@@ -170,6 +200,7 @@ va_find_private :: () {
             if (u & 1) != 0 && !known { va_goes_out(x.a); }
             if (u & 2) != 0 && x.op != .COPY { va_goes_out(x.b); }
             if (u & 4) != 0 { va_goes_out(x.c); }
+            va_goes_out(va_takes_data(x));
             if x.op == .CALL || x.op == .CALLI {
                 for j in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c { va_goes_out(w.ir_args[j]); }
             }
