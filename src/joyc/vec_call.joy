@@ -49,8 +49,7 @@ vec_call :: (e: u32, d: u32) -> u32, bool {
     signed := is_float(elem) || ty_table[elem].signed;
     if call == .BITS_AS || call == .ABS && !signed { return vec_same(a), true; }
     if call == .MASK_BITS { return ir_emit(.ZEXT, .I64, vec_mask_bits(t, a), 0, 0), true; }
-    if call == .ANY { return tg_vec_any(t, vec_halves(.OR, t, a)), true; }
-    if call == .ALL { return tg_vec_all(t, vec_halves(.AND, t, a)), true; }
+    if call == .ANY || call == .ALL { return vec_any_all(t, a, call == .ALL), true; }
     if call == .SUM { return vec_sum(t, vec_halves(.ADD, t, a)), true; }
     if call == .SHUFFLE {
         places: [32]u8;
@@ -96,43 +95,60 @@ vec_call_parts :: (op: VecOp, t: IrTy, a: u32, b: u32) -> u32 {
     rt := node_type[last];
     if vec_in_reg(rt) { return tg_vec_do(op, t, x, y); }
     r := vec_temp(rt);
-    for k in 0..<2 {
+    part := vec_start(rt);
+    if part == .V256 && vec_in_reg(node_type[a]) { x = vec_two_by(.BOTH, .I64, x, x, 1); }
+    k := 0;
+    while k < 32 {
         x1 := x;
-        if !vec_in_reg(node_type[a]) { x1 = ir_load(.V128, ir_ptr_add(x, 16 * k)); }
+        if !vec_in_reg(node_type[a]) { x1 = ir_load(part, ir_ptr_add(x, k)); }
         y1: u32 = 0;
-        if b != 0 { y1 = ir_load(.V128, ir_ptr_add(y, 16 * k)); }
-        ir_store(ir_ptr_add(r, 16 * k), tg_vec_do(op, t, x1, y1));
+        if b != 0 { y1 = ir_load(part, ir_ptr_add(y, k)); }
+        ir_store(ir_ptr_add(r, k), tg_vec_do(op, t, x1, y1));
+        k += ir_size_of_ty(part);
     }
+    vec_stop();
     return r;
+}
+
+// Is the top bit of an element, of type t, of expression a set, or with all of each?
+vec_any_all :: (t: IrTy, a: u32, all: bool) -> u32 {
+    if vec_whole(node_type[a]) && t != .I16 {
+        x := ir_load(.V256, vec_operand(a));
+        if all { return vec_mask_all(t, x, 32); }
+        return vec_mask_any(t, x);
+    }
+    if all { return tg_vec_all(t, vec_halves(.AND, t, a)); }
+    return tg_vec_any(t, vec_halves(.OR, t, a));
 }
 
 // The vector of expression a, or op of its two halves when it has 32 bytes.
 vec_halves :: (op: VecOp, t: IrTy, a: u32) -> u32 {
     x := vec_operand(a);
     if vec_in_reg(node_type[a]) { return x; }
-    return vec_two(op, t, ir_load(.V128, x), ir_load(.V128, ir_ptr_add(x, 16)));
+    return vec_two(op, t, vec_half(x, 0), vec_half(x, 1));
 }
 
 // The top bits of the elements, of type t, of expression a, as an I32.
 vec_mask_bits :: (t: IrTy, a: u32) -> u32 {
     x := vec_operand(a);
     if vec_in_reg(node_type[a]) { return tg_vec_mask(t, x); }
-    low := tg_vec_mask(t, ir_load(.V128, x));
-    high := tg_vec_mask(t, ir_load(.V128, ir_ptr_add(x, 16)));
+    if vec_whole(node_type[a]) && t != .I16 { return tg_vec_mask(t, ir_load(.V256, x)); }
+    low := tg_vec_mask(t, vec_half(x, 0));
+    high := tg_vec_mask(t, vec_half(x, 1));
     return ir_emit2(.OR, .I32, low, ir_emit2(.SHL, .I32, high, ir_const(.I32, cast(u64) (16 / ir_size_of_ty(t)))));
 }
 
 // Is a top bit of x set, or are they all, by the bits that tg_vec_mask gives?
 vec_mask_any :: (t: IrTy, x: u32) -> u32 { return ir_emit2(.NE, .I8, tg_vec_mask(t, x), ir_const(.I32, 0)); }
 
-// The same for all of them.
-vec_mask_all :: (t: IrTy, x: u32) -> u32 {
-    every := (cast(u64) 1 << cast(u64) (16 / ir_size_of_ty(t))) - 1;
+// The same for all of them, in a vector of size bytes.
+vec_mask_all :: (t: IrTy, x: u32, size: s64) -> u32 {
+    every := (cast(u64) 1 << cast(u64) (size / ir_size_of_ty(t))) - 1;
     return ir_emit2(.EQ, .I8, tg_vec_mask(t, x), ir_const(.I32, every));
 }
 
 // The upper 8 bytes of x in the lower half; the other half can be anything.
-vec_upper :: (x: u32) -> u32 { return vec_one(.TO, .F64, tg_vec_get(.F64, x, 1), 0); }
+vec_upper :: (x: u32) -> u32 { return vec_number(.F64, tg_vec_get(.F64, x, 1)); }
 
 // The sum of the elements of x, of type t: the upper half is added to the lower one until
 // one is left.
@@ -181,14 +197,35 @@ vec_shuffle_call :: (a: u32, b: u32, p: *u8) -> u32 {
     x := vec_first(a, b);
     y := vec_operand(b);
     if vec_in_reg(t) { return vec_shuffle(x, y, size, p); }
+    r := vec_temp(t);
+    if vec_whole(t) && vec_shuffle_whole(r, x, y, size, p) { return r; }
     from: [4]u32;
     for k in 0..<2 {
-        from[k] = ir_load(.V128, ir_ptr_add(x, 16 * k));
-        from[k + 2] = ir_load(.V128, ir_ptr_add(y, 16 * k));
+        from[k] = vec_half(x, k);
+        from[k + 2] = vec_half(y, k);
     }
-    r := vec_temp(t);
-    for k in 0..<2 { ir_store(ir_ptr_add(r, 16 * k), vec_shuffle_four(*from[0], size, *p[k * (16 / size)])); }
+    low := vec_shuffle_four(*from[0], size, p);
+    vec_put_halves(r, low, vec_shuffle_four(*from[0], size, *p[16 / size]));
     return r;
+}
+
+// The same with V256 values from addresses x and y to r, when each half takes the same places
+// from the halves with its own number. False when it does not.
+vec_shuffle_whole :: (r: u32, x: u32, y: u32, size: s64, p: *u8) -> bool {
+    n := 16 / size;
+    q: [16]u8;
+    for k in 0..<2 * n {
+        half := cast(s64) p[k] / n;
+        if half % 2 != k / n { return false; }
+        place := cast(s64) p[k] % n + half / 2 * n;
+        if k < n { q[k] = cast(u8) place; } else if cast(s64) q[k - n] != place { return false; }
+    }
+    w := cast(*Work) context.user_data;
+    w.x64_wide = true;
+    w.vec_ty = .V256;
+    ir_store(r, vec_shuffle(ir_load(.V256, x), ir_load(.V256, y), size, *q[0]));
+    vec_stop();
+    return true;
 }
 
 // The V128 of the elements at the places p of the four V128 from, one behind the other.

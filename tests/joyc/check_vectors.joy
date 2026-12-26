@@ -1,0 +1,404 @@
+// check_vectors: random programs with vectors do the same in every way to run them
+// (docs/language/spec.md, section 39).
+//
+// Each program has ten parts. A part has vectors of three random types, many of 32
+// bytes. Its procedures take and return them, and use every operator, the literals, the
+// casts, the elements and what std/simd has. They have more vectors at the same time
+// than there are registers, loops in which variables change places, and floats next to
+// the vectors. joy run works on plain numbers, without the instructions for vectors, so
+// it says what is right.
+//
+// Usage: joy run tests/joyc/check_vectors.joy [-- [--joyc <exe>] [--target <name>] [--count N] [--seed S]]
+// Work files go to tests/work/check_vectors/, check_vectors-linux/ and so on.
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+random :: #import "std/random";
+
+PARTS :: 10;
+TYPES :: 3;
+PROCEDURES :: 4;
+S64 :: -1;              // in place of the index of a vector type: a parameter that is a number
+
+// A vector type of the program.
+Vector :: struct { elem: string; size: s64; count: s64; float: bool; unsigned: bool; }
+
+Variable :: struct { name: string; t: s64; }
+
+Procedure :: struct { takes: [10]s64; count: s64; gives: s64; }
+
+r: random.Random;
+b: str.Builder;
+types: [TYPES]Vector;
+variables: [..]Variable;    // the vectors that an expression can use, the parameters first
+fixed: s64;                 // how many of them are parameters, which cannot change
+numbers: [..]string;        // the numbers that it can use
+procedures: [..]Procedure;  // those of the part that is being made
+part: s64;
+
+chance :: (percent: s64) -> bool { return random.below(*r, 100) < percent; }
+below :: (n: s64) -> s64 { return random.below(*r, n); }
+pick :: (list: ..string) -> string { return random.choice(*r, list); }
+out :: (text: string) { str.append(*b, text); }
+
+// --- Types ---
+
+make_types :: () {
+    elems := kit.words("s8", "u8", "s16", "u16", "s32", "u32", "s64", "u64", "f32", "f64");
+    sizes := kit.words("1", "1", "2", "2", "4", "4", "8", "8", "4", "8");
+    cast_to := chance(60);      // has the last type as many elements as the first, of another size?
+    for k in 0..<TYPES {
+        for try in 0..<40 {
+            i := below(elems.count);
+            size, ok := str.to_int(sizes[i]);
+            all := 16;
+            if chance(45) { all = 32; }
+            types[k] = Vector{elem = elems[i], size = size, count = all / size, float = i >= 8, unsigned = i % 2 == 1 && i < 8};
+            if k < 2 || !cast_to || types[k].count == types[0].count && size != types[0].size { break; }
+        }
+    }
+}
+
+name_of :: (elem: string, count: s64) -> string { return fmt.sprint("#vector [%]%", count, elem); }
+type_name :: (t: s64) -> string {
+    if t == S64 { return "s64"; }
+    return name_of(types[t].elem, types[t].count);
+}
+
+// A type with as many elements as t, of the same size when same: t itself or another one.
+like :: (t: s64, same: bool) -> s64 {
+    for try in 0..<6 {
+        k := below(TYPES);
+        if types[k].count == types[t].count && (!same || types[k].size == types[t].size) { return k; }
+    }
+    return t;
+}
+
+// --- Expressions ---
+
+literal :: (t: s64) -> string {
+    if chance(30) { return fmt.sprint("cast(%) %", type_name(t), number(t)); }
+    list: str.Builder;
+    for k in 0..<types[t].count {
+        if k > 0 { str.append(*list, ", "); }
+        str.append(*list, number(t));
+    }
+    return fmt.sprint("%{%}", type_name(t), str.to_string(*list));
+}
+
+number :: (t: s64) -> string {
+    if types[t].float { return fmt.sprint("%.5", below(60)); }
+    return fmt.sprint("%", below(100));
+}
+
+// The name of a variable of type t; false when there is none, or it was not found.
+variable_of :: (t: s64) -> string, bool {
+    for try in 0..<20 {
+        v := random.choice(*r, variables);
+        if v.t == t { return v.name, true; }
+    }
+    return "", false;
+}
+
+leaf :: (t: s64) -> string {
+    name, ok := variable_of(t);
+    if ok && chance(85) { return name; }
+    return literal(t);
+}
+
+number_name :: () -> string { return random.choice(*r, numbers); }
+
+// A literal with elements of variables.
+gathered :: (t: s64) -> string {
+    list: str.Builder;
+    for k in 0..<types[t].count {
+        if k > 0 { str.append(*list, ", "); }
+        name, ok := variable_of(t);
+        if ok && chance(80) { str.append(*list, fmt.sprint("%[%]", name, below(types[t].count))); } else { str.append(*list, number(t)); }
+    }
+    return fmt.sprint("%{%}", type_name(t), str.to_string(*list));
+}
+
+// The places of a shuffle to n elements: a run of them, runs of groups, or one of the
+// patterns that processors have an instruction for.
+places :: (n: s64) -> string {
+    list: str.Builder;
+    from := n;                  // places of one vector, or of both
+    if chance(50) { from = 2 * n; }
+    kind := below(3);
+    group := 1 << below(3);
+    if group > n / 2 { group = n / 2; }
+    start := below(2 * n);
+    pattern := below(6);
+    for k in 0..<n {
+        if kind == 1 && k % group == 0 { start = below(from / group) * group; }
+        place := (start + k) % from;
+        if kind == 1 { place = start + k % group; }
+        if kind == 2 {
+            if pattern == 0 { place = k / 2 + k % 2 * n; }
+            if pattern == 1 { place = n / 2 + k / 2 + k % 2 * n; }
+            if pattern == 2 { place = 2 * k; }
+            if pattern == 3 { place = 2 * k + 1; }
+            if pattern == 4 { place = n - 1 - k; }
+            if pattern == 5 { place = k ^ 1; }
+        }
+        if k > 0 { str.append(*list, ", "); }
+        str.append(*list, fmt.sprint("%", place));
+    }
+    return str.to_string(*list);
+}
+
+// The unsigned integer type with the size of an element of type t.
+mask_elem :: (t: s64) -> string { return fmt.sprint("u%", types[t].size * 8); }
+
+// A call of std/simd, a cast or a literal of type t, or "" when the one it chose is not
+// for this type.
+call :: (t: s64, d: s64) -> string {
+    v := types[t];
+    k := below(10);
+    if k == 0 { return gathered(t); }
+    if k == 1 { return fmt.sprint("simd.%(%, %)", pick("min", "max"), expression(t, d), expression(t, d)); }
+    if k == 2 { return fmt.sprint("simd.abs(%)", expression(t, d)); }
+    if k == 3 && v.float { return fmt.sprint("simd.sqrt(simd.abs(%))", expression(t, d)); }
+    if k == 3 && v.size < 4 { return fmt.sprint("simd.%(%, %)", pick("add_saturated", "sub_saturated"), expression(t, d), expression(t, d)); }
+    if k == 4 { return fmt.sprint("simd.select(%, %, %)", mask(like(t, true), d), expression(t, d), expression(t, d)); }
+    if k == 5 || k == 6 {
+        return fmt.sprint("simd.shuffle(%, %, %{%})", expression(t, d), expression(t, d), name_of(mask_elem(t), v.count), places(v.count));
+    }
+    // A float that has no integer of the type is undefined, so none is cast to an integer.
+    from := like(t, false);
+    if k == 7 && (v.float || !types[from].float) { return fmt.sprint("cast(%) %", type_name(t), expression(from, d)); }
+    if k == 8 && !v.float { return fmt.sprint("cast(%) (simd.mask_bits(%) & 99)", type_name(t), mask(t, d)); }
+    if k == 9 { return fmt.sprint("cast(%) simd.sum(%)", type_name(t), expression(t, d)); }
+    return "";
+}
+
+// A comparison of two vectors of type t.
+mask :: (t: s64, d: s64) -> string {
+    return fmt.sprint("(% % %)", expression(t, d), pick("==", "!=", "<", "<=", ">", ">="), expression(t, d));
+}
+
+expression :: (t: s64, depth: s64) -> string {
+    d := depth - 1;
+    if depth <= 0 || chance(12) { return leaf(t); }
+    if chance(35) {
+        text := call(t, d);
+        if text.count > 0 { return text; }
+    }
+    k := below(100);
+    if k < 55 {
+        op := pick("+", "-", "*");
+        if !types[t].float { op = pick("+", "-", "*", "&", "|", "^"); }
+        return fmt.sprint("(% % %)", expression(t, d), op, expression(t, d));
+    }
+    if k < 64 && !types[t].float {
+        by := fmt.sprint("%", below(41));
+        if chance(50) { by = fmt.sprint("cast(u8) (% & 63)", number_name()); }
+        return fmt.sprint("(% % %)", expression(t, d), pick("<<", ">>"), by);
+    }
+    if k < 73 {
+        op := "-";
+        if !types[t].float { op = pick("-", "~"); }
+        return fmt.sprint("(% %)", op, expression(t, d));
+    }
+    // A comparison gives unsigned integers of the size that it compares.
+    if k < 80 && types[t].unsigned { return mask(like(t, true), d); }
+    for p, i in procedures { if p.gives == t && chance(50) { return called(i, d - 1); } }
+    return expression(t, d);
+}
+
+// A call of procedure i.
+called :: (i: s64, d: s64) -> string {
+    p := procedures[i];
+    list: str.Builder;
+    for k in 0..<p.count {
+        if k > 0 { str.append(*list, ", "); }
+        if p.takes[k] == S64 { str.append(*list, number_name()); } else { str.append(*list, expression(p.takes[k], d)); }
+    }
+    return fmt.sprint("f%_%(%)", part, i, str.to_string(*list));
+}
+
+// --- Statements ---
+
+// A statement that changes one variable, or two that change places.
+statement :: (space: string) {
+    v := variables[fixed + below(variables.count - fixed)];
+    out(space);
+    k := below(100);
+    if k < 40 {
+        out(fmt.sprint("% = %;\n", v.name, expression(v.t, 3)));
+    } else if k < 60 {
+        out(fmt.sprint("% %= %;\n", v.name, pick("+", "-", "*"), expression(v.t, 2)));
+    } else if k < 74 {
+        other := v;
+        for try in 0..<20 {
+            x := variables[fixed + below(variables.count - fixed)];
+            if x.t == v.t { other = x; }
+            if x.t == v.t && !str.equal(x.name, v.name) { break; }
+        }
+        out(fmt.sprint("{ t := %; % = %; % = t; }\n", v.name, v.name, other.name, other.name));
+    } else if k < 82 && procedures.count % 2 == 0 {
+        // It keeps a variable of 32 bytes in memory, so the other procedures have none.
+        from, ok := variable_of(v.t);
+        if !ok { from = v.name; }
+        out(fmt.sprint("%[% & %] = %[%];\n", v.name, number_name(), types[v.t].count - 1, from, below(types[v.t].count)));
+    } else {
+        out(fmt.sprint("if (% & %) != 0 { % = %; } ", number_name(), pick("1", "2", "4"), v.name, expression(v.t, 2)));
+        out(fmt.sprint("else { % = %; }\n", v.name, expression(v.t, 2)));
+    }
+}
+
+// The type of a parameter: a number for one in four.
+parameter :: () -> s64 {
+    if chance(25) { return S64; }
+    return below(TYPES);
+}
+
+procedure :: (i: s64) {
+    p: Procedure;
+    p.count = 1 + below(9);
+    p.gives = below(TYPES);
+    variables.count = 0;
+    numbers.count = 0;
+    out(fmt.sprint("f%_% :: (", part, i));
+    for k in 0..<p.count {
+        p.takes[k] = parameter();
+        if k == p.count - 1 { p.takes[k] = S64; }
+        name := fmt.sprint("p%", k);
+        if p.takes[k] == S64 { array_add(*numbers, name); } else { array_add(*variables, Variable{name, p.takes[k]}); }
+        if k > 0 { out(", "); }
+        out(fmt.sprint("%: %", name, type_name(p.takes[k])));
+    }
+    out(fmt.sprint(") -> % {\n", type_name(p.gives)));
+    fixed = variables.count;
+    for k in 0..<2 + below(6) {
+        t := below(TYPES);
+        value := literal(t);
+        if variables.count > 0 { value = expression(t, 3); }
+        out(fmt.sprint("    v% := %;\n", k, value));
+        array_add(*variables, Variable{fmt.sprint("v%", k), t});
+    }
+    floats := below(6);
+    for k in 0..<floats {
+        elem := "f64";
+        if k > 2 { elem = "f32"; }
+        out(fmt.sprint("    g%: % = %.25;\n", k, elem, below(99)));
+    }
+    out(fmt.sprint("    for i in 0..<% {\n", 1 + below(6)));
+    array_add(*numbers, "i");
+    for k in 0..<floats {
+        next := k + 1;
+        if k == 2 || next == floats { next = k; }       // they are of two types
+        out(fmt.sprint("        { t := g%; g% = g% * 1.5; g% = t - 1.0; }\n", k, k, next, next));
+    }
+    for k in 0..<2 + below(5) { statement("        "); }
+    out("    }\n");
+    numbers.count = numbers.count - 1;
+    for k in 0..<floats { out(fmt.sprint("    print(\"%%\\n\", g%);\n", k)); }
+    for k in 0..<below(4) { statement("    "); }
+    v := random.choice(*r, variables);
+    if chance(50) { out(fmt.sprint("    print(\"%% %%\\n\", %, %[1]);\n", v.name, v.name)); }
+    out(fmt.sprint("    return %;\n}\n\n", expression(p.gives, 3)));
+    array_add(*procedures, p);
+}
+
+program :: (seed: s64) -> string {
+    r = random.make(seed);
+    b = str.Builder{};
+    out("simd :: #import \"std/simd\";\n\n");
+    for k in 0..<PARTS {
+        part = k;
+        procedures.count = 0;
+        make_types();
+        for i in 0..<PROCEDURES { procedure(i); }
+        calls();
+    }
+    out("main :: () -> s64 {\n");
+    for k in 0..<PARTS { out(fmt.sprint("    print(\"part %\\n\");\n    part%();\n", k, k)); }
+    out("    return 0;\n}\n");
+    return str.to_string(*b);
+}
+
+// The procedure that calls those of the part.
+calls :: () {
+    out(fmt.sprint("part% :: () {\n", part));
+    variables.count = 0;
+    numbers.count = 0;
+    for i in 0..<PROCEDURES * 3 {
+        list: str.Builder;
+        p := procedures[i / 3];
+        for k in 0..<p.count {
+            if k > 0 { str.append(*list, ", "); }
+            if p.takes[k] == S64 { str.append(*list, fmt.sprint("%", below(100))); } else { str.append(*list, literal(p.takes[k])); }
+        }
+        out(fmt.sprint("    print(\"%%\\n\", f%_%(%));\n", part, i / 3, str.to_string(*list)));
+    }
+    out("}\n\n");
+}
+
+// --- The ways to build it ---
+
+// The options of way k. Those from 3 up are for x64.
+way :: (k: s64) -> [..]string {
+    if k == 1 { return kit.words("--no-debug"); }
+    if k == 2 { return kit.words("--optimize"); }
+    if k == 3 { return kit.words("--cpu", "x86-64-v3"); }
+    if k == 4 { return kit.words("--cpu", "x86-64-v3", "--optimize"); }
+    return kit.words();
+}
+
+main :: () -> s64 {
+    root := kit.root();
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(root, "build", "joyc", kit.exe_name("joyc"))));
+    count := kit.int_option(*o, "--count", 6);
+    seed := kit.int_option(*o, "--seed", 1);
+    system := kit.target_option(*o);
+    kit.rest(*o);
+    work := kit.path(root, "tests", "work", fmt.sprint("check_vectors%", kit.target_suffix(system)));
+    kit.remove_tree(work);
+    kit.make_dirs(work);
+    target := kit.target_name(system);
+    ways := 3;
+    if str.ends_with(target, "x64") { ways = 5; }
+
+    builds: [..]os.Command;
+    runs: [..]os.Command;
+    for i in 0..<count {
+        source := kit.path(work, fmt.sprint("p%.joy", seed + i));
+        kit.write(source, program(seed + i));
+        array_add(*runs, os.Command{words = kit.words(joyc, "run", source), timeout_ms = 60000});
+        for k in 0..<ways {
+            exe := kit.path(work, kit.exe_name(fmt.sprint("p%_%", seed + i, k)));
+            w := kit.words(joyc, "build", "--target", target, "-o", exe);
+            for option in way(k) { array_add(*w, option); }
+            array_add(*w, source);
+            array_add(*builds, os.Command{words = w, timeout_ms = 60000});
+            array_add(*runs, os.Command{words = kit.program(exe, system), timeout_ms = 60000});
+        }
+    }
+    failed := 0;
+    for one, i in os.run_processes(builds) {
+        if one.exit_code == 0 { continue; }
+        failed += 1;
+        print("FAIL program % does not build with %: %\n", seed + i / ways, kit.join(way(i % ways), " "), one.errors[0..<smaller(one.errors.count, 600)]);
+    }
+    if failed > 0 { return 1; }
+    results := os.run_processes(runs);
+    for one, i in results {
+        k := i % (ways + 1);
+        want := results[i - k];
+        if one.exit_code == 0 && want.exit_code == 0 && str.equal(one.output, want.output) { continue; }
+        failed += 1;
+        what := "joy run";
+        if k > 0 { what = fmt.sprint("build %", kit.join(way(k - 1), " ")); }
+        print("FAIL program % with %: exit %, or not the output of joy run\n%\n", seed + i / (ways + 1), what, one.exit_code, one.errors[0..<smaller(one.errors.count, 300)]);
+    }
+    print("check_vectors: % random programs in % ways, % failed\n", count, ways + 1, failed);
+    if failed > 0 { return 1; }
+    return 0;
+}
+
+smaller :: (a: s64, c: s64) -> s64 { if a < c { return a; } return c; }

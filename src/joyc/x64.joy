@@ -185,7 +185,7 @@ x64_rex :: (w: bool, reg: s64, index: s64, base: s64, force: bool) -> s64 {
 }
 
 // The prefix byte (0 for none), the REX byte (0 for none) and the opcode of
-// 1, 2 or 3 bytes (0x0FAF is 0F AF).
+// 1, 2 or 3 bytes (0x0FAF is 0F AF). A prefix from x64_sse can stand for a VEX prefix.
 x64_head :: (prefix: s64, rex: s64, op: s64) {
     w := cast(*Work) context.user_data;
     // At most 5 bytes: one room check, then the bytes.
@@ -193,6 +193,10 @@ x64_head :: (prefix: s64, rex: s64, op: s64) {
     p := w.obj_code.base;
     n := w.obj_code.used;
     if prefix != 0 {
+        if prefix >= X64_VEX {
+            x64_vex_head(prefix, rex, op);
+            return;
+        }
         p[n] = cast(u8) prefix;
         n += 1;
     }
@@ -633,13 +637,58 @@ x64_rep_stosb :: () {
     obj_byte(0xAA);
 }
 
+// --- The VEX form of the SSE instructions ---
+
+// In a procedure for x86-64-v3 (x64_v3) every instruction on xmm registers has a VEX
+// prefix: it has one operand more, first, so the result can be in a register of
+// its own, and it works next to those on ymm registers of 32 bytes, where the old form
+// makes some processors slow.
+
+X64_VEX :: 0x100;       // in a prefix: a VEX prefix, with register first from bit 12 up
+X64_WIDE :: 0x200;      // the same: on ymm registers
+
+// The prefix of an SSE instruction with prefix, whose VEX form has the operand first (0
+// when it has none).
+x64_sse :: (prefix: s64, first: s64) -> s64 {
+    w := cast(*Work) context.user_data;
+    if !w.x64_v3 { return prefix; }
+    return prefix | X64_VEX | first << 12;
+}
+
+// The VEX prefix for a prefix of x64_sse, the bits of the REX byte and opcode op, then the
+// opcode: 2 bytes for the instructions of 0F without REX bits but R, else 3.
+x64_vex_head :: (prefix: s64, rex: s64, op: s64) {
+    kind := prefix & 0xFF;
+    last := (~(prefix >> 12) & 15) << 3 | (prefix & X64_WIDE) >> 7;
+    if kind == 0x66 { last = last | 1; }
+    if kind == 0xF3 { last = last | 2; }
+    if kind == 0xF2 { last = last | 3; }
+    if op <= 0xFFFF && (rex & 11) == 0 {
+        obj_byte(0xC5);
+        obj_byte((~rex & 4) << 5 | last);
+    } else {
+        table := 1;
+        if op >> 8 == 0x0F38 { table = 2; }
+        if op >> 8 == 0x0F3A { table = 3; }
+        obj_byte(0xC4);
+        obj_byte((~rex & 7) << 5 | table);
+        obj_byte((rex & 8) << 4 | last);
+    }
+    obj_byte(op);
+}
+
+// vzeroupper: the upper halves of the ymm registers are 0. Code with old SSE
+// instructions, as that of C libraries, is slow without it.
+x64_vzeroupper :: () { x64_vex_head(X64_VEX, 0, 0x0F77); }
+
 // --- SSE2 scalar floats ---
 
-// F3 for ss (size 4), F2 for sd (size 8), none for a whole register of 16 bytes at
-// any address (movups).
+// F3 for ss (size 4), F2 for sd (size 8), none for a whole register of 16 or 32 bytes
+// at any address (movups).
 x64_fprefix :: (fsize: s64) -> s64 {
     if fsize == 4 { return 0xF3; }
     if fsize == 16 { return 0; }
+    if fsize == 32 { return X64_WIDE; }
     return 0xF2;
 }
 
@@ -650,22 +699,26 @@ x64_pprefix :: (fsize: s64) -> s64 {
 }
 
 // movaps xdst, xsrc: the whole register, as movsd would wait for the old upper half
-// of xdst.
+// of xdst. All 32 bytes in a procedure with values of that size.
 x64_mova_rr :: (dst: s64, src: s64) {
-    x64_rr(0, false, 0x0F28, dst, src, false, false);
+    w := cast(*Work) context.user_data;
+    size := 0;
+    if w.x64_wide { size = X64_WIDE; }
+    x64_rr(x64_sse(size, 0), false, 0x0F28, dst, src, false, false);
 }
 
 // movss/movsd/movups xdst, [m]
 x64_movs_rm :: (fsize: s64, dst: s64, m: X64_Mem) {
-    x64_rm(x64_fprefix(fsize), false, 0x0F10, dst, m, false, 0);
+    x64_rm(x64_sse(x64_fprefix(fsize), 0), false, 0x0F10, dst, m, false, 0);
 }
 
 // movss/movsd/movups [m], xsrc
 x64_movs_mr :: (fsize: s64, m: X64_Mem, src: s64) {
-    x64_rm(x64_fprefix(fsize), false, 0x0F11, src, m, false, 0);
+    x64_rm(x64_sse(x64_fprefix(fsize), 0), false, 0x0F11, src, m, false, 0);
 }
 
-// movaps xreg, [m], or movaps [m], xreg: 16 bytes at a multiple of 16
+// movaps xreg, [m], or movaps [m], xreg: 16 bytes at a multiple of 16. Always the old
+// form: it is for the start and the end of a procedure (cg_prologue_size).
 x64_movaps_m :: (load: bool, reg: s64, m: X64_Mem) {
     op := 0x0F29;
     if load { op = 0x0F28; }
@@ -674,65 +727,68 @@ x64_movaps_m :: (load: bool, reg: s64, m: X64_Mem) {
 
 // movd/movq xdst, src (size 4 or 8)
 x64_movq_xr :: (size: s64, dst: s64, src: s64) {
-    x64_rr(0x66, size == 8, 0x0F6E, dst, src, false, false);
+    x64_rr(x64_sse(0x66, 0), size == 8, 0x0F6E, dst, src, false, false);
 }
 
 // movd/movq dst, xsrc
 x64_movq_rx :: (size: s64, dst: s64, src: s64) {
-    x64_rr(0x66, size == 8, 0x0F7E, src, dst, false, false);
+    x64_rr(x64_sse(0x66, 0), size == 8, 0x0F7E, src, dst, false, false);
 }
 
 // op xdst, xsrc (op is X64_FSQRT to X64_FDIV)
-x64_fop_rr :: (op: s64, fsize: s64, dst: s64, src: s64) {
-    x64_rr(x64_fprefix(fsize), false, 0x0F00 + op, dst, src, false, false);
+x64_fop_rr :: (op: s64, fsize: s64, dst: s64, src: s64) { x64_fop_rrr(op, fsize, dst, dst, src); }
+
+// dst = first op src on scalar floats. first is dst but in a procedure for x86-64-v3.
+x64_fop_rrr :: (op: s64, fsize: s64, dst: s64, first: s64, src: s64) {
+    x64_rr(x64_sse(x64_fprefix(fsize), first), false, 0x0F00 + op, dst, src, false, false);
 }
 
 // op xdst, [m]
 x64_fop_rm :: (op: s64, fsize: s64, dst: s64, m: X64_Mem) {
-    x64_rm(x64_fprefix(fsize), false, 0x0F00 + op, dst, m, false, 0);
+    x64_rm(x64_sse(x64_fprefix(fsize), dst), false, 0x0F00 + op, dst, m, false, 0);
 }
 
 // ucomiss/ucomisd a, b
 x64_ucomi_rr :: (fsize: s64, a: s64, b: s64) {
-    x64_rr(x64_pprefix(fsize), false, 0x0F2E, a, b, false, false);
+    x64_rr(x64_sse(x64_pprefix(fsize), 0), false, 0x0F2E, a, b, false, false);
 }
 
 // ucomiss or ucomisd a, [m]: compares float a with memory; fsize is
 // 4 or 8.
 x64_ucomi_rm :: (fsize: s64, a: s64, m: X64_Mem) {
-    x64_rm(x64_pprefix(fsize), false, 0x0F2E, a, m, false, 0);
+    x64_rm(x64_sse(x64_pprefix(fsize), 0), false, 0x0F2E, a, m, false, 0);
 }
 
 // cvtsi2ss/cvtsi2sd xdst, src: src an integer of isize 4 or 8.
 x64_cvtsi2s_rr :: (fsize: s64, isize: s64, dst: s64, src: s64) {
-    x64_rr(x64_fprefix(fsize), isize == 8, 0x0F2A, dst, src, false, false);
+    x64_rr(x64_sse(x64_fprefix(fsize), dst), isize == 8, 0x0F2A, dst, src, false, false);
 }
 
 // cvtsi2ss or cvtsi2sd dst, [m]: converts the integer of isize bytes at
 // m to a float of fsize bytes.
 x64_cvtsi2s_rm :: (fsize: s64, isize: s64, dst: s64, m: X64_Mem) {
-    x64_rm(x64_fprefix(fsize), isize == 8, 0x0F2A, dst, m, false, 0);
+    x64_rm(x64_sse(x64_fprefix(fsize), dst), isize == 8, 0x0F2A, dst, m, false, 0);
 }
 
 // cvttss2si/cvttsd2si dst, xsrc: dst an integer of isize 4 or 8.
 x64_cvtts2si_rr :: (isize: s64, fsize: s64, dst: s64, src: s64) {
-    x64_rr(x64_fprefix(fsize), isize == 8, 0x0F2C, dst, src, false, false);
+    x64_rr(x64_sse(x64_fprefix(fsize), 0), isize == 8, 0x0F2C, dst, src, false, false);
 }
 
 // cvttss2si or cvttsd2si dst, [m]: converts the float of fsize bytes
 // at m to an integer of isize bytes, truncating.
 x64_cvtts2si_rm :: (isize: s64, fsize: s64, dst: s64, m: X64_Mem) {
-    x64_rm(x64_fprefix(fsize), isize == 8, 0x0F2C, dst, m, false, 0);
+    x64_rm(x64_sse(x64_fprefix(fsize), 0), isize == 8, 0x0F2C, dst, m, false, 0);
 }
 
 // xorps/xorpd xdst, xsrc
 x64_xorp_rr :: (fsize: s64, dst: s64, src: s64) {
-    x64_rr(x64_pprefix(fsize), false, 0x0F57, dst, src, false, false);
+    x64_rr(x64_sse(x64_pprefix(fsize), dst), false, 0x0F57, dst, src, false, false);
 }
 
 // xorps/xorpd xdst, [m] (m 16-byte aligned)
 x64_xorp_rm :: (fsize: s64, dst: s64, m: X64_Mem) {
-    x64_rm(x64_pprefix(fsize), false, 0x0F57, dst, m, false, 0);
+    x64_rm(x64_sse(x64_pprefix(fsize), dst), false, 0x0F57, dst, m, false, 0);
 }
 
 // --- Atomic ---

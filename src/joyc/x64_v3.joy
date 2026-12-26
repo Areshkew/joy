@@ -1,0 +1,196 @@
+// x64_v3.joy: joyc's code generator for x64, what a program or procedure for the
+// processors of x86-64-v3 has more: AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT and MOVBE
+// (spec 39.12). w.x64_v3 says that the current procedure is for them.
+
+x64_for_v3: bool;       // --cpu x86-64-v3: every procedure is
+
+// The processor name of --cpu or build.set_cpu. False when there is no such name.
+x64_cpu_set :: (name: *u8) -> bool {
+    x64_for_v3 = same_cstr(name, "x86-64-v3");
+    return x64_for_v3 || same_cstr(name, "x86-64");
+}
+
+// The bits of cpuid that x86-64-v3 has, but those of x86-64: of leaf 1 in ecx, of leaf 7
+// in ebx, and of leaf 0x80000001 in ecx.
+X64_V3_1 :: 0x38D83201;     // SSE3 SSSE3 FMA CX16 SSE4.1 SSE4.2 MOVBE POPCNT OSXSAVE AVX F16C
+X64_V3_7 :: 0x128;          // BMI1 AVX2 BMI2
+X64_V3_X :: 0x21;           // LAHF LZCNT
+
+// In the start code of a program for x86-64-v3: a processor without it writes a message and
+// ends the program with exit code 1. Changes rax, rcx, rdx and r8 to r11.
+x64_check_cpu :: () {
+    if !x64_for_v3 || out_kind != OUT_EXE { return; }
+    bad := obj_label();
+    good := obj_label();
+    text := obj_data_label(SECT_RDATA);
+    message := "this program needs a processor with AVX2 (x86-64-v3)\n";
+    for c in message { obj_int(SECT_RDATA, cast(s64) c, 1); }
+    x64_mov_rr(8, X64_R8, X64_RBX);
+    x64_mov_ri(4, X64_RAX, 0);
+    x64_cpuid();
+    x64_alu_ri(X64_CMP, 4, X64_RAX, 7);
+    x64_jcc(X64_CC_B, bad);
+    x64_mov_ri(4, X64_RAX, 1);
+    x64_cpuid();
+    x64_missing(X64_RCX, X64_V3_1, bad);
+    // The system saves the ymm registers: bits 1 and 2 of what xgetbv gives.
+    x64_mov_ri(4, X64_RCX, 0);
+    obj_byte(0x0F);
+    obj_byte(0x01);
+    obj_byte(0xD0);
+    x64_missing(X64_RAX, 6, bad);
+    x64_mov_ri(4, X64_RAX, 7);
+    x64_mov_ri(4, X64_RCX, 0);
+    x64_cpuid();
+    x64_missing(X64_RBX, X64_V3_7, bad);
+    x64_mov_ri(4, X64_RAX, 0x80000001);
+    x64_cpuid();
+    x64_missing(X64_RCX, X64_V3_X, bad);
+    x64_mov_rr(8, X64_RBX, X64_R8);
+    x64_jmp(good);
+    obj_place(bad);
+    if target_os == TARGET_LINUX {
+        x64_mov_ri(4, X64_RDI, 2);
+        x64_lea(8, X64_RSI, x64_mem_rip(text, 0));
+        x64_mov_ri(4, X64_RDX, message.count);
+        sysv64_kernel_call(1);
+        x64_mov_ri(4, X64_RDI, 1);
+        sysv64_kernel_call(231);
+    } else {
+        win64_error_end(text, message.count);
+    }
+    obj_place(good);
+}
+
+// cpuid, for the leaf in eax and ecx.
+x64_cpuid :: () {
+    obj_byte(0x0F);
+    obj_byte(0xA2);
+}
+
+// To label bad when one of the bits is not set in register r, which changes.
+x64_missing :: (r: s64, bits: s64, bad: s64) {
+    x64_unary_r(X64_NOT, 4, r);
+    x64_test_ri(4, r, bits);
+    x64_jcc(X64_CC_NE, bad);
+}
+
+// Is the current procedure for x86-64-v3?
+x64_has_v3 :: () -> bool {
+    w := cast(*Work) context.user_data;
+    return w.x64_v3;
+}
+
+// --- The instructions for vectors that it has more ---
+
+X64_ROW38 :: 0x20000;       // in what x64_vec_opcode gives
+X64_ROW3A :: 0x40000;
+X64_PALIGNR :: 0x4660F;
+
+// X64_WIDE for a V256, else 0.
+x64_vec_wide :: (t: IrTy) -> s64 {
+    if t == .V256 { return X64_WIDE; }
+    return 0;
+}
+
+// x64_vec_opcode for the operations that SSE2 has not; the elements have 1 << k bytes.
+x64_vec_opcode_v3 :: (op: VecOp, k: s64) -> s64 {
+    p := X64_ROW38 | 0x6600;
+    if op == .MUL { return p | 0x40; }
+    if op == .EQ { return p | 0x29; }
+    if op == .GTS { return p | 0x37; }
+    if op == .TABLE { return p; }
+    if op == .MIN_S { return p | (0x38 + k / 2); }
+    if op == .MAX_S { return p | (0x3C + k / 2); }
+    if op == .MIN_U { return p | (0x39 + k); }
+    if op == .MAX_U { return p | (0x3D + k); }
+    if op == .JOIN { return X64_PALIGNR; }
+    if op == .BOTH { return X64_ROW3A | 0x6638; }
+    cg_internal("a vector operation that x64 has not");
+    return 0;
+}
+
+// VEC1 instruction i, operation op of a at position p, when it is one that only x86-64-v3 has.
+x64_vec_one_v3 :: (i: s64, op: VecOp, t: IrTy, a: s64, p: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    code := cast(s64) w.ir_ins[i].c;
+    k := 0;
+    while ir_size_of_ty(t) >> k > 1 { k += 1; }
+    row := 0;
+    if op == .SPLAT {
+        row = 0x0F3878 + k;
+        if k >= 2 { row = 0x0F3856 + k; }
+    }
+    if op == .ABS { row = 0x0F381C + k; }
+    if op == .WIDEN {
+        row = 0x0F3820 + k * (7 - k) / 2;
+        if code >> 16 == 0 { row += 0x10; }
+    }
+    if op == .PERMUTE { row = 0x0F3A00; }
+    if op == .HALF {
+        if code >> 16 == 0 {
+            cg_def(i, cg_def_from(i, a, p));        // its register has it
+            return true;
+        }
+        row = 0x0F3A39;
+    }
+    if row == 0 { return false; }
+    ra := cg_reg(a, p);
+    cg_release(a, p);
+    d := cg_new_reg(i, p);
+    prefix := x64_sse(x64_vec_wide(w.ir_ins[i].ty) | 0x66, 0);
+    if op == .HALF {
+        x64_rr(x64_sse(X64_WIDE | 0x66, 0), false, row, ra - CG_X0, d - CG_X0, false, false);
+    } else {
+        x64_rr(prefix, op == .PERMUTE, row, d - CG_X0, ra - CG_X0, false, false);
+    }
+    if row >= 0x0F3A00 { obj_byte(code >> 16); }
+    cg_def(i, d);
+    return true;
+}
+
+// x64_vec_constant for bits that are not 0.
+x64_vec_constant_v3 :: (x: s64, bits: s64, wide: bool) {
+    size := 0;
+    if wide { size = X64_WIDE; }
+    if bits == -1 {
+        x64_rr(x64_sse(size | 0x66, x), false, 0x0F76, x, x, false, false);     // vpcmpeqd
+        return;
+    }
+    small := bits & 0xFFFFFFFF == bits >> 32 & 0xFFFFFFFF;
+    row := 0x0F3859;        // vpbroadcastq
+    if small {
+        x64_mov_ri(4, CG_R11, bits & 0xFFFFFFFF);
+        x64_movq_xr(4, x, CG_R11);
+        row = 0x0F3858;     // vpbroadcastd
+    } else {
+        cg_mov_const(CG_R11, bits);
+        x64_movq_xr(8, x, CG_R11);
+    }
+    x64_rr(x64_sse(size | 0x66, 0), false, row, x, x, false, false);
+}
+
+// x64_vec_shuffle by pshufb, for any places q: the bytes of x, and those of y.
+x64_vec_places :: (x: u32, y: u32, q: *u8) -> u32 {
+    a: [16]u8;
+    b: [16]u8;
+    for k in 0..<16 {
+        a[k] = 0x80;        // a 0
+        b[k] = 0x80;
+        if q[k] < 16 { a[k] = q[k]; } else { b[k] = q[k] - 16; }
+    }
+    r := vec_two(.TABLE, .I8, x, x64_vec_bytes(*a[0]));
+    if x == y { return r; }
+    return vec_two(.OR, .I8, r, vec_two(.TABLE, .I8, y, x64_vec_bytes(*b[0])));
+}
+
+// The vector with the 16 bytes at p, in each half of a V256.
+x64_vec_bytes :: (p: *u8) -> u32 {
+    w := cast(*Work) context.user_data;
+    ty := w.vec_ty;
+    w.vec_ty = .V128;
+    v := vec_const_bytes(p);
+    w.vec_ty = ty;
+    if ty == .V256 { v = vec_two_by(.BOTH, .I64, v, v, 1); }
+    return v;
+}

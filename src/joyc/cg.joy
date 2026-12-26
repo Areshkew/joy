@@ -59,8 +59,8 @@ cg_zalloc :: (n: s64) -> *u8 {
 // An array of n zeroed s64 values from the code generator arena.
 cg_words :: (n: s64) -> *s64 { return cast(*s64) cg_zalloc(n * 8); }
 
-// Is type t F32, F64 or V128? They live in the float registers.
-cg_is_float :: (t: IrTy) -> bool { return t == .F32 || t == .F64 || t == .V128; }
+// Is type t F32, F64, V128 or V256? They live in the float registers.
+cg_is_float :: (t: IrTy) -> bool { return t == .F32 || t == .F64 || t >= .V128; }
 
 // A constant, an address or a procedure: made again where it is used.
 cg_remat :: (v: s64) -> bool {
@@ -424,6 +424,7 @@ cg_alloc_tables :: (n: s64, nb: s64) {
     w.cg_free_slots = cg_words(n + 1);
     w.cg_nfree_slots = 0;
     w.cg_wide_free = 0;
+    w.cg_wider_free = 0;
     w.cg_wait_slot = 0;
     w.cg_lay = cg_words(nb);
     w.cg_bstart = cg_words(nb);
@@ -1016,7 +1017,9 @@ cg_slot_of :: (v: s64) -> s64 {
     if w.cg_slot[v] == 0 {
         off := 0;
         if w.ir_ins[v].ty == .V128 {
-            off = cg_wide_slot();
+            off = cg_wide_slot(*w.cg_wide_free, 16);
+        } else if w.ir_ins[v].ty == .V256 {
+            off = cg_wide_slot(*w.cg_wider_free, 32);
         } else if w.cg_nfree_slots > 0 {
             w.cg_nfree_slots -= 1;
             off = w.cg_free_slots[w.cg_nfree_slots];
@@ -1032,16 +1035,17 @@ cg_slot_of :: (v: s64) -> s64 {
     return w.cg_slot[v] - 1;
 }
 
-// The offset of a slot of 16 bytes, a multiple of 16: a free one, or a new one.
-cg_wide_slot :: () -> s64 {
+// The offset of a slot of 16 or 32 bytes, a multiple of 16: the first of list free, or a
+// new one.
+cg_wide_slot :: (free: *s64, size: s64) -> s64 {
     w := cast(*Work) context.user_data;
-    v := w.cg_wide_free;
+    v := free.*;
     if v != 0 {
-        w.cg_wide_free = w.cg_slotnext[v];
+        free.* = w.cg_slotnext[v];
         return w.cg_slot[v] - 1;
     }
-    w.cg_spill_top = round_up(w.cg_spill_top, 16) + 16;
-    return w.cg_spill_top - 16;
+    w.cg_spill_top = round_up(w.cg_spill_top, 16) + size;
+    return w.cg_spill_top - size;
 }
 
 // Gives back the slots that end after the block at layout index u.
@@ -1053,6 +1057,9 @@ cg_free_block_slots :: (u: s64) {
         if w.ir_ins[v].ty == .V128 {
             w.cg_slotnext[v] = w.cg_wide_free;
             w.cg_wide_free = v;
+        } else if w.ir_ins[v].ty == .V256 {
+            w.cg_slotnext[v] = w.cg_wider_free;
+            w.cg_wider_free = v;
         } else {
             w.cg_free_slots[w.cg_nfree_slots] = w.cg_slot[v] - 1;
             w.cg_nfree_slots += 1;
@@ -1088,6 +1095,13 @@ cg_unbind :: (r: s64) {
 
 // Is r a callee-saved register?
 cg_is_callee :: (r: s64) -> bool { return (cg_callee_mask & cg_bit(r)) != 0; }
+
+// Does a call leave value v in register r as it is? A callee saves only the low 16 bytes
+// of the xmm registers.
+cg_is_kept :: (v: s64, r: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    return cg_is_callee(r) && w.ir_ins[v].ty != .V256;
+}
 
 // Is r a float register?
 cg_is_freg :: (r: s64) -> bool { return (cg_float_mask & cg_bit(r)) != 0; }
@@ -1300,7 +1314,7 @@ cg_save_for_call :: (p: s64) {
     t := w.cg_cur_bterm;
     for r in 0..<w.cg_rtop {
         v := w.cg_rval[r];
-        if v != 0 && !cg_is_callee(r) {
+        if v != 0 && !cg_is_kept(v, r) {
             u := cg_next_use(v, p);
             if u <= t && !cg_is_freg(r) {
                 s := -1;

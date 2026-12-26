@@ -5,7 +5,8 @@
 // and VEC1 and VEC2 work on whole vectors. Any other vector is in memory, as an
 // array is. An operator then works on its parts, one after the other, and its
 // result is in a new frame object. A part is 16 bytes in such code, else one
-// element: joy run and #run work on plain numbers.
+// element: joy run and #run work on plain numbers. In a procedure for x86-64-v3
+// (x64_v3) a part of a vector of 32 bytes is all of it, a V256.
 //
 // So the value of a vector expression, here, is a V128 or an address (vec_operand).
 
@@ -52,6 +53,11 @@ VecOp :: enum u8 {
     EVERY;          // the element with the number of the constant everywhere
     SHUFFLE_HIGH;   // as SHUFFLE_LOW, for the four high elements
     UP; DOWN;       // all bytes by as many places as the constant says, with zeros
+    // Those with a V256, which only x86-64-v3 has
+    BOTH;           // of two: a V256 with the V128 a, then b
+    HALF;           // the V128 with the number of the constant in a V256
+    WIDEN;          // the elements of a V128 in twice their size, signed with constant 1
+    PERMUTE;        // four elements of 8 bytes: 2 bits of the constant for the place of each
 }
 
 // Does the code have registers of 16 bytes for vectors: is it for a processor, or for
@@ -65,13 +71,22 @@ vec_in_reg :: (t: u32) -> bool { return ty_table[t].size == 16 && vec_on(); }
 vec_code :: (op: VecOp, t: IrTy, k: s64) -> u32 { return cast(u32) (cast(s64) op | cast(s64) t << 8 | k << 16); }
 
 // a op b on vectors with elements of type t.
-vec_two :: (op: VecOp, t: IrTy, a: u32, b: u32) -> u32 { return ir_emit(.VEC2, .V128, a, b, vec_code(op, t, 0)); }
+vec_two :: (op: VecOp, t: IrTy, a: u32, b: u32) -> u32 { return vec_two_by(op, t, a, b, 0); }
 
 // The same with constant k.
-vec_two_by :: (op: VecOp, t: IrTy, a: u32, b: u32, k: s64) -> u32 { return ir_emit(.VEC2, .V128, a, b, vec_code(op, t, k)); }
+vec_two_by :: (op: VecOp, t: IrTy, a: u32, b: u32, k: s64) -> u32 {
+    w := cast(*Work) context.user_data;
+    return ir_emit(.VEC2, w.vec_ty, a, b, vec_code(op, t, k));
+}
 
 // op on vector a, with constant k.
-vec_one :: (op: VecOp, t: IrTy, a: u32, k: s64) -> u32 { return ir_emit(.VEC1, .V128, a, 0, vec_code(op, t, k)); }
+vec_one :: (op: VecOp, t: IrTy, a: u32, k: s64) -> u32 {
+    w := cast(*Work) context.user_data;
+    return ir_emit(.VEC1, w.vec_ty, a, 0, vec_code(op, t, k));
+}
+
+// The V128 with the number v, of type t, as element 0; the others can be anything.
+vec_number :: (t: IrTy, v: u32) -> u32 { return ir_emit(.VEC1, .V128, v, 0, vec_code(.TO, t, 0)); }
 
 // The low bits of v, size bytes, in every element of that size of 8 bytes.
 vec_spread :: (v: u64, size: s64) -> u64 {
@@ -89,15 +104,55 @@ vec_const :: (lo: u64, hi: u64) -> u32 {
     return vec_two(.LOW, .I64, ir_const(.V128, lo), ir_const(.V128, hi));
 }
 
-// The V128 with the constant bits in every element of type t.
-vec_all :: (t: IrTy, bits: u64) -> u32 { return ir_const(.V128, vec_spread(bits, ir_size_of_ty(t))); }
+// The vector with the constant bits in every element of type t.
+vec_all :: (t: IrTy, bits: u64) -> u32 {
+    w := cast(*Work) context.user_data;
+    return ir_const(w.vec_ty, vec_spread(bits, ir_size_of_ty(t)));
+}
 
 // --- Parts ---
 
-// The IR type of a part of a vector in memory with elements of type elem.
-vec_part_ty :: (elem: u32) -> IrTy {
-    if vec_on() { return .V128; }
-    return ir_ty_of(elem);
+// Is vector type t one V256 as a part, in this procedure?
+vec_whole :: (t: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    return ty_table[t].size == 32 && w.x64_v3 && vec_on();
+}
+
+// The IR type of a part of a vector of type t in memory, which the operations until
+// vec_stop work on.
+vec_start :: (t: u32) -> IrTy {
+    w := cast(*Work) context.user_data;
+    if !vec_on() { return ir_ty_of(ty_table[t].elem); }
+    if !vec_whole(t) { return .V128; }
+    w.x64_wide = true;
+    w.vec_ty = .V256;
+    return .V256;
+}
+
+// The operations work on V128 again.
+vec_stop :: () {
+    w := cast(*Work) context.user_data;
+    w.vec_ty = .V128;
+}
+
+// Half k of the vector of 32 bytes at address p, as a V128.
+vec_half :: (p: u32, k: s64) -> u32 {
+    w := cast(*Work) context.user_data;
+    if !w.x64_v3 { return ir_load(.V128, ir_ptr_add(p, 16 * k)); }
+    w.x64_wide = true;
+    return ir_emit(.VEC1, .V128, ir_load(.V256, p), 0, vec_code(.HALF, .I64, k));
+}
+
+// The V128 low, then high, to the 32 bytes at address p.
+vec_put_halves :: (p: u32, low: u32, high: u32) {
+    w := cast(*Work) context.user_data;
+    if w.x64_v3 {
+        w.x64_wide = true;
+        ir_store(p, ir_emit(.VEC2, .V256, low, high, vec_code(.BOTH, .I64, 1)));
+        return;
+    }
+    ir_store(p, low);
+    ir_store(ir_ptr_add(p, 16), high);
 }
 
 // A frame object for a vector of type t: every read and write of one takes any
@@ -151,7 +206,7 @@ vec_part :: (op: Tk, elem: u32, x: u32, y: u32) -> u32 {
     return v;
 }
 
-// The same for V128 parts.
+// The same for V128 or V256 parts.
 vec_part_wide :: (op: Tk, elem: u32, x: u32, y: u32) -> u32 {
     w := cast(*Work) context.user_data;
     t := ir_ty_of(elem);
@@ -197,7 +252,7 @@ vec_apply :: (op: Tk, t: u32, rt: u32, x: u32, y: u32) -> u32 {
     elem := ty_table[t].elem;
     if vec_in_reg(t) { return vec_part(op, elem, x, y); }
     r := vec_temp(rt);
-    part := vec_part_ty(elem);
+    part := vec_start(t);
     k := 0;
     while k < ty_table[t].size {
         a := ir_load(part, ir_ptr_add(x, k));
@@ -206,6 +261,7 @@ vec_apply :: (op: Tk, t: u32, rt: u32, x: u32, y: u32) -> u32 {
         ir_store(ir_ptr_add(r, k), vec_part(op, elem, a, b));
         k += ir_size_of_ty(part);
     }
+    vec_stop();
     return r;
 }
 
@@ -293,12 +349,13 @@ vec_unary :: (e: u32) -> u32 {
     x := vec_operand(nodes[e].a);
     if vec_in_reg(t) { return vec_unary_part(nodes[e].op, elem, x); }
     r := vec_temp(t);
-    part := vec_part_ty(elem);
+    part := vec_start(t);
     k := 0;
     while k < ty_table[t].size {
         ir_store(ir_ptr_add(r, k), vec_unary_part(nodes[e].op, elem, ir_load(part, ir_ptr_add(x, k))));
         k += ir_size_of_ty(part);
     }
+    vec_stop();
     return r;
 }
 
@@ -311,7 +368,7 @@ vec_unary_part :: (op: Tk, elem: u32, x: u32) -> u32 {
     return ir_emit(.NEG, t, x, 0, 0);
 }
 
-// The V128 with the number v, of type t, in every element.
+// The vector with the number v, of type t, in every element.
 vec_splat :: (t: IrTy, v: u32) -> u32 {
     w := cast(*Work) context.user_data;
     if w.ir_ins[v].op == .CONST { return vec_all(t, cast(u64) cg_const_bits(cast(s64) v)); }
@@ -326,10 +383,11 @@ vec_cast :: (e: u32) -> u32 {
     if is_vector(node_type[a]) { return vec_cast_each(e); }
     elem := ty_table[t].elem;
     v := ir_cast_value(ir_expr(a), node_type[a], elem);
+    part := vec_start(t);
     if vec_on() { v = vec_splat(ir_ty_of(elem), v); }
+    vec_stop();
     if vec_in_reg(t) { return v; }
     r := vec_temp(t);
-    part := vec_part_ty(elem);
     k := 0;
     while k < ty_table[t].size {
         ir_store(ir_ptr_add(r, k), v);
@@ -378,16 +436,21 @@ vec_convert :: (a: u32, s: u32, t: u32, to: u32) -> u32, bool {
     x := vec_operand(a);
     if ty_table[s].size < ty_table[t].size {
         // Each element with its upper bits behind it, 16 bytes as 32.
+        r := vec_temp(to);
+        if vec_whole(to) {
+            vec_start(to);
+            ir_store(r, vec_one(.WIDEN, lane, x, cast(s64) ty_table[s].signed));
+            vec_stop();
+            return r, true;
+        }
         upper := vec_all(lane, 0);
         if ty_table[s].signed { upper = vec_two(.GTS, lane, upper, x); }
-        r := vec_temp(to);
-        ir_store(r, vec_two(.LOW, lane, x, upper));
-        ir_store(ir_ptr_add(r, 16), vec_two(.HIGH, lane, x, upper));
+        vec_put_halves(r, vec_two(.LOW, lane, x, upper), vec_two(.HIGH, lane, x, upper));
         return r, true;
     }
     even: [16]u8;
     for k in 0..<16 { even[k] = cast(u8) (2 * k); }
-    return vec_shuffle(ir_load(.V128, x), ir_load(.V128, ir_ptr_add(x, 16)), ty_table[t].size, *even[0]), true;
+    return vec_shuffle(vec_half(x, 0), vec_half(x, 1), ty_table[t].size, *even[0]), true;
 }
 
 // Literal e of a vector type: its values, or zeros.
@@ -402,9 +465,15 @@ vec_literal :: (e: u32) -> u32 {
         v = nodes[v].next;
     }
     r: u32 = 0;
-    part := vec_part_ty(ty_table[t].elem);
+    part := vec_start(t);
+    vec_stop();
     if vec_in_reg(t) {
         r = vec_of_values(ir_ty_of(ty_table[t].elem), base);
+    } else if part == .V256 && nodes[e].a != 0 {
+        r = vec_temp(t);
+        half := cast(s64) ty_table[t].count / 2;
+        low := vec_of_values(ir_ty_of(ty_table[t].elem), base);
+        vec_put_halves(r, low, vec_of_values(ir_ty_of(ty_table[t].elem), base + half));
     } else {
         r = vec_temp(t);
         if nodes[e].a == 0 { ir_emit(.ZERO, .NONE, r, 0, cast(u32) ty_table[t].size); }
@@ -440,7 +509,7 @@ vec_of_values :: (t: IrTy, base: s64) -> u32 {
     }
     if constant { return vec_const(half[0], half[1]); }
     if same { return vec_splat(t, w.ir_stk[base]); }
-    for k in 0..<n { w.ir_stk[base + k] = vec_one(.TO, t, w.ir_stk[base + k], 0); }
+    for k in 0..<n { w.ir_stk[base + k] = vec_number(t, w.ir_stk[base + k]); }
     while n > 1 {
         n = n / 2;
         for k in 0..<n { w.ir_stk[base + k] = vec_two(.LOW, t, w.ir_stk[base + k], w.ir_stk[base + k + n]); }

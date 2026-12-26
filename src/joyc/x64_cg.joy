@@ -43,8 +43,8 @@ x64_load :: (v: s64, r: s64) {
     op := x.op;
     if op == .CONST {
         bits := cg_const_bits(v);
-        if x.ty == .V128 {
-            x64_vec_constant(r - CG_X0, bits);
+        if x.ty >= .V128 {
+            x64_vec_constant(r - CG_X0, bits, x.ty == .V256);
         } else if r >= CG_X0 {
             if bits == 0 {
                 x64_xorp_rr(4, r - CG_X0, r - CG_X0);
@@ -92,7 +92,7 @@ x64_load :: (v: s64, r: s64) {
 x64_store :: (v: s64, r: s64) {
     w := cast(*Work) context.user_data;
     if r == X64_WAIT {
-        x64_copy_stack(cg_slot_of(v), x64_wait_slot(), 16);
+        x64_copy_stack(cg_slot_of(v), x64_wait_slot(), ir_size_of_ty(w.ir_ins[v].ty));
     } else if r >= CG_X0 {
         x64_movs_mr(ir_size_of_ty(w.ir_ins[v].ty), cg_slot_mem(v), r - CG_X0);
     } else {
@@ -100,13 +100,13 @@ x64_store :: (v: s64, r: s64) {
     }
 }
 
-// Moves the 8 bytes of register s to register d, integer or xmm registers, or all 16
-// between two of xmm. One of them can be X64_WAIT then.
+// Moves the 8 bytes of register s to register d, integer or xmm registers, or all 16 (32
+// with x64_wide) between two of xmm. One of them can be X64_WAIT then.
 x64_move :: (d: s64, s: s64) {
     if d == X64_WAIT {
-        x64_movs_mr(16, x64_mem(X64_RSP, x64_wait_slot()), s - CG_X0);
+        x64_movs_mr(x64_wait_size(), x64_mem(X64_RSP, x64_wait_slot()), s - CG_X0);
     } else if s == X64_WAIT {
-        x64_movs_rm(16, d - CG_X0, x64_mem(X64_RSP, x64_wait_slot()));
+        x64_movs_rm(x64_wait_size(), d - CG_X0, x64_mem(X64_RSP, x64_wait_slot()));
     } else if d >= CG_X0 && s >= CG_X0 {
         x64_mova_rr(d - CG_X0, s - CG_X0);
     } else if d >= CG_X0 {
@@ -248,6 +248,7 @@ x64_proc_end :: (start: s64, label_mark: s64, reloc_mark: s64) -> s64 {
 cg_epilogue :: () -> s64, s64 {
     w := cast(*Work) context.user_data;
     obj_place(w.cg_epi);
+    if w.x64_wide { x64_vzeroupper(); }
     npush := 0;
     for r in 0..<16 {
         if (w.cg_callee_used & cg_bit(r)) != 0 { npush += 1; }
@@ -535,6 +536,7 @@ x64_fix :: (i: s64) {
         fix.want_a = X64_RDI + 1;
     } else {
         fix.late = op == .SUB || op == .SUBO || op == .SUBC || op == .FSUB || op == .FDIV || op == .VEC2 && !x64_vec_turns(cast(s64) x.c);
+        if cg_is_float(x.ty) && x64_has_v3() { fix.late = false; }
     }
 }
 
@@ -830,8 +832,8 @@ cg_fbin :: (i: s64, op: IrOp, a0: s64, b0: s64, p: s64) {
     if op == .FMUL { k = X64_FMUL; }
     if op == .FDIV { k = X64_FDIV; }
     rb := cg_reg(b, p);
-    d := cg_def_from(i, a, p);
-    x64_fop_rr(k, fs, d - CG_X0, rb - CG_X0);
+    first, d := x64_first(i, a, b, p);
+    x64_fop_rrr(k, fs, d - CG_X0, first - CG_X0, rb - CG_X0);
     cg_def(i, d);
 }
 
@@ -1205,8 +1207,8 @@ cg_zero :: (a: s64, n: s64, p: s64) {
     w.cg_callee_used = w.cg_callee_used | (cg_bit(X64_RDI) & cg_callee_mask);
 }
 
-// Value x to [rsp + off], 8 bytes (4 for an f32, 16 for a V128), through r11 when
-// needed.
+// Value x to [rsp + off], 8 bytes (4 for an f32, 16 for a V128, 32 for a V256), through
+// r11 when needed.
 x64_put :: (x: s64, off: s64) {
     w := cast(*Work) context.user_data;
     m := x64_mem(X64_RSP, off);
@@ -1216,7 +1218,7 @@ x64_put :: (x: s64, off: s64) {
         if r >= CG_X0 { x64_movs_mr(ir_size_of_ty(t), m, r - CG_X0); } else { x64_mov_mr(8, m, r); }
         return;
     }
-    if t == .V128 {
+    if t >= .V128 {
         x64_vec_put(x, off);
         return;
     }
