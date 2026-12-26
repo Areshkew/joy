@@ -1,0 +1,140 @@
+// multiply_add of std/math: a * b + c with one rounding, as IEEE 754 asks of
+// fusedMultiplyAdd. In place of a call joyc puts the instruction for it, where the
+// processor has one (docs/language/spec.md, 38.2). Else the procedures here work it out
+// with whole numbers, which takes about 20 ns.
+
+// a * b + c, rounded once.
+multiply_add :: (a: $T, b: T, c: T) -> T where T == f32 || T == f64 {
+    #if T == f32 { return multiply_add_32(a, b, c); } else { return multiply_add_64(a, b, c); }
+}
+
+#private
+
+// The product of two f32 is exact as an f64. The sum gets an odd last bit when it is not
+// exact: then the f32 of it is rounded as the exact sum would be.
+multiply_add_32 :: (a: f32, b: f32, c: f32) -> f32 #wrap {
+    p := cast(f64) a * cast(f64) b;
+    d := cast(f64) c;
+    sum := p + d;
+    u := to_bits(sum);
+    if (u & EXP_MASK) == EXP_MASK || (u & 1) == 1 { return cast(f32) sum; }
+    // What the rounding of sum took away.
+    back := sum - p;
+    rest := (p - (sum - back)) + (d - back);
+    if rest == 0 { return cast(f32) sum; }
+    if (rest > 0) == (sum > 0) { u += 1; } else { u -= 1; }
+    return cast(f32) from_bits(u);
+}
+
+// A number with 128 bits.
+Wide :: struct { high: u64; low: u64; }
+
+multiply_add_64 :: (a: f64, b: f64, c: f64) -> f64 #wrap {
+    ua := to_bits(a);
+    ub := to_bits(b);
+    uc := to_bits(c);
+    if (ua & EXP_MASK) == EXP_MASK || (ub & EXP_MASK) == EXP_MASK || a == 0 || b == 0 { return a * b + c; }
+    if (uc & EXP_MASK) == EXP_MASK { return c + c; }
+    if c == 0 { return a * b; }
+    // Each number is m * 2^e, with the highest bit of m in the same place: bit 126.
+    ma, ea := float_parts(ua);
+    mb, eb := float_parts(ub);
+    mc, ec := float_parts(uc);
+    x := wide_product(ma, mb);
+    ex := ea + eb - 21;
+    if (x.high >> 41) == 0 { x = wide_left(x, 1); ex -= 1; }
+    x = wide_left(x, 21);
+    y := Wide{mc << 10, 0};
+    ey := ec - 74;
+    sign := (ua ^ ub) & SIGN_BIT;
+    other := uc & SIGN_BIT;
+    // x is the one that is not smaller.
+    if ey > ex || ey == ex && (y.high > x.high || y.high == x.high && y.low > x.low) {
+        t := x;
+        x = y;
+        y = t;
+        e := ex;
+        ex = ey;
+        ey = e;
+        s := sign;
+        sign = other;
+        other = s;
+    }
+    y = wide_right(y, ex - ey);
+    if sign == other {
+        low := x.low + y.low;
+        x.high += y.high;
+        if low < y.low { x.high += 1; }
+        x.low = low;
+    } else {
+        if x.low < y.low { x.high -= 1; }
+        x.low -= y.low;
+        x.high -= y.high;
+        if x.high == 0 && x.low == 0 { return 0; }
+    }
+    return wide_float(sign, x, ex);
+}
+
+// The f64 with the bits u, not 0, as m * 2^e. Bit 52 is the highest of m.
+float_parts :: (u: u64) -> u64, s64 #wrap {
+    m := u & FRAC_MASK;
+    e := cast(s64) ((u & EXP_MASK) >> 52);
+    if e != 0 { return m | FRAC_MASK + 1, e - 1075; }
+    up := leading_zeros(m) - 11;
+    return m << cast(u64) up, -1074 - up;
+}
+
+// a * b, all bits.
+wide_product :: (a: u64, b: u64) -> Wide #wrap {
+    al := a & 0xFFFFFFFF;
+    ah := a >> 32;
+    bl := b & 0xFFFFFFFF;
+    bh := b >> 32;
+    low := al * bl;
+    middle := ah * bl + (low >> 32);
+    more := al * bh + (middle & 0xFFFFFFFF);
+    return Wide{ah * bh + (middle >> 32) + (more >> 32), more << 32 | (low & 0xFFFFFFFF)};
+}
+
+// x * 2^n, for n from 1 to 127.
+wide_left :: (x: Wide, n: s64) -> Wide #wrap {
+    if n >= 64 { return Wide{x.low << cast(u64) (n - 64), 0}; }
+    return Wide{x.high << cast(u64) n | x.low >> cast(u64) (64 - n), x.low << cast(u64) n};
+}
+
+// x / 2^n. The last bit is 1 when a bit that is 1 falls out.
+wide_right :: (x: Wide, n: s64) -> Wide #wrap {
+    if n == 0 { return x; }
+    if n > 127 { return Wide{0, 1}; }
+    lost := wide_left(x, 128 - n);
+    y: Wide;
+    if n >= 64 {
+        y.low = x.high;
+        if n > 64 { y.low = x.high >> cast(u64) (n - 64); }
+    } else {
+        y.high = x.high >> cast(u64) n;
+        y.low = x.high << cast(u64) (64 - n) | x.low >> cast(u64) n;
+    }
+    if lost.high != 0 || lost.low != 0 { y.low = y.low | 1; }
+    return y;
+}
+
+// The f64 nearest to x * 2^e, with the sign bit sign. x is not 0.
+wide_float :: (sign: u64, x: Wide, e: s64) -> f64 #wrap {
+    n := leading_zeros(x.high);
+    if x.high == 0 { n = 64 + leading_zeros(x.low); }
+    m := x;
+    if n > 0 { m = wide_left(x, n); }
+    // The exponent as an f64 has it. One below 1 has fewer bits.
+    power := e - n + 127 + 1023;
+    if power >= 2047 { return from_bits(sign | EXP_MASK); }
+    if power < 1 {
+        m = wide_right(m, 1 - power);
+        power = 0;
+    }
+    u := m.high >> 11;
+    if power > 0 { u += cast(u64) (power - 1) << 52; }
+    rest := m.high & 0x7FF;
+    if rest > 0x400 || rest == 0x400 && (m.low != 0 || (u & 1) == 1) { u += 1; }
+    return from_bits(sign | u);
+}

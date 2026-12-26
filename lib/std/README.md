@@ -256,6 +256,8 @@ Integer helpers, bit operations, and float functions.
 
 `trunc`, `floor`, `ceil`, `round` and `sqrt` are exact, or rounded to the nearest `f64`. `exp`, `log`, `pow`, `sin`, `cos`, `tan` and `atan2` give the same bits on every target and in `#run`. Their largest error is in the table, in ULP: 1 ULP is the distance between two neighboring `f64` at the exact result. The nearest `f64` is at most 0.5 ULP away. These limits are measured, not proven: 60 million results were compared with exact values.
 
+`multiply_add` is one instruction on arm64, and with `--cpu x86-64-v3` or in a procedure with `#cpu "x86-64-v3"`. In other programs it takes about 20 ns.
+
 Constants: `PI`, `E`, `INF`, `NAN`, `SIGN_BIT`, `ABS_MASK`, `EXP_MASK`, `FRAC_MASK`.
 
 | Procedure or type | What it does | Example |
@@ -279,6 +281,7 @@ Constants: `PI`, `E`, `INF`, `NAN`, `SIGN_BIT`, `ABS_MASK`, `EXP_MASK`, `FRAC_MA
 | `ceil` | Gives the smallest whole number not below an f64. | `math.ceil(1.2)` |
 | `round` | Rounds an f64 to the nearest whole number. | `math.round(1.5)` |
 | `sqrt` | Gives the square root of an f64, rounded to nearest. | `math.sqrt(2.0)` |
+| `multiply_add` | Gives `a * b + c` of floats, rounded once. | `math.multiply_add(0.1, 3.0, 0.5)` |
 | `exp` | Gives e to the power of an f64. Error: 0.52 ULP. | `math.exp(1.0)` |
 | `log` | Gives the natural logarithm of an f64. Error: 0.51 ULP. | `math.log(10.0)` |
 | `pow` | Gives x to the power of y. Error: 0.52 ULP. | `math.pow(2.0, 0.5)` |
@@ -443,6 +446,7 @@ A comparison of two vectors gives a mask: a vector of unsigned integers, in whic
 | `max` | Takes the larger number for each element. | `simd.max(a, b)` |
 | `abs` | Takes away the sign of each element. | `simd.abs(a)` |
 | `sqrt` | Gives the square root of each element, for floats. | `simd.sqrt(a)` |
+| `multiply_add` | Gives `a * b + c` for each element of floats, rounded once. | `simd.multiply_add(a, a, b)` |
 | `add_saturated` | Adds, and stops at the limits of the type, for 8 and 16 bits. | `simd.add_saturated(s, t)` |
 | `sub_saturated` | Subtracts, and stops at the limits of the type. | `simd.sub_saturated(s, t)` |
 | `select` | Takes the bits of `a` where the mask is set, else those of `b`. | `simd.select(a < b, a, b)` |

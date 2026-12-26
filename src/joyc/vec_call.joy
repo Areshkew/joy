@@ -7,13 +7,14 @@
 //
 // A vector is a V128 or the address of its 32 bytes here, as in ir_vector.joy.
 
-// The module of std/simd, or VEC_NO_MODULE when the program does not import it.
+// The modules of std/simd and std/math, or VEC_NO_MODULE when the program does not import it.
 vec_module: u32;
+math_module: u32;
 
 VEC_NO_MODULE :: 0xFFFFFFFF;
 
 // The procedures that vec_call knows.
-VecCall :: enum u8 { NONE; BITS_AS; MIN; MAX; ABS; SQRT; ADD; SUB; MASK_BITS; ANY; ALL; SUM; SHUFFLE; LOOKUP; }
+VecCall :: enum u8 { NONE; BITS_AS; MIN; MAX; ABS; SQRT; ADD; SUB; MASK_BITS; ANY; ALL; SUM; SHUFFLE; LOOKUP; MULTIPLY_ADD; }
 
 // The one that polymorph d of std/simd is.
 vec_call_of :: (d: u32) -> VecCall {
@@ -32,6 +33,7 @@ vec_call_of :: (d: u32) -> VecCall {
     if same_text(s, "sum") { return .SUM; }
     if same_text(s, "shuffle") { return .SHUFFLE; }
     if same_text(s, "lookup") { return .LOOKUP; }
+    if same_text(s, "multiply_add") { return .MULTIPLY_ADD; }
     return .NONE;
 }
 
@@ -51,6 +53,10 @@ vec_call :: (e: u32, d: u32) -> u32, bool {
     if call == .MASK_BITS { return ir_emit(.ZEXT, .I64, vec_mask_bits(t, a), 0, 0), true; }
     if call == .ANY || call == .ALL { return vec_any_all(t, a, call == .ALL), true; }
     if call == .SUM { return vec_sum(t, vec_halves(.ADD, t, a)), true; }
+    if call == .MULTIPLY_ADD {
+        if !tg_has_fma() { return 0, false; }
+        return vec_multiply_add(t, a, b, nodes[b].next), true;
+    }
     if call == .SHUFFLE {
         places: [32]u8;
         if !vec_places(nodes[b].next, *places[0]) { return 0, false; }
@@ -67,6 +73,40 @@ vec_call :: (e: u32, d: u32) -> u32, bool {
     if op >= .MIN_S && op <= .SUB_S && !signed { op = cast(VecOp) (cast(u8) op + 1); }
     if !tg_vec_has(op, t) { return 0, false; }
     return vec_call_parts(op, t, a, b), true;
+}
+
+// a * b + c for vector expressions with floats of type t.
+vec_multiply_add :: (t: IrTy, a: u32, b: u32, c: u32) -> u32 {
+    rt := node_type[a];
+    behind := b;
+    if vec_quiet(b) { behind = c; }
+    x := vec_first(a, behind);
+    y := vec_first(b, c);
+    z := vec_operand(c);
+    if vec_in_reg(rt) { return vec_fma(t, z, x, y); }
+    r := vec_temp(rt);
+    part := vec_start(rt);
+    k := 0;
+    while k < 32 {
+        ir_store(ir_ptr_add(r, k), vec_fma(t, ir_load(part, ir_ptr_add(z, k)), ir_load(part, ir_ptr_add(x, k)), ir_load(part, ir_ptr_add(y, k))));
+        k += ir_size_of_ty(part);
+    }
+    vec_stop();
+    return r;
+}
+
+// Call e of an instance of polymorph d of std/math, when an instruction can take its
+// place: its value, and true.
+math_call :: (e: u32, d: u32) -> u32, bool {
+    nm := names[ck_decls[d].name];
+    if !vec_on() || !tg_has_fma() || !same_text(string{nm.text, cast(s64) nm.len}, "multiply_add") || !ir_args_in_order(e) { return 0, false; }
+    a := nodes[e].b;
+    while a != 0 && ck_flag(a, F_CK_CTARG) { a = nodes[a].next; }
+    b := nodes[a].next;
+    x := ir_expr(a);
+    y := ir_expr(b);
+    z := ir_expr(nodes[b].next);
+    return ir_emit(.FMA, ir_ty_of(node_type[a]), z, x, y), true;
 }
 
 // The vector of expression a as a new value.

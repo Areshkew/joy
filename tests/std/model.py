@@ -319,6 +319,71 @@ def rand_f64(r):
     return x
 
 
+def nearest_f32(q):
+    """The bits of the f32 nearest to the fraction q, not 0; half goes to the even one."""
+    sign = 0x80000000 if q < 0 else 0
+    q = abs(q)
+    e = max(q.numerator.bit_length() - q.denominator.bit_length() - 25, -149)
+    while q >= Fraction(2) ** (e + 24):
+        e += 1
+    m = round(q / Fraction(2) ** e)     # half to even
+    if m == 1 << 24:
+        m, e = m >> 1, e + 1
+    if e > 104:
+        return sign | 0x7F800000
+    if m < 1 << 23:
+        return sign | m
+    return sign | (e + 150) << 23 | m & 0x7FFFFF
+
+
+def f32_from(u):
+    return struct.unpack("<f", struct.pack("<I", u))[0]
+
+
+def f32_bits(x):
+    if math.isnan(x):
+        return 0x7FC00000
+    if math.isinf(x) or x == 0:
+        return struct.unpack("<I", struct.pack("<f", x))[0]
+    return nearest_f32(Fraction(x))
+
+
+def multiply_add(a, b, c, nearest):
+    """The bits of a * b + c, rounded once by nearest, or a float when there is nothing to round."""
+    if not (math.isfinite(a) and math.isfinite(b)) or a == 0 or b == 0:
+        return a * b + c
+    if not math.isfinite(c):
+        return c
+    q = Fraction(a) * Fraction(b) + Fraction(c)
+    return nearest(q) if q != 0 else 0.0
+
+
+def nearest_f64(q):
+    try:
+        return q.numerator / q.denominator
+    except OverflowError:
+        return math.inf if q > 0 else -math.inf
+
+
+def rand_f32(r):
+    u = r.next() >> 32
+    if r.below(3) > 0:
+        u = u & 0x807FFFFF | (100 + r.below(56)) << 23
+    return f32_from(u)
+
+
+def model_multiply_add(r):
+    a, b, c = rand_f64(r), rand_f64(r), rand_f64(r)
+    if r.below(4) == 0:
+        c = -(a * b)
+    x, y, z = rand_f32(r), rand_f32(r), rand_f32(r)
+    if r.below(4) == 0:
+        # The product of two f32 is exact as a float.
+        z = -(x * y) if not math.isfinite(x * y) or x * y == 0 else f32_from(nearest_f32(Fraction(-(x * y))))
+    v = multiply_add(x, y, z, nearest_f32)
+    return "%d %d" % (bits(multiply_add(a, b, c, nearest_f64)), v if isinstance(v, int) else f32_bits(v))
+
+
 def model_math(out, s=None):
     r = Rand(8)
     for _ in range(3000):
@@ -345,6 +410,9 @@ def model_math(out, s=None):
             (u & -u).bit_length() - 1 if u else 64, u != 0 and u & (u - 1) == 0,
             lo, hi, max(lo, min(c, hi)), absc, bits(z if z < y else y), bits(z if z > y else y)))
     out.append("functions 5873133862160393853")   # what every target must give
+    r = Rand(9)
+    for _ in range(3000):
+        out.append(model_multiply_add(r))
 
 
 def lines_of(data):
