@@ -1,0 +1,163 @@
+// wasm_vector.joy: the code for WebAssembly, the vectors of 16 bytes
+// (ir_vector.joy) with its 128-bit instructions. Only a program with vectors has
+// any of them. A VEC1 or VEC2 is one instruction.
+
+// --- The operators, as instructions of the IR ---
+
+// The mask of comparison x op y. There is none for unsigned integers of 8 bytes: with
+// the top bit changed they have the order of the signed ones.
+wasm_vec_compare :: (op: Tk, elem: u32, x: u32, y: u32) -> u32 {
+    t := ir_ty_of(elem);
+    if op == .NE { return vec_two(.UNEQ, t, x, y); }
+    if op != .EQ && t == .I64 && !ty_table[elem].signed {
+        top := vec_all(t, cast(u64) 1 << 63);
+        return vec_compare(op, ty_s64, vec_two(.XOR, t, x, top), vec_two(.XOR, t, y, top));
+    }
+    return vec_compare(op, elem, x, y);
+}
+
+// x << n or x >> n, for an I64 n from 0 to 63. WebAssembly takes the count modulo the
+// bits of an element.
+wasm_vec_shift :: (op: Tk, elem: u32, x: u32, n: u32) -> u32 {
+    t := ir_ty_of(elem);
+    signed := op == .SHR && ty_table[elem].signed;
+    o := VecOp.SHL;
+    if op == .SHR { if signed { o = .SHRS; } else { o = .SHRU; } }
+    k := ir_emit(.TRUNC, .I32, n, 0, 0);
+    if t == .I64 { return vec_two(o, t, x, k); }
+    // All ones when the count is less than those bits.
+    less := ir_emit2(.LTU, .I8, k, ir_const(.I32, cast(u64) ir_size_of_ty(t) * 8));
+    fits := ir_emit(.NEG, .I32, ir_emit(.ZEXT, .I32, less, 0, 0), 0, 0);
+    if signed { return vec_two(o, t, x, ir_emit2(.OR, .I32, k, ir_emit(.NOT, .I32, fits, 0, 0))); }
+    return vec_two(.AND, t, vec_two(o, t, x, k), vec_one(.SPLAT, .I32, fits, 0));
+}
+
+// --- The instructions ---
+
+// Instruction op of the 128-bit ones.
+wasm_vec_op :: (op: s64) {
+    w := cast(*Work) context.user_data;
+    obj_byte(0xFD);
+    obj_leb(*w.obj_code, cast(u64) op);
+}
+
+// The load or store op of 16 bytes at any address, at offset offset.
+wasm_vec_memory :: (op: s64, offset: s64) {
+    obj_byte(0xFD);
+    wasm_memory(op, 0, offset);
+}
+
+// v128.const with the bytes of low, then those of high.
+wasm_vec_constant :: (low: s64, high: s64) {
+    wasm_vec_op(0x0C);
+    obj_imm(8, low);
+    obj_imm(8, high);
+}
+
+// The place of element type t in the rows of instructions: i8, i16, i32, i64, f32, f64.
+wasm_vec_row :: (t: IrTy) -> s64 {
+    if t == .I8 { return 0; }
+    if t == .I16 { return 1; }
+    if t == .I32 { return 2; }
+    if t == .I64 { return 3; }
+    if t == .F32 { return 4; }
+    return 5;
+}
+
+// The instruction for op on elements of type t, except LOW and GET.
+wasm_vec_opcode :: (op: VecOp, t: IrTy) -> s64 {
+    row := wasm_vec_row(t);
+    if op == .AND { return 0x4E; }
+    if op == .OR { return 0x50; }
+    if op == .XOR { return 0x51; }
+    if op == .NOT { return 0x4D; }
+    if op == .TO || op == .SPLAT { return 0x0F + row; }
+    if op >= .EQ && op <= .UNEQ { return wasm_vec_compare_op(op, row); }
+    if row >= 4 {
+        base := 0xE0 + (row - 4) * 12;
+        if op == .NEG { return base + 1; }
+        if op == .ADD { return base + 4; }
+        if op == .SUB { return base + 5; }
+        if op == .MUL { return base + 6; }
+        if op == .DIV { return base + 7; }
+    } else {
+        base := 0x60 + row * 32;
+        if op == .NEG { return base + 1; }
+        if op == .SHL || op == .SHL_BY { return base + 11; }
+        if op == .SHRS || op == .SHRS_BY { return base + 12; }
+        if op == .SHRU || op == .SHRU_BY { return base + 13; }
+        if op == .ADD { return base + 14; }
+        if op == .SUB { return base + 17; }
+        if op == .MUL && row > 0 { return base + 21; }
+    }
+    cg_internal("a vector operation that WebAssembly has not");
+    return 0;
+}
+
+// The same for a comparison. Each integer type has 10, but i64, which has 6 without the
+// unsigned ones, as a float type has: equal, not equal, less, greater, not greater, not
+// less.
+wasm_vec_compare_op :: (op: VecOp, row: s64) -> s64 {
+    if row < 3 {
+        base := 0x23 + 10 * row;
+        if op == .EQ { return base; }
+        if op == .UNEQ { return base + 1; }
+        if op == .GTS { return base + 4; }
+        if op == .GTU { return base + 5; }
+        if op == .GES { return base + 8; }
+        if op == .GEU { return base + 9; }
+    }
+    base := 0xD6;
+    if row > 3 { base = 0x41 + 6 * (row - 4); }
+    if op == .UNEQ { return base + 1; }
+    if op == .GTS { return base + 3; }
+    if op == .GES { return base + 5; }
+    if op != .EQ { cg_internal("a vector comparison that WebAssembly has not"); }
+    return base;
+}
+
+// VEC2 i.
+wasm_vec_two :: (i: s64) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    a := cast(s64) x.a;
+    b := cast(s64) x.b;
+    op := cast(VecOp) cast(u8) (cast(s64) x.c & 0xFF);
+    t := cast(IrTy) cast(u8) (cast(s64) x.c >> 8 & 0xFF);
+    if op == .LOW && t == .I64 && w.ir_ins[a].op == .CONST && w.ir_ins[b].op == .CONST {
+        wasm_vec_constant(cg_const_bits(a), cg_const_bits(b));
+        return;
+    }
+    wasm_value(a);
+    wasm_value(b);
+    if op != .LOW {
+        wasm_vec_op(wasm_vec_opcode(op, t));
+        return;
+    }
+    wasm_vec_op(0x0D);          // i8x16.shuffle: the bytes of b have the numbers from 16
+    size := ir_size_of_ty(t);
+    for k in 0..<16 {
+        n := k / size;
+        obj_byte(n / 2 * size + n % 2 * 16 + k % size);
+    }
+}
+
+// VEC1 i.
+wasm_vec_one :: (i: s64) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    op := cast(VecOp) cast(u8) (cast(s64) x.c & 0xFF);
+    t := cast(IrTy) cast(u8) (cast(s64) x.c >> 8 & 0xFF);
+    k := cast(s64) x.c >> 16;
+    wasm_value(cast(s64) x.a);
+    if op == .GET {
+        code := 0x16;                       // i8x16.extract_lane_u
+        if t == .I16 { code = 0x19; }
+        if ir_size_of_ty(t) >= 4 { code = 0x1B + 2 * (wasm_vec_row(t) - 2); }
+        wasm_vec_op(code);
+        obj_byte(k);
+        return;
+    }
+    if op == .SHL_BY || op == .SHRU_BY || op == .SHRS_BY { wasm_i32(k); }
+    wasm_vec_op(wasm_vec_opcode(op, t));
+}

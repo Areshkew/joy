@@ -1,0 +1,120 @@
+// arm64_vector.joy: joyc's code generator for arm64, the vectors of 16 bytes
+// (ir_vector.joy) in the v registers. A VEC1 or VEC2 is one instruction.
+
+// --- The operators, as instructions of the IR ---
+
+// x * y for elements of 8 bytes: arm64 has only the products of numbers.
+a64_vec_product :: (x: u32, y: u32) -> u32 {
+    low := ir_emit2(.MUL, .I64, tg_vec_get(.I64, x, 0), tg_vec_get(.I64, y, 0));
+    high := ir_emit2(.MUL, .I64, tg_vec_get(.I64, x, 1), tg_vec_get(.I64, y, 1));
+    return vec_two(.LOW, .I64, vec_one(.TO, .I64, low, 0), vec_one(.TO, .I64, high, 0));
+}
+
+// x << n or x >> n, for an I64 n from 0 to 63: a count below 0 is to the right.
+a64_vec_shift :: (op: Tk, elem: u32, x: u32, n: u32) -> u32 {
+    t := ir_ty_of(elem);
+    if op == .SHL { return vec_two(.SHL, t, x, vec_one(.SPLAT, t, n, 0)); }
+    c := vec_one(.SPLAT, t, ir_emit(.NEG, .I64, n, 0, 0), 0);
+    if ty_table[elem].signed { return vec_two(.SHRS, t, x, c); }
+    return vec_two(.SHL, t, x, c);
+}
+
+// --- The instructions ---
+
+// The operation of a64_vvv for op on elements of type t.
+a64_vec_opcode :: (op: VecOp, t: IrTy) -> s64 {
+    if op == .AND { return A64_VAND; }
+    if op == .OR { return A64_VORR; }
+    if op == .XOR { return A64_VEOR; }
+    if op == .LOW { return A64_VZIP1 | a64_vec_size(ir_size_of_ty(t)); }
+    if cg_is_float(t) {
+        size := a64_double(ir_size_of_ty(t));
+        if op == .ADD { return size | A64_VFADD; }
+        if op == .SUB { return size | A64_VFSUB; }
+        if op == .MUL { return size | A64_VFMUL; }
+        if op == .DIV { return size | A64_VFDIV; }
+        if op == .EQ { return size | A64_VFCMEQ; }
+        if op == .GTS { return size | A64_VFCMGT; }
+        if op == .GES { return size | A64_VFCMGE; }
+    } else {
+        size := a64_vec_size(ir_size_of_ty(t));
+        if op == .ADD { return size | A64_VADD; }
+        if op == .SUB { return size | A64_VSUB; }
+        if op == .MUL { return size | A64_VMUL; }
+        if op == .EQ { return size | A64_VCMEQ; }
+        if op == .GTS { return size | A64_VCMGT; }
+        if op == .GES { return size | A64_VCMGE; }
+        if op == .GTU { return size | A64_VCMHI; }
+        if op == .GEU { return size | A64_VCMHS; }
+        if op == .SHL { return size | A64_VUSHL; }
+        if op == .SHRS { return size | A64_VSSHL; }
+    }
+    cg_internal("a vector operation that arm64 has not");
+    return 0;
+}
+
+// VEC2 instruction i of a and b at position p.
+a64_vec_two :: (i: s64, a: s64, b: s64, p: s64) {
+    w := cast(*Work) context.user_data;
+    code := cast(s64) w.ir_ins[i].c;
+    op := a64_vec_opcode(cast(VecOp) cast(u8) (code & 0xFF), cast(IrTy) cast(u8) (code >> 8 & 0xFF));
+    ra := cg_reg(a, p);
+    rb := cg_reg(b, p);
+    d := a64_dest(i, a, b, p);
+    a64_vvv(op, d, ra, rb);
+    cg_def(i, d);
+}
+
+// VEC1 instruction i of a at position p.
+a64_vec_one :: (i: s64, a: s64, p: s64) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    op := cast(VecOp) cast(u8) (cast(s64) x.c & 0xFF);
+    t := cast(IrTy) cast(u8) (cast(s64) x.c >> 8 & 0xFF);
+    k := cast(s64) x.c >> 16;
+    size := ir_size_of_ty(t);
+    float := cg_is_float(t);
+    if float && (op == .TO || op == .GET && k == 0) {
+        // A float is element 0 of its register already.
+        cg_def(i, cg_def_from(i, a, p));
+        return;
+    }
+    ra := cg_reg(a, p);
+    d := a64_dest(i, a, 0, p);
+    if op == .TO {
+        if size < 4 { size = 4; }
+        a64_fcvt(A64_FMOV_TO_FLOAT, size, size, d, ra);
+    } else if op == .GET {
+        if float { a64_get_float(size, d, ra, k); } else { a64_get_int(size, d, ra, k); }
+    } else if op == .SPLAT {
+        if float { a64_dup_float(size, d, ra); } else { a64_dup(size, d, ra); }
+    } else if op == .NOT {
+        a64_vv(A64_VNOT, d, ra);
+    } else if op == .NEG {
+        if float { a64_vv(A64_VFNEG | a64_double(size), d, ra); } else { a64_vv(A64_VNEG | a64_vec_size(size), d, ra); }
+    } else if op == .SHL_BY {
+        a64_vec_shift_by(A64_VSHL, size, d, ra, k);
+    } else if op == .SHRU_BY {
+        a64_vec_shift_by(A64_VUSHR, size, d, ra, k);
+    } else if op == .SHRS_BY {
+        a64_vec_shift_by(A64_VSSHR, size, d, ra, k);
+    } else {
+        cg_internal("a vector operation that arm64 has not");
+    }
+    cg_def(i, d);
+}
+
+// The constant V128 with the 8 bytes of bits twice, into v register r, through
+// A64_TMP.
+a64_vec_constant :: (r: s64, bits: s64) {
+    byte := bits & 0xFF;
+    if bits == cast(s64) vec_spread(cast(u64) byte, 1) {
+        a64_movi(r, byte);
+    } else if bits & 0xFFFFFFFF == bits >> 32 & 0xFFFFFFFF {
+        a64_mov_ri(4, A64_TMP, bits);
+        a64_dup(4, r, A64_TMP);
+    } else {
+        a64_mov_ri(8, A64_TMP, bits);
+        a64_dup(8, r, A64_TMP);
+    }
+}

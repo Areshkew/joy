@@ -1,23 +1,26 @@
 // ir_vector.joy: joyc's IR builder, the vector types #vector [N]T (Joy-2,
 // docs/language/spec.md, section 39).
 //
-// Where the target has registers of 16 bytes for them (vec_on), a vector of 16
-// bytes is one value of type V128, and VEC1 and VEC2 work on whole vectors. Any
-// other vector is in memory, as an array is. An operator then works on its parts,
-// one after the other, and its result is in a new frame object. A part is 16
-// bytes where the target has those registers, else one element: joy run, #run
-// and the other targets work on plain numbers.
+// In code for a processor (vec_on) a vector of 16 bytes is one value of type V128,
+// and VEC1 and VEC2 work on whole vectors. Any other vector is in memory, as an
+// array is. An operator then works on its parts, one after the other, and its
+// result is in a new frame object. A part is 16 bytes in such code, else one
+// element: joy run and #run work on plain numbers.
 //
 // So the value of a vector expression, here, is a V128 or an address (vec_operand).
 
 // The operation of a VEC1 or VEC2, in the low 8 bits of its c. The type of the
-// elements is in the next 8 bits, and a constant operand in the 16 bits above.
+// elements is in the next 8 bits, and a constant operand in the 16 bits above. A
+// target has only some of them: its procedures for tg_vec_product to tg_vec_get
+// make the operators of those.
 VecOp :: enum u8 {
     NONE;
-    // Of two vectors. EQ to UNEQ give all bits set where it is true. SHL to SHRS
-    // take the count from the low 64 bits of b.
+    // Of two vectors. EQ to UNEQ give all bits set where it is true; GTS and GES are
+    // for signed integers, and off x64 for floats. SHL to SHRS take the count from
+    // the low 64 bits of b on x64, from each element on arm64, where one below 0 is
+    // to the right, and from a number b on WebAssembly.
     ADD; SUB; MUL; DIV; AND; OR; XOR;
-    EQ; GTS; LT; LE; UNEQ;
+    EQ; GTS; GES; GTU; GEU; LT; LE; UNEQ;
     SHL; SHRU; SHRS;
     LOW;            // the elements of the low halves in turn: a0 b0 a1 b1 ...
     MUL_EVEN;       // the products of 64 bits of the elements 0 and 2, u32
@@ -26,15 +29,18 @@ VecOp :: enum u8 {
     // Of one
     TO;             // a number as element 0; the others can be anything
     FROM;           // element 0 as a number
+    SPLAT;          // a number in every element
+    GET;            // the element with the number of the constant, as a number
+    NOT; NEG;
     SHUFFLE;        // four elements of 4 bytes: 2 bits of the constant for the place of each
     SHUFFLE_LOW;    // the same for the four low elements of 2 bytes
     WORD;           // the element of 2 bytes with the number of the constant, as an i32
     SHL_BY; SHRU_BY; SHRS_BY;   // by the constant
 }
 
-// Does the target have registers of 16 bytes for vectors, in code that joyc makes
-// for the processor?
-vec_on :: () -> bool { return target_arch == TARGET_X64 && !ir_ct_mode && !ir_run_mode; }
+// Does the code have registers of 16 bytes for vectors: is it for a processor, or for
+// a WebAssembly engine?
+vec_on :: () -> bool { return !ir_ct_mode && !ir_run_mode; }
 
 // Is vector type t one value of type V128?
 vec_in_reg :: (t: u32) -> bool { return ty_table[t].size == 16 && vec_on(); }
@@ -111,10 +117,7 @@ vec_first :: (e: u32, b: u32) -> u32 {
 // x op y for the parts x and y of vectors with elements of type elem. For a shift
 // y is the count, a number.
 vec_part :: (op: Tk, elem: u32, x: u32, y: u32) -> u32 {
-    if vec_on() {
-        if op == .SHL || op == .SHR { return x64_vec_shift(op, elem, x, y); }
-        return x64_vec_binary(op, elem, x, y);
-    }
+    if vec_on() { return vec_part_wide(op, elem, x, y); }
     if ck_is_comparison(op) {
         it := ir_int_ty(ty_table[elem].size);
         v := ir_emit2(ir_compare_op(op, elem), .I8, x, y);
@@ -129,17 +132,40 @@ vec_part :: (op: Tk, elem: u32, x: u32, y: u32) -> u32 {
     return v;
 }
 
+// The same for V128 parts.
+vec_part_wide :: (op: Tk, elem: u32, x: u32, y: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    t := ir_ty_of(elem);
+    if op == .SHL || op == .SHR {
+        if w.ir_ins[y].op != .CONST { return tg_vec_shift(op, elem, x, vec_count(y)); }
+        return tg_vec_shift_by(op, elem, x, cg_const_bits(cast(s64) y) & 63);
+    }
+    if ck_is_comparison(op) { return tg_vec_compare(op, elem, x, y); }
+    if op == .STAR { return tg_vec_product(t, x, y); }
+    if op == .MINUS { return vec_two(.SUB, t, x, y); }
+    if op == .SLASH { return vec_two(.DIV, t, x, y); }
+    if op == .AMP { return vec_two(.AND, t, x, y); }
+    if op == .PIPE { return vec_two(.OR, t, x, y); }
+    if op == .CARET { return vec_two(.XOR, t, x, y); }
+    return vec_two(.ADD, t, x, y);
+}
+
+// The low 6 bits of the count of a shift, an integer, as an I64.
+vec_count :: (count: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    n := count;
+    if w.ir_ins[n].ty != .I64 { n = ir_emit(.ZEXT, .I64, n, 0, 0); }
+    return ir_emit2(.AND, .I64, n, ir_const(.I64, 63));
+}
+
 // x << count or x >> count for the element x, with the low 6 bits of the count, in
 // 64 bits: the count can be more than the bits of the element.
 vec_part_shift :: (op: Tk, elem: u32, x: u32, count: u32) -> u32 {
-    w := cast(*Work) context.user_data;
     t := ir_ty_of(elem);
     signed := ty_table[elem].signed;
     v := x;
     if t != .I64 { if signed { v = ir_emit(.SEXT, .I64, x, 0, 0); } else { v = ir_emit(.ZEXT, .I64, x, 0, 0); } }
-    n := count;
-    if w.ir_ins[n].ty != .I64 { n = ir_emit(.ZEXT, .I64, n, 0, 0); }
-    n = ir_emit2(.AND, .I64, n, ir_const(.I64, 63));
+    n := vec_count(count);
     o := IrOp.SHL;
     if op == .SHR { if signed { o = .SHRS; } else { o = .SHRU; } }
     v = ir_emit2(o, .I64, v, n);
@@ -162,6 +188,47 @@ vec_apply :: (op: Tk, t: u32, rt: u32, x: u32, y: u32) -> u32 {
         k += ir_size_of_ty(part);
     }
     return r;
+}
+
+// --- Operators that targets share ---
+
+// The products of the bytes of x and y, for a target that has those of i16: of the even
+// bytes and of the odd ones.
+vec_byte_product :: (x: u32, y: u32) -> u32 {
+    even := vec_two(.AND, .I16, vec_two(.MUL, .I16, x, y), vec_all(.I16, 0xFF));
+    odd := vec_two(.MUL, .I16, vec_one(.SHRU_BY, .I16, x, 8), vec_one(.SHRU_BY, .I16, y, 8));
+    return vec_two(.OR, .I16, even, vec_one(.SHL_BY, .I16, odd, 8));
+}
+
+// The mask of comparison x op y, for a target with EQ, GTS, GES, GTU, GEU and NOT.
+vec_compare :: (op: Tk, elem: u32, x: u32, y: u32) -> u32 {
+    t := ir_ty_of(elem);
+    if op == .EQ { return vec_two(.EQ, t, x, y); }
+    if op == .NE { return vec_one(.NOT, t, vec_two(.EQ, t, x, y), 0); }
+    equal := op == .LE || op == .GE;
+    o := VecOp.GTS;
+    if equal { o = .GES; }
+    if !is_float(elem) && !ty_table[elem].signed {
+        o = .GTU;
+        if equal { o = .GEU; }
+    }
+    if op == .LT || op == .LE { return vec_two(o, t, y, x); }
+    return vec_two(o, t, x, y);
+}
+
+// x << n or x >> n, for n from 0 to 63 and a target whose SHL_BY, SHRU_BY and SHRS_BY
+// take a count from 1 to the bits of an element less 1.
+vec_shift_by :: (op: Tk, elem: u32, x: u32, n: s64) -> u32 {
+    t := ir_ty_of(elem);
+    bits := ir_size_of_ty(t) * 8;
+    if n == 0 { return x; }
+    if op == .SHR && ty_table[elem].signed {
+        if n >= bits { return vec_one(.SHRS_BY, t, x, bits - 1); }
+        return vec_one(.SHRS_BY, t, x, n);
+    }
+    if n >= bits { return vec_all(t, 0); }
+    if op == .SHL { return vec_one(.SHL_BY, t, x, n); }
+    return vec_one(.SHRU_BY, t, x, n);
 }
 
 // --- Expressions ---
@@ -219,14 +286,17 @@ vec_unary :: (e: u32) -> u32 {
 // The same for part x.
 vec_unary_part :: (op: Tk, elem: u32, x: u32) -> u32 {
     t := ir_ty_of(elem);
-    if !vec_on() {
-        if op == .TILDE { return ir_emit(.NOT, t, x, 0, 0); }
-        if is_float(elem) { return ir_emit(.FNEG, t, x, 0, 0); }
-        return ir_emit(.NEG, t, x, 0, 0);
-    }
-    if op == .TILDE { return vec_two(.XOR, t, x, vec_all(.I64, 0xFFFFFFFFFFFFFFFF)); }
-    if is_float(elem) { return vec_two(.XOR, t, x, vec_all(t, cast(u64) 1 << cast(u64) (ty_table[elem].size * 8 - 1))); }
-    return vec_two(.SUB, t, vec_all(t, 0), x);
+    if vec_on() { return tg_vec_unary(op, elem, x); }
+    if op == .TILDE { return ir_emit(.NOT, t, x, 0, 0); }
+    if is_float(elem) { return ir_emit(.FNEG, t, x, 0, 0); }
+    return ir_emit(.NEG, t, x, 0, 0);
+}
+
+// The V128 with the number v, of type t, in every element.
+vec_splat :: (t: IrTy, v: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    if w.ir_ins[v].op == .CONST { return vec_all(t, cast(u64) cg_const_bits(cast(s64) v)); }
+    return tg_vec_splat(t, v);
 }
 
 // cast(#vector [N]T) x, for expression e: x as a T in every element.
@@ -236,7 +306,7 @@ vec_cast :: (e: u32) -> u32 {
     if node_type[a] == t { return vec_operand(a); }
     elem := ty_table[t].elem;
     v := ir_cast_value(ir_expr(a), node_type[a], elem);
-    if vec_on() { v = x64_vec_splat(ir_ty_of(elem), v); }
+    if vec_on() { v = vec_splat(ir_ty_of(elem), v); }
     if vec_in_reg(t) { return v; }
     r := vec_temp(t);
     part := vec_part_ty(elem);
@@ -297,7 +367,7 @@ vec_of_values :: (t: IrTy, base: s64) -> u32 {
         }
     }
     if constant { return vec_const(half[0], half[1]); }
-    if same { return x64_vec_splat(t, w.ir_stk[base]); }
+    if same { return vec_splat(t, w.ir_stk[base]); }
     for k in 0..<n { w.ir_stk[base + k] = vec_one(.TO, t, w.ir_stk[base + k], 0); }
     while n > 1 {
         n = n / 2;
@@ -317,7 +387,7 @@ vec_element :: (e: u32) -> u32 {
     i := ir_index64(nodes[e].b);
     if w.ir_ins[i].op == .CONST {
         k := cg_const_value(cast(s64) i);
-        if k >= 0 && k < cast(s64) ty_table[t].count { return x64_vec_get(ir_ty_of(elem), x, k); }
+        if k >= 0 && k < cast(s64) ty_table[t].count { return tg_vec_get(ir_ty_of(elem), x, k); }
     }
     if ir_bounds_on() { ir_check_below(.LTU, i, ir_const(.I64, cast(u64) ty_table[t].count), ck_tok(e)); }
     p := vec_temp(t);
