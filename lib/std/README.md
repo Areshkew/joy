@@ -55,6 +55,7 @@ What the processor that runs the program has beyond what every one has. Ask befo
 | --- | --- | --- |
 | `has` | Says whether the processor has a feature and the system lets programs use it. Always false in `joy run`, at compile time and in WebAssembly. | `if cpu.has(.AVX2) { }` |
 | `Feature` | The features of x64, such as `AVX2`, `SHA` and `X86_64_V3` (all that `#cpu "x86-64-v3"` needs), and those of arm64, such as `ARM_AES` and `ARM_CRC32`. | `cpu.Feature.FMA` |
+| `prefetch` | Tells the processor that an element will be read soon. Any index is allowed. It changes only the speed. | `cpu.prefetch(list, at[k + 16])` |
 
 ## fmt
 
