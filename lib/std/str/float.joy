@@ -15,8 +15,9 @@ to_f64 :: (s: string) -> f64, bool {
         neg = s[i] == #char "-";
         i += 1;
     }
-    big_set(*fb_num, 0);
-    kept := 0;          // significant digits in fb_num
+    f: FloatFraction = ---;
+    big_set(*f.num, 0);
+    kept := 0;          // significant digits in f.num
     seen := 0;          // digits of any kind
     exp := 0;
     sticky := false;    // a digit that is not 0 was left out
@@ -28,10 +29,10 @@ to_f64 :: (s: string) -> f64, bool {
         } else if c >= #char "0" && c <= #char "9" {
             seen += 1;
             d := cast(u64) (c - #char "0");
-            if fb_num.n == 0 && d == 0 {
+            if f.num.n == 0 && d == 0 {
                 if after_dot { exp -= 1; }
             } else if kept < FLOAT_DIGITS {
-                big_mul_add(*fb_num, 10, d);
+                big_mul_add(*f.num, 10, d);
                 kept += 1;
                 if after_dot { exp -= 1; }
             } else {
@@ -67,24 +68,24 @@ to_f64 :: (s: string) -> f64, bool {
     // stands for them. A halfway point between two f64 has at most 767
     // significant digits, so this rounds as all the digits would.
     if sticky {
-        big_mul_add(*fb_num, 10, 1);
+        big_mul_add(*f.num, 10, 1);
         kept += 1;
         exp -= 1;
     }
     sign: u64 = 0;
     if neg { sign = 0x8000000000000000; }
-    if fb_num.n == 0 || exp + kept < -345 { return f64_of_bits(sign), true; }
+    if f.num.n == 0 || exp + kept < -345 { return f64_of_bits(sign), true; }
     if exp + kept > 320 { return f64_of_bits(sign | 0x7FF0000000000000), true; }
-    big_set(*fb_den, 1);
+    big_set(*f.den, 1);
     while exp > 0 {
-        big_mul_add(*fb_num, 10, 0);
+        big_mul_add(*f.num, 10, 0);
         exp -= 1;
     }
     while exp < 0 {
-        big_mul_add(*fb_den, 10, 0);
+        big_mul_add(*f.den, 10, 0);
         exp += 1;
     }
-    return f64_of_bits(sign | fb_bits()), true;
+    return f64_of_bits(sign | fb_bits(*f)), true;
 }
 
 // x as Python's repr writes it, in new memory from allocator: the fewest
@@ -121,15 +122,16 @@ append_f64 :: (b: *Builder, x: f64) {
     if exponent == 0 { exponent = 1; } else { mant = mant | 0x10000000000000; }
     e2 := exponent - 1075;
     point := 0;
-    big_set(*fb_num, mant);
+    num: FloatBig = ---;
+    big_set(*num, mant);
     if e2 >= 0 {
-        big_shl(*fb_num, e2);
+        big_shl(*num, e2);
     } else {
-        for k in 0..<(0 - e2) { big_mul_add(*fb_num, 5, 0); }
+        for k in 0..<(0 - e2) { big_mul_add(*num, 5, 0); }
         point = 0 - e2;
     }
     all: [800]u8;
-    count := big_digits(*fb_num, *all);
+    count := big_digits(*num, *all);
     // |x| = 0.d1d2... * 10^decpt; try 1 to 17 digits, the nearest first,
     // then the other neighbor.
     decpt := count - point;
@@ -313,10 +315,8 @@ FloatBig :: struct {
     d: [160]u32;            // little endian
 }
 
-fb_num: FloatBig;
-fb_den: FloatBig;
-fb_a: FloatBig;
-fb_b: FloatBig;
+// The fraction num / den, and the numbers that dividing it takes.
+FloatFraction :: struct { num: FloatBig; den: FloatBig; a: FloatBig; b: FloatBig; }
 
 // Sets big number b to the 64-bit value v.
 big_set :: (b: *FloatBig, v: u64) {
@@ -421,51 +421,51 @@ big_sub :: (a: *FloatBig, b: *FloatBig) {
     while a.n > 0 && a.d[a.n - 1] == 0 { a.n -= 1; }
 }
 
-// q = floor(fb_num * 2^s / fb_den), below 2^57. The remainder is left in
-// fb_a and the divisor in fb_b.
-fb_divide :: (s: s64) -> s64 {
-    big_copy(*fb_a, *fb_num);
-    big_copy(*fb_b, *fb_den);
+// q = floor(f.num * 2^s / f.den), below 2^57. The remainder is left in
+// f.a and the divisor in f.b.
+fb_divide :: (f: *FloatFraction, s: s64) -> s64 {
+    big_copy(*f.a, *f.num);
+    big_copy(*f.b, *f.den);
     if s >= 0 {
-        big_shl(*fb_a, s);
+        big_shl(*f.a, s);
     } else {
-        big_shl(*fb_b, 0 - s);
+        big_shl(*f.b, 0 - s);
     }
-    big_shl(*fb_b, 56);
+    big_shl(*f.b, 56);
     q: s64 = 0;
     k: s64 = 56;
     while k >= 0 {
-        if big_compare(*fb_a, *fb_b) >= 0 {
-            big_sub(*fb_a, *fb_b);
+        if big_compare(*f.a, *f.b) >= 0 {
+            big_sub(*f.a, *f.b);
             q = q | 1 << k;
         }
-        if k > 0 { big_shr1(*fb_b); }
+        if k > 0 { big_shr1(*f.b); }
         k -= 1;
     }
     return q;
 }
 
-// The bits of the f64 nearest to fb_num / fb_den (both > 0), without the
+// The bits of the f64 nearest to f.num / f.den (both > 0), without the
 // sign; an infinity when it is too big.
-fb_bits :: () -> u64 {
+fb_bits :: (f: *FloatFraction) -> u64 {
     p: s64 = 53;            // bits of precision
     emin: s64 = -1022;      // exponent of the smallest normal number
     bias: s64 = 1023;
-    s := p - (big_bits(*fb_num) - big_bits(*fb_den));
-    q := fb_divide(s);
+    s := p - (big_bits(*f.num) - big_bits(*f.den));
+    q := fb_divide(f, s);
     if q >= 1 << p {
         s -= 1;
-        q = fb_divide(s);
+        q = fb_divide(f, s);
     }
     e := p - 1 - s;         // the exponent of the leading bit
     if e < emin {
         s = p - 1 - emin;
-        q = fb_divide(s);
+        q = fb_divide(f, s);
         e = emin;
     }
     // Round to nearest, ties to even: compare 2 * remainder with divisor.
-    big_shl(*fb_a, 1);
-    c := big_compare(*fb_a, *fb_b);
+    big_shl(*f.a, 1);
+    c := big_compare(*f.a, *f.b);
     if c > 0 || (c == 0 && (q & 1) == 1) { q += 1; }
     if q == 1 << p {
         q = q >> 1;
