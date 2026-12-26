@@ -269,7 +269,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **10.10** The locals of one procedure use at most 4,096 bytes, counted over all its blocks with each local aligned. Parameters and temporary values do not count. Tests: `tests/joy0/037_big_buffers.joy`, `tests/joy0/112_err_frame_too_big.joy`, `tests/joy1/017_big_temps.joy`
 
-**10.11** Calls follow the Windows x64 calling convention, with any number of arguments; in a program for Linux, that of Linux for the processor (34.4), and in one for macOS, Apple's (36.4). Tests: `tests/joy0/024_many_args.joy`, `tests/joy1/013_proc_pointers.joy`
+**10.11** Calls follow the Windows x64 calling convention, with any number of arguments; in a program for Linux, that of Linux for the processor (34.4), and in one for macOS, Apple's (36.4). Tests: `tests/joy2/lang/068_unused_result.joy`, `tests/joy0/024_many_args.joy`, `tests/joy1/013_proc_pointers.joy`
 
 ## 11. Globals, libraries and foreign procedures
 
@@ -676,6 +676,8 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 **31.14** `joy build --debugger` makes a debug build in which a debugger also shows variables: the parameters and local variables of a procedure, and the global variables, each with its type. A variable is shown while the program is in its block; before the line that declares it, its value is not set. A slice, a string or a `[..]T` is a struct with the members of 13.1 or 29.7. The tag of an enum union is its member `tag`. The second type with the same name, from another module, has `#2` after its name. In such a build every local variable is in memory, so the program is larger and slower. The option cannot go with `--no-debug`, `--obj` or `--target wasm32-wasi` (exit code 2). Tests: `tests/dbg/run_dbg.joy`, `tests/cli/check_cli.joy`
 
 **31.15** `joy build` reads the source files of a program, checks the bodies of its procedures and makes its machine code on more than one thread, when many files or procedures wait. `joy check` does so too. `joy build` uses at most one thread for each processor, or at most `<n>` with `--threads <n>`, from 1 to 64. The files that it writes, and its messages, do not depend on the number of threads. A build for `wasm32-wasi` and one with `--ir`, `--verify`, `--map` or `--race` makes the machine code on one thread. Tests: `tests/joyc/check_threads.joy`, `tests/cli/check_cli.joy`
+
+**31.16** `joy build` leaves out a run-time check of an index, a slicing, an overflow or a cast that cannot fail, in every build. It knows the numbers that a type and an operation can give, the comparisons that hold at a place, and the locals that are never negative. So `x[i]` needs no check in `for i in 0..<x.count`, or behind `if i < 0 || i >= x.count { return; }`. A program does the same without these checks as with them. `joy build --no-opt checks` keeps them all, and `joy run`, `#run` and a build with `--debugger` always do. `joy build --time` also writes how many checks there were and how many it left out. Tests: `tests/joyc/check_opt.joy`, `tests/cli/check_cli.joy`
 
 ## 32. Tests
 

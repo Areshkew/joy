@@ -343,11 +343,13 @@ ir_scan_list :: (n: u32) {
 // and below it. Also marks a variable that becomes an Any.
 ir_scan :: (n: u32) {
     if n == 0 { return; }
+    w := cast(*Work) context.user_data;
     nd := *nodes[n];
     k := nd.kind;
     // A variable that becomes an Any gives its address (ir_make_any).
     if ck_flag(n, F_CK_ANY) && ir_any_place(n) { ir_mark_root(n); }
     if k == .NAME || k == .INT { return; }      // most nodes
+    if w.ir_known && (k == .S_VAR || k == .S_ASSIGN || k == .S_MULTI || k == .S_FOR) { ir_note_stmt(n); }
     if k == .UNARY {
         if nd.op == .STAR { ir_mark_root(nd.a); }
         ir_scan(nd.a);
@@ -364,7 +366,10 @@ ir_scan :: (n: u32) {
     } else if k == .FIELD || k == .DEREF || k == .CAST || k == .NAMED || k == .S_VAR || k == .S_EXPR || k == .S_DEFER {
         ir_scan(nd.a);
     } else if k == .LITERAL || k == .S_RETURN || k == .S_BLOCK {
+        wrap := k == .S_BLOCK && ck_flag(n, F_WRAP);
+        if wrap { w.ir_wrap += 1; }
         ir_scan_list(nd.a);
+        if wrap { w.ir_wrap -= 1; }
     } else if k == .S_WITH {
         ir_scan_list(nd.a);
         ir_scan(nd.b);
@@ -392,7 +397,7 @@ ir_mark_root :: (n: u32) {
     }
     if nodes[e].kind == .NAME {
         d := node_ref[e];
-        if ck_decls[d].kind == .LOCAL || ck_decls[d].kind == .PARAM { w.ir_decl_mem[d] = 1; }
+        if ck_decls[d].kind == .LOCAL || ck_decls[d].kind == .PARAM { w.ir_decl_mem[d] = IR_IN_MEMORY | IR_CHANGES | IR_NEGATIVE; }
     }
 }
 
@@ -462,6 +467,12 @@ ir_bounds :: (ok: u32, t: s64) {
     ir_enter_sealed(next_blk);
 }
 
+// Goes to the fail block, with position t, unless x is below y (op LTU) or not
+// above it (LEU), as unsigned numbers. No code when that is known.
+ir_check_below :: (op: IrOp, x: u32, y: u32, t: s64) {
+    if !ir_left_out(ir_holds(op, x, y)) { ir_bounds(ir_emit2(op, .I8, x, y), t); }
+}
+
 // The constant value of checker constant expression e. Marks the
 // type if the value is a type.
 ir_const_node :: (e: u32) -> u32 {
@@ -480,7 +491,7 @@ ir_is_var :: (e: u32) -> bool {
     if k != .NAME && !(k == .FIELD && ck_flag(e, F_CK_MODULE)) { return false; }
     d := node_ref[e];
     dk := ck_decls[d].kind;
-    return (dk == .LOCAL || dk == .PARAM) && w.ir_decl_mem[d] == 0;
+    return (dk == .LOCAL || dk == .PARAM) && (w.ir_decl_mem[d] & IR_IN_MEMORY) == 0;
 }
 
 // The value of SSA variable var in the current block.
@@ -501,12 +512,13 @@ ir_set :: (var: u32, v: u32) {
 ir_declare :: (d: u32) {
     w := cast(*Work) context.user_data;
     t := ck_decls[d].ty;
-    if is_aggregate(t) || w.ir_decl_mem[d] != 0 || dbg_vars {
-        w.ir_decl_mem[d] = 1;
+    if is_aggregate(t) || (w.ir_decl_mem[d] & IR_IN_MEMORY) != 0 || dbg_vars {
+        w.ir_decl_mem[d] = w.ir_decl_mem[d] | IR_IN_MEMORY;
         w.ir_decl_val[d] = ir_frame(ty_table[t].size, ck_decl_align(d));
         if dbg_vars { ir_describe(d); }
     } else {
         w.ir_decl_val[d] = ir_new_var(ir_ty_of(t));
+        if w.ir_known && ty_table[t].signed && (w.ir_decl_mem[d] & IR_NEGATIVE) == 0 { w.ir_var_low[w.ir_decl_val[d]] = 1; }
     }
 }
 
@@ -535,7 +547,7 @@ ir_describe :: (d: u32) {
 // Sets scalar local d to v.
 ir_set_local :: (d: u32, v: u32) {
     w := cast(*Work) context.user_data;
-    if w.ir_decl_mem[d] != 0 { ir_store(w.ir_decl_val[d], v); } else { ir_set(w.ir_decl_val[d], v); }
+    if (w.ir_decl_mem[d] & IR_IN_MEMORY) != 0 { ir_store(w.ir_decl_val[d], v); } else { ir_set(w.ir_decl_val[d], v); }
 }
 
 // --- Expressions ---
@@ -563,6 +575,10 @@ ir_expr :: (e: u32) -> u32 {
     if k == .CAST { return ir_cast(e); }
     // A default value left out by the call (check_args.joy).
     if k == .ARG_DEFAULT { return ir_expr(nd.a); }
+    if k == .FIELD && nodes[nd.a].kind == .NAME && ty_table[node_type[nd.a]].kind == .SLICE {
+        if ck_nm(e) == ck_name_count { return ir_slice_part(nd.a, ir_agg(nd.a), .I64, 8); }
+        return ir_slice_part(nd.a, ir_agg(nd.a), .PTR, 0);
+    }
     if k == .FIELD || k == .INDEX || k == .DEREF { return ir_load(ir_ty_of(node_type[e]), ir_addr(e)); }
     ir_internal(e, "no IR for this expression");
     return 0;
@@ -576,7 +592,7 @@ ir_name_value :: (e: u32) -> u32 {
     dk := ck_decls[d].kind;
     t := ir_ty_of(node_type[e]);
     if dk == .LOCAL || dk == .PARAM {
-        if w.ir_decl_mem[d] != 0 { return ir_load(t, w.ir_decl_val[d]); }
+        if (w.ir_decl_mem[d] & IR_IN_MEMORY) != 0 { return ir_load(t, w.ir_decl_val[d]); }
         return ir_get(w.ir_decl_val[d]);
     }
     if dk == .GLOBAL { return ir_load(t, ir_emit(.GLOBAL, .PTR, d, 0, 0)); }
@@ -639,9 +655,13 @@ ir_arith :: (op: Tk, t: u32, x: u32, y: u32, tok: s64) -> u32 {
         else if op == .STAR { o = .FMUL; }
         return ir_emit2(o, it, x, y);
     }
-    if (op == .PLUS || op == .MINUS || op == .STAR || op == .SLASH) && ir_over_on() {
+    sum := (op == .PLUS || op == .MINUS || op == .STAR) && ir_over_on();
+    if sum || op == .SLASH && ir_over_on() {
         r := ir_over(op, t, x, y, tok);
-        if r != 0 { return r; }
+        if r != 0 {
+            ir_know_sum(r);
+            return r;
+        }
     }
     signed := ty_table[t].signed;
     if op == .MINUS { o = .SUB; }
@@ -653,7 +673,9 @@ ir_arith :: (op: Tk, t: u32, x: u32, y: u32, tok: s64) -> u32 {
     else if op == .CARET { o = .XOR; }
     else if op == .SHL { o = .SHL; }
     else if op == .SHR { if signed { o = .SHRS; } else { o = .SHRU; } }
-    return ir_emit2(o, it, x, y);
+    v := ir_emit2(o, it, x, y);
+    if sum { ir_know_sum(v); }
+    return v;
 }
 
 // The value of binary expression e. && and || branch and join
@@ -717,7 +739,10 @@ ir_cast :: (e: u32) -> u32 {
     s := node_type[a];
     t := node_type[e];
     x := ir_expr(a);
-    if ck_flag(e, F_CHECKED) && ir_check_on(IR_CHECK_CASTS) { ir_cast_check(x, s, t, ck_tok(e)); }
+    if ck_flag(e, F_CHECKED) && ir_check_on(IR_CHECK_CASTS) {
+        fits := ty_table[s].kind != .FLOAT && ir_left_out(ir_cast_fits(x, ty_table[s].signed, t));
+        if !fits { ir_cast_check(x, s, t, ck_tok(e)); }
+    }
     return ir_cast_value(x, s, t);
 }
 
@@ -833,7 +858,7 @@ ir_addr :: (e: u32) -> u32 {
     if k == .NAME || (k == .FIELD && ck_flag(e, F_CK_MODULE)) {
         d := node_ref[e];
         if ck_decls[d].kind == .GLOBAL { return ir_emit(.GLOBAL, .PTR, d, 0, 0); }
-        if w.ir_decl_mem[d] == 0 { ir_internal(e, "the address of a variable that is not in memory"); }
+        if (w.ir_decl_mem[d] & IR_IN_MEMORY) == 0 { ir_internal(e, "the address of a variable that is not in memory"); }
         return w.ir_decl_val[d];
     }
     if k == .FIELD {
@@ -892,12 +917,12 @@ ir_index_addr :: (e: u32) -> u32 {
     base := ir_agg(a);
     i := ir_index64(nodes[e].b);
     if k == .ARRAY {
-        if ir_bounds_on() { ir_bounds(ir_emit2(.LTU, .I8, i, ir_const(.I64, cast(u64) ty_table[bt].count)), ck_tok(e)); }
+        if ir_bounds_on() { ir_check_below(.LTU, i, ir_const(.I64, cast(u64) ty_table[bt].count), ck_tok(e)); }
         return ir_elem(base, i, size);
     }
-    count := ir_load(.I64, ir_ptr_add(base, 8));
-    data := ir_load(.PTR, base);
-    if ir_bounds_on() { ir_bounds(ir_emit2(.LTU, .I8, i, count), ck_tok(e)); }
+    count := ir_slice_part(a, base, .I64, 8);
+    data := ir_slice_part(a, base, .PTR, 0);
+    if ir_bounds_on() { ir_check_below(.LTU, i, count, ck_tok(e)); }
     return ir_elem(data, i, size);
 }
 
@@ -1029,12 +1054,12 @@ ir_slicing :: (e: u32) -> u32 {
     if ty_table[bt].kind == .ARRAY {
         count = ir_const(.I64, cast(u64) ty_table[bt].count);
     } else {
-        data = ir_load(.PTR, base);
-        count = ir_load(.I64, ir_ptr_add(base, 8));
+        data = ir_slice_part(a, base, .PTR, 0);
+        count = ir_slice_part(a, base, .I64, 8);
     }
     if ir_bounds_on() {
-        ir_bounds(ir_emit2(.LEU, .I8, hi, count), ck_tok(e));
-        ir_bounds(ir_emit2(.LEU, .I8, lo, hi), ck_tok(e));
+        ir_check_below(.LEU, hi, count, ck_tok(e));
+        ir_check_below(.LEU, lo, hi, ck_tok(e));
     }
     r := ir_temp(node_type[e]);
     ir_store(r, ir_elem(data, lo, size));
@@ -1492,7 +1517,7 @@ ir_var_stmt :: (s: u32) {
     // "---" (Joy-2): memory keeps what it has; a value in a register
     // needs one, so it is zero.
     uninit := a != 0 && nodes[a].kind == .UNINIT;
-    if w.ir_decl_mem[d] == 0 {
+    if (w.ir_decl_mem[d] & IR_IN_MEMORY) == 0 {
         v: u32 = 0;
         if a == 0 || uninit { v = ir_zero_of(ir_ty_of(t)); } else { v = ir_expr(a); }
         ir_set(w.ir_decl_val[d], v);
@@ -1549,7 +1574,7 @@ ir_multi :: (s: u32) {
         if nodes[s].op == .DEFINE {
             d := node_ref[v];
             ir_declare(d);
-            if w.ir_decl_mem[d] == 0 {
+            if (w.ir_decl_mem[d] & IR_IN_MEMORY) == 0 {
                 ir_set(w.ir_decl_val[d], ir_load(ir_ty_of(ft), src));
             } else {
                 dst = w.ir_decl_val[d];
@@ -1609,7 +1634,7 @@ ir_while :: (s: u32) {
     w := cast(*Work) context.user_data;
     head := ir_new_block();
     ir_jump(head);
-    w.ir_cur = head;
+    ir_enter_head(head);
     ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
     body := ir_new_block();
     done := ir_new_block();
@@ -1643,7 +1668,7 @@ ir_for_range :: (s: u32) {
     ir_declare_in(d, nodes[s].c);
     head := ir_new_block();
     ir_jump(head);
-    w.ir_cur = head;
+    ir_enter_head(head);
     ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
     c := ir_read(counter, head);
     o := IrOp.LTU;
@@ -1657,6 +1682,9 @@ ir_for_range :: (s: u32) {
     done := ir_new_block();
     ir_branch(ir_emit2(o, .I8, c, last), body, done);
     ir_enter_sealed(body);
+    o = .GEU;
+    if signed { o = .GES; }
+    ir_know(o, c, start);
     ir_set_local(d, c);
     next_blk := ir_new_block();
     ir_loop_body(nodes[s].c, done, next_blk);
@@ -1693,7 +1721,7 @@ ir_for_range_back :: (s: u32) {
     ir_declare_in(d, nodes[s].c);
     head := ir_new_block();
     ir_jump(head);
-    w.ir_cur = head;
+    ir_enter_head(head);
     ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
     c := ir_read(counter, head);
     o := IrOp.GTU;
@@ -1709,6 +1737,7 @@ ir_for_range_back :: (s: u32) {
     ir_enter_sealed(body);
     v := c;
     if !inclusive { v = ir_emit2(.SUB, it, c, ir_const(it, 1)); }
+    ir_know_back(signed, inclusive, v, first, start);
     ir_set_local(d, v);
     next_blk := ir_new_block();
     ir_loop_body(nodes[s].c, done, next_blk);
@@ -1724,6 +1753,21 @@ ir_for_range_back :: (s: u32) {
     ir_jump(head);
     ir_seal(head);
     ir_enter_sealed(done);
+}
+
+// Value v of the variable of "for <" is first or more, and below start, or not
+// above it in an inclusive range.
+ir_know_back :: (signed: bool, inclusive: bool, v: u32, first: u32, start: u32) {
+    o := IrOp.LTU;
+    if inclusive { o = .LEU; }
+    if signed {
+        ir_know(.GES, v, first);
+        o = .LTS;
+        if inclusive { o = .LES; }
+    } else {
+        ir_know(.GEU, v, first);
+    }
+    ir_know(o, v, start);
 }
 
 // for x in s and for x, i in s: the data address and the count are taken
@@ -1746,7 +1790,7 @@ ir_for_each :: (s: u32) {
     if with_index { ir_declare_in(node_type[s], nodes[s].c); }
     head := ir_new_block();
     ir_jump(head);
-    w.ir_cur = head;
+    ir_enter_head(head);
     ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
     i := ir_read(index, head);
     body := ir_new_block();
@@ -1759,6 +1803,8 @@ ir_for_each :: (s: u32) {
     ir_enter_sealed(body);
     k := i;
     if back { k = ir_emit2(.SUB, .I64, i, ir_const(.I64, 1)); }
+    ir_know(.GES, k, ir_const(.I64, 0));
+    if back { ir_know(.LTS, k, count); }
     p := ir_elem(data, k, size);
     if ck_flag(s, F_FOR_PTR) {
         ir_set_local(d, p);
@@ -1814,7 +1860,7 @@ ir_for_own :: (s: u32) {
     ir_set(index, ir_const(.I64, 0));
     head := ir_new_block();
     ir_jump(head);
-    w.ir_cur = head;
+    ir_enter_head(head);
     ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
     w.ir_target = state;
     r := ir_call(call);
@@ -1854,8 +1900,8 @@ ir_for_data :: (a: u32) -> u32, u32 {
     base := ir_agg(a);
     if ty_table[bt].kind != .ARRAY {
         // A slice or a [..]T: data and count first.
-        data := ir_load(.PTR, base);
-        return data, ir_load(.I64, ir_ptr_add(base, 8));
+        data := ir_slice_part(a, base, .PTR, 0);
+        return data, ir_slice_part(a, base, .I64, 8);
     }
     return base, ir_const(.I64, cast(u64) ty_table[bt].count);
 }
@@ -2002,7 +2048,7 @@ ir_params :: (n: u32, first: u32) {
         pd := node_ref[p];
         t := ck_decls[pd].ty;
         if is_aggregate(t) && ir_unix_c(pt) {
-            w.ir_decl_mem[pd] = 1;
+            w.ir_decl_mem[pd] = w.ir_decl_mem[pd] | IR_IN_MEMORY;
             w.ir_decl_val[pd], index = ir_c_param(t, index);
             if dbg_vars { ir_describe(pd); }
             p = nodes[p].next;
@@ -2011,10 +2057,10 @@ ir_params :: (n: u32, first: u32) {
         pv: u32 = 0;
         pv, index = ir_value_param(pt, t, index);
         if is_aggregate(t) && !ir_in_reg(t) {
-            w.ir_decl_mem[pd] = 1;
+            w.ir_decl_mem[pd] = w.ir_decl_mem[pd] | IR_IN_MEMORY;
             w.ir_decl_val[pd] = pv;   // the caller's copy
-        } else if is_aggregate(t) || w.ir_decl_mem[pd] != 0 || dbg_vars {
-            w.ir_decl_mem[pd] = 1;
+        } else if is_aggregate(t) || (w.ir_decl_mem[pd] & IR_IN_MEMORY) != 0 || dbg_vars {
+            w.ir_decl_mem[pd] = w.ir_decl_mem[pd] | IR_IN_MEMORY;
             w.ir_decl_val[pd] = ir_temp(t);
             ir_store(w.ir_decl_val[pd], pv);
         } else {
@@ -2038,7 +2084,9 @@ ir_build_proc :: (n: u32) {
     w.ir_fail_blk = 0;
     w.ir_loop_top = 0;
     w.ir_no_bounds = 0;
+    ir_known_begin();
     ir_scan(nodes[n].c);
+    if w.ir_known { ir_note_end(); }
     w.ir_hidden = 0;
     index: u32 = 0;
     if ty_table[pt].c_abi {
@@ -2059,6 +2107,7 @@ ir_build_proc :: (n: u32) {
     if out_kind != OUT_EXE && ck_flag(n, F_EXPORT) { ir_lazy_init(); }
     ir_block(nodes[n].c);
     if w.ir_cur != 0 { ir_return(0); }
+    w.ir_known = false;
     ir_end_fail_block();
     ir_finish();
 }

@@ -1,0 +1,768 @@
+// check_opt: random programs give the same results with and without the steps
+// that joyc takes to make a program faster (docs/language/spec.md, 31.16).
+//
+// Each program has random procedures of three kinds:
+//
+// - edge: a few statements around the ends of lists and the limits of types,
+//   with comparisons that often, but not always, keep a check from failing;
+// - calm: whole numbers of every type, loops, conditions, arrays and slices;
+//   most calls end without a failed check, so that all of the code runs;
+// - wild: the same with numbers near their limits and any index.
+//
+// main calls each with a few arguments and prints the results. A check that
+// fails ends the program; then it starts again behind that call. The calls are
+// made in parts, which run at the same time. The programs are few and large,
+// because a virus scanner can hold each new one for a second.
+//
+// One more program is opt/cases.joy, with a few cases for each reason to leave
+// out a check. What all runs of a program wrote must be the same
+//
+// - for a debug build, one with "--no-opt checks", and joy run;
+// - for a build with --no-debug, and one with "--no-debug --no-opt checks".
+//
+// Usage: joy run tests/joyc/check_opt.joy [-- --joyc <exe>] [--count N] [--seed S]
+// Work files go to tests/work/check_opt/; those of a program that fails are named.
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+random :: #import "std/random";
+
+PROCEDURES :: 120;
+CALLS :: 480;           // four for each procedure
+CASES :: 95;            // the calls of opt/cases.joy
+PARTS :: 24;            // of the calls
+KINDS :: 5;             // the ways to run a program
+
+Type :: struct { name: string; bits: s64; signed: bool; }
+Variable :: struct { name: string; t: s64; fixed: bool; counts: bool = false; }
+List :: struct { name: string; t: s64; count: s64; }     // count: of an array, 0 for a slice
+
+types: [8]Type;
+r: random.Random;
+variables: [..]Variable;
+lists: [..]List;
+names_made := 0;
+loops := 0;             // around the statement that is made
+wild := false;          // what the procedure that is made does
+nears: [..]string;      // the s64 variables of an edge procedure
+focus := "";            // the one that the loop around the statement counts with
+
+// --- Random parts of a program ---
+
+chance :: (percent: s64) -> bool { return random.below(*r, 100) < percent; }
+// A name that the program does not have yet.
+new_name :: (letter: string) -> string { names_made += 1; return kit.join(kit.words(letter, fmt.sprint("%", names_made)), ""); }
+
+// A type; often s64, which counts and indices have.
+some_type :: () -> s64 { if chance(35) { return 3; } return random.below(*r, 8); }
+
+// A constant of type t as text, near 0, near a power of two or near a limit.
+constant :: (t: s64, zero: bool = true) -> string {
+    ty := types[t];
+    most := ~cast(u64) 0 >> cast(u64) (64 - ty.bits);
+    if ty.signed { most = most >> 1; }
+    n := cast(u64) random.below(*r, 20);
+    k := random.below(*r, 10);
+    if !wild { k = random.below(*r, 80); }
+    if k < 3 {
+        n = (cast(u64) 1 << cast(u64) random.below(*r, ty.bits - 1)) + cast(u64) random.below(*r, 3);
+        if n > 1 { n -= 1; }
+    } else if k == 3 {
+        n = most - cast(u64) random.below(*r, 3);
+    }
+    if n > most { n = most; }
+    if n == 0 && !zero { n = 1; }
+    if ty.signed && chance(25) && n > 0 { return fmt.sprint("(-%)", n); }
+    return fmt.sprint("%", n);
+}
+
+// A variable of type t, or one of another type with a cast.
+leaf :: (t: s64) -> string {
+    n := 0;
+    for v in variables { if v.t == t { n += 1; } }
+    if n > 0 && chance(85) {
+        n = random.below(*r, n);
+        for < v in variables { if v.t == t { if n == 0 { return v.name; } n -= 1; } }
+    }
+    return fmt.sprint("(cast(%) %)", types[t].name, random.choice(*r, variables).name);
+}
+
+expression :: (t: s64, depth: s64) -> string {
+    if depth == 0 || chance(20) { return leaf(t); }
+    name := types[t].name;
+    k := random.below(*r, 16);
+    a := expression(t, depth - 1);
+    if k < 7 {
+        b := constant(t);
+        if chance(50) { b = expression(t, depth - 1); }
+        op := "+";
+        if k == 2 || k == 3 {
+            if wild || types[t].signed { op = "-"; }
+        } else if k == 4 { op = "*"; } else if k == 5 { op = "&"; } else if k == 6 { op = random.choice(*r, kit.words("|", "^")); }
+        return fmt.sprint("(% % %)", a, op, b);
+    }
+    if k < 9 {
+        b := constant(t, false);
+        if chance(30) { b = fmt.sprint("(% | 1)", expression(t, depth - 1)); }
+        return fmt.sprint("(% % %)", a, random.choice(*r, kit.words("/", "%")), b);
+    }
+    if k == 9 { return fmt.sprint("(% % %)", a, random.choice(*r, kit.words("<<", ">>", ">>")), random.below(*r, types[t].bits)); }
+    if k == 10 && types[t].signed { return fmt.sprint("(-%)", a); }
+    if k == 11 {
+        b := expression(some_type(), depth - 1);
+        if !wild { b = fmt.sprint("(% & 63)", b); }
+        return fmt.sprint("(cast_checked(%) %)", name, b);
+    }
+    if k == 12 { return fmt.sprint("(cast(%) %)", name, expression(some_type(), depth - 1)); }
+    if k == 13 && t == 3 {
+        // Not of an array: an operation on two constants can be too large.
+        l := random.choice(*r, lists);
+        if l.count == 0 { return count_of(l); }
+    }
+    for l in lists { if l.t == t && chance(50) { return fmt.sprint("%[%]", l.name, index(l, depth - 1)); } }
+    return a;
+}
+
+// The number of elements of list l. An array has none by name.
+count_of :: (l: List) -> string {
+    if l.count > 0 { return fmt.sprint("%", l.count); }
+    return fmt.sprint("%.count", l.name);
+}
+
+// An index for list l, which is often in range. Most lists have 8 elements.
+index :: (l: List, depth: s64) -> string {
+    k := random.below(*r, 10);
+    d := depth;
+    if d < 0 { d = 0; }
+    if !wild && k < 8 {
+        if k < 3 { for v in variables { if v.t == 3 && v.counts && chance(60) { return v.name; } } }
+        return fmt.sprint("(% & %)", expression(3, d), random.choice(*r, kit.words("7", "7", "3", "1")));
+    }
+    if k < 4 { return leaf(3); }
+    if k == 4 { return fmt.sprint("(% + %)", leaf(3), random.below(*r, 4)); }
+    if k == 5 { return fmt.sprint("(% - %)", leaf(3), random.below(*r, 4)); }
+    if k == 6 { return fmt.sprint("(% & %)", expression(3, d), (1 << random.below(*r, 6)) - 1); }
+    if k == 7 { return fmt.sprint("(% %% %)", expression(3, d), 1 + random.below(*r, 33)); }
+    if k == 8 { return fmt.sprint("(% - %)", count_of(l), random.below(*r, 3)); }
+    if l.count > 0 { return fmt.sprint("%", random.below(*r, l.count)); }
+    return fmt.sprint("%", random.below(*r, 18));
+}
+
+condition :: (depth: s64) -> string {
+    if depth > 0 && chance(35) {
+        a := condition(depth - 1);
+        if chance(20) { return fmt.sprint("!(%)", a); }
+        return fmt.sprint("(% % %)", a, random.choice(*r, kit.words("&&", "||")), condition(depth - 1));
+    }
+    t := some_type();
+    b := constant(t);
+    if chance(40) { b = expression(t, 1); }
+    if t == 3 && chance(40) { b = count_of(random.choice(*r, lists)); }
+    a := leaf(t);
+    if chance(30) { a = expression(t, 1); }
+    return fmt.sprint("% % %", a, random.choice(*r, kit.words("<", "<=", ">", ">=", "==", "!=")), b);
+}
+
+// --- Statements ---
+
+block :: (b: *str.Builder, depth: s64, count: s64) {
+    nv := variables.count;
+    nl := lists.count;
+    str.append(b, " {\n");
+    for i in 0..<count { statement(b, depth); }
+    str.append(b, "}\n");
+    variables.count = nv;
+    lists.count = nl;
+}
+
+declare :: (b: *str.Builder, t: s64, value: string, fixed: bool) -> string {
+    name := new_name("v");
+    str.append(b, fmt.sprint("%: % = %;\n", name, types[t].name, value));
+    array_add(*variables, Variable{name, t, fixed});
+    return name;
+}
+
+assign :: (b: *str.Builder) {
+    v := random.choice(*r, variables);
+    if v.fixed { return; }
+    op := random.choice(*r, kit.words("=", "=", "+=", "+=", "-=", "*=", "/="));
+    value := expression(v.t, 2);
+    if chance(50) || str.equal(op, "/=") { value = constant(v.t, false); }
+    str.append(b, fmt.sprint("% % %;\n", v.name, op, value));
+}
+
+// A loop. A counter ends it when it runs too often.
+loop :: (b: *str.Builder, depth: s64) {
+    nv := variables.count;
+    nl := lists.count;
+    l := random.choice(*r, lists);
+    name := new_name("i");
+    k := random.below(*r, 7);
+    loops += 1;
+    str.append(b, "{\n");
+    if k < 3 {
+        // while, with a step at the end
+        start := fmt.sprint("%", random.below(*r, 3));
+        if chance(20) { start = leaf(3); }
+        str.append(b, fmt.sprint("%: s64 = %;\n", name, start));
+        array_add(*variables, Variable{name, 3, chance(85), true});
+        end := fmt.sprint("% < %", name, count_of(l));
+        if chance(40) { end = fmt.sprint("% % %", name, random.choice(*r, kit.words("<", "<=", "!=")), 1 + random.below(*r, 33)); }
+        if chance(20) { end = fmt.sprint("% && %", end, condition(0)); }
+        str.append(b, fmt.sprint("while % {\nif tick() { break; }\n", end));
+        for i in 0..random.below(*r, 3) { statement(b, depth - 1); }
+        str.append(b, fmt.sprint("% += %;\n}\n", name, random.choice(*r, kit.words("1", "1", "1", "2", "3", "40"))));
+    } else if k < 6 {
+        t := 3;
+        first := fmt.sprint("%", random.below(*r, 5));
+        last := count_of(l);
+        if chance(40) { last = fmt.sprint("%", random.below(*r, 34)); }
+        if chance(20) {
+            t = some_type();
+            first = leaf(t);
+            last = expression(t, 1);
+        }
+        back := "";
+        if chance(35) { back = "<"; }
+        str.append(b, fmt.sprint("for % % in %..% % {\nif tick() { break; }\n", back, name, first, random.choice(*r, kit.words("<", "<", "")), last));
+        array_add(*variables, Variable{name, t, chance(85), true});
+        for i in 0..random.below(*r, 3) { statement(b, depth - 1); }
+        str.append(b, "}\n");
+    } else {
+        other := new_name("i");
+        back := "";
+        if chance(35) { back = "<"; }
+        str.append(b, fmt.sprint("for % %, % in % {\nif tick() { break; }\n", back, name, other, l.name));
+        array_add(*variables, Variable{name, l.t, false});
+        array_add(*variables, Variable{other, 3, chance(85), true});
+        for i in 0..random.below(*r, 3) { statement(b, depth - 1); }
+        str.append(b, "}\n");
+    }
+    str.append(b, "}\n");
+    loops -= 1;
+    variables.count = nv;
+    lists.count = nl;
+}
+
+statement :: (b: *str.Builder, depth: s64) {
+    k := random.below(*r, 20);
+    if k < 4 {
+        t := some_type();
+        declare(b, t, expression(t, 2), chance(30));
+    } else if k < 7 {
+        assign(b);
+    } else if k < 9 {
+        l := random.choice(*r, lists);
+        str.append(b, fmt.sprint("%[%] = %;\n", l.name, index(l, 1), expression(l.t, 1)));
+    } else if k < 12 {
+        str.append(b, fmt.sprint("sum = mix(sum, cast(s64) %);\n", expression(some_type(), 2)));
+    } else if k == 12 {
+        l := random.choice(*r, lists);
+        name := new_name("t");
+        first := random.choice(*r, kit.words("0", "0", "1", leaf(3)));
+        last := random.choice(*r, kit.words(count_of(l), "3", leaf(3)));
+        if !wild { first = "0"; last = count_of(l); }
+        str.append(b, fmt.sprint("% := %[%..<%];\n", name, l.name, first, last));
+        array_add(*lists, List{name, l.t, 0});
+        if wild && chance(30) { str.append(b, fmt.sprint("if % { % = %[0..<%]; }\n", condition(0), name, name, leaf(3))); }
+    } else if k == 13 {
+        what := random.choice(*r, kit.words("return sum;", "break;", "continue;"));
+        if loops == 0 { what = "return sum;"; }
+        str.append(b, fmt.sprint("if % { % }\n", condition(1), what));
+    } else if depth > 0 && k < 17 {
+        str.append(b, fmt.sprint("if %", condition(2)));
+        block(b, depth - 1, 1 + random.below(*r, 3));
+        if chance(40) {
+            str.append(b, "else");
+            block(b, depth - 1, 1 + random.below(*r, 3));
+        }
+    } else if depth > 0 && k < 19 {
+        loop(b, depth);
+    } else if depth > 0 {
+        str.append(b, "#wrap");
+        block(b, depth - 1, 1 + random.below(*r, 3));
+    }
+}
+
+// --- Edge procedures ---
+
+near :: () -> string {
+    if focus.count > 0 && chance(50) { return focus; }
+    return random.choice(*r, nears);
+}
+// A list; often the array, whose count is known.
+some_list :: () -> List {
+    if chance(35) { return lists[3]; }
+    return random.choice(*r, lists);
+}
+compare :: () -> string { return random.choice(*r, kit.words("<", "<", "<=", ">", ">=", ">=", "==", "!=")); }
+
+// Something that an index of list l is compared with.
+edge_end :: (l: List) -> string {
+    k := random.below(*r, 10);
+    if k < 4 { return count_of(l); }
+    if k == 4 { return fmt.sprint("(% - 1)", count_of(l)); }
+    if k == 5 { return near(); }
+    if k < 8 { return "0"; }
+    return fmt.sprint("%", random.below(*r, 18));
+}
+
+edge_test :: (l: List) -> string {
+    a := near();
+    if chance(20) { a = edge_index(l); }
+    test := fmt.sprint("% % %", a, compare(), edge_end(l));
+    if chance(20) { test = fmt.sprint("% % %", edge_end(l), compare(), a); }
+    if chance(45) { return test; }
+    return fmt.sprint("% % % % %", test, random.choice(*r, kit.words("&&", "&&", "||")), near(), compare(), edge_end(l));
+}
+
+edge_index :: (l: List) -> string {
+    i := near();
+    n := fmt.sprint("%", 1 + random.below(*r, 3));
+    k := random.below(*r, 20);
+    if k == 0 { return fmt.sprint("(% + %)", i, n); }
+    if k == 1 { return fmt.sprint("(% - %)", i, n); }
+    if k == 2 { return fmt.sprint("(% - %)", count_of(l), i); }
+    if k == 3 { return fmt.sprint("(% - 1 - %)", count_of(l), i); }
+    if k == 4 { return fmt.sprint("(% - %)", i, near()); }
+    if k == 5 { return fmt.sprint("(% + %)", i, near()); }
+    if k == 6 { return fmt.sprint("(% / %)", i, n); }
+    if k == 7 { return fmt.sprint("(% %% %)", i, 1 + random.below(*r, 20)); }
+    if k == 8 { return fmt.sprint("(% & %)", i, random.choice(*r, kit.words("7", "15", "31"))); }
+    if k == 9 { return fmt.sprint("(% >> 1)", i); }
+    if k == 10 { return fmt.sprint("(cast(s64) cast(%) %)", random.choice(*r, kit.words("u8", "s8", "u32", "s32")), i); }
+    if k == 11 { return fmt.sprint("(% * %)", i, n); }
+    return i;
+}
+
+edge_access :: (b: *str.Builder, l: List) {
+    if chance(75) {
+        str.append(b, fmt.sprint("sum = mix(sum, cast(s64) %[%]);\n", l.name, edge_index(l)));
+    } else {
+        str.append(b, fmt.sprint("%[%] = cast(%) sum;\n", l.name, edge_index(l), types[l.t].name));
+    }
+}
+
+// A number near a limit of type t, or near 0.
+limit :: (t: s64) -> string {
+    ty := types[t];
+    most := ~cast(u64) 0 >> cast(u64) (64 - ty.bits);
+    if ty.signed { most = most >> 1; }
+    n := cast(u64) random.below(*r, 4);
+    if chance(40) { n = 0; }
+    k := random.below(*r, 3);
+    if k == 0 { return fmt.sprint("%", most - n); }
+    if k == 1 && ty.signed { return fmt.sprint("(-% - 1)", most - n); }
+    if k == 1 { return fmt.sprint("%", most / 2 + n); }
+    if ty.signed && chance(50) { return fmt.sprint("(-%)", n + 1); }
+    return fmt.sprint("%", n + 1);
+}
+
+// An operation or a cast that the comparison before it may keep in range.
+edge_number :: (b: *str.Builder) {
+    names := kit.words("g", "a", "d", "h", "c", "f", "e", "i", "b", "j");
+    which := random.below(*r, names.count);
+    of := kit.words("0", "3", "2", "6", "4", "5", "7", "3", "3", "3");
+    t, ok := str.to_int(of[which]);
+    v := names[which];
+    other := limit(t);
+    if chance(20) { other = fmt.sprint("(cast(%) %)", types[t].name, random.choice(*r, names)); }
+    value := fmt.sprint("% % %", v, random.choice(*r, kit.words("+", "+", "-", "-", "*", "/")), other);
+    if chance(20) { value = fmt.sprint("% % %", other, random.choice(*r, kit.words("+", "-", "*", "/")), v); }
+    if types[t].signed && chance(12) { value = fmt.sprint("% / (-1)", v); }
+    end := limit(t);
+    if chance(35) {
+        // The limits of the other type that fit this one.
+        to := random.below(*r, 8);
+        value = fmt.sprint("cast_checked(%) %", types[to].name, v);
+        if types[to].bits < types[t].bits && (types[t].signed || !types[to].signed) { end = limit(to); }
+    }
+    str.append(b, fmt.sprint("if % % %", v, compare(), end));
+    if chance(40) { str.append(b, fmt.sprint(" % % % %", random.choice(*r, kit.words("&&", "&&", "||")), v, compare(), limit(t))); }
+    if chance(35) { str.append(b, " { sum = mix(sum, 1); } else"); }
+    str.append(b, fmt.sprint(" { sum = mix(sum, cast(s64) (%)); }\n", value));
+}
+
+edge_assign :: (b: *str.Builder, l: List) {
+    v := random.choice(*r, kit.words("i", "i", "j", "k"));
+    k := random.below(*r, 10);
+    if k < 3 {
+        str.append(b, fmt.sprint("% % 1;\n", v, random.choice(*r, kit.words("+=", "-="))));
+    } else if k < 5 {
+        str.append(b, fmt.sprint("% % %;\n", v, random.choice(*r, kit.words("+=", "-=", "*=", "/=")), random.choice(*r, kit.words("2", "3", "(-1)", near()))));
+    } else if k == 5 {
+        str.append(b, fmt.sprint("if % { % = cast(s64) %[%]; }\n", edge_test(l), v, l.name, near()));
+    } else if k < 8 {
+        str.append(b, fmt.sprint("% = %;\n", v, near()));
+    } else {
+        str.append(b, fmt.sprint("% = %;\n", v, edge_index(l)));
+    }
+}
+
+edge_block :: (b: *str.Builder, depth: s64, l: List) {
+    nl := lists.count;
+    nn := nears.count;
+    str.append(b, " {\n");
+    if loops > 0 { str.append(b, "if tick() { break; }\n"); }
+    if chance(65) { edge_access(b, l); }
+    for i in 0..<random.below(*r, 3) { edge(b, depth - 1); }
+    str.append(b, "}\n");
+    lists.count = nl;
+    nears.count = nn;
+}
+
+edge_loop :: (b: *str.Builder, depth: s64, l: List) {
+    nn := nears.count;
+    nl := lists.count;
+    old := focus;
+    loops += 1;
+    if chance(60) {
+        v := random.choice(*r, kit.words("i", "i", "j", "k"));
+        if chance(60) { str.append(b, fmt.sprint("% = %;\n", v, random.choice(*r, kit.words("0", "0", "1", near(), edge_end(l))))); }
+        test := fmt.sprint("% % %", v, random.choice(*r, kit.words("<", "<", "<=", "!=", ">=", ">")), edge_end(l));
+        if chance(25) { test = edge_test(l); }
+        focus = v;
+        str.append(b, fmt.sprint("while % {\nif tick() { break; }\n", test));
+        if chance(80) { edge_access(b, l); }
+        for i in 0..<random.below(*r, 3) { edge(b, depth - 1); }
+        step := fmt.sprint("% %", random.choice(*r, kit.words("+=", "+=", "+=", "-=", "-=")), random.choice(*r, kit.words("1", "1", "1", "2", "7", near())));
+        if chance(25) { step = fmt.sprint("= %", random.choice(*r, kit.words("i", "j", "k"))); }
+        str.append(b, fmt.sprint("% %;\n}\n", v, step));
+    } else {
+        name := new_name("n");
+        back := "";
+        if chance(35) { back = "<"; }
+        str.append(b, fmt.sprint("for % % in %..% %", back, name, random.choice(*r, kit.words("0", "0", "1", near())), random.choice(*r, kit.words("<", "<", "")), edge_end(l)));
+        array_add(*nears, name);
+        focus = name;
+        edge_block(b, depth, l);
+    }
+    focus = old;
+    lists.count = nl;
+    loops -= 1;
+    nears.count = nn;
+}
+
+// A local slice of l, or another value for one.
+edge_slice :: (b: *str.Builder, l: List) {
+    last := edge_end(l);
+    if chance(40) { last = near(); }
+    value := fmt.sprint("%[%..<%]", l.name, random.choice(*r, kit.words("0", "0", "1", near())), last);
+    for old in lists {
+        if old.name[0] != #char "t" || old.t != l.t || chance(30) { continue; }
+        str.append(b, fmt.sprint("if % { % = %; }\n", edge_test(l), old.name, value));
+        edge_access(b, old);
+        return;
+    }
+    name := new_name("t");
+    str.append(b, fmt.sprint("% := %;\n", name, value));
+    new := List{name, l.t, 0};
+    array_add(*lists, new);
+    edge_access(b, new);
+    if chance(40) {
+        str.append(b, fmt.sprint("% = %[0..<%];\n", name, l.name, near()));
+        edge_access(b, new);
+    }
+}
+
+edge :: (b: *str.Builder, depth: s64) {
+    l := some_list();
+    k := random.below(*r, 20);
+    if k < 5 && depth > 0 {
+        str.append(b, fmt.sprint("if %", edge_test(l)));
+        edge_block(b, depth, l);
+        if chance(35) { str.append(b, "else"); edge_block(b, depth, l); }
+        if chance(25) { edge_access(b, l); }
+    } else if k < 9 && depth > 0 {
+        edge_loop(b, depth, l);
+    } else if k < 11 {
+        what := "return sum;";
+        if loops > 0 { what = random.choice(*r, kit.words("return sum;", "break;", "continue;")); }
+        str.append(b, fmt.sprint("if % { % }\n", edge_test(l), what));
+        edge_access(b, l);
+    } else if k < 13 {
+        edge_assign(b, l);
+    } else if k < 15 {
+        edge_slice(b, l);
+    } else if k < 19 {
+        edge_number(b);
+    } else {
+        str.append(b, "#wrap {\n");
+        edge_assign(b, l);
+        edge_number(b);
+        str.append(b, "}\n");
+    }
+}
+
+// The body of an edge procedure. i, j and k change.
+edge_body :: (b: *str.Builder) {
+    nears.count = 0;
+    focus = "";
+    for v in kit.words("i", "i", "j", "k", "a", "b") { array_add(*nears, v); }
+    str.append(b, "g := cast(s8) a;\nh := cast(u32) b;\n");
+    for v in kit.words("i", "j", "k") {
+        str.append(b, fmt.sprint("% := %;\n", v, random.choice(*r, kit.words("0", "0", "a", "b", "3", "cast(s64) c", "cast(s64) d"))));
+    }
+    for i in 0..2 { edge(b, 2); }
+}
+
+HEAD :: #string END
+os :: #import "std/os";
+str :: #import "std/str";
+ticks := 0;
+numbers: [16]s32;
+bytes: [9]u8;
+longs: [33]s64;
+tick :: () -> bool { ticks += 1; return ticks > 500; }
+mix :: (a: s64, b: s64) -> s64 #wrap { return a * 31 + b; }
+start :: () {
+    ticks = 0;
+    for i in 0..<16 { numbers[i] = cast(s32) (i * 7 - 20); }
+    for i in 0..<9 { bytes[i] = cast(u8) (i * 30); }
+    for i in 0..<33 { longs[i] = i * i - 5; }
+}
+END;
+
+program :: (seed: s64) -> string {
+    random.set_seed(*r, seed);
+    names_made = 0;
+    b: str.Builder;
+    str.append(*b, HEAD);
+    for p in 0..<PROCEDURES {
+        variables.count = 0;
+        lists.count = 0;
+        loops = 0;
+        wild = p % 12 == 0;
+        str.append(*b, fmt.sprint("p% :: (a: s64, b: s64, c: u8, d: s32, e: u64, f: u16, x: []s32, y: []u8, z: []s64) -> s64 {\n", p));
+        array_add(*variables, Variable{"a", 3, true});
+        array_add(*variables, Variable{"b", 3, false});
+        array_add(*variables, Variable{"c", 4, true});
+        array_add(*variables, Variable{"d", 2, true});
+        array_add(*variables, Variable{"e", 7, true});
+        array_add(*variables, Variable{"f", 5, true});
+        array_add(*lists, List{"x", 2, 0});
+        array_add(*lists, List{"y", 4, 0});
+        array_add(*lists, List{"z", 3, 0});
+        str.append(*b, "sum := 0;\nw: [17]s32;\n");
+        array_add(*lists, List{"w", 2, 17});
+        if p % 6 < 2 { for i in 0..<8 { statement(*b, 3); } } else { edge_body(*b); }
+        str.append(*b, "return sum;\n}\n");
+    }
+    str.append(*b, "main :: () -> s64 {\nargs := os.args(context.temp_allocator);\nfirst, ok := str.to_int(args[1]);\nend, ok2 := str.to_int(args[2]);\n");
+    for n in 0..<CALLS {
+        p := n % PROCEDURES;
+        wild = p % 12 == 0;
+        a := constant(3);
+        other := constant(3);
+        d := constant(2);
+        if p % 6 >= 2 {
+            if chance(85) { a = fmt.sprint("%", random.below(*r, 22) - 3); }
+            if chance(70) { other = fmt.sprint("%", random.below(*r, 22) - 3); }
+            if chance(50) { d = limit(2); }
+        }
+        counts := kit.words("16", "9", "33");
+        if wild || p % 6 >= 2 {
+            counts[0] = fmt.sprint("%", random.below(*r, 17));
+            counts[1] = fmt.sprint("%", random.below(*r, 10));
+            counts[2] = fmt.sprint("%", random.below(*r, 34));
+        }
+        str.append(*b, fmt.sprint("if first <= % && % < end { start(); print(\"% \"); print(\"%%\\n\", p%(%, %, %, %, %, %, numbers[0..<%], bytes[0..<%], longs[0..<%])); }\n",
+            n, n, n, p, a, other, constant(4), d, constant(7), constant(5), counts[0], counts[1], counts[2]));
+    }
+    str.append(*b, "return 0;\n}\n");
+    return str.to_string(*b);
+}
+
+// --- Runs ---
+
+Run :: struct {
+    words: [..]string;  // the last two: the first call, and the one after the last
+    text: str.Builder;  // what all runs wrote, with the errors that ended them
+    errors: str.Builder;    // the same errors with the procedures that were running
+    stops: s64;         // how many checks failed
+    done: bool;
+    bad: string;        // why it cannot go on
+}
+
+// The options of kind k of a build; the last kind is joy run.
+build_words :: (joyc: string, k: s64, exe: string, source: string) -> [..]string {
+    w := kit.words(joyc, "build", "-o", exe);
+    if k >= 2 { array_add(*w, "--no-debug"); }
+    if k % 2 == 1 { array_add(*w, "--no-opt"); array_add(*w, "checks"); }
+    array_add(*w, source);
+    return w;
+}
+
+ZERO :: "integer division by zero";
+
+// Reads what one run wrote. A check that failed or a division by zero ends it:
+// the next one starts behind that call.
+note :: (run: *Run, result: os.ProcessResult) {
+    str.append(*run.text, result.output);
+    str.append(*run.errors, result.errors);
+    if result.exit_code == 0 { run.done = true; return; }
+    first := kit.lines(result.errors);
+    zero := first.count > 0 && str.find(first[0], ZERO) >= 0;
+    if result.exit_code != 124 && !zero || first.count == 0 || result.timed_out {
+        run.bad = fmt.sprint("exit code %: %", result.exit_code, result.errors);
+        run.done = true;
+        return;
+    }
+    run.stops += 1;
+    // Without its path, which joy run writes in its own way.
+    message := first[0];
+    at := str.find_last(message, "p.joy:");
+    if at > 0 { message = message[at..<message.count]; }
+    if zero { message = ZERO; }
+    str.append(*run.text, message);
+    str.append(*run.text, "\n");
+    all := kit.lines(result.output);
+    call, ok := str.to_int(str.trim(all[all.count - 1]));
+    if !ok { run.bad = fmt.sprint("no call at the end: %", all[all.count - 1]); run.done = true; return; }
+    run.words[run.words.count - 2] = fmt.sprint("%", call + 1);
+}
+
+// --- The programs ---
+
+folders: [..]string;      // the folder of each program
+runs: [..]Run;          // for each program and kind, one for each part
+builds: [..]os.Command;
+
+add_program :: (joyc: string, work: string, name: string, text: string, calls: s64) {
+    folder := kit.path(work, name);
+    kit.make_dirs(folder);
+    source := kit.path(folder, "p.joy");
+    kit.write(source, text);
+    array_add(*folders, name);
+    for k in 0..<KINDS {
+        exe := kit.path(folder, kit.exe_name(fmt.sprint("k%", k)));
+        if k < KINDS - 1 { array_add(*builds, os.Command{words = build_words(joyc, k, exe, source), timeout_ms = 60000}); }
+        for p in 0..<PARTS {
+            run: Run;
+            if k < KINDS - 1 { run.words = kit.words(exe); } else { run.words = kit.words(joyc, "run", source, "--"); }
+            array_add(*run.words, fmt.sprint("%", calls * p / PARTS));
+            array_add(*run.words, fmt.sprint("%", calls * (p + 1) / PARTS));
+            array_add(*runs, run);
+        }
+    }
+}
+
+// Starts every run again behind the call that ended it, until all are done.
+run_programs :: () {
+    while true {
+        commands: [..]os.Command;
+        which: [..]s64;
+        for run, i in runs {
+            if run.done { continue; }
+            array_add(*commands, os.Command{words = run.words, timeout_ms = 60000});
+            array_add(*which, i);
+        }
+        if commands.count == 0 { break; }
+        for result, i in os.run_processes(commands) { note(*runs[which[i]], result); }
+    }
+}
+
+// Compares the runs of program i, and returns how many differ.
+compare_runs :: (work: string, i: s64) -> s64 {
+    bad := 0;
+    for n in 0..<KINDS * PARTS {
+        k := n / PARTS;
+        run := *runs[i * KINDS * PARTS + n];
+        same := i * KINDS * PARTS + n % PARTS;  // the run that it must agree with
+        if k == 2 || k == 3 { same += 2 * PARTS; }
+        text := str.to_string(*run.text);
+        if run.bad.count == 0 && str.equal(text, str.to_string(*runs[same].text)) { continue; }
+        bad += 1;
+        why := run.bad;
+        if why.count == 0 { why = "it writes something else"; }
+        kit.write(kit.path(work, fmt.sprint("%_part%_k%.txt", folders[i], n % PARTS, k)), text);
+        kit.write(kit.path(work, fmt.sprint("%_part%_same.txt", folders[i], n % PARTS)), str.to_string(*runs[same].text));
+        print("FAIL %, kind %, part %: %\n", folders[i], k, n % PARTS, why);
+    }
+    return bad;
+}
+
+// --- The cases ---
+
+// Does the text of a procedure in the output of --ir have a check?
+has_check :: (text: string) -> bool {
+    for op in kit.words("    fail ", " addo ", " subo ", " mulo ", " addc ", " subc ", " mulc ") {
+        if str.find(text, op) >= 0 { return true; }
+    }
+    return false;
+}
+
+// Looks at the procedures of opt/cases.joy, program 0: free_... has no check in
+// a debug build and in one with --no-debug, and kept_... has one in a debug build
+// that a call fails.
+check_cases :: (joyc: string, folder: string) -> s64 {
+    source := kit.path(folder, "p.joy");
+    bad := 0;
+    stopped: str.Builder;
+    for run in runs[0..<PARTS] { str.append(*stopped, str.to_string(*run.errors)); }
+    for debug in 0..1 {
+        words := kit.words(joyc, "build", "--ir", "-o", kit.path(folder, kit.exe_name("ir")));
+        if debug == 0 { array_add(*words, "--no-debug"); }
+        array_add(*words, source);
+        result, ok := os.run_process(words);
+        if result.exit_code != 0 { print("FAIL --ir: %\n", result.errors); return bad + 1; }
+        // The procedures of the file are next to each other.
+        rest := result.output[max_of(str.find(result.output, "proc $free_"), 0)..<result.output.count];
+        cases := 0;
+        for line in kit.lines(kit.read(source)) {
+            name := line[0..<max_of(str.find(line, " :: ("), 0)];
+            free := str.starts_with(name, "free_");
+            if !free && (debug == 0 || !str.starts_with(name, "kept_")) { continue; }
+            cases += 1;
+            at := str.find(rest, fmt.sprint("proc $%(", name));
+            if at < 0 { print("FAIL --ir does not show %\n", name); bad += 1; continue; }
+            text := rest[at..<rest.count];
+            if has_check(text[0..<str.find(text, "\n}")]) == free { print("FAIL % (debug: %): its checks\n", name, debug); bad += 1; }
+            if !free && str.find(str.to_string(*stopped), fmt.sprint(": %\n", name)) < 0 { print("FAIL no call of % fails\n", name); bad += 1; }
+        }
+        if cases < 30 { print("FAIL only % cases\n", cases); bad += 1; }
+    }
+    return bad;
+}
+
+max_of :: (a: s64, b: s64) -> s64 { if a > b { return a; } return b; }
+
+main :: () -> s64 {
+    root := kit.root();
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(root, "build", "joyc", kit.exe_name("joyc"))));
+    count := kit.int_option(*o, "--count", 1);
+    seed := kit.int_option(*o, "--seed", 1);
+    kit.rest(*o);
+    types[0] = Type{"s8", 8, true};
+    types[1] = Type{"s16", 16, true};
+    types[2] = Type{"s32", 32, true};
+    types[3] = Type{"s64", 64, true};
+    types[4] = Type{"u8", 8, false};
+    types[5] = Type{"u16", 16, false};
+    types[6] = Type{"u32", 32, false};
+    types[7] = Type{"u64", 64, false};
+    work := kit.path(root, "tests", "work", "check_opt");
+    kit.remove_tree(work);
+    add_program(joyc, work, "cases", kit.read(kit.path(root, "tests", "joyc", "opt", "cases.joy")), CASES);
+    for i in 0..<count { add_program(joyc, work, fmt.sprint("s%", seed + i), program(seed + i), CALLS); }
+
+    failures := 0;
+    for b, i in os.run_processes(builds) {
+        if b.exit_code != 0 {
+            failures += 1;
+            print("FAIL % does not build: %\n", builds[i].words[builds[i].words.count - 1], b.errors);
+        }
+    }
+    if failures > 0 { return 1; }
+    run_programs();
+    for i in 0..<folders.count { failures += compare_runs(work, i); }
+    failures += check_cases(joyc, kit.path(work, "cases"));
+    stops := 0;
+    for run, i in runs { if i / PARTS % KINDS == 0 { stops += run.stops; } }
+    print("% random programs and the cases: % calls end at a check, % failures\n", count, stops, failures);
+    if failures > 0 { return 1; }
+    return 0;
+}

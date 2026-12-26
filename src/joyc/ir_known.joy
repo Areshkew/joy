@@ -1,0 +1,772 @@
+// ir_known.joy: joyc's IR builder, what is known about values while a
+// procedure is built. A check of an index, of overflow or of a cast that
+// cannot fail makes no code (docs/language/spec.md, 31.16).
+//
+// It knows three things:
+// - The range of a value, from its type and the operation that made it
+//   (ir_range).
+// - The comparisons that hold in the current block, the facts: after
+//   "if i < n {", at the start of a loop body, or behind a check that passed.
+//   A value of the IR never changes, so a fact holds in every block that its
+//   block dominates.
+// - What the assignments of a procedure say about a local (ir_note_value and
+//   below): one that is never negative, and a slice that never changes, whose
+//   data address and count are then read once.
+//
+// It only looks at finished parts of the IR. The value of a variable at the
+// head of a loop is not one, and has only the third.
+
+ir_known_wanted: bool = true;   // joy build --no-opt checks turns it off
+
+IR_IN_MEMORY :: 1;      // ir_decl_mem: the local lives in memory
+IR_CHANGES :: 2;        // it gets a value after its declaration, or its address is taken
+IR_NEGATIVE :: 4;       // it may have a value below 0
+
+IR_FACT_LISTS :: 64;
+IR_PARTS :: 64;
+IR_SUMS :: 64;
+IR_RANGE_STEPS :: 24;   // the values that one check looks at, at most
+IR_FACT_DEPTH :: 2;     // a fact about a value that a fact names
+IR_NOTE_PASSES :: 8;
+IR_FAR :: 62;           // a number below 2^62 stays positive where sums are not checked
+IR_SMALL_STEP :: 64;    // when it only grows by up to so much at a time: that takes years
+
+// The bits of an integer value, read as a signed number, are in lo ..= hi, and
+// read as an unsigned one in ulo ..= uhi.
+IrRange :: struct {
+    lo: s64;
+    hi: s64;
+    ulo: u64;
+    uhi: u64;
+}
+
+// "v op u" holds in the blocks that blk dominates.
+IrFact :: struct {
+    op: IrOp;           // EQ to GEU
+    v: u32;
+    u: u32;
+    blk: u32;
+    prev: u32;          // the fact before it in its list (ir_fact_list)
+}
+
+// Starts a procedure, after ir_init_proc. The IR for a #run or for joy run
+// keeps every check: joy run is what a build is compared with. In a build for
+// a debugger a variable can change at any place.
+ir_known_begin :: () {
+    w := cast(*Work) context.user_data;
+    w.ir_known = ir_known_wanted && !ir_ct_mode && !ir_run_mode && !dbg_vars;
+    if !w.ir_known { return; }
+    w.ir_blocks[0].dom = 0;     // the root of the tree of dominators
+    w.ir_blocks[0].dom_depth = 0;
+    w.ir_blocks[0].dom_jump = 0;
+    if w.ir_fact_arena.base == null {
+        arena_init(*w.ir_fact_arena);
+        w.ir_facts = cast(*IrFact) w.ir_fact_arena.base;
+        w.ir_nfacts = 1;        // 0 is the end of a list
+    }
+    w.ir_known_last = 0;
+    while w.ir_nfacts > 1 { ir_drop_fact(); }
+    if w.ir_parts_used {
+        for i in 0..<IR_PARTS { w.ir_part_key[i] = 0; }
+        w.ir_parts_used = false;
+    }
+    if w.ir_sums_used {
+        for i in 0..<IR_SUMS { w.ir_sum_key[i] = 0; }
+        w.ir_sums_used = false;
+    }
+}
+
+// --- Which blocks dominate which ---
+
+// Block b starts: its place in the tree of dominators, and the facts there. A
+// loop head has only the edge into the loop yet; the others come from blocks
+// that it dominates. The jump of a block leads to one further up the tree, so
+// that a long way needs few steps.
+ir_known_enter :: (b: u32) {
+    w := cast(*Work) context.user_data;
+    bb := *w.ir_blocks[b];
+    e := bb.pred;
+    if e == 0 { return; }       // nothing reaches it
+    d := w.ir_edges[e].from;
+    e = w.ir_edges[e].next;
+    while e != 0 {
+        d = ir_dom_of_both(d, w.ir_edges[e].from);
+        e = w.ir_edges[e].next;
+    }
+    db := *w.ir_blocks[d];
+    j := db.dom_jump;
+    bb.dom = d;
+    bb.dom_depth = db.dom_depth + 1;
+    bb.dom_jump = d;
+    if db.dom_depth - w.ir_blocks[j].dom_depth == w.ir_blocks[j].dom_depth - w.ir_blocks[w.ir_blocks[j].dom_jump].dom_depth {
+        bb.dom_jump = w.ir_blocks[j].dom_jump;
+    }
+    while w.ir_nfacts > 1 && !ir_dom_covers(w.ir_facts[w.ir_nfacts - 1].blk, b) { ir_drop_fact(); }
+    ir_know_again(d);
+    w.ir_cur = b;
+    if bb.npreds == 1 { ir_know_edge(d, b); }
+    w.ir_known_last = b;
+}
+
+// Adds the facts of block b and of those that dominate it, where the way to
+// the block before this one did not lead through them. In "if x || y { ... }",
+// the block that tests y is followed by the body, which drops its facts, and
+// then by the block behind the body, where they hold.
+ir_know_again :: (b: u32) {
+    w := cast(*Work) context.user_data;
+    if b == 0 || ir_dom_covers(b, w.ir_known_last) { return; }
+    ir_know_again(w.ir_blocks[b].dom);
+    w.ir_cur = b;
+    if w.ir_blocks[b].npreds == 1 { ir_know_edge(w.ir_blocks[b].dom, b); }
+}
+
+// The block at depth depth on the way from b to the root of the tree.
+ir_dom_up :: (b: u32, depth: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    x := b;
+    while w.ir_blocks[x].dom_depth > depth {
+        j := w.ir_blocks[x].dom_jump;
+        if w.ir_blocks[j].dom_depth >= depth { x = j; } else { x = w.ir_blocks[x].dom; }
+    }
+    return x;
+}
+
+// Does block a dominate block b?
+ir_dom_covers :: (a: u32, b: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    return a == b || ir_dom_up(b, w.ir_blocks[a].dom_depth) == a;
+}
+
+// The last block that dominates both a and b, or 0.
+ir_dom_of_both :: (a: u32, b: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    x := ir_dom_up(a, w.ir_blocks[b].dom_depth);
+    y := ir_dom_up(b, w.ir_blocks[x].dom_depth);
+    while x != y {
+        if w.ir_blocks[x].dom_jump != w.ir_blocks[y].dom_jump {
+            x = w.ir_blocks[x].dom_jump;
+            y = w.ir_blocks[y].dom_jump;
+        } else {
+            x = w.ir_blocks[x].dom;
+            y = w.ir_blocks[y].dom;
+        }
+    }
+    return x;
+}
+
+// --- Facts ---
+
+// Block b has one edge, from block p. When it is one side of a branch on a
+// comparison of integers, the comparison or its opposite holds.
+ir_know_edge :: (p: u32, b: u32) {
+    w := cast(*Work) context.user_data;
+    pb := *w.ir_blocks[p];
+    if pb.term != .BR { return; }
+    x := *w.ir_ins[ir_find(pb.cond)];
+    if x.op < .EQ || x.op > .GEU { return; }
+    op := x.op;
+    if pb.t1 != b { op = ir_opposite(op); }
+    ir_know(op, x.a, x.b);
+}
+
+// From here on, v0 op u0 holds.
+ir_know :: (op: IrOp, v0: u32, u0: u32) {
+    w := cast(*Work) context.user_data;
+    if !w.ir_known { return; }
+    v := ir_find(v0);
+    u := ir_find(u0);
+    if !ir_is_int_ty(w.ir_ins[v].ty) { return; }
+    if w.ir_ins[v].op != .CONST { ir_add_fact(op, v, u); }
+    if w.ir_ins[u].op != .CONST { ir_add_fact(ir_turned(op), u, v); }
+}
+
+// Puts a fact in the list of v.
+ir_add_fact :: (op: IrOp, v: u32, u: u32) {
+    w := cast(*Work) context.user_data;
+    ir_room(*w.ir_fact_arena, w.ir_nfacts, size_of(IrFact));
+    list := v % IR_FACT_LISTS;
+    f := *w.ir_facts[w.ir_nfacts];
+    f.op = op;
+    f.v = v;
+    f.u = u;
+    f.blk = w.ir_cur;
+    f.prev = w.ir_fact_list[list];
+    w.ir_fact_list[list] = cast(u32) w.ir_nfacts;
+    w.ir_nfacts += 1;
+}
+
+// Takes the last fact away.
+ir_drop_fact :: () {
+    w := cast(*Work) context.user_data;
+    w.ir_nfacts -= 1;
+    f := *w.ir_facts[w.ir_nfacts];
+    w.ir_fact_list[f.v % IR_FACT_LISTS] = f.prev;
+}
+
+// The comparison that holds when op does not.
+ir_opposite :: (op: IrOp) -> IrOp {
+    if op == .EQ { return .NE; }
+    if op == .NE { return .EQ; }
+    if op == .LTS { return .GES; }
+    if op == .LES { return .GTS; }
+    if op == .GTS { return .LES; }
+    if op == .GES { return .LTS; }
+    if op == .LTU { return .GEU; }
+    if op == .LEU { return .GTU; }
+    if op == .GTU { return .LEU; }
+    return .LTU;
+}
+
+// The comparison of b with a that says the same as op of a with b.
+ir_turned :: (op: IrOp) -> IrOp {
+    if op == .LTS { return .GTS; }
+    if op == .LES { return .GES; }
+    if op == .GTS { return .LTS; }
+    if op == .GES { return .LES; }
+    if op == .LTU { return .GTU; }
+    if op == .LEU { return .GEU; }
+    if op == .GTU { return .LTU; }
+    if op == .GEU { return .LEU; }
+    return op;
+}
+
+// --- Checks that cannot fail ---
+
+// Counts one check, and returns known: whether it is left out.
+ir_left_out :: (known: bool) -> bool {
+    w := cast(*Work) context.user_data;
+    w.ir_checks += 1;
+    if known { w.ir_checks_left += 1; }
+    return known;
+}
+
+// Writes how many checks were left out, on standard error (--time).
+ir_print_checks :: () {
+    e: Out;
+    out_init(*e, STD_ERROR);
+    out_cstr(*e, "checks: ");
+    out_dec(*e, work_main.ir_checks);
+    out_cstr(*e, " left out ");
+    out_dec(*e, work_main.ir_checks_left);
+    out_cstr(*e, "\n");
+    out_flush(*e);
+}
+
+// Is x0 below y0 (op LTU) or not above it (LEU) here, for unsigned numbers?
+ir_holds :: (op: IrOp, x0: u32, y0: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    if !w.ir_known { return false; }
+    w.ir_range_left = IR_RANGE_STEPS;
+    return ir_below(op, ir_find(x0), ir_find(y0));
+}
+
+// ir_holds, for as long as ir_range_left lasts. A value x that is j - k is not
+// above j when j >= k, and below it when k > 0.
+ir_below :: (op: IrOp, x: u32, y: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    if x == y { return op == .LEU; }
+    a: IrRange;
+    b: IrRange;
+    ir_range(x, *a);
+    ir_range(y, *b);
+    if a.uhi < b.ulo || op == .LEU && a.uhi == b.ulo { return true; }
+    i := w.ir_fact_list[x % IR_FACT_LISTS];
+    while i != 0 {
+        f := *w.ir_facts[i];
+        if f.v == x && f.u == y {
+            if f.op == .LTU || f.op == .LTS && a.lo >= 0 { return true; }
+            if op == .LEU && (f.op == .LEU || f.op == .EQ || f.op == .LES && a.lo >= 0) { return true; }
+        }
+        i = f.prev;
+    }
+    m := *w.ir_ins[x];
+    if m.op != .SUB && m.op != .SUBO && m.op != .SUBC || w.ir_range_left < 0 { return false; }
+    ir_range(m.a, *a);
+    ir_range(m.b, *b);
+    if a.ulo < b.uhi { return false; }
+    if b.ulo > 0 { return ir_below(.LEU, ir_find(m.a), y); }
+    return ir_below(op, ir_find(m.a), y);
+}
+
+// Does x op y (+ - * /) of integer type t, an it, always fit it? The range of
+// the result is then in ir_sum_new, for ir_know_sum.
+ir_never_over :: (op: Tk, signed: bool, it: IrTy, x: u32, y: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    if !w.ir_known { return false; }
+    w.ir_range_left = IR_RANGE_STEPS;
+    a: IrRange;
+    b: IrRange;
+    r := *w.ir_sum_new;
+    ir_range(x, *a);
+    ir_range(y, *b);
+    if op == .SLASH {
+        ir_range_all(r, it);
+        return !signed || a.lo > r.lo || b.lo > -1 || b.hi < -1;
+    }
+    o := IrOp.ADD;
+    if op == .MINUS { o = .SUB; }
+    if op == .STAR { o = .MUL; }
+    if signed { return ir_fits_signed(o, it, *a, *b, r); }
+    return ir_fits_unsigned(o, it, *a, *b, r);
+}
+
+// v is the result of the sum that ir_never_over was just asked about. Its
+// range holds wherever v is used. It is kept for a while, so that a long
+// chain of sums is not looked at again for each of them.
+ir_know_sum :: (v: u32) {
+    w := cast(*Work) context.user_data;
+    if !w.ir_known { return; }
+    w.ir_sum_key[v % IR_SUMS] = v;
+    w.ir_sum[v % IR_SUMS] = w.ir_sum_new;
+    w.ir_sums_used = true;
+}
+
+// Does integer x, whose type is signed or not, always fit integer type t?
+ir_cast_fits :: (x: u32, signed: bool, t: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    if !w.ir_known { return false; }
+    w.ir_range_left = IR_RANGE_STEPS;
+    a: IrRange;
+    r: IrRange;
+    ir_range(x, *a);
+    ir_range_all(*r, ir_ty_of(t));
+    if ty_table[t].signed {
+        if signed { return a.lo >= r.lo && a.hi <= r.hi; }
+        return a.uhi <= cast(u64) r.hi;
+    }
+    return a.uhi <= r.uhi && (!signed || a.lo >= 0);
+}
+
+// --- Ranges ---
+
+// Everything that a value of integer type t can be.
+ir_range_all :: (r: *IrRange, t: IrTy) {
+    r.ulo = 0;
+    r.uhi = ir_trunc_bits(~cast(u64) 0, t);
+    r.hi = cast(s64) (r.uhi >> 1);
+    r.lo = -r.hi - 1;
+}
+
+// What v0 can be, in r.
+ir_range :: (v0: u32, r: *IrRange) {
+    w := cast(*Work) context.user_data;
+    v := ir_find(v0);
+    x := *w.ir_ins[v];
+    ir_range_all(r, x.ty);
+    w.ir_range_left -= 1;
+    if x.op == .CONST {
+        r.ulo = ir_trunc_bits(cast(u64) cg_const_bits(cast(s64) v), x.ty);
+        r.uhi = r.ulo;
+        r.lo = cg_const_value(cast(s64) v);
+        r.hi = r.lo;
+        return;
+    }
+    if w.ir_range_left < 0 || !ir_is_int_ty(x.ty) { return; }
+    if w.ir_sum_key[v % IR_SUMS] == v { r.* = w.ir_sum[v % IR_SUMS]; } else { ir_range_made(x, r); }
+    ir_range_meet(x.ty, r);
+    i := w.ir_fact_list[v % IR_FACT_LISTS];
+    if i == 0 || w.ir_range_depth == IR_FACT_DEPTH { return; }
+    w.ir_range_depth += 1;
+    while i != 0 {
+        f := *w.ir_facts[i];
+        if f.v == v { ir_range_fact(f.op, f.u, r); }
+        i = f.prev;
+    }
+    w.ir_range_depth -= 1;
+    ir_range_meet(x.ty, r);
+}
+
+// A number that is not negative is the same with and without a sign.
+ir_range_meet :: (t: IrTy, r: *IrRange) {
+    if r.lo >= 0 {
+        if r.ulo < cast(u64) r.lo { r.ulo = cast(u64) r.lo; }
+        if r.hi >= 0 && r.uhi > cast(u64) r.hi { r.uhi = cast(u64) r.hi; }
+    }
+    if r.uhi <= ir_trunc_bits(~cast(u64) 0, t) >> 1 {
+        if r.lo < cast(s64) r.ulo { r.lo = cast(s64) r.ulo; }
+        if r.hi > cast(s64) r.uhi { r.hi = cast(s64) r.uhi; }
+    }
+}
+
+// "op u" holds for the value with range r.
+ir_range_fact :: (op: IrOp, u: u32, r: *IrRange) {
+    b: IrRange;
+    ir_range(u, *b);
+    if op == .NE {
+        if b.ulo == b.uhi && r.ulo == b.ulo && r.ulo < r.uhi { r.ulo += 1; }
+        if b.ulo == b.uhi && r.uhi == b.ulo && r.ulo < r.uhi { r.uhi -= 1; }
+        if b.lo == b.hi && r.lo == b.lo && r.lo < r.hi { r.lo += 1; }
+        if b.lo == b.hi && r.hi == b.lo && r.lo < r.hi { r.hi -= 1; }
+        return;
+    }
+    // One less or more, where "<" and ">" say so.
+    if op == .LTS && b.hi > r.lo { b.hi -= 1; }
+    if op == .GTS && b.lo < r.hi { b.lo += 1; }
+    if op == .LTU && b.uhi > r.ulo { b.uhi -= 1; }
+    if op == .GTU && b.ulo < r.uhi { b.ulo += 1; }
+    if (op == .LTS || op == .LES || op == .EQ) && r.hi > b.hi { r.hi = b.hi; }
+    if (op == .GTS || op == .GES || op == .EQ) && r.lo < b.lo { r.lo = b.lo; }
+    if (op == .LTU || op == .LEU || op == .EQ) && r.uhi > b.uhi { r.uhi = b.uhi; }
+    if (op == .GTU || op == .GEU || op == .EQ) && r.ulo < b.ulo { r.ulo = b.ulo; }
+}
+
+// What the operation of instruction x says about its value. r is what its
+// type says.
+ir_range_made :: (x: *IrIns, r: *IrRange) {
+    w := cast(*Work) context.user_data;
+    op := x.op;
+    if op == .PHI {
+        if w.ir_var_low[x.c] != 0 { r.lo = 0; }
+        return;
+    }
+    if op >= .EQ && op <= .FGE {
+        r.uhi = 1;
+        return;
+    }
+    if op == .CLZ || op == .CTZ {
+        r.uhi = 64;
+        return;
+    }
+    if op >= .ADD && op <= .MUL {
+        ir_range_sum(x, r);
+        return;
+    }
+    if op >= .SEXT && op <= .TRUNC {
+        a: IrRange;
+        if !ir_is_int_ty(w.ir_ins[ir_find(x.a)].ty) { return; }
+        ir_range(x.a, *a);
+        // The number stays the same where it fits.
+        if op != .SEXT && a.uhi <= r.uhi {
+            r.ulo = a.ulo;
+            r.uhi = a.uhi;
+        }
+        if op != .ZEXT && a.lo >= r.lo && a.hi <= r.hi {
+            r.lo = a.lo;
+            r.hi = a.hi;
+        }
+        return;
+    }
+    if op >= .DIVS && op <= .SHRU { ir_range_bits(x, r); }
+}
+
+// ir_range_made for / % & | ^ and shifts.
+ir_range_bits :: (x: *IrIns, r: *IrRange) {
+    w := cast(*Work) context.user_data;
+    op := x.op;
+    a: IrRange;
+    b: IrRange;
+    ir_range(x.a, *a);
+    ir_range(x.b, *b);
+    if op == .AND {
+        r.uhi = a.uhi;
+        if b.uhi < r.uhi { r.uhi = b.uhi; }
+    } else if op == .OR || op == .XOR {
+        // All bits up to the highest one of both.
+        n := a.uhi | b.uhi;
+        s: u64 = 1;
+        while s < 64 {
+            n = n | (n >> s);
+            s = s * 2;
+        }
+        r.uhi = n;
+    } else if op == .DIVU {
+        if b.ulo > 0 { r.uhi = a.uhi / b.ulo; }
+    } else if op == .REMU {
+        r.uhi = a.uhi;
+        if b.ulo > 0 && b.uhi - 1 < r.uhi { r.uhi = b.uhi - 1; }
+    } else if op == .DIVS || op == .REMS {
+        if b.lo > 0 { ir_range_div(op, *a, *b, r); }
+    } else if w.ir_ins[ir_find(x.b)].op == .CONST {
+        k := b.ulo & 63;
+        if op == .SHRU {
+            r.ulo = a.ulo >> k;
+            r.uhi = a.uhi >> k;
+        } else if op == .SHRS {
+            r.lo = a.lo >> cast(s64) k;
+            r.hi = a.hi >> cast(s64) k;
+        } else if a.uhi <= r.uhi >> k {
+            r.ulo = a.ulo << k;
+            r.uhi = a.uhi << k;
+        }
+    }
+}
+
+// a / b or a % b of signed numbers, for b above 0. The result of % has the
+// sign of a.
+ir_range_div :: (op: IrOp, a: *IrRange, b: *IrRange, r: *IrRange) {
+    r.lo = 0;
+    r.hi = 0;
+    if op == .DIVS {
+        if a.lo < 0 { r.lo = a.lo / b.lo; }
+        if a.hi > 0 { r.hi = a.hi / b.lo; }
+        return;
+    }
+    if a.lo < 0 {
+        r.lo = -(b.hi - 1);
+        if r.lo < a.lo { r.lo = a.lo; }
+    }
+    if a.hi > 0 {
+        r.hi = b.hi - 1;
+        if r.hi > a.hi { r.hi = a.hi; }
+    }
+}
+
+// ir_range_made for + - * without a check.
+ir_range_sum :: (x: *IrIns, r: *IrRange) {
+    a: IrRange;
+    b: IrRange;
+    s: IrRange;
+    ir_range(x.a, *a);
+    ir_range(x.b, *b);
+    if ir_fits_signed(x.op, x.ty, *a, *b, *s) {
+        r.lo = s.lo;
+        r.hi = s.hi;
+    }
+    if ir_fits_unsigned(x.op, x.ty, *a, *b, *s) {
+        r.ulo = s.ulo;
+        r.uhi = s.uhi;
+    }
+}
+
+// Does a op b (ADD, SUB or MUL) of signed numbers always fit integer type t?
+// r.lo and r.hi become the range of the results that do.
+ir_fits_signed :: (op: IrOp, t: IrTy, a: *IrRange, b: *IrRange, r: *IrRange) -> bool {
+    ir_range_all(r, t);
+    lo := r.lo;
+    hi := r.hi;
+    lo_fits := false;
+    hi_fits := false;
+    if op == .ADD {
+        lo, lo_fits = ir_add_near(a.lo, b.lo);
+        hi, hi_fits = ir_add_near(a.hi, b.hi);
+    } else if op == .SUB {
+        lo, lo_fits = ir_sub_near(a.lo, b.hi);
+        hi, hi_fits = ir_sub_near(a.hi, b.lo);
+    } else {
+        lo, hi, lo_fits = ir_mul_near(a, b);
+        hi_fits = lo_fits;
+    }
+    fits := lo_fits && hi_fits && lo >= r.lo && hi <= r.hi;
+    if r.lo < lo { r.lo = lo; }
+    if r.hi > hi { r.hi = hi; }
+    return fits;
+}
+
+// The same for unsigned numbers, in r.ulo and r.uhi.
+ir_fits_unsigned :: (op: IrOp, t: IrTy, a: *IrRange, b: *IrRange, r: *IrRange) -> bool {
+    ir_range_all(r, t);
+    most := r.uhi;
+    if op == .SUB {
+        r.uhi = a.uhi;
+        if a.uhi >= b.ulo { r.uhi = a.uhi - b.ulo; }
+        if a.ulo < b.uhi { return false; }
+        r.ulo = a.ulo - b.uhi;
+        return true;
+    }
+    if op == .ADD {
+        if a.uhi > most - b.uhi { return false; }
+        r.ulo = a.ulo + b.ulo;
+        r.uhi = a.uhi + b.uhi;
+        return true;
+    }
+    if b.uhi != 0 && a.uhi > most / b.uhi { return false; }
+    r.ulo = a.ulo * b.ulo;
+    r.uhi = a.uhi * b.uhi;
+    return true;
+}
+
+// a + b, or the nearest s64, and whether it is the first.
+ir_add_near :: (a: s64, b: s64) -> s64, bool {
+    if b > 0 && a > CG_INF - b { return CG_INF, false; }
+    if b < 0 && a < CG_SIGN - b { return CG_SIGN, false; }
+    return a + b, true;
+}
+
+// a - b in the same way.
+ir_sub_near :: (a: s64, b: s64) -> s64, bool {
+    if b < 0 && a > CG_INF + b { return CG_INF, false; }
+    if b > 0 && a < CG_SIGN + b { return CG_SIGN, false; }
+    return a - b, true;
+}
+
+// The smallest and the largest product of two signed ranges, and whether they
+// are right: not when a product can be past the range of an s64.
+ir_mul_near :: (a: *IrRange, b: *IrRange) -> s64, s64, bool {
+    m := ir_far_from_0(a);
+    n := ir_far_from_0(b);
+    if m != 0 && n > cast(u64) CG_INF / m { return CG_SIGN, CG_INF, false; }
+    p := a.lo * b.lo;
+    lo := p;
+    hi := p;
+    for i in 0..<3 {
+        if i == 0 { p = a.lo * b.hi; } else if i == 1 { p = a.hi * b.lo; } else { p = a.hi * b.hi; }
+        if p < lo { lo = p; }
+        if p > hi { hi = p; }
+    }
+    return lo, hi, true;
+}
+
+// The largest distance from 0 in a signed range.
+ir_far_from_0 :: (r: *IrRange) -> u64 {
+    below: u64 = 0;
+    above: u64 = 0;
+    if r.lo < 0 { below = cast(u64) -(r.lo + 1) + 1; }
+    if r.hi > 0 { above = cast(u64) r.hi; }
+    if below > above { return below; }
+    return above;
+}
+
+// --- Slices that never change ---
+
+// The value of type t at offset where, 0 or 8, of slice a, whose memory is at
+// base: its data address or its count. For a local that has one value from its
+// declaration on, an earlier read that is on every way to here says it.
+ir_slice_part :: (a: u32, base: u32, t: IrTy, where: s64) -> u32 {
+    w := cast(*Work) context.user_data;
+    if !w.ir_known || nodes[a].kind != .NAME || ty_table[node_type[a]].kind != .SLICE { return ir_load(t, ir_ptr_add(base, where)); }
+    d := node_ref[a];
+    k := ck_decls[d].kind;
+    if k != .LOCAL && k != .PARAM || (w.ir_decl_mem[d] & IR_CHANGES) != 0 { return ir_load(t, ir_ptr_add(base, where)); }
+    ir_need_block();
+    key := d * 2 + cast(u32) (where >> 3);
+    i := key % IR_PARTS;
+    if w.ir_part_key[i] == key && ir_dom_covers(ir_blk(w.ir_part[i]), w.ir_cur) { return w.ir_part[i]; }
+    v := ir_load(t, ir_ptr_add(base, where));
+    w.ir_part_key[i] = key;
+    w.ir_part[i] = v;
+    w.ir_parts_used = true;
+    return v;
+}
+
+// --- What the assignments say, before the code is built (ir_scan) ---
+
+// The variable that place n is in, by its members and elements but not through
+// a pointer, or 0.
+ir_root :: (n: u32) -> u32 {
+    e := n;
+    while true {
+        k := nodes[e].kind;
+        if !(k == .FIELD && !ck_flag(e, F_CK_DEREF) && !ck_flag(e, F_CK_MODULE)) && !(k == .INDEX && ty_table[node_type[nodes[e].a]].kind == .ARRAY) { break; }
+        e = nodes[e].a;
+    }
+    if nodes[e].kind != .NAME { return 0; }
+    d := node_ref[e];
+    if ck_decls[d].kind == .LOCAL || ck_decls[d].kind == .PARAM { return d; }
+    return 0;
+}
+
+// Notes what statement s assigns.
+ir_note_stmt :: (s: u32) {
+    w := cast(*Work) context.user_data;
+    nd := *nodes[s];
+    if nd.kind == .S_VAR {
+        if nd.a != 0 && nodes[nd.a].kind != .UNINIT { ir_note_value(node_ref[s], .EOF, nd.a); }
+    } else if nd.kind == .S_ASSIGN {
+        d := ir_root(nd.a);
+        w.ir_decl_mem[d] = w.ir_decl_mem[d] | IR_CHANGES;
+        ir_note_value(d, nd.op, nd.b);
+    } else if nd.kind == .S_MULTI {
+        v := nd.b;
+        while v != 0 {
+            d := node_ref[v];
+            if nd.op != .DEFINE {
+                d = ir_root(v);
+                w.ir_decl_mem[d] = w.ir_decl_mem[d] | IR_CHANGES;
+            }
+            w.ir_decl_mem[d] = w.ir_decl_mem[d] | IR_NEGATIVE;
+            v = nodes[v].next;
+        }
+    } else if nd.op != .EOF && ir_over_on() {
+        ir_note_value(node_ref[s], .EOF, nd.a);     // for i in a..<b: never below a
+    } else {
+        d := node_ref[s];
+        w.ir_decl_mem[d] = w.ir_decl_mem[d] | IR_NEGATIVE;
+        if ck_flag(s, F_INDEX) {
+            d = node_type[s];
+            w.ir_decl_mem[d] = w.ir_decl_mem[d] | IR_NEGATIVE;
+        }
+    }
+}
+
+// Declaration d gets the value of e, or of d op e for an op that is not EOF.
+ir_note_value :: (d: u32, op: Tk, e: u32) {
+    w := cast(*Work) context.user_data;
+    t := ck_decls[d].ty;
+    if (w.ir_decl_mem[d] & IR_NEGATIVE) != 0 || ty_table[t].kind != .INT { return; }
+    good := false;
+    if op == .EOF || op == .SLASH || op == .PLUS && (ir_over_on() || !ir_sums_checked() && ty_table[t].size == 8 && ir_small_step(e)) {
+        good = ir_not_negative(d, e);
+    } else if op == .STAR {
+        good = ir_over_on() && ir_not_negative(d, e);
+    }
+    if !good { w.ir_decl_mem[d] = w.ir_decl_mem[d] | IR_NEGATIVE; }
+}
+
+// Does the build check sums, but for those in a #wrap block?
+ir_sums_checked :: () -> bool { return dbg_on && ir_check_on(IR_CHECK_OVERFLOW); }
+
+// Is e a constant from 0 to IR_SMALL_STEP?
+ir_small_step :: (e: u32) -> bool {
+    if !ck_flag(e, F_CK_CONST) { return false; }
+    c := *ck_consts[node_ref[e]];
+    return !c.neg && c.bits <= IR_SMALL_STEP;
+}
+
+// Is integer e, which is to be a value of local d, never negative? Other locals
+// in it are taken for that, and noted for ir_note_end. Where sums are not
+// checked, it must also start below 2^IR_FAR.
+ir_not_negative :: (d: u32, e: u32) -> bool {
+    checked := ir_over_on();
+    t := node_type[e];
+    if ty_table[t].kind != .INT { return false; }
+    signed := ty_table[t].signed;
+    if ck_flag(e, F_CK_CONST) {
+        c := *ck_consts[node_ref[e]];
+        return !c.neg && c.bits >> IR_FAR == 0;
+    }
+    if !signed && ty_table[t].size < 8 { return true; }
+    nd := *nodes[e];
+    if nd.kind == .NAME && signed && ck_decls[node_ref[e]].kind == .LOCAL {
+        ir_stk_push(d);
+        ir_stk_push(node_ref[e]);
+        return true;
+    }
+    if nd.kind == .CAST {
+        from := node_type[nd.a];
+        if ty_table[from].kind != .INT || ty_table[from].size > ty_table[t].size { return false; }
+        if ty_table[from].size == ty_table[t].size && ty_table[from].signed != signed && ty_table[t].size < 8 { return false; }
+        return ir_not_negative(d, nd.a);
+    }
+    if nd.kind != .BINARY { return false; }
+    op := nd.op;
+    if op == .AMP { return ir_not_negative(d, nd.a) || ir_not_negative(d, nd.b); }
+    if !signed { return false; }
+    if op == .PERCENT || op == .SHR { return ir_not_negative(d, nd.a); }
+    if op == .PLUS && !ir_sums_checked() && ty_table[t].size == 8 {
+        return ir_small_step(nd.b) && ir_not_negative(d, nd.a) || ir_small_step(nd.a) && ir_not_negative(d, nd.b);
+    }
+    if op == .SLASH || checked && (op == .PLUS || op == .STAR || op == .PIPE || op == .CARET) {
+        return ir_not_negative(d, nd.a) && ir_not_negative(d, nd.b);
+    }
+    return false;
+}
+
+// Ends the notes: a local that gets the value of one that may be negative may
+// be so too. After a few passes, all that are left are.
+ir_note_end :: () {
+    w := cast(*Work) context.user_data;
+    for pass in 0..IR_NOTE_PASSES {
+        changed := false;
+        i := 0;
+        while i < w.ir_nstk {
+            d := w.ir_stk[i];
+            if (w.ir_decl_mem[d] & IR_NEGATIVE) == 0 && (pass == IR_NOTE_PASSES || (w.ir_decl_mem[w.ir_stk[i + 1]] & IR_NEGATIVE) != 0) {
+                w.ir_decl_mem[d] = w.ir_decl_mem[d] | IR_NEGATIVE;
+                changed = true;
+            }
+            i += 2;
+        }
+        if !changed { break; }
+    }
+    w.ir_nstk = 0;
+}
