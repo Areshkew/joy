@@ -3,12 +3,16 @@
 //
 // For every RUNTIME_FUNCTION that llvm-readobj lists, the prologue bytes at
 // the procedure's start must be what its unwind codes say: the pushes, then
-// "sub rsp, N" or the stack probe ("mov eax, N; call; sub rsp, rax"), with
+// "sub rsp, N" or the stack probe ("mov eax, N; call; sub rsp, rax"), then
+// "movaps [rsp + N], xmmN" for each saved xmm register, with
 // the code offsets and the prologue size of the UNWIND_INFO. The entries
 // must be sorted and must not overlap, and every procedure must end after
 // its prologue.
 //
-// Usage: joy run tests/joyc/check_unwind.joy [-- [--readobj PATH] file.exe ...]
+// With --joyc, that joyc also builds a program with --optimize that saves xmm
+// registers, for the same check.
+//
+// Usage: joy run tests/joyc/check_unwind.joy [-- [--readobj PATH] [--joyc <exe>] file.exe ...]
 // Exit code 0 when every file passes.
 
 kit :: #import "../kit";
@@ -40,7 +44,20 @@ Func :: struct {
 main :: () -> s64 {
     o := kit.options();
     readobj := kit.option(*o, "--readobj", READOBJ);
-    files := kit.rest(*o);
+    joyc := kit.option(*o, "--joyc", "");
+    files: [..]string;
+    for f in kit.rest(*o) { array_add(*files, f); }
+    if joyc.count > 0 {
+        folder := kit.path(kit.root(), "tests", "work", "check_unwind");
+        kit.make_dirs(folder);
+        exe := kit.path(folder, "nbody.exe");
+        built := kit.run(kit.words(joyc, "build", "--optimize", "-o", exe, kit.path(kit.root(), "tests", "bench", "run", "nbody.joy")));
+        if built.exit_code != 0 {
+            print("check_unwind: joyc build: %\n", built.errors);
+            return 1;
+        }
+        array_add(*files, exe);
+    }
     if files.count == 0 {
         fmt.eprint("check_unwind: no files given\n");
         return 2;
@@ -119,7 +136,7 @@ parse_readobj :: (text: string) -> [..]Func {
     start_re := kit.regex("^StartAddress: .*\\((0x[0-9A-Fa-f]+)\\)");
     end_re := kit.regex("^EndAddress: .*\\((0x[0-9A-Fa-f]+)\\)");
     prolog_re := kit.regex("^PrologSize: (\\d+)");
-    code_re := kit.regex("^0x([0-9A-Fa-f]+): (\\w+)(?: (?:size|reg)=(\\w+))?");
+    code_re := kit.regex("^0x([0-9A-Fa-f]+): (\\w+)(?: (?:size|reg)=(\\w+)(?:, offset=0x([0-9A-F]+))?)?");
     funcs: [..]Func;
     cur := -1;
     for raw_line in kit.lines(text) {
@@ -153,11 +170,15 @@ parse_readobj :: (text: string) -> [..]Func {
             if kit.has_group(m, 3) {
                 c.value = kit.group(m, line, 3);
             }
+            if kit.has_group(m, 4) { c.value = saved_xmm(c.value, hex_int(kit.group(m, line, 4))); }
             array_add(*funcs[cur].codes, c);
         }
     }
     return funcs;
 }
+
+// The value of a SAVE_XMM128_FAR code.
+saved_xmm :: (reg: string, offset: s64) -> string { return fmt.sprint("% at %", reg, offset); }
 
 reg_name :: (n: s64) -> string {
     switch n {
@@ -242,6 +263,29 @@ decode_prologue :: (code: string) -> [..]Code, s64 {
         c.value = str.from_int(size);
         array_add(*steps, c);
     }
+    while true {
+        // movaps [rsp + N], xmm: a REX byte from xmm8 up, and N in 0, 1 or 4 bytes.
+        k := i;
+        reg := 0;
+        if byte_at(code, k) == 0x44 {
+            reg = 8;
+            k += 1;
+        }
+        if byte_at(code, k) != 0x0F || byte_at(code, k + 1) != 0x29 || (byte_at(code, k + 2) & 0x3F & ~0x38) != 4 || byte_at(code, k + 3) != 0x24 { break; }
+        mode := byte_at(code, k + 2) >> 6;
+        reg += (byte_at(code, k + 2) >> 3) & 7;
+        place := 0;
+        k += 4;
+        if mode == 1 {
+            place = byte_at(code, k);
+            k += 1;
+        } else if mode == 2 {
+            place = u32_at(code, k);
+            k += 4;
+        }
+        i = k;
+        array_add(*steps, Code{i, "SAVE_XMM128_FAR", saved_xmm(fmt.sprint("XMM%", reg), place)});
+    }
     out: [..]Code;
     for < k in 0..<steps.count {
         array_add(*out, steps[k]);
@@ -317,7 +361,7 @@ check :: (path: string, readobj: string) -> [..]string, s64 {
             fmt.eprint("rva % is in no section\n", hex_prefixed(rva));
             os.exit(1);
         }
-        end := off + 64;
+        end := off + 160;
         if end > data.count { end = data.count; }
         code := data[off..<end];
         steps, size := decode_prologue(code);

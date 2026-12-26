@@ -44,6 +44,7 @@ cg_float_regs: [16]s64;     // float registers to give out
 cg_nfloat: s64;
 cg_callee_mask: s64;        // the callee-saved registers
 cg_float_mask: s64;         // the float registers
+cg_int_mask: s64;           // the integer registers to give out
 cg_never_mask: s64;         // registers never given to a value
 CG_NHOME :: 6;
 CG_TMP_KEEP :: 0x100000;    // cg_tmp keeps no more memory than this for the next procedure
@@ -276,7 +277,8 @@ cg_analyze :: () {
     cg_pos_blocks();
     if target_arch != TARGET_WASM32 {
         cg_find_params();
-        cg_find_homes();
+        w.cg_colored = opt_step(OPT_REGISTERS) && cg_color();
+        if !w.cg_colored { cg_find_homes(); }
     }
     cg_frame_objects();
 }
@@ -1106,7 +1108,7 @@ cg_evict :: (float: bool, p: s64) -> s64 {
     best := -1;
     far := -1;
     for r in 0..<w.cg_rtop {
-        if cg_is_freg(r) == float && ((cg_never_mask | w.cg_lock) & cg_bit(r)) == 0 && w.cg_rval[r] != 0 {
+        if cg_is_freg(r) == float && ((cg_never_mask | w.cg_lock) & cg_bit(r)) == 0 && w.cg_rval[r] != 0 && !(w.cg_colored && w.cg_home[w.cg_rval[r]] != 0) {
             u := cg_next_use(w.cg_rval[r], p - 1);
             if u > far {
                 far = u;
@@ -1135,12 +1137,15 @@ cg_new_reg :: (v: s64, p: s64) -> s64 {
         h := w.cg_home[v] - 1;
         u := w.cg_rval[h];
         if u != 0 && u != v {
-            if cg_needed(u, p) { cg_internal("a home register holds a value that is still needed"); }
+            needed := cg_needed(u, p);
+            // An operand that ends here has been read (cg_color.joy).
+            if w.cg_colored { needed = w.cg_last[u] > p; }
+            if needed { cg_internal("a home register holds a value that is still needed"); }
             cg_unbind(h);
         }
         return h;
     }
-    return cg_alloc(cg_is_float(w.ir_ins[v].ty), p, cg_crosses_call(v, p));
+    return cg_alloc(cg_is_float(w.ir_ins[v].ty), p, !w.cg_colored && cg_crosses_call(v, p));
 }
 
 // Makes register r free, moving its value to another register if the
@@ -1150,8 +1155,12 @@ cg_take :: (r: s64, p: s64) {
     w.cg_lock = w.cg_lock | cg_bit(r);
     v := w.cg_rval[r];
     if v == 0 { return; }
+    if w.cg_colored && w.cg_home[v] == 0 && cg_next_use(v, p - 1) != p {
+        cg_spill(r, p);
+        return;
+    }
     if cg_needed(v, p) {
-        s := cg_alloc(cg_is_freg(r), p, cg_crosses_call(v, p));
+        s := cg_alloc(cg_is_freg(r), p, !w.cg_colored && cg_crosses_call(v, p));
         tg_move(s, r);
         dirty := w.cg_rdirty[r];
         cg_unbind(r);
@@ -1159,6 +1168,13 @@ cg_take :: (r: s64, p: s64) {
     } else {
         cg_unbind(r);
     }
+}
+
+// The same for an instruction that reads its operand a from r: a stays there
+// when it is not needed after position p.
+cg_take_for :: (a: s64, r: s64, p: s64) {
+    w := cast(*Work) context.user_data;
+    if w.cg_vreg[a] == r + 1 && w.cg_last[a] <= p { w.cg_lock = w.cg_lock | cg_bit(r); } else { cg_take(r, p); }
 }
 
 // A register with value v, at position p, locked for this instruction.
@@ -1169,6 +1185,7 @@ cg_reg :: (v: s64, p: s64) -> s64 {
         w.cg_lock = w.cg_lock | cg_bit(r);
         return r;
     }
+    if w.cg_colored && w.cg_home[v] != 0 { cg_internal("a value is not in its register"); }
     r := cg_new_reg(v, p);
     tg_load(v, r);
     cg_bind(v, r, false);
@@ -1219,6 +1236,7 @@ cg_def :: (v: s64, r: s64) {
 // register if a's last use is here, else a new register with a copy of a.
 cg_def_from :: (v: s64, a: s64, p: s64) -> s64 {
     w := cast(*Work) context.user_data;
+    if w.cg_colored && w.cg_home[v] != 0 { return cg_def_home(v, a, p); }
     if w.cg_vreg[a] != 0 && w.cg_last[a] <= p && (w.cg_reserved & cg_bit(w.cg_vreg[a] - 1)) == 0 {
         r := w.cg_vreg[a] - 1;
         cg_unbind(r);
@@ -1236,6 +1254,10 @@ cg_def_from :: (v: s64, a: s64, p: s64) -> s64 {
 // needed after the call go to callee-saved registers or to their slots.
 cg_save_for_call :: (p: s64) {
     w := cast(*Work) context.user_data;
+    if w.cg_colored {
+        cg_colored_call(p);
+        return;
+    }
     t := w.cg_cur_bterm;
     for r in 0..<w.cg_rtop {
         v := w.cg_rval[r];
