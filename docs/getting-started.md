@@ -360,7 +360,7 @@ On Windows this prints:
 6765 on Windows
 ```
 
-Compile-time code cannot write files, start programs or use the network. So other people's code cannot change your files while you build it.
+Compile-time code cannot write files, start programs, use the network or call C. So other people's code cannot change your files while you build it. When a build needs one of these, for example a C library that packs pictures, write a program for that step and run it first with `joy run`. `#run` can then read the file that it made with `os.read_file`, if the file is in the folder of your source file or below.
 
 ## One procedure for many types
 
