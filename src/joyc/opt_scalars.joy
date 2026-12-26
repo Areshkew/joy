@@ -1,0 +1,561 @@
+// opt_scalars.joy: the step scalars of an optimizing build (opt.joy). A small
+// frame object, or an aggregate parameter, whose address is only used to read
+// and write it at known places, becomes variables: one for each part of it
+// that the procedure reads or writes, a piece. They are values of the IR then,
+// and so can be in registers.
+//
+// It changes the finished IR of a procedure. First it finds the pieces of each
+// object, by looking at every use of its address. A COPY between two objects
+// gives both the same pieces; one to other memory needs a piece for every byte.
+// An object stays in memory when two of its pieces overlap, or its address goes
+// to another place. Then it walks over the blocks, puts reads and writes of
+// variables (ir_read, ir_write) in place of those of memory, and takes away the
+// instructions whose value nothing uses.
+
+SC_MAX :: 128;          // the size of the largest object that becomes variables
+SC_WHOLE :: 32;         // the same for one that is only copied as a whole
+SC_REST :: 255;         // sc_bytes: a byte of a piece, after its first
+
+// The step, after ir_finish.
+opt_scalars :: () {
+    w := cast(*Work) context.user_data;
+    if !sc_find_objects() { return; }
+    sc_find_pieces();
+    if !sc_settle() { return; }
+    sc_make_vars();
+    sc_rewrite();
+    ir_finish();
+    opt_sweep();
+}
+
+// --- The objects and their pieces ---
+
+// The frame objects and aggregate parameters that are small enough, and the
+// addresses in them: false if there are none.
+sc_find_objects :: () -> bool {
+    w := cast(*Work) context.user_data;
+    n := w.ir_nins;
+    w.sc_count = n;
+    w.sc_first = cast(*u32) ir_tmp_alloc(n * 4);
+    total := 1;
+    i := w.ir_blocks[1].first;
+    while i != 0 {
+        size := sc_size(i);
+        if size > 0 && size <= SC_MAX {
+            w.sc_first[i] = cast(u32) total;
+            total += size + 1;      // sc_bytes[first + size] stays 0: the end of the last piece
+        }
+        i = ir_next(i);
+    }
+    if total == 1 { return false; }
+    w.sc_root = cast(*u32) ir_tmp_alloc(n * 4);
+    w.sc_at = cast(*u32) ir_tmp_alloc(n * 4);
+    w.sc_bytes = ir_tmp_alloc(total);
+    w.sc_vars = cast(*u32) ir_tmp_alloc(total * 4);
+    for v in 1..<n {
+        x := *w.ir_ins[v];
+        if w.sc_first[v] != 0 {
+            w.sc_root[v] = cast(u32) v;
+        } else if x.op == .ADD && x.ty == .PTR && w.sc_root[x.a] != 0 && w.ir_ins[x.b].op == .CONST {
+            place := cast(s64) w.sc_at[x.a] + cg_const_value(cast(s64) x.b);
+            if place >= 0 && place < sc_size(w.sc_root[x.a]) {
+                w.sc_root[v] = w.sc_root[x.a];
+                w.sc_at[v] = cast(u32) place;
+            }
+        }
+    }
+    return true;
+}
+
+// The size of object v, or 0 if v is none: a frame object, but not one that is
+// an argument, or a parameter that is the address of the procedure's own copy.
+sc_size :: (v: u32) -> s64 {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[v];
+    if x.op == .ALLOC && x.aux == 0 { return cast(s64) x.a; }
+    if x.op == .PARAM && x.aux == 0 { return cast(s64) x.c; }
+    return 0;
+}
+
+// Where the byte that p points to is in sc_bytes and sc_vars, or 0 when p is no
+// address in an object that becomes variables.
+sc_place :: (p: u32) -> s64 {
+    w := cast(*Work) context.user_data;
+    if cast(s64) p >= w.sc_count || w.sc_root[p] == 0 { return 0; }
+    first := w.sc_first[w.sc_root[p]];
+    if first == 0 { return 0; }
+    return cast(s64) (first + w.sc_at[p]);
+}
+
+// The object that p points into stays in memory.
+sc_drop :: (p: u32) {
+    w := cast(*Work) context.user_data;
+    if cast(s64) p < w.sc_count && w.sc_root[p] != 0 && w.sc_first[w.sc_root[p]] != 0 {
+        w.sc_first[w.sc_root[p]] = 0;
+        w.sc_changed = true;
+    }
+}
+
+// Looks at every use of a value in the live blocks: a read or a write makes a
+// piece, and any use that is not a known place drops the object. Lists the
+// COPYs and ZEROs.
+sc_find_pieces :: () {
+    w := cast(*Work) context.user_data;
+    w.sc_moves = cast(*u32) ir_tmp_alloc(w.sc_count * 4);
+    w.sc_nmoves = 0;
+    for blk in 1..<w.ir_nblocks {
+        b := *w.ir_blocks[blk];
+        if b.dead { continue; }
+        p := b.phis;
+        while p != 0 {
+            for j in cast(s64) w.ir_ins[p].a..<cast(s64) w.ir_ins[p].a + cast(s64) w.ir_ins[p].b { sc_drop(w.ir_phiops[j]); }
+            p = ir_next(p);
+        }
+        i := b.first;
+        while i != 0 {
+            sc_find_in(i);
+            i = ir_next(i);
+        }
+        if b.term == .RET || b.term == .BR { sc_drop(b.cond); }
+    }
+}
+
+// The same for instruction i.
+sc_find_in :: (i: u32) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    if x.op == .LOAD {
+        sc_piece(x.a, x.ty);
+    } else if x.op == .STORE {
+        sc_drop(x.b);
+        sc_piece(x.a, w.ir_ins[x.b].ty);
+    } else if x.op == .COPY || x.op == .ZERO {
+        sc_inside(x.a, cast(s64) x.c);
+        if x.op == .COPY { sc_inside(x.b, cast(s64) x.c); }
+        w.sc_moves[w.sc_nmoves] = i;
+        w.sc_nmoves += 1;
+    } else if x.op == .CALL || x.op == .CALLI {
+        if x.op == .CALLI { sc_drop(x.a); }
+        for j in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c { sc_drop(w.ir_args[j]); }
+    } else if x.op != .ADD || w.sc_root[i] == 0 {
+        u := ir_uses(x.op);
+        if (u & 1) != 0 { sc_drop(x.a); }
+        if (u & 2) != 0 { sc_drop(x.b); }
+    }
+}
+
+// Drops the object that p points into if it has less than size bytes from there.
+sc_inside :: (p: u32, size: s64) {
+    w := cast(*Work) context.user_data;
+    if sc_place(p) != 0 && cast(s64) w.sc_at[p] + size > sc_size(w.sc_root[p]) { sc_drop(p); }
+}
+
+// The object that p points into has a piece of type t there: a new one, one
+// that it has, or one that does not fit the others.
+sc_piece :: (p: u32, t: IrTy) {
+    w := cast(*Work) context.user_data;
+    size := ir_size_of_ty(t);
+    sc_inside(p, size);
+    place := sc_place(p);
+    if place == 0 { return; }
+    has := w.sc_bytes[place];
+    if has != 0 {
+        if !sc_same(t, cast(IrTy) has) { sc_drop(p); }
+        return;
+    }
+    for k in place..<place + size {
+        if w.sc_bytes[k] != 0 {
+            sc_drop(p);
+            return;
+        }
+    }
+    w.sc_bytes[place] = cast(u8) t;
+    for k in place + 1..<place + size { w.sc_bytes[k] = SC_REST; }
+    w.sc_changed = true;
+}
+
+// Can one piece be both a t and a u? An address and an integer of its size can.
+sc_same :: (t: IrTy, u: IrTy) -> bool {
+    if t == u { return true; }
+    return target_ptr == 8 && (t == .PTR && u == .I64 || t == .I64 && u == .PTR);
+}
+
+// Gives the objects of each COPY the same pieces, and those that are copied to
+// other memory a piece for every byte, until nothing changes. False if no
+// object is left.
+sc_settle :: () -> bool {
+    w := cast(*Work) context.user_data;
+    w.sc_changed = true;
+    while w.sc_changed {
+        w.sc_changed = false;
+        for m in 0..<w.sc_nmoves {
+            x := *w.ir_ins[w.sc_moves[m]];
+            size := cast(s64) x.c;
+            sc_borders(x.a, size);
+            if x.op == .ZERO { continue; }
+            sc_borders(x.b, size);
+            sc_match(x.a, x.b, size);
+            sc_match(x.b, x.a, size);
+        }
+        if w.sc_changed { continue; }
+        for m in 0..<w.sc_nmoves {
+            x := *w.ir_ins[w.sc_moves[m]];
+            if x.op == .COPY && sc_place(x.b) != 0 && sc_place(x.a) == 0 { sc_fill(x.b, cast(s64) x.c); }
+        }
+    }
+    i := w.ir_blocks[1].first;
+    while i != 0 {
+        if w.sc_first[i] != 0 { return true; }
+        i = ir_next(i);
+    }
+    return false;
+}
+
+// Drops the object that p points into when a piece of it is only partly in the
+// size bytes from there.
+sc_borders :: (p: u32, size: s64) {
+    w := cast(*Work) context.user_data;
+    place := sc_place(p);
+    if place != 0 && (w.sc_bytes[place] == SC_REST || w.sc_bytes[place + size] == SC_REST) { sc_drop(p); }
+}
+
+// Each piece in the size bytes from address from is one from address to too.
+sc_match :: (from: u32, to: u32, size: s64) {
+    w := cast(*Work) context.user_data;
+    a := sc_place(from);
+    b := sc_place(to);
+    if a == 0 || b == 0 { return; }
+    for k in 0..<size {
+        t := w.sc_bytes[a + k];
+        if t == 0 || t == SC_REST { continue; }
+        if !sc_piece_at(b + k, cast(IrTy) t) {
+            sc_drop(to);
+            return;
+        }
+    }
+}
+
+// sc_piece for the byte with number place in sc_bytes, for the pieces of a COPY: false if it does
+// not fit the others.
+sc_piece_at :: (place: s64, t: IrTy) -> bool {
+    w := cast(*Work) context.user_data;
+    has := w.sc_bytes[place];
+    if has != 0 { return has != SC_REST && sc_same(t, cast(IrTy) has); }
+    size := ir_size_of_ty(t);
+    for k in place..<place + size {
+        if w.sc_bytes[k] != 0 { return false; }
+    }
+    w.sc_bytes[place] = cast(u8) t;
+    for k in place + 1..<place + size { w.sc_bytes[k] = SC_REST; }
+    w.sc_changed = true;
+    return true;
+}
+
+// Makes integer pieces for the bytes that have none, of the size from address p,
+// which are copied to other memory. A larger object of which no part is used
+// alone stays in memory.
+sc_fill :: (p: u32, size: s64) {
+    w := cast(*Work) context.user_data;
+    place := sc_place(p);
+    root := w.sc_root[p];
+    if sc_size(root) > SC_WHOLE {
+        some := false;
+        first := cast(s64) w.sc_first[root];
+        for k in first..<first + sc_size(root) {
+            if w.sc_bytes[k] != 0 { some = true; }
+        }
+        if !some {
+            sc_drop(p);
+            return;
+        }
+    }
+    k := 0;
+    while k < size {
+        if w.sc_bytes[place + k] != 0 {
+            k += 1;
+            continue;
+        }
+        n := 8;
+        while n > 1 && (k + n > size || (cast(s64) w.sc_at[p] + k) % n != 0 || !sc_free(place + k, n)) { n = n / 2; }
+        sc_piece_at(place + k, ir_int_ty(n));
+        k += n;
+    }
+}
+
+// Are the n bytes from number place on in no piece?
+sc_free :: (place: s64, n: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    for k in place..<place + n {
+        if w.sc_bytes[k] != 0 { return false; }
+    }
+    return true;
+}
+
+// A variable for each piece.
+sc_make_vars :: () {
+    w := cast(*Work) context.user_data;
+    i := w.ir_blocks[1].first;
+    while i != 0 {
+        first := cast(s64) w.sc_first[i];
+        if first != 0 {
+            for k in first..<first + sc_size(i) {
+                t := w.sc_bytes[k];
+                if t != 0 && t != SC_REST { w.sc_vars[k] = ir_new_var(cast(IrTy) t); }
+            }
+        }
+        i = ir_next(i);
+    }
+}
+
+// --- The new code ---
+
+// Goes over the blocks in reverse post order. A variable can be read from the
+// predecessors of a block when all of them are done: until then the block is not
+// sealed (ir_read_rec).
+sc_rewrite :: () {
+    w := cast(*Work) context.user_data;
+    ir_number_blocks();
+    for blk in 1..<w.ir_nblocks {
+        w.ir_blocks[blk].sealed = false;
+        w.ir_blocks[blk].inc = 0;
+    }
+    sc_constants_first();
+    w.ir_k_front = true;
+    for k in 1..w.ir_rpo_count {
+        blk := w.ir_rpo_list[k - 1];
+        sc_seal(blk, k - 1);
+        b := *w.ir_blocks[blk];
+        i := b.first;
+        b.first = 0;
+        b.last = 0;
+        while i != 0 {
+            after := ir_next(i);
+            sc_change(i, blk);
+            i = after;
+        }
+        if b.term == .JMP || b.term == .BR { sc_seal(b.t1, k); }
+        if b.term == .BR { sc_seal(b.t2, k); }
+    }
+    w.ir_k_front = false;
+}
+
+// Seals block blk if it is not, and the first done blocks have all its
+// predecessors.
+sc_seal :: (blk: u32, done: s64) {
+    w := cast(*Work) context.user_data;
+    e := w.ir_blocks[blk].pred;
+    while e != 0 {
+        if cast(s64) w.ir_rpo[w.ir_edges[e].from] > done { return; }
+        e = w.ir_edges[e].next;
+    }
+    ir_seal(blk);
+}
+
+// Moves the constants to the start of the entry block: a value that was in
+// memory can now be used before the place where its constant was made.
+sc_constants_first :: () {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[1];
+    i := b.first;
+    b.first = 0;
+    rest: u32 = 0;
+    rest_last: u32 = 0;
+    b.last = 0;
+    while i != 0 {
+        after := ir_next(i);
+        if w.ir_ins[i].op == .CONST {
+            ir_append(1, i);
+        } else {
+            ir_set_next(i, 0);
+            if rest == 0 { rest = i; } else { ir_set_next(rest_last, i); }
+            rest_last = i;
+        }
+        i = after;
+    }
+    if rest == 0 { return; }
+    if b.last == 0 { b.first = rest; } else { ir_set_next(b.last, rest); }
+    b.last = rest_last;
+}
+
+// Puts instruction i at the end of block blk again, or what stands for it.
+sc_change :: (i: u32, blk: u32) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    if x.op == .LOAD && sc_place(x.a) != 0 {
+        ir_set_alias(i, sc_as(blk, ir_read(w.sc_vars[sc_place(x.a)], blk), x.ty));
+    } else if x.op == .STORE && sc_place(x.a) != 0 {
+        sc_write(blk, sc_place(x.a), ir_find(x.b));
+    } else if x.op == .ZERO && sc_place(x.a) != 0 {
+        for k in sc_place(x.a)..<sc_place(x.a) + cast(s64) x.c {
+            if sc_starts(k) { ir_write(w.sc_vars[k], blk, ir_zero_of(cast(IrTy) w.sc_bytes[k])); }
+        }
+    } else if x.op == .COPY && sc_place(x.b) != 0 {
+        sc_copy_from(blk, x);
+    } else if x.op == .COPY && sc_place(x.a) != 0 {
+        sc_read_all(blk, sc_place(x.a), cast(s64) x.c, x.b);
+    } else if x.op == .PARAM && sc_place(i) != 0 {
+        ir_append(blk, i);
+        sc_read_all(blk, sc_place(i), sc_size(i), i);
+    } else if sc_place(i) == 0 {
+        ir_append(blk, i);      // the address of an object that stays, or any other
+    }
+}
+
+// Does a piece start at place k?
+sc_starts :: (k: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    return w.sc_bytes[k] != 0 && w.sc_bytes[k] != SC_REST;
+}
+
+// Value v as one of type t (sc_same).
+sc_as :: (blk: u32, v: u32, t: IrTy) -> u32 {
+    w := cast(*Work) context.user_data;
+    if w.ir_ins[v].ty == t { return v; }
+    return ir_emit_in(blk, .BITS, t, v, 0, 0);
+}
+
+// The piece at place k gets value v.
+sc_write :: (blk: u32, k: s64, v: u32) {
+    w := cast(*Work) context.user_data;
+    ir_write(w.sc_vars[k], blk, sc_as(blk, v, cast(IrTy) w.sc_bytes[k]));
+}
+
+// The pieces in the size bytes from number place on get their values from the memory at
+// address p.
+sc_read_all :: (blk: u32, place: s64, size: s64, p: u32) {
+    w := cast(*Work) context.user_data;
+    for k in 0..<size {
+        if sc_starts(place + k) {
+            v := ir_emit_in(blk, .LOAD, cast(IrTy) w.sc_bytes[place + k], sc_address(blk, p, k), 0, 0);
+            ir_write(w.sc_vars[place + k], blk, v);
+        }
+    }
+}
+
+// COPY x, from an object that became variables to another, or to memory. All
+// are read before the first is written: both can be parts of one object.
+sc_copy_from :: (blk: u32, x: *IrIns) {
+    w := cast(*Work) context.user_data;
+    from := sc_place(x.b);
+    to := sc_place(x.a);
+    mark := w.ir_nstk;
+    for k in 0..<cast(s64) x.c {
+        if sc_starts(from + k) { ir_stk_push(ir_read(w.sc_vars[from + k], blk)); }
+    }
+    j := mark;
+    for k in 0..<cast(s64) x.c {
+        if !sc_starts(from + k) { continue; }
+        v := w.ir_stk[j];
+        j += 1;
+        if to != 0 {
+            sc_write(blk, to + k, v);
+        } else {
+            ir_emit_in(blk, .STORE, .NONE, sc_address(blk, x.a, k), v, 0);
+        }
+    }
+    w.ir_nstk = mark;
+}
+
+// The address offset bytes behind p, which is a value of the old code.
+sc_address :: (blk: u32, p: u32, offset: s64) -> u32 {
+    w := cast(*Work) context.user_data;
+    q := ir_find(p);
+    place := offset;
+    if w.ir_ins[q].op == .ADD && w.ir_ins[w.ir_ins[q].b].op == .CONST {
+        place += cg_const_value(cast(s64) w.ir_ins[q].b);
+        q = ir_find(w.ir_ins[q].a);
+    }
+    if place == 0 { return q; }
+    return ir_emit_in(blk, .ADD, .PTR, q, ir_const(.I64, cast(u64) place), 0);
+}
+
+// --- Instructions that nothing uses ---
+
+// Takes away the instructions whose value nothing uses, and those of blocks that
+// nothing reaches. The constants stay: ir_const finds them again.
+opt_sweep :: () {
+    w := cast(*Work) context.user_data;
+    w.opt_used = ir_tmp_alloc(w.ir_nins);
+    base := w.ir_nstk;
+    for blk in 1..<w.ir_nblocks {
+        b := *w.ir_blocks[blk];
+        if b.dead { continue; }
+        if b.term != .JMP { opt_use(b.cond); }
+        i := b.first;
+        while i != 0 {
+            if !opt_only_value(i) { opt_use(i); }
+            i = ir_next(i);
+        }
+    }
+    while w.ir_nstk > base {
+        w.ir_nstk -= 1;
+        opt_use_operands(w.ir_stk[w.ir_nstk]);
+    }
+    for blk in 1..<w.ir_nblocks {
+        b := *w.ir_blocks[blk];
+        b.phis = opt_keep_used(b.phis);
+        i := b.first;
+        b.first = 0;
+        b.last = 0;
+        while i != 0 {
+            after := ir_next(i);
+            if w.opt_used[i] != 0 { ir_append(cast(u32) blk, i); }
+            i = after;
+        }
+    }
+    for v in 1..<w.ir_nins {
+        if w.opt_used[v] == 0 {
+            w.ir_ins[v].op = .NOP;
+            w.ir_ins[v].ty = .NONE;
+        }
+    }
+}
+
+// The list of phis from p on without those that nothing uses.
+opt_keep_used :: (p: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    first: u32 = 0;
+    last: u32 = 0;
+    i := p;
+    while i != 0 {
+        after := ir_next(i);
+        if w.opt_used[i] != 0 {
+            if first == 0 { first = i; } else { ir_set_next(last, i); }
+            ir_set_next(i, 0);
+            last = i;
+        }
+        i = after;
+    }
+    return first;
+}
+
+// Does instruction i do nothing but make a value? A division can stop the
+// program, and a parameter keeps its place.
+opt_only_value :: (i: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    if x.op >= .DIVS && x.op <= .REMU { return w.ir_ins[x.b].op == .CONST && cg_const_bits(cast(s64) x.b) != 0; }
+    return x.op >= .ALLOC && x.op <= .LOAD || x.op >= .OUT_OF_FRAME && x.op <= .CTZ;
+}
+
+// Value v is used, and so are its operands (opt_use_operands).
+opt_use :: (v: u32) {
+    w := cast(*Work) context.user_data;
+    if w.opt_used[v] != 0 { return; }
+    w.opt_used[v] = 1;
+    ir_stk_push(v);
+}
+
+// The operands of instruction i are used.
+opt_use_operands :: (i: u32) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    u := ir_uses(x.op);
+    if (u & 1) != 0 { opt_use(x.a); }
+    if (u & 2) != 0 { opt_use(x.b); }
+    if x.op == .CALL || x.op == .CALLI {
+        for j in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c { opt_use(w.ir_args[j]); }
+    } else if x.op == .PHI {
+        for j in cast(s64) x.a..<cast(s64) x.a + cast(s64) x.b { opt_use(w.ir_phiops[j]); }
+    }
+}
