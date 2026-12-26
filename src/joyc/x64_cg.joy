@@ -219,6 +219,10 @@ x64_proc_begin :: () {
     w.cg_param_disps = cg_words(w.ir_nins);
     w.cg_nparam_fields = 0;
     w.cg_fused = 0;
+    w.cg_pads_on = opt_step(OPT_LOOPS);
+    w.cg_pads = cast(*CgPad) cg_words(4 * w.cg_nlay);
+    w.cg_npads = 0;
+    w.cg_pad_last = -1;
 }
 
 // The end of a procedure's code, which starts at start: the epilogue and
@@ -317,7 +321,7 @@ X64_FAR :: 400;
 
 // The code from body to the end moves down, to close the part of the
 // CG_PROLOGUE bytes the prologue does not take (the gap bytes before
-// body), and each jmp or jcc with a rel32 field whose target ends up
+// body), and that before small loops (x64_pad.joy), and each jmp or jcc with a rel32 field whose target ends up
 // within a signed byte becomes a short jump (2 bytes in place of 5 or
 // 6): first all of them are taken as short, then those that do not fit
 // go back to rel32 until none changes. A jump over more than X64_FAR bytes
@@ -337,8 +341,8 @@ cg_close_gap :: (body: s64, gap: s64, label_mark: s64, reloc_mark: s64) {
         d := labels[rels[k].label].pos - rels[k].field;
         if d <= X64_FAR && d >= -X64_FAR { short[k] = 1; }
     }
-    cut_at := cg_words(n + 1);
-    cut_sum := cg_words(n + 1);
+    cut_at := cg_words(n + 1 + w.cg_npads);
+    cut_sum := cg_words(n + 1 + w.cg_npads);
     ncut := 0;
     changed := true;
     while changed {
@@ -372,12 +376,14 @@ cg_close_gap :: (body: s64, gap: s64, label_mark: s64, reloc_mark: s64) {
             code[first + 1] = cast(u8) d;
         }
     }
+    for k in 0..<w.cg_npads { x64_nops(w.cg_pads[k].at, w.cg_pads[k].keep); }
     cg_cut_code(cut_at, cut_sum, ncut);
     cg_move_refs(label_mark, reloc_mark, short, cut_at, cut_sum, ncut);
 }
 
 // The bytes cg_close_gap takes out, in code order: the gap before body,
-// then the last 3 (jmp) or 4 (jcc) bytes of each jump marked in short.
+// then the last 3 (jmp) or 4 (jcc) bytes of each jump marked in short, and those before
+// an inner loop that it does not need (x64_pad.joy).
 // Cut c starts at cut_at[c]; cut_sum[c] is the number of bytes cuts 0
 // to c take out. Gives the number of cuts.
 cg_cuts :: (body: s64, gap: s64, short: *s64, cut_at: *s64, cut_sum: *s64) -> s64 {
@@ -391,8 +397,25 @@ cg_cuts :: (body: s64, gap: s64, short: *s64, cut_at: *s64, cut_sum: *s64) -> s6
         cut_sum[0] = sum;
         ncut = 1;
     }
-    for k in 0..<w.obj_rel_count {
-        if short[k] != 0 {
+    pad := 0;
+    for k in 0..w.obj_rel_count {
+        while pad < w.cg_npads && (k == w.obj_rel_count || w.cg_pads[pad].at < rels[k].field) {
+            // The loop after it: its place, and its size without the bytes that jumps lose.
+            p := *w.cg_pads[pad];
+            p.size = p.end - p.at - X64_PAD;
+            j := k;
+            while j < w.obj_rel_count && rels[j].field < p.end {
+                if short[j] != 0 { p.size -= rels[j].op + 2; }
+                j += 1;
+            }
+            p.keep = x64_pad_size(p.at - sum - (body - CG_PROLOGUE), p.size);
+            sum += X64_PAD - p.keep;
+            cut_at[ncut] = p.at + p.keep;
+            cut_sum[ncut] = sum;
+            ncut += 1;
+            pad += 1;
+        }
+        if k < w.obj_rel_count && short[k] != 0 {
             sum += rels[k].op + 2;
             cut_at[ncut] = rels[k].field + 2 - rels[k].op;
             cut_sum[ncut] = sum;
