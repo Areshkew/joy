@@ -1,0 +1,121 @@
+// The poller of Windows: a completion port, and the poll of AFD, the driver of the
+// sockets. Microsoft does not write about that poll, but its select is made with it, and
+// so are the event loops of Node.js and of Rust's tokio.
+
+SystemPoller :: struct {
+    port: *u8;
+    driver: *u8;
+    polls: s64;         // how many the driver has
+}
+
+// One poll. The driver writes in it until the port gives its event.
+Poll :: struct {
+    time: s64;          // AFD_POLL_INFO: the time limit, how many sockets, and for each
+    sockets: u32;       // its handle, the events and a status
+    alone: u32;
+    handle: s64;
+    events: u32;
+    status: s32;
+    result: [2]u64;     // IO_STATUS_BLOCK
+    data: s64;
+}
+
+EVENTS_MOST :: 64;      // that one call gives
+POLL_BYTES :: 32;       // of AFD_POLL_INFO
+
+system_open_poller :: (p: *SystemPoller) -> s64 {
+    code := system_begin();
+    if code < 0 { return code; }
+    p.port = windows.CreateIoCompletionPort(cast(*u8) windows.INVALID_HANDLE, null, 0, 0);
+    if p.port == null { return -windows.WSAENOBUFS; }
+    path: [16]u16;
+    for c, k in "\\Device\\Afd\\Joy" { path[k] = cast(u16) c; }
+    name: windows.UnicodeString;
+    name.size = 30;
+    name.room = 32;
+    name.data = *path[0];
+    what: windows.ObjectAttributes;
+    what.size = size_of(windows.ObjectAttributes);
+    what.name = *name;
+    result: [2]u64;
+    share: u32 = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE;
+    status := windows.NtCreateFile(*p.driver, windows.SYNCHRONIZE, *what, *result[0], null, 0, share, windows.FILE_OPEN, 0, null, 0);
+    if status != 0 {
+        windows.CloseHandle(p.port);
+        return -windows.WSAENOBUFS;
+    }
+    windows.CreateIoCompletionPort(p.driver, p.port, 0, 0);
+    windows.SetFileCompletionNotificationModes(p.driver, windows.FILE_SKIP_SET_EVENT_ON_HANDLE);
+    return 0;
+}
+
+// Ends the polls that the driver still has, and takes them back.
+system_close_poller :: (p: *SystemPoller) {
+    windows.CancelIoEx(p.driver, null);
+    room: [EVENTS_MOST]s64;
+    while atomic.load(*p.polls) > 0 {
+        if system_wait_events(p, room, 1000) == 0 { break; }
+    }
+    windows.CloseHandle(p.driver);
+    windows.CloseHandle(p.port);
+}
+
+system_watch :: (p: *SystemPoller, handle: s64, data: s64, write: bool) -> s64 {
+    a := runtime_context.allocator;
+    x := cast(*Poll) str.allocate(a, size_of(Poll));
+    x.time = 0x7FFFFFFFFFFFFFFF;
+    x.sockets = 1;
+    x.alone = 0;
+    x.handle = handle;
+    x.events = windows.AFD_POLL_RECEIVE | windows.AFD_POLL_DISCONNECT | windows.AFD_POLL_ACCEPT | windows.AFD_POLL_ABORT;
+    if write { x.events = windows.AFD_POLL_SEND | windows.AFD_POLL_CONNECT_FAIL | windows.AFD_POLL_ABORT; }
+    x.data = data;
+    #if RACE_CHECKS == 1 { rt_race_give(cast(*u8) x); }
+    atomic.add(*p.polls, 1);
+    status := start_poll(p, x);
+    if status < 0 {
+        // Software between a program and its sockets has given a handle of its own.
+        written: u32;
+        windows.WSAIoctl(handle, windows.SIO_BASE_HANDLE, null, 0, cast(*u8) *x.handle, 8, *written, null, null);
+        status = start_poll(p, x);
+    }
+    if status >= 0 { return 0; }
+    atomic.add(*p.polls, -1);
+    a.proc(.FREE, 0, 0, cast(*u8) x, a.data);
+    return -windows.WSAENOBUFS;
+}
+
+start_poll :: (p: *SystemPoller, x: *Poll) -> s32 {
+    info := cast(*u8) x;
+    return windows.NtDeviceIoControlFile(p.driver, null, null, info, *x.result[0], windows.IOCTL_AFD_POLL, info, POLL_BYTES, info, POLL_BYTES);
+}
+
+system_wait_events :: (p: *SystemPoller, room: []s64, ms: s64) -> s64 {
+    list: [EVENTS_MOST]windows.OverlappedEntry = ---;
+    most: u32 = EVENTS_MOST;
+    if room.count < EVENTS_MOST { most = cast(u32) room.count; }
+    n: u32;
+    if windows.GetQueuedCompletionStatusEx(p.port, *list[0], most, *n, cast(u32) (ms & 0xFFFFFFFF), 0) == 0 { return 0; }
+    count := 0;
+    a := runtime_context.allocator;
+    for k in 0..<cast(s64) n {
+        x := cast(*Poll) list[k].overlapped;
+        if x == null {
+            room[count] = WOKEN;
+            count += 1;
+            continue;
+        }
+        #if RACE_CHECKS == 1 { rt_race_take(cast(*u8) x); }
+        // A socket that was closed gives no event, and neither does a poll that was ended.
+        if x.result[0] == 0 && x.sockets > 0 && x.events & windows.AFD_POLL_LOCAL_CLOSE == 0 {
+            room[count] = x.data;
+            count += 1;
+        }
+        a.proc(.FREE, 0, 0, cast(*u8) x, a.data);
+        atomic.add(*p.polls, -1);
+    }
+    if count == 0 { return -1; }
+    return count;
+}
+
+system_wake_poller :: (p: *SystemPoller) { windows.PostQueuedCompletionStatus(p.port, 0, 0, null); }

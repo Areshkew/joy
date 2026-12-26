@@ -553,7 +553,7 @@ main :: () -> s64 {
 }
 ```
 
-Start it with `joy run server.joy` and open `http://localhost:8080/`. Each request runs in a thread of its own, so values that all of them use need a lock.
+Start it with `joy run server.joy` and open `http://localhost:8080/`. Several requests run at the same time in different threads, so values that all of them use need a lock.
 
 `std/net` has TCP, UDP and names, `std/tls` has connections that nobody on the way can read, and `std/websocket` has WebSockets.
 

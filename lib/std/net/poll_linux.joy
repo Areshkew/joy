@@ -1,0 +1,58 @@
+// The poller of Linux: epoll, and an eventfd to wake it.
+
+SystemPoller :: struct {
+    epoll: s32;
+    waker: s32;
+}
+
+EVENTS_MOST :: 64;      // that one call gives
+
+system_open_poller :: (p: *SystemPoller) -> s64 {
+    code := linux.epoll_create1(linux.EPOLL_CLOEXEC);
+    if code < 0 { return code; }
+    p.epoll = cast(s32) code;
+    code = linux.eventfd2(0, linux.EFD_CLOEXEC | linux.EFD_NONBLOCK);
+    if code >= 0 {
+        p.waker = cast(s32) code;
+        // Each write to it is a new edge, so nobody has to read it.
+        code = epoll_set(p, linux.EPOLL_CTL_ADD, p.waker, linux.EPOLLIN | linux.EPOLLET, WOKEN);
+        if code < 0 { linux.close(p.waker); }
+    }
+    if code < 0 { linux.close(p.epoll); }
+    return code;
+}
+
+system_close_poller :: (p: *SystemPoller) {
+    linux.close(p.waker);
+    linux.close(p.epoll);
+}
+
+epoll_set :: (p: *SystemPoller, what: s32, fd: s32, events: u32, data: s64) -> s64 {
+    e: linux.EpollEvent;
+    e.events = events;
+    (cast(*s64) *e.data[0]).* = data;
+    return linux.epoll_ctl(p.epoll, what, fd, *e);
+}
+
+system_watch :: (p: *SystemPoller, handle: s64, data: s64, write: bool) -> s64 {
+    events: u32 = linux.EPOLLIN | linux.EPOLLRDHUP | linux.EPOLLONESHOT;
+    if write { events = linux.EPOLLOUT | linux.EPOLLONESHOT; }
+    code := epoll_set(p, linux.EPOLL_CTL_MOD, cast(s32) handle, events, data);
+    if code == linux.ENOENT { code = epoll_set(p, linux.EPOLL_CTL_ADD, cast(s32) handle, events, data); }
+    return code;
+}
+
+system_wait_events :: (p: *SystemPoller, room: []s64, ms: s64) -> s64 {
+    list: [EVENTS_MOST]linux.EpollEvent = ---;
+    most: s32 = EVENTS_MOST;
+    if room.count < EVENTS_MOST { most = cast(s32) room.count; }
+    n := linux.epoll_pwait(p.epoll, *list[0], most, cast(s32) ms, null, 0);
+    if n == linux.EINTR { return -1; }
+    for k in 0..<n { room[k] = (cast(*s64) *list[k].data[0]).*; }
+    return n;
+}
+
+system_wake_poller :: (p: *SystemPoller) {
+    one := 1;
+    linux.write(p.waker, cast(*u8) *one, 8);
+}

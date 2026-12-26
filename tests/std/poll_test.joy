@@ -1,0 +1,197 @@
+// Tests of the poller of std/net, and of the calls that do not wait.
+
+atomic :: #import "std/atomic";
+net :: #import "std/net";
+str :: #import "std/str";
+thread :: #import "std/thread";
+time :: #import "std/time";
+
+p: net.Poller;
+ends: [100]net.Socket;
+taken: s64;         // events that the threads of test_threads got
+
+// The events of p that come in ms milliseconds are those in want, in some order.
+check :: (want: string, ms: s64, what: string) {
+    room: [16]s64;
+    count := 0;
+    numbers := str.split(want, " ", context.temp_allocator);
+    if want.count == 0 { numbers = numbers[0..<0]; }
+    while true {
+        list := net.wait_events(*p, room, ms);
+        for data in list {
+            found := false;
+            for text in numbers {
+                n, ok := str.to_int(text);
+                found = found || n == data;
+            }
+            assert(found, what);
+        }
+        count += list.count;
+        if list.count == 0 || count >= numbers.count { break; }
+    }
+    assert(count == numbers.count, what);
+}
+
+// Two ends of a new connection to listener l.
+connection :: (l: net.Socket) -> net.Socket, net.Socket {
+    a, error := net.connect_address(net.local_address(l), 5000);
+    assert(error == .NONE, net.error_text(error));
+    b, from, e2 := net.accept(l);
+    assert(e2 == .NONE, net.error_text(e2));
+    return a, b;
+}
+
+test_events :: (l: net.Socket) {
+    check("", 20, "nothing is watched");
+    check("", 0, "and no wait");
+    assert(net.watch(*p, l, 1) == .NONE, "a listener");
+    check("", 20, "nobody connects");
+    a, error := net.connect_address(net.local_address(l), 5000);
+    assert(error == .NONE, net.error_text(error));
+    check("1", 5000, "a connection");
+    check("", 20, "once");
+    b, from, e2 := net.accept(l);
+    assert(e2 == .NONE, net.error_text(e2));
+
+    net.watch(*p, b, 2);
+    check("", 20, "nothing has come");
+    net.send(a, "hello");
+    check("2", 5000, "something has come");
+    net.watch(*p, b, 1 << 40);
+    check("1099511627776", 5000, "it is still there, and the data is a large number");
+    buffer: [100]u8;
+    n, e3 := net.receive(b, buffer);
+    assert(n == 5, "five bytes");
+    net.watch(*p, b, 3, true);
+    check("3", 5000, "there is room to send");
+    net.watch(*p, b, 0);
+    net.end_send(a);
+    check("0", 5000, "the end is an event too");
+    n, e3 = net.receive(b, buffer);
+    assert(n == 0 && e3 == .NONE, "the end");
+    net.watch(*p, a, 4);
+    net.close(a);
+    check("", 50, "a socket that is closed gives no event");
+    net.close(b);
+}
+
+test_many :: (l: net.Socket) {
+    for k in 0..<50 { ends[k], ends[50 + k] = connection(l); }
+    for s, k in ends { assert(net.watch(*p, s, k) == .NONE, "a hundred sockets"); }
+    check("", 20, "none has something");
+    text: str.Builder;
+    for k in 0..<50 {
+        if k % 3 != 0 { continue; }
+        net.send(ends[k], "x");
+        str.append_int(*text, k + 50);
+        str.append(*text, " ");
+    }
+    list := str.to_string(*text);
+    check(list[0..<list.count - 1], 5000, "those that got something");
+    check("", 20, "and no other");
+    str.free_builder(*text);
+    for s in ends { net.close(s); }
+    // Those that were closed after the other end can have had an event before.
+    room: [16]s64;
+    while net.wait_events(*p, room, 50).count > 0 { }
+}
+
+wake :: (ms: *s64) {
+    time.sleep_ms(ms.*);
+    net.wake_poller(*p);
+}
+
+// Takes events until one is 1000.
+take :: (count: *s64) {
+    room: [1]s64;
+    while true {
+        for data in net.wait_events(*p, room) {
+            if data == 1000 { return; }
+            atomic.add(count, 1);
+        }
+    }
+}
+
+test_threads :: (l: net.Socket) {
+    ms := 30;
+    t, ok := thread.start(wake, *ms);
+    if !ok { return; }              // joy run on a system without threads
+    check("-1", 10000, "a thread wakes another one");
+    thread.join(t);
+    net.wake_poller(*p);
+    check("-1", 5000, "before the wait");
+    check("", 20, "once");
+
+    // Each event goes to one of four threads.
+    threads: [4]*thread.Thread;
+    for k in 0..3 { threads[k], ok = thread.start(take, *taken); }
+    for k in 0..<40 {
+        ends[k], ends[40 + k] = connection(l);
+        net.watch(*p, ends[40 + k], k);
+    }
+    for k in 0..<40 { net.send(ends[k], "x"); }
+    end := net.end_of(10000);
+    while atomic.load(*taken) < 40 && net.ms_left(end) > 0 { time.sleep_ms(1); }
+    time.sleep_ms(20);
+    assert(atomic.load(*taken) == 40, "forty events for four threads");
+    for k in 0..3 { net.watch(*p, ends[k], 1000, true); }
+    for x in threads { thread.join(x); }
+    for k in 0..<80 { net.close(ends[k]); }
+}
+
+test_no_wait :: (l: net.Socket) {
+    a, b := connection(l);
+    b.time_end = net.NO_WAIT;
+    room: [100]u8;
+    n, error := net.receive(b, room);
+    assert(error == .TIMED_OUT, "nothing to receive");
+    q := l;
+    q.time_end = net.NO_WAIT;
+    s, from, e2 := net.accept(q);
+    assert(e2 == .TIMED_OUT, "nobody connects");
+
+    // As much as goes, until the other end reads.
+    large := string{temp_alloc(1 << 20), 1 << 20};
+    sent := 0;
+    while true {
+        k, e3 := net.send_now(a, large);
+        assert(e3 == .NONE, net.error_text(e3));
+        sent += k;
+        if k < large.count { break; }
+    }
+    net.watch(*p, a, 5, true);
+    check("", 50, "no room to send");
+    got := 0;
+    end := net.end_of(20000);
+    while got < sent {
+        k, e3 := net.receive(b, large);
+        if e3 == .TIMED_OUT && net.ms_left(end) > 0 { continue; }
+        assert(e3 == .NONE, net.error_text(e3));
+        got += k;
+    }
+    assert(got == sent, "all that was sent");
+    check("5", 5000, "room again");
+    net.close(a);
+    net.close(b);
+    k, e4 := net.send_now(net.Socket{}, "x");
+    assert(e4 == .OTHER, "no socket");
+}
+
+main :: () -> s64 {
+    a, ok := net.parse_ip("127.0.0.1");
+    l, error := net.listen(a);
+    if error == .NOT_SUPPORTED { return 0; }        // no network here
+    assert(error == .NONE, net.error_text(error));
+    p, error = net.open_poller();
+    assert(error == .NONE, net.error_text(error));
+    test_events(l);
+    test_many(l);
+    test_threads(l);
+    test_no_wait(l);
+    net.watch(*p, l, 1);
+    net.close_poller(*p);
+    assert(net.watch(*p, l, 1) == .OTHER, "a poller that is closed");
+    net.close(l);
+    reset_temp();
+    return 0;
+}

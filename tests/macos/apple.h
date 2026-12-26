@@ -154,6 +154,15 @@ struct a_flock { int64_t l_start, l_len; int32_t l_pid; int16_t l_type, l_whence
 struct a_rusage { struct a_timeval ru_utime, ru_stime; int64_t ru_long[14]; };
 struct a_rlimit { uint64_t rlim_cur, rlim_max; };
 struct a_pollfd { int fd; int16_t events, revents; };
+struct a_kevent { uint64_t ident; int16_t filter; uint16_t flags; uint32_t fflags; int64_t data; void *udata; };
+#define A_EVFILT_READ -1
+#define A_EVFILT_WRITE -2
+#define A_EVFILT_USER -10
+#define A_EV_ADD 0x1
+#define A_EV_ONESHOT 0x10
+#define A_EV_CLEAR 0x20
+#define A_EV_EOF 0x8000
+#define A_NOTE_TRIGGER 0x1000000
 struct a_dl_info { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; };
 struct a_mach_timebase { uint32_t numer, denom; };
 

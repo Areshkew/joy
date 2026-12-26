@@ -1,5 +1,8 @@
-// The server: each connection has a thread, which reads a request, calls the handler
-// and sends the answer, one after the other until the connection ends.
+// The server: its threads wait at one poller for connections that have something for them.
+// A thread takes one, reads what is there, and when a request is whole it calls the handler,
+// sends the answer, and gives the connection back to the poller. So a connection that
+// has nothing to do, or that is slow, has no thread. One thread more, the keeper, starts a
+// thread for each one that a handler holds up, and ends connections that take too long.
 
 // Set handler, and change the limits if they do not fit; then call serve or start_server.
 Server :: struct {
@@ -15,25 +18,33 @@ Server :: struct {
 
     address: net.Address;           // where it listens, set by start_server
     listener: net.Socket;
-    m: thread.Mutex;                // for threads
-    threads: [..]*thread.Thread;
-    running: s64;                   // how many threads there are
-    waiting: s64;                   // and how many of them wait for a connection
+    poller: net.Poller;
+    keeper: *thread.Thread;
+    workers: [..]*Worker;           // of the keeper alone
+    enough: s64;                    // so many threads that no handler holds up
+    m: thread.Mutex;                // for the next three
+    peers: []*Peer;                 // the first peer_count are there
+    unused: *Peer;                  // the first one without a connection
+    full: bool;                     // the listener waits until a connection ends
+    peer_count: s64;
+    open: s64;                      // how many connections there are
+    tired: bool;                    // the system gave no connection: the keeper tries again
     stops: bool;
 }
 
-#param SPARE_THREADS :: 8;  // that wait for a connection, at most
+#param SPARE_THREADS :: 8;  // that no handler holds up: at least so many, and one for each processor
 #run assert(SPARE_THREADS > 0, "SPARE_THREADS of std/http must be 1 or more");
-STOP_MS :: 200;             // how soon a thread that waits sees that the server stops
-NO_LIMIT_MS :: 1 << 60;     // for ever
+STOP_MS :: 200;             // how soon the keeper sees that the server stops
+LOOK_MS :: 10;              // and how often it looks for threads that are held up
+SPARE_MS :: 5000;           // a thread that is not needed ends after such a time without work
+REFUSE_MS :: 5000;          // for the answer to what is no good request
+KEEP_MOST :: 0x40000;       // bytes of an answer that wait for a slow client without a thread
 
 // Answers requests to address a until ask_stop is called, or gives why it cannot.
 serve :: (s: *Server, a: net.Address) -> Error {
     error := start_server(s, a);
-    if error != .NONE { return error; }
-    while !atomic.load(*s.stops) { time.sleep_ms(STOP_MS); }
-    wait_for_threads(s);
-    return .NONE;
+    if error == .NONE { thread.join(s.keeper); }
+    return error;
 }
 
 // Starts to answer requests to address a, in threads. With port 0 the system picks
@@ -42,21 +53,28 @@ start_server :: (s: *Server, a: net.Address) -> Error {
     error: net.Error;
     s.listener, error = net.listen(a, 1024);
     if error != .NONE { return net_error(error); }
-    s.listener.timeout_ms = STOP_MS;
+    s.listener.time_end = net.NO_WAIT;
     s.address = net.local_address(s.listener);
-    s.threads.allocator = runtime_context.allocator;
-    if !add_thread(s) {
-        net.close(s.listener);
-        return .NO_ROOM;
+    s.poller, error = net.open_poller();
+    if error == .NONE { error = watch_listener(s); }
+    if error == .NONE {
+        heap := runtime_context.allocator;
+        s.peers = []*Peer{cast(**Peer) str.allocate(heap, s.connections * size_of(*Peer)), s.connections};
+        s.workers.allocator = heap;
+        started := false;
+        s.keeper, started = thread.start(keep, s);
+        if started { return .NONE; }
+        error = .NO_ROOM;
     }
-    return .NONE;
+    end_server(s);
+    return net_error(error);
 }
 
 // Stops the server s that start_server started: waits until the requests that it works on are
 // answered. A handler must not call this.
 stop_server :: (s: *Server) {
-    atomic.store(*s.stops, true);
-    wait_for_threads(s);
+    ask_stop(s);
+    thread.join(s.keeper);
 }
 
 // Tells the server s that runs in serve to stop, and does not wait for it. A handler
@@ -65,157 +83,370 @@ ask_stop :: (s: *Server) { atomic.store(*s.stops, true); }
 
 #private
 
+LISTENER :: 0;      // the event of the listener; that of a peer has its number above bit 32
+
 // What a thread has for its connections.
 Worker :: struct {
     server: *Server;
-    stream: Stream;
+    thread: *thread.Thread;
+    turn: s64;              // one more at the start and at the end of its work: odd while it works
+    seen: s64;              // turn when the keeper looked the last time
+    spare: bool;            // it ends when there is no work for a while
     out: Bytes;
+    buffer: *u8;            // of STREAM_FIRST bytes, for the next connection, or null
     date_end: s64;          // until when date_text is right, in the time of time.monotonic_ns
     date_text: [29]u8;
 }
 
-// Starts one more thread, when there are not too many.
-add_thread :: (s: *Server) -> bool {
-    thread.lock(*s.m);
-    defer thread.unlock(*s.m);
-    k := 0;
-    while k < s.threads.count {
-        if thread.finished(s.threads[k]) {
-            thread.join(s.threads[k]);
-            s.threads[k] = s.threads[s.threads.count - 1];
-            s.threads.count -= 1;
-        } else {
-            k += 1;
-        }
-    }
-    if atomic.load(*s.running) >= s.connections { return false; }
-    atomic.add(*s.running, 1);
-    atomic.add(*s.waiting, 1);
-    t, ok := thread.start(work, s);
-    if ok {
-        array_add(*s.threads, t);
-    } else {
-        atomic.add(*s.running, -1);
-        atomic.add(*s.waiting, -1);
-    }
-    return ok;
+// One connection. The poller has it, or one thread.
+Peer :: struct {
+    number: s64;            // its place in peers, from 1
+    next: *Peer;            // the next one without a connection
+    state: s64;             // the number of its last wait times 4, and TAKEN, GOING or WAITS
+    time_end: s64;          // when it has taken too long, or 0
+    idle: bool;             // it waits for a request of which nothing has come
+
+    from: net.Address;
+    stream: Stream;
+    step: PeerStep;
+    begun: bool;            // a part of the next request has come
+    head: string;           // of the request, in the buffer of stream
+    body: Body;
+    out: Bytes;             // the answer that has not gone yet, from out_start on
+    out_start: s64;
+    more: bool;             // another request can follow the answer
 }
 
-// Are all threads there can be at work, so that new connections must wait?
-is_full :: (s: *Server) -> bool {
-    return atomic.load(*s.waiting) == 0 && atomic.load(*s.running) >= s.connections;
+TAKEN :: 0;         // a thread has it
+GOING :: 1;         // a thread gives it to the poller: an event of it can come, but the keeper has to wait
+WAITS :: 2;         // the poller has it
+
+// What comes next in a connection.
+PeerStep :: enum u8 {
+    HEAD;       // a request
+    BODY;       // the rest of its body
+    SEND;       // the rest of the answer goes
+    LINGER;     // all is said: the other end closes
 }
 
-wait_for_threads :: (s: *Server) {
-    while true {
-        thread.lock(*s.m);
-        t: *thread.Thread;
-        if s.threads.count > 0 {
-            t = s.threads[s.threads.count - 1];
-            s.threads.count -= 1;
-        }
-        thread.unlock(*s.m);
-        if t == null { break; }
-        thread.join(t);
+// How it goes on after a step.
+Turn :: enum u8 {
+    GO_ON;      // with the next step
+    READ;       // when something has come
+    WRITE;      // when something can go
+    CLOSE;
+}
+
+watch_listener :: (s: *Server) -> net.Error { return net.watch(*s.poller, s.listener, LISTENER); }
+
+// What p does from the time now on may take timeout_ms.
+set_limit :: (s: *Server, p: *Peer, now: s64) {
+    end := 0;
+    if s.timeout_ms > 0 { end = now + s.timeout_ms * 1000000; }
+    atomic.store(*p.time_end, end, .RELAXED);
+}
+
+// The keeper: looks after the threads and the connections until the server stops, and
+// takes all of it apart then.
+keep :: (s: *Server) {
+    w: Worker;
+    w.server = s;
+    w.out.allocator = runtime_context.allocator;
+    s.enough = math.min(math.max(thread.processors(), SPARE_THREADS), math.max(s.connections, 1));
+    look_at_workers(s);
+    ms := LOOK_MS;
+    next := 0;
+    while !atomic.load(*s.stops) {
+        time.sleep_ms(ms);
+        ms = look_at_workers(s);
+        now := time.monotonic_ns();
+        if now < next { continue; }
+        next = now + STOP_MS * 1000000;
+        if atomic.swap(*s.tired, false) { watch_listener(s); }
+        end_old_peers(*w, now);
     }
-    array_free(*s.threads);
+    // Each thread that wakes up wakes the next one.
+    net.wake_poller(*s.poller);
+    for x in s.workers { free_worker(x); }
+    end_server(s);
+    free_buffers(*w);
+}
+
+// Closes what the threads have left.
+end_server :: (s: *Server) {
+    for p in s.peers[0..<s.peer_count] {
+        if p.state % 4 == WAITS {
+            if p.step == .SEND {
+                p.stream.own.time_end = p.time_end;
+                net.send(p.stream.own, string{*p.out.data[p.out_start], p.out.count - p.out_start});
+            }
+            close_peer(s, p);
+        }
+        release(cast(*u8) p);
+    }
+    release(cast(*u8) s.peers.data);
+    array_free(*s.workers);
+    net.close_poller(*s.poller);
     net.close(s.listener);
     s.listener.open = false;
 }
 
-// A thread: takes connections until enough others wait for one.
-work :: (s: *Server) {
-    w: Worker;
-    w.server = s;
-    w.out.allocator = runtime_context.allocator;
-    while true {
-        socket, from, error := net.accept(s.listener);
-        if atomic.load(*s.stops) {
-            net.close(socket);
-            break;
-        }
-        if error == .TIMED_OUT { continue; }
-        if error != .NONE {
-            // Too many open files, for one: that ends when others are done.
-            time.sleep_ms(10);
+// Starts threads until enough of them are not held up. Gives how many milliseconds the
+// keeper can sleep.
+look_at_workers :: (s: *Server) -> s64 {
+    held := 0;
+    ms := STOP_MS;
+    k := 0;
+    while k < s.workers.count {
+        w := s.workers[k];
+        if thread.finished(w.thread) {
+            free_worker(w);
+            s.workers[k] = s.workers[s.workers.count - 1];
+            s.workers.count -= 1;
             continue;
         }
-        if atomic.add(*s.waiting, -1) == 1 { add_thread(s); }
-        open_stream(*w.stream, socket);
-        w.stream.stops = *s.stops;
-        while answer_one(*w, from) { }
-        close_stream(*w.stream);
-        reset_temp();
-        if atomic.add(*s.waiting, 1) >= SPARE_THREADS { break; }
+        turn := atomic.load(*w.turn, .RELAXED);
+        if turn % 2 == 1 && turn == w.seen { held += 1; }
+        if turn % 2 == 1 || turn != w.seen { ms = LOOK_MS; }
+        w.seen = turn;
+        k += 1;
     }
-    atomic.add(*s.waiting, -1);
-    atomic.add(*s.running, -1);
+    while s.workers.count - held < s.enough && s.workers.count < math.max(s.connections, 1) {
+        w := cast(*Worker) str.allocate(runtime_context.allocator, size_of(Worker));
+        w.server = s;
+        w.spare = s.workers.count >= s.enough;
+        w.out.allocator = runtime_context.allocator;
+        ok: bool;
+        w.thread, ok = thread.start(work, w);
+        if !ok {
+            release(cast(*u8) w);
+            break;
+        }
+        array_add(*s.workers, w);
+    }
+    return ms;
+}
+
+// Waits until the thread of w has ended, and frees w.
+free_worker :: (w: *Worker) {
+    thread.join(w.thread);
+    release(cast(*u8) w);
+}
+
+free_buffers :: (w: *Worker) {
     bytes_free(*w.out);
+    release(w.buffer);
 }
 
-// Reads a request, if one comes, and answers it. True when another can follow.
-answer_one :: (w: *Worker, from: net.Address) -> bool {
-    s := *w.stream;
-    if !wait_for_request(w) { return false; }
-    s.socket.time_end = net.end_of(w.server.timeout_ms);
-    q: Request;
-    r: Response;
-    q.from = from;
-    q.headers.allocator = context.temp_allocator;
-    r.headers.allocator = context.temp_allocator;
-    body: Bytes;
-    body.allocator = runtime_context.allocator;
-    defer bytes_free(*body);
+// Ends the connections that have taken too long, and those without a request when others
+// wait for a place.
+end_old_peers :: (w: *Worker, now: s64) {
+    s := w.server;
+    full := is_full(s);
+    for p in s.peers[0..<atomic.load(*s.peer_count)] {
+        state := atomic.load(*p.state);
+        end := atomic.load(*p.time_end, .RELAXED);
+        idle := atomic.load(*p.idle, .RELAXED);
+        if state % 4 != WAITS || !((end > 0 && now >= end) || (idle && full)) { continue; }
+        // With the same state as before, all of this was of the same wait.
+        if !atomic.compare_swap(*p.state, state, state - WAITS) { continue; }
+        if idle || p.step == .SEND || p.step == .LINGER {
+            close_peer(s, p);
+        } else {
+            work_on(w, p, refuse(w, p, 408));
+        }
+    }
+}
 
-    head, error := read_head(s);
-    if error == .RESET || error == .OTHER { return false; }
-    old := false;
-    status := 0;
-    if error != .NONE {
-        status = 400;
-        if error == .TOO_LONG { status = 431; }
-        if error == .TIMED_OUT { status = 408; }
+// Are as many connections open as can be, so that new ones must wait?
+is_full :: (s: *Server) -> bool { return atomic.load(*s.open) >= s.connections; }
+
+// A thread: takes one event after the other.
+work :: (w: *Worker) {
+    s := w.server;
+    ms := -1;
+    if w.spare { ms = SPARE_MS; }
+    while !atomic.load(*s.stops) {
+        room: [1]s64;
+        list := net.wait_events(*s.poller, room, ms);
+        if list.count == 0 && w.spare { break; }
+        if list.count == 0 || list[0] == net.WOKEN { continue; }
+        atomic.store(*w.turn, w.turn + 1, .RELAXED);
+        if list[0] == LISTENER {
+            take_connections(w);
+        } else {
+            p := s.peers[(list[0] >> 32) - 1];
+            // An event of an older wait means nothing.
+            wait := (list[0] & 0xFFFFFFFF) * 4;
+            if atomic.compare_swap(*p.state, wait + GOING, wait) || atomic.compare_swap(*p.state, wait + WAITS, wait) { work_on(w, p, .GO_ON); }
+        }
+        atomic.store(*w.turn, w.turn + 1, .RELAXED);
+    }
+    if atomic.load(*s.stops) { net.wake_poller(*s.poller); }
+    free_buffers(w);
+}
+
+// Takes all connections that wait at the listener.
+take_connections :: (w: *Worker) {
+    s := w.server;
+    while true {
+        p := new_peer(s);
+        if p == null { return; }        // close_peer goes on with the listener
+        socket, from, error := net.accept(s.listener);
+        if error != .NONE {
+            put_back(s, p);
+            // Too many open files, for one: that ends when others are done.
+            if error != .TIMED_OUT || watch_listener(s) != .NONE { atomic.store(*s.tired, true); }
+            return;
+        }
+        socket.time_end = net.NO_WAIT;
+        open_stream(*p.stream, socket);
+        p.stream.stops = *s.stops;
+        p.from = from;
+        p.step = .HEAD;
+        p.begun = false;
+        set_limit(s, p, time.monotonic_ns());
+        work_on(w, p, .READ);
+    }
+}
+
+// A peer for one more connection, or null when there are too many.
+new_peer :: (s: *Server) -> *Peer {
+    thread.lock(*s.m);
+    defer thread.unlock(*s.m);
+    if is_full(s) {
+        s.full = true;
+        return null;
+    }
+    p := s.unused;
+    if p != null {
+        s.unused = p.next;
     } else {
-        status, old = read_request(head, *q);
-        if status == 0 { status = read_request_body(w, *q, *body, old); }
+        p = cast(*Peer) str.allocate(runtime_context.allocator, size_of(Peer));
+        s.peers[s.peer_count] = p;
+        p.number = s.peer_count + 1;
+        p.out.allocator = runtime_context.allocator;
+        atomic.add(*s.peer_count, 1);
     }
-    if status < 0 { return false; }
-    if status > 0 {
-        refuse(w, status);
-        return false;
-    }
-    q.body = string{body.data, body.count};
-    if !old { q.stream = s; }
-
-    w.server.handler(*q, *r, w.server.data);
-    if s.taken {
-        reset_temp();
-        return false;
-    }
-    connection := header(q.headers, "Connection");
-    more := !has_value(connection, "close") && (!old || has_value(connection, "keep-alive"));
-    if is_full(w.server) || atomic.load(*w.server.stops) { more = false; }
-    if has_value(header(r.headers, "Connection"), "close") { more = false; }
-    now := time.monotonic_ns();
-    s.socket.time_end = 0;
-    if w.server.timeout_ms > 0 { s.socket.time_end = now + w.server.timeout_ms * 1000000; }
-    set_date(w, now);
-    sent := send_answer(w, *r, str.equal(q.method, "HEAD"), more, old);
-    reset_temp();
-    if sent && !more { stream_linger(s); }
-    return sent && more;
+    atomic.add(*s.open, 1);
+    return p;
 }
 
-// Waits until the first byte of a request is there. False when none comes.
-wait_for_request :: (w: *Worker) -> bool {
-    left := w.server.timeout_ms;
-    if left == 0 { left = NO_LIMIT_MS; }
-    while left > 0 && !atomic.load(*w.server.stops) {
-        if stream_wait(*w.stream, math.min(left, STOP_MS)) { return true; }
-        left -= STOP_MS;
-        if is_full(w.server) { return false; }
+// p has no connection any more.
+put_back :: (s: *Server, p: *Peer) {
+    thread.lock(*s.m);
+    p.next = s.unused;
+    s.unused = p;
+    atomic.add(*s.open, -1);
+    again := s.full;
+    s.full = false;
+    thread.unlock(*s.m);
+    if again && watch_listener(s) != .NONE { atomic.store(*s.tired, true); }
+}
+
+close_peer :: (s: *Server, p: *Peer) {
+    close_stream(*p.stream);
+    bytes_free(*p.body.bytes);
+    bytes_free(*p.out);
+    put_back(s, p);
+}
+
+// Goes on with p, which this thread has, after a step that ended with first: until it has
+// to wait, or ends.
+work_on :: (w: *Worker, p: *Peer, first: Turn) {
+    turn := first;
+    while turn == .GO_ON {
+        if p.stream.buffer == null { lend_buffer(w, *p.stream); }
+        if p.step == .SEND {
+            turn = send_rest(p);
+        } else if p.step == .LINGER {
+            turn = drop_rest(p);
+        } else {
+            turn = take_request(w, p);
+            reset_temp();
+        }
     }
-    return false;
+    if turn == .CLOSE || !wait_peer(w, p, turn == .WRITE) { close_peer(w.server, p); }
+}
+
+// Gives p to the poller, until something can go or has come. False when that fails. Another
+// thread can have p before this one is done here.
+wait_peer :: (w: *Worker, p: *Peer, write: bool) -> bool {
+    s := *p.stream;
+    if s.start == s.end && (p.step == .HEAD || p.step == .LINGER) { take_buffer(w, s); }
+    atomic.store(*p.idle, p.step == .HEAD && !p.begun, .RELAXED);
+    number := (p.state / 4 + 1) & 0xFFFFFFFF;
+    wait := number * 4;
+    socket := s.own;
+    atomic.store(*p.state, wait + GOING, .RELEASE);
+    ok := net.watch(*w.server.poller, socket, (p.number << 32) | number, write) == .NONE;
+    if ok { atomic.compare_swap(*p.state, wait + GOING, wait + WAITS); } else { atomic.store(*p.state, wait); }
+    return ok;
+}
+
+release :: (p: *u8) {
+    heap := runtime_context.allocator;
+    if p != null { heap.proc(.FREE, 0, 0, p, heap.data); }
+}
+
+// The buffer of a thread is lent to the connection that it works on, so one that has
+// nothing to do needs none.
+lend_buffer :: (w: *Worker, s: *Stream) {
+    s.buffer = w.buffer;
+    w.buffer = null;
+    if s.buffer == null { s.buffer = str.allocate(runtime_context.allocator, STREAM_FIRST); }
+    s.room = STREAM_FIRST;
+}
+
+take_buffer :: (w: *Worker, s: *Stream) {
+    if w.buffer == null && s.room == STREAM_FIRST { w.buffer = s.buffer; } else { release(s.buffer); }
+    s.buffer = null;
+    s.room = 0;
+    s.keep = 0;
+    s.start = 0;
+    s.end = 0;
+    s.seen = -1;
+}
+
+// Reads what has come of a request, and answers it when it is whole.
+take_request :: (w: *Worker, p: *Peer) -> Turn {
+    s := *p.stream;
+    q: Request;
+    q.from = p.from;
+    q.headers.allocator = context.temp_allocator;
+    status := 0;
+    old := false;
+    error := Error.NONE;
+    if p.step == .HEAD {
+        p.head, error = read_head(s);
+        if error == .TIMED_OUT { return wait_for_more(w, p); }
+        if error == .RESET || error == .OTHER { return .CLOSE; }
+        if error == .TOO_LONG { return refuse(w, p, 431); }
+        if error != .NONE { return refuse(w, p, 400); }
+        status, old = read_request(p.head, *q);
+        if status == 0 { status = begin_body(w.server, p, *q, old); }
+        if status < 0 { return .CLOSE; }
+        if status > 0 { return refuse(w, p, status); }
+        p.step = .BODY;
+    } else {
+        // The headers were in the memory of the thread that had p before.
+        status, old = read_request(p.head, *q);
+    }
+    error = read_body(s, *p.body);
+    if error == .TIMED_OUT { return wait_for_more(w, p); }
+    if error == .TOO_LONG { return refuse(w, p, 413); }
+    if error == .BAD_ANSWER { return refuse(w, p, 400); }
+    if error != .NONE { return .CLOSE; }
+    return answer_request(w, p, *q, old);
+}
+
+// The time limit for all of a request starts with its first bytes.
+wait_for_more :: (w: *Worker, p: *Peer) -> Turn {
+    if !p.begun && (p.step == .BODY || p.stream.start < p.stream.end) {
+        p.begun = true;
+        set_limit(w.server, p, time.monotonic_ns());
+    }
+    return .READ;
 }
 
 // Reads the head of a request into q: 0, or the status that says what is wrong with
@@ -266,41 +497,61 @@ read_request :: (head: string, q: *Request) -> s64, bool {
     return 0, old;
 }
 
-// Reads the body of request q: 0, or the status that says what is wrong with it, or
-// -1 when the connection broke.
-read_request_body :: (w: *Worker, q: *Request, body: *Bytes, old: bool) -> s64 {
+// Gets p ready for the body of request q: 0, or the status that says what is wrong with
+// it, or -1 when the connection broke.
+begin_body :: (s: *Server, p: *Peer, q: *Request, old: bool) -> s64 {
     kind, size := body_kind(q.headers);
     if kind == .BAD || (kind == .CHUNKS && old) { return 400; }
     if kind == .UNKNOWN { return 501; }
+    p.body = Body{kind = kind, most = s.body_most, left = size};
+    p.body.bytes.allocator = runtime_context.allocator;
     if kind == .NONE { return 0; }
-    if kind == .SIZE && size > w.server.body_most { return 413; }
-    if !old && same_name(header(q.headers, "Expect"), "100-continue") && w.stream.start == w.stream.end {
-        if stream_send(*w.stream, "HTTP/1.1 100 Continue\r\n\r\n") != .NONE { return -1; }
+    if kind == .SIZE && size > s.body_most { return 413; }
+    if !old && same_name(header(q.headers, "Expect"), "100-continue") && p.stream.start == p.stream.end {
+        if stream_send(*p.stream, "HTTP/1.1 100 Continue\r\n\r\n") != .NONE { return -1; }
     }
-    error := read_body(*w.stream, kind, size, w.server.body_most, body);
-    if error == .NONE { return 0; }
-    if error == .TOO_LONG { return 413; }
-    if error == .TIMED_OUT { return 408; }
-    if error == .BAD_ANSWER { return 400; }
-    return -1;
+    return 0;
+}
+
+// Calls the handler for the request q, and sends its answer.
+answer_request :: (w: *Worker, p: *Peer, q: *Request, old: bool) -> Turn {
+    server := w.server;
+    q.body = string{p.body.bytes.data, p.body.bytes.count};
+    if !old { q.stream = *p.stream; }
+    r: Response;
+    r.headers.allocator = context.temp_allocator;
+    server.handler(q, *r, server.data);
+    if p.stream.taken { return .CLOSE; }
+
+    connection := header(q.headers, "Connection");
+    p.more = !has_value(connection, "close") && (!old || has_value(connection, "keep-alive"));
+    if is_full(server) || atomic.load(*server.stops) { p.more = false; }
+    if has_value(header(r.headers, "Connection"), "close") { p.more = false; }
+    now := time.monotonic_ns();
+    set_limit(server, p, now);
+    set_date(w, now);
+    turn := send_answer(w, p, *r, str.equal(q.method, "HEAD"), old);
+    bytes_free(*p.body.bytes);
+    return turn;
 }
 
 // Answers what is no good request, and ends the connection: where the next request
 // starts is not known.
-refuse :: (w: *Worker, status: s64) {
+refuse :: (w: *Worker, p: *Peer, status: s64) -> Turn {
     r: Response;
     r.headers.allocator = context.temp_allocator;
     r.status = status;
     r.body = status_text(status);
     set_header(*r.headers, "Content-Type", "text/plain");
-    w.stream.socket.time_end = net.end_of(math.min(w.server.timeout_ms, 5000));
-    set_date(w, time.monotonic_ns());
-    if send_answer(w, *r, false, false, false) { stream_linger(*w.stream); }
-    reset_temp();
+    now := time.monotonic_ns();
+    atomic.store(*p.time_end, now + REFUSE_MS * 1000000, .RELAXED);
+    p.more = false;
+    set_date(w, now);
+    return send_answer(w, p, *r, false, false);
 }
 
-// Sends the answer r. True when that worked.
-send_answer :: (w: *Worker, r: *Response, only_head: bool, more: bool, old: bool) -> bool {
+// Sends the answer r, or as much of it as goes now.
+send_answer :: (w: *Worker, p: *Peer, r: *Response, only_head: bool, old: bool) -> Turn {
     good := r.status >= 200 && r.status <= 999;
     for h in r.headers { good = good && is_name(h.name) && is_value(h.value); }
     if !good {
@@ -322,23 +573,89 @@ send_answer :: (w: *Worker, r: *Response, only_head: bool, more: bool, old: bool
         if same_name(h.name, "Content-Length") || same_name(h.name, "Transfer-Encoding") || same_name(h.name, "Connection") || same_name(h.name, "Date") { continue; }
         put_header(b, h.name, h.value);
     }
-    if !more { put_header(b, "Connection", "close"); }
-    if more && old { put_header(b, "Connection", "keep-alive"); }
-    has_body := r.status != 204 && r.status != 304;
-    if has_body {
+    if !p.more { put_header(b, "Connection", "close"); }
+    if p.more && old { put_header(b, "Connection", "keep-alive"); }
+    body := r.body;
+    if r.status == 204 || r.status == 304 {
+        body = "";
+    } else {
         bytes_add(b, "Content-Length: ");
-        put_number(b, r.body.count);
+        put_number(b, body.count);
         bytes_add(b, "\r\n");
     }
     bytes_add(b, "\r\n");
-    if only_head { has_body = false; }
+    if only_head { body = ""; }
     // A small body goes with the head, in one packet.
-    if has_body && r.body.count <= 32768 {
-        bytes_add(b, r.body);
-        has_body = false;
+    if body.count <= 32768 {
+        bytes_add(b, body);
+        body = "";
     }
-    if stream_send(*w.stream, string{b.data, b.count}) != .NONE { return false; }
-    return !has_body || stream_send(*w.stream, r.body) == .NONE;
+    return send_out(p, string{b.data, b.count}, body);
+}
+
+// Sends head and then body. What does not go now is kept in p.
+send_out :: (p: *Peer, head: string, body: string) -> Turn {
+    s := *p.stream.own;
+    n, error := net.send_now(s.*, head);
+    first := head[n..<head.count];
+    second := body;
+    if error == .NONE && first.count == 0 && body.count > 0 {
+        n, error = net.send_now(s.*, body);
+        second = body[n..<body.count];
+    }
+    if error == .NONE && second.count > KEEP_MOST {
+        // Too much to keep: this thread waits until most of it has gone.
+        s.time_end = p.time_end;
+        error = net.send(s.*, first);
+        most := second.count - KEEP_MOST;
+        if error == .NONE { error = net.send(s.*, second[0..<most]); }
+        s.time_end = net.NO_WAIT;
+        first = "";
+        second = second[most..<second.count];
+    }
+    if error != .NONE { return .CLOSE; }
+    if first.count + second.count == 0 { return all_sent(p); }
+    p.step = .SEND;
+    p.out.count = 0;
+    p.out_start = 0;
+    bytes_add(*p.out, first);
+    bytes_add(*p.out, second);
+    return .WRITE;
+}
+
+// Sends more of an answer that did not go at once.
+send_rest :: (p: *Peer) -> Turn {
+    n, error := net.send_now(p.stream.own, string{*p.out.data[p.out_start], p.out.count - p.out_start});
+    if error != .NONE { return .CLOSE; }
+    p.out_start += n;
+    if p.out_start < p.out.count { return .WRITE; }
+    bytes_free(*p.out);
+    return all_sent(p);
+}
+
+// After an answer: the next request, or the end. With a close right away the system could
+// throw away the last bytes that were sent, so the other end closes first.
+all_sent :: (p: *Peer) -> Turn {
+    p.begun = false;
+    p.step = .HEAD;
+    if p.more && p.stream.start < p.stream.end { return .GO_ON; }
+    if p.more { return .READ; }
+    if net.end_send(p.stream.own) != .NONE { return .CLOSE; }
+    p.step = .LINGER;
+    atomic.store(*p.time_end, net.end_of(LINGER_MS), .RELAXED);
+    return .GO_ON;
+}
+
+// Takes what the other end still sends after the last answer.
+drop_rest :: (p: *Peer) -> Turn {
+    s := *p.stream;
+    s.start = s.end;
+    while true {
+        n, error := net.receive(s.own, string{s.buffer, s.room});
+        if error == .TIMED_OUT { return .READ; }
+        if error != .NONE || n == 0 { return .CLOSE; }
+    }
+    return .CLOSE;
 }
 
 // Makes the text of the date, as in "Sun, 06 Nov 1994 08:49:37 GMT", once a second. now

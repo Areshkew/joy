@@ -65,38 +65,45 @@ trim_value :: (s: string) -> string {
 }
 
 // Waits for a whole head, and gives its text: all lines with their ends, but for the
-// empty one after them. It stays in the buffer of s while a body is read.
+// empty one after them. It stays in the buffer of s while a body is read. After TIMED_OUT
+// another call goes on where this one ended.
 read_head :: (s: *Stream) -> string, Error {
-    s.keep = 0;
-    if s.start == s.end {
-        s.start = 0;
-        s.end = 0;
+    if s.seen < 0 {
+        s.keep = 0;
+        if s.start == s.end {
+            s.start = 0;
+            s.end = 0;
+        }
+        s.seen = s.start;
+        s.line = s.start;
     }
-    at := s.start;
-    line := at;                 // where the line that at is in starts
+    at := s.seen;
+    s.seen = -1;
     while true {
         while at < s.end && s.buffer[at] != 10 { at += 1; }
         if at < s.end {
-            if at == line || s.buffer[at - 1] != 13 { return "", .BAD_ANSWER; }
+            if at == s.line || s.buffer[at - 1] != 13 { return "", .BAD_ANSWER; }
             at += 1;
-            if at - line == 2 && line > s.start { break; }
-            if at - line == 2 { s.start = at; }     // empty lines before a message have no meaning
-            line = at;
+            if at - s.line == 2 && s.line > s.start { break; }
+            if at - s.line == 2 { s.start = at; }   // empty lines before a message have no meaning
+            s.line = at;
             continue;
         }
         if at - s.start > HEAD_MOST { return "", .TOO_LONG; }
         before := s.start;
         error := stream_more(s);
-        if error != .NONE { return "", error; }
         at -= before - s.start;
-        line -= before - s.start;
+        s.line -= before - s.start;
+        if error == .TIMED_OUT { s.seen = at; }
+        if error != .NONE { return "", error; }
     }
     if at - s.start > HEAD_MOST { return "", .TOO_LONG; }
     start := s.start;
+    head := s.line - start;
     stream_room(s, at + STREAM_ROOM);
     s.keep = at;
     s.start = at;
-    return string{*s.buffer[start], line - start}, .NONE;
+    return string{*s.buffer[start], head}, .NONE;
 }
 
 // Puts the headers of head, from its second line on, in list. With mend, a value
@@ -164,17 +171,33 @@ body_kind :: (list: []Header) -> BodyKind, s64 {
     return kind, size;
 }
 
-// Adds a body of the given kind, at most most bytes, to b.
-read_body :: (s: *Stream, kind: BodyKind, size: s64, most: s64, b: *Bytes) -> Error {
-    if kind == .SIZE {
-        if size > most { return .TOO_LONG; }
-        return stream_take(s, b, size);
+// A body that comes in, as far as it has come.
+Body :: struct {
+    kind: BodyKind;
+    bytes: Bytes;
+    most: s64;          // how many it can have
+    left: s64;          // bytes that are still to come: of SIZE, or of a chunk
+    next: ChunkPart;
+    extra: s64;         // bytes around the chunks
+    lines: s64;         // that came after the last chunk
+}
+
+// What comes next in a body in chunks.
+ChunkPart :: enum u8 { SIZE; DATA; END; LINES; }
+
+// Reads the body b, of which kind, most and for SIZE also left are set. After TIMED_OUT
+// another call goes on where this one ended.
+read_body :: (s: *Stream, b: *Body) -> Error {
+    if b.kind == .SIZE {
+        if b.left > b.most { return .TOO_LONG; }
+        return stream_take(s, *b.bytes, *b.left);
     }
-    if kind == .CHUNKS { return read_chunks(s, most, b); }
-    if kind == .END {
+    if b.kind == .CHUNKS { return read_chunks(s, b); }
+    if b.kind == .END {
         while true {
-            if b.count + s.end - s.start > most { return .TOO_LONG; }
-            error := stream_take(s, b, s.end - s.start);
+            b.left = s.end - s.start;
+            if b.bytes.count + b.left > b.most { return .TOO_LONG; }
+            error := stream_take(s, *b.bytes, *b.left);
             if error == .NONE { error = stream_more(s); }
             if s.ended { return .NONE; }
             if error != .NONE { return error; }
@@ -185,33 +208,37 @@ read_body :: (s: *Stream, kind: BodyKind, size: s64, most: s64, b: *Bytes) -> Er
 
 // A body in chunks: for each its size in hex on a line, its bytes, and the end of a
 // line. After the last, of size 0, there can be headers, which nobody asked for.
-read_chunks :: (s: *Stream, most: s64, b: *Bytes) -> Error {
-    extra := 0;
+read_chunks :: (s: *Stream, b: *Body) -> Error {
     while true {
+        if b.next == .DATA {
+            problem := stream_take(s, *b.bytes, *b.left);
+            if problem != .NONE { return problem; }
+            b.next = .END;
+        }
+        if b.next == .END {
+            end, problem := stream_line(s, 1);
+            if problem == .TOO_LONG || end.count > 0 { return .BAD_ANSWER; }
+            if problem != .NONE { return problem; }
+            b.next = .SIZE;
+        }
         line, error := stream_line(s, LINE_MOST);
         if error != .NONE { return error; }
-        extra += line.count;
-        if extra > EXTRA_MOST + b.count { return .TOO_LONG; }
+        b.extra += line.count;
+        if b.extra > EXTRA_MOST + b.bytes.count { return .TOO_LONG; }
+        if b.next == .LINES {
+            if line.count == 0 { return .NONE; }
+            b.lines += 1;
+            if b.lines > HEADERS_MOST { return .TOO_LONG; }
+            colon := str.find_byte(line, #char ":");
+            if colon < 0 || !is_name(line[0..<colon]) || !is_value(line) { return .BAD_ANSWER; }
+            continue;
+        }
         size, ok := chunk_size(line);
         if !ok { return .BAD_ANSWER; }
-        if size == 0 { break; }
-        if size > most - b.count { return .TOO_LONG; }
-        error = stream_take(s, b, size);
-        if error != .NONE { return error; }
-        line, error = stream_line(s, 1);
-        if error == .TOO_LONG || line.count > 0 { return .BAD_ANSWER; }
-        if error != .NONE { return error; }
-    }
-    lines := 0;
-    while true {
-        line, error := stream_line(s, LINE_MOST);
-        if error != .NONE { return error; }
-        if line.count == 0 { return .NONE; }
-        extra += line.count;
-        lines += 1;
-        if lines > HEADERS_MOST || extra > EXTRA_MOST + b.count { return .TOO_LONG; }
-        colon := str.find_byte(line, #char ":");
-        if colon < 0 || !is_name(line[0..<colon]) || !is_value(line) { return .BAD_ANSWER; }
+        if size > b.most - b.bytes.count { return .TOO_LONG; }
+        b.left = size;
+        b.next = .DATA;
+        if size == 0 { b.next = .LINES; }
     }
     return .NONE;
 }

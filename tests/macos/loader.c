@@ -25,6 +25,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -1073,7 +1075,8 @@ static int do_openat(int d, const char *path, int f, int mode) {
 }
 __attribute__((used)) static int im_open(const char *p, int f, const uint64_t *va) { return RET(do_openat(A_AT_FDCWD, p, f, f & A_O_CREAT ? (int)va[0] : 0)); }
 __attribute__((used)) static int im_openat(int d, const char *p, int f, const uint64_t *va) { return RET(do_openat(d, p, f, f & A_O_CREAT ? (int)va[0] : 0)); }
-static int sh_close(int fd) { return RET(close(fd)); }
+static void notes_closed(int fd);
+static int sh_close(int fd) { notes_closed(fd); return RET(close(fd)); }
 
 static int stat_out(int r, const struct stat *s, struct a_stat *a) {
   if (r) return FAIL(a_errno(errno));
@@ -1191,6 +1194,59 @@ static int sh_poll(struct a_pollfd *a, unsigned n, int ms) {
   }
   free(l);
   return r;
+}
+
+// kqueue is an epoll here. A note is what one kevent asked for; epoll keeps its number. Only one
+// filter for each descriptor, EV_ONESHOT for sockets, and an EVFILT_USER with EV_CLEAR: an eventfd.
+static struct note { int kq, fd, user; int16_t filter; uint64_t ident; void *udata; } notes[4096];  // kq 0: free
+static pthread_mutex_t notes_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void notes_closed(int fd) {
+  pthread_mutex_lock(&notes_lock);
+  for (int i = 0; i < 4096; i++) if (notes[i].kq && (notes[i].kq == fd || notes[i].fd == fd)) {
+    if (notes[i].user) close(notes[i].fd);
+    notes[i].kq = 0;
+  }
+  pthread_mutex_unlock(&notes_lock);
+}
+
+static int sh_kqueue(void) { return RET(epoll_create1(0)); }
+
+static int note_change(int kq, const struct a_kevent *a) {
+  int user = a->filter == A_EVFILT_USER, at = -1, new = 0;
+  if (!user && a->filter != A_EVFILT_READ && a->filter != A_EVFILT_WRITE) die("kevent: the filter %d is not in the loader", a->filter);
+  if (a->flags != (user ? a->fflags ? 0 : A_EV_ADD | A_EV_CLEAR : A_EV_ADD | A_EV_ONESHOT)) die("kevent: the flags %#x of the filter %d are not in the loader", a->flags, a->filter);
+  for (int i = 0; i < 4096 && at < 0; i++) if (notes[i].kq == kq && notes[i].user == user && notes[i].ident == a->ident) at = i;
+  if (user && a->fflags) {
+    if (a->fflags != A_NOTE_TRIGGER) die("kevent: fflags %#x are not in the loader", a->fflags);
+    return at < 0 ? FAIL(A_ENOENT) : eventfd_write(notes[at].fd, 1);
+  }
+  for (int i = 0; i < 4096 && at < 0; i++) if (!notes[i].kq) { at = i; new = 1; }
+  if (at < 0) die("kevent: more than 4096 notes");
+  int fd = !user ? (int)a->ident : new ? eventfd(0, EFD_NONBLOCK) : notes[at].fd;
+  struct epoll_event e = { .events = user ? EPOLLIN | EPOLLET : a->filter == A_EVFILT_READ ? EPOLLIN | EPOLLRDHUP | EPOLLONESHOT : EPOLLOUT | EPOLLONESHOT, .data.u32 = at };
+  int r = epoll_ctl(kq, new ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, fd, &e);
+  if (r) return RET(r);
+  notes[at] = (struct note){ kq, fd, user, a->filter, a->ident, a->udata };
+  return 0;
+}
+
+static int sh_kevent(int kq, const struct a_kevent *in, int n, struct a_kevent *out, int most, const struct a_timespec *t) {
+  struct epoll_event l[64];
+  int r = 0, given = 0;
+  pthread_mutex_lock(&notes_lock);
+  for (int i = 0; i < n && !r; i++) r = note_change(kq, &in[i]);
+  pthread_mutex_unlock(&notes_lock);
+  if (r || most <= 0) return r;
+  r = RET(epoll_wait(kq, l, most < 64 ? most : 64, t ? (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1));
+  pthread_mutex_lock(&notes_lock);
+  for (int i = 0; i < r; i++) {
+    struct note *o = &notes[l[i].data.u32];
+    if (o->kq != kq) continue;  // closed since
+    out[given++] = (struct a_kevent){ o->ident, o->filter, l[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) ? A_EV_EOF : 0, 0, 0, o->udata };
+  }
+  pthread_mutex_unlock(&notes_lock);
+  return r < 0 ? r : given;
 }
 
 // ---------------------------------------------------------------- processes
@@ -1965,7 +2021,7 @@ static const struct shim { const char *name; void *fn; const char *args; } shims
   SH(fstat, "i:ip"), SH(stat, "i:sp"), SH(lstat, "i:sp"), SH(fstatat, "i:ispx"), SH(lseek, "n:ini"), SH(ftruncate, "i:in"),
   SH(chmod, "i:sx"), SH(fchmod, "i:ix"), SH(access, "i:sx"), SH(unlink, "i:s"), SH(rename, "i:ss"), SH(mkdir, "i:sx"), SH(mkstemp, "i:s"), SH(rmdir, "i:s"),
   SH(opendir, "p:s"), SH(fdopendir, "p:i"), SH(readdir, "p:p"), SH(closedir, "i:p"), SH(getcwd, "p:pn"), SH(chdir, "i:s"),
-  SH(realpath, "p:sp"), SH(readlink, "n:spn"), SH(isatty, "i:i"), SH(fcntl, "i:iiV"), SH(dup2, "i:ii"), SH(pipe, "i:p"), SH(poll, "i:pii"),
+  SH(realpath, "p:sp"), SH(readlink, "n:spn"), SH(isatty, "i:i"), SH(fcntl, "i:iiV"), SH(dup2, "i:ii"), SH(pipe, "i:p"), SH(poll, "i:pii"), SH(kqueue, "i:"), SH(kevent, "i:ipipip"),
   SH(fsync, "i:i"), SH(exit, "N:i"), AS(_exit, _exit, "N:i"), SH(abort, "N:"), AS(atexit, atexit, "i:p"),
   SH(fork, "i:"), SH(execve, "i:spp"), SH(execv, "i:sp"), SH(posix_spawn, "i:pspppp"),
   AS(posix_spawn_file_actions_init, sh_fa_init, "i:p"), AS(posix_spawn_file_actions_destroy, sh_fa_destroy, "i:p"),

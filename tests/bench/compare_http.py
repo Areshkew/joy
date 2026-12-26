@@ -89,7 +89,7 @@ def build(arm, joy):
     source = folder / f"serve.{arm}"
     shutil.copy(SOURCE / source.name, source)
     if arm == "joy":
-        run([joy, "build", "--no-debug", "-o", out, source], folder, env)
+        run([joy, "build", "--optimize", "-o", out, source], folder, env)
     else:
         env.update(GOCACHE=str(WORK / "go-cache"), GOPATH=str(WORK / "gopath"), GOTOOLCHAIN="local", GOTELEMETRY="off", GOAMD64="v1")
         run([TOOLS / "go" / "bin" / "go", "build", "-o", out, source], folder, env)
@@ -119,9 +119,14 @@ def start(arm, command):
 
 def measure(path, connections, seconds):
     """Requests in each second, and the time in microseconds in which 99 of 100 answers came."""
-    r = subprocess.run(["taskset", "-c", "8-15", str(WRK / "bin" / "wrk"), "-t8", f"-c{connections}", f"-d{seconds}s", "--latency",
-                        f"http://127.0.0.1:{PORT}{path}"], capture_output=True, text=True, env={"LD_LIBRARY_PATH": str(WRK / "lib" / "x86_64-linux-gnu")})
-    text = r.stdout
+    for k in range(5):
+        r = subprocess.run(["taskset", "-c", "8-15", str(WRK / "bin" / "wrk"), "-t8", f"-c{connections}", f"-d{seconds}s", "--latency",
+                            f"http://127.0.0.1:{PORT}{path}"], capture_output=True, text=True, env={"LD_LIBRARY_PATH": str(WRK / "lib" / "x86_64-linux-gnu")})
+        text = r.stdout
+        # wrk has no other clock than that of WSL, which jumps now and then: such a run does not count.
+        took = re.search(r"requests in ([\d.]+)s,", text)
+        if took and abs(float(took[1]) - seconds) < 0.15:
+            break
     if r.returncode != 0 or "Non-2xx" in text or "Socket errors" in text:
         raise SystemExit(f"wrk failed for {path}:\n{text}{r.stderr}")
     number, unit = re.search(r"99%\s+([\d.]+)(us|ms|s)", text).groups()

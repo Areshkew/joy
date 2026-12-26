@@ -124,7 +124,7 @@ defer http.free_response(*r);
 if error == .NONE && r.status == 200 { print("%\n", r.body); }
 ```
 
-A server calls its handler for each request, in several threads at once:
+A server calls its handler for each request, in several threads at once. A few threads serve all connections, and one that has nothing to do costs only memory. A handler may wait, for a file or for another server: when it holds up a thread, another one starts. `connections` is also the most threads that there can be.
 
 ```
 hello :: (q: *http.Request, r: *http.Response, data: *u8) {
@@ -145,7 +145,7 @@ Parameters:
 
 - `HEAD_MOST` (65,536): the bytes of the first line and the headers of a message. More is an error; a server answers it with 431.
 - `HEADERS_MOST` (200): the number of headers, in the same way.
-- `SPARE_THREADS` (8): how many threads of a server wait for a connection.
+- `SPARE_THREADS` (8): a server has at least so many threads that no handler holds up, and at least one for each processor.
 - `IDLE_MOST` (8) and `IDLE_MS` (60,000): how many connections a client keeps for the next request, and how long. With 0 it keeps none.
 
 | Procedure or type | What it does | Example |
@@ -296,6 +296,20 @@ Constants: `PI`, `E`, `INF`, `NAN`, `SIGN_BIT`, `ABS_MASK`, `EXP_MASK`, `FRAC_MA
 
 Connections (TCP) and packets (UDP) of the network, names of computers, and addresses. Every call that waits can have a time limit. WASI has no network, so each open gives the error `NOT_SUPPORTED` there.
 
+For some hundred connections, a thread for each one is the simplest way. For thousands, one thread or a few can wait for all of them with a poller. `watch` asks for one event, which comes when the socket has something to receive or has room to send:
+
+```
+p, error := net.open_poller();
+defer net.close_poller(*p);
+net.watch(*p, s, 7);                // 7 is the number that the event gives
+room: [64]s64;
+while true {
+    for data in net.wait_events(*p, room) {
+        if data == 7 { receive_some(s); net.watch(*p, s, 7); }
+    }
+}
+```
+
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
 | `connect` | Connects to a computer by its name, with a time limit in milliseconds; gives a socket and an error. | `s, error := net.connect("example.com", 80, 5000)` |
@@ -305,6 +319,7 @@ Connections (TCP) and packets (UDP) of the network, names of computers, and addr
 | `accept` | Gives the next connection to a listener, its address and an error. | `s, from, error := net.accept(l)` |
 | `receive` | Receives bytes; gives how many and an error. 0 and no error is the end. | `n, error := net.receive(s, buffer)` |
 | `send` | Sends all of a string. | `error := net.send(s, "hello")` |
+| `send_now` | Sends as much of a string as goes without a wait; gives how many bytes and an error. | `n, error := net.send_now(s, "hello")` |
 | `end_send` | Tells the other end that nothing more is sent. | `net.end_send(s)` |
 | `open_udp` | Opens a socket for packets; gives a socket and an error. | `s, error := net.open_udp(net.Address{port = 9000})` |
 | `send_to` | Sends one packet to an address. | `error := net.send_to(s, "hello", a)` |
@@ -313,6 +328,12 @@ Connections (TCP) and packets (UDP) of the network, names of computers, and addr
 | `local_address` | Gives the address of this end. | `net.local_address(l).port` |
 | `peer_address` | Gives the address of the other end. | `net.peer_address(s)` |
 | `Socket` | One end of a connection, a listener, or a socket for packets, with its time limit. | `s.timeout_ms = 5000;` |
+| `NO_WAIT` | A time limit that is always over: a call that has to wait gives `TIMED_OUT` at once. | `s.time_end = net.NO_WAIT;` |
+| `open_poller` | Opens a poller, which waits for many sockets at once; gives an error too. | `p, error := net.open_poller()` |
+| `watch` | Asks for one event when a socket has something to receive, or with `write` room to send. | `error := net.watch(*p, s, 7)` |
+| `wait_events` | Waits for events, with a time limit in milliseconds; gives the numbers of the events that came. | `for data in net.wait_events(*p, room) { }` |
+| `wake_poller` | Gives the event `WOKEN` to a thread that waits. | `net.wake_poller(*p)` |
+| `close_poller` | Closes a poller, but not the sockets that it watches. | `net.close_poller(*p)` |
 | `Error` | Why a call failed; the same on every system. | `if error == .REFUSED { }` |
 | `error_text` | Gives an error as text for people. | `net.error_text(error)` |
 | `Address` | An IPv4 or IPv6 address with a port. | `a: net.Address;` |

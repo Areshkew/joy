@@ -1,0 +1,246 @@
+// Tests of the server of std/http with more to do than it has threads: connections that
+// have nothing to say, clients that are slow, and handlers that wait. Each part would
+// stand still if a thread were needed for each connection.
+
+atomic :: #import "std/atomic";
+http :: #import "std/http";
+net :: #import "std/net";
+str :: #import "std/str";
+thread :: #import "std/thread";
+time :: #import "std/time";
+
+LARGE :: 3000000;
+MEDIUM :: 200000;
+
+gate: bool;             // "/gate" waits until it is true
+inside: s64;            // how many requests wait there
+server: http.Server;
+ends: [100]net.Socket;
+
+pattern :: (k: s64) -> u8 { return cast(u8) (k * 7 % 251); }
+
+answer :: (q: *http.Request, r: *http.Response, data: *u8) {
+    size := 0;
+    if str.equal(q.path, "/large") { size = LARGE; }
+    if str.equal(q.path, "/medium") { size = MEDIUM; }
+    if size > 0 {
+        p := temp_alloc(size);
+        for k in 0..<size { p[k] = pattern(k); }
+        r.body = string{p, size};
+        return;
+    }
+    if str.equal(q.path, "/gate") {
+        atomic.add(*inside, 1);
+        while !atomic.load(*gate) { time.sleep_ms(1); }
+        atomic.add(*inside, -1);
+    }
+    r.body = q.body;
+    if q.body.count == 0 { r.body = q.path; }
+}
+
+open :: (s: *http.Server) -> net.Socket {
+    c, error := net.connect_address(s.address, 10000);
+    assert(error == .NONE, net.error_text(error));
+    c.timeout_ms = 20000;
+    return c;
+}
+
+say :: (c: net.Socket, text: string) {
+    error := net.send(c, text);
+    assert(error == .NONE, net.error_text(error));
+}
+
+// Receives an answer with this body. True when the server says that it closes.
+expect :: (c: net.Socket, body: string, what: string) -> bool {
+    room: [1000]u8;
+    count := 0;
+    while true {
+        n, error := net.receive(c, string{*room[count], 1000 - count});
+        if error != .NONE { print("%: %\n", what, net.error_text(error)); }
+        assert(error == .NONE && n > 0, what);
+        count += n;
+        text := string{*room[0], count};
+        end := str.find(text, "\r\n\r\n");
+        if end < 0 || count < end + 4 + body.count { continue; }
+        assert(str.starts_with(text, "HTTP/1.1 200 OK\r\n") && str.equal(text[end + 4..<count], body), what);
+        return str.contains(text, "Connection: close");
+    }
+    return false;
+}
+
+// One request on a new connection.
+one :: (s: *http.Server, what: string) {
+    c := open(s);
+    say(c, "GET /one HTTP/1.1\r\nHost: a\r\n\r\n");
+    expect(c, "/one", what);
+    net.close(c);
+}
+
+// Waits until number is want.
+wait_for :: (number: *s64, want: s64, what: string) {
+    end := net.end_of(20000);
+    while atomic.load(number) != want {
+        assert(net.ms_left(end) > 0, what);
+        time.sleep_ms(1);
+    }
+}
+
+// A hundred connections that stay open need no more threads.
+test_idle :: () {
+    for *c in ends { c.* = open(*server); }
+    for round in 0..<3 {
+        for c in ends { say(c, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n"); }
+        for c in ends { assert(!expect(c, "/a", "an open connection"), "it stays open"); }
+    }
+    // The server only counts what it closed when it sees it.
+    assert(atomic.load(*server.open) >= 100, "a hundred are open");
+    for c in ends { net.close(c); }
+    wait_for(*server.open, 0, "all are closed");
+}
+
+// Clients that send a part and stop there, and clients that do not take their answer.
+test_slow :: () {
+    for k in 0..<25 {
+        for i in 0..<4 { ends[4 * k + i] = open(*server); }
+        say(ends[4 * k], "GET /slow HT");
+        say(ends[4 * k + 1], "POST /slow HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n01234");
+        say(ends[4 * k + 2], "POST /slow HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n01");
+        say(ends[4 * k + 3], "GET /medium HTTP/1.1\r\nHost: a\r\n\r\n");
+    }
+    for k in 0..<5 { one(*server, "beside slow clients"); }
+    for k in 0..<25 {
+        say(ends[4 * k], "TP/1.1\r\nHost: a\r\n\r");
+        say(ends[4 * k + 1], "567");
+        say(ends[4 * k + 2], "234\r\n5\r");
+    }
+    one(*server, "beside slow clients that said more");
+    for k in 0..<25 {
+        say(ends[4 * k], "\n");
+        say(ends[4 * k + 1], "89");
+        say(ends[4 * k + 2], "\n56789\r\n0\r\n\r\n");
+        expect(ends[4 * k], "/slow", "a slow head");
+        expect(ends[4 * k + 1], "0123456789", "a slow body");
+        expect(ends[4 * k + 2], "0123456789", "slow chunks");
+        take_large(ends[4 * k + 3], MEDIUM);
+    }
+    for c in ends { net.close(c); }
+}
+
+// Receives an answer with size bytes of pattern.
+take_large :: (c: net.Socket, size: s64) {
+    room: [2000]u8;
+    head := 0;
+    // The head byte by byte.
+    while true {
+        n, error := net.receive(c, room[0..<1]);
+        assert(error == .NONE && n == 1, "the head of a large answer");
+        if room[0] == 13 || room[0] == 10 { head += 1; } else { head = 0; }
+        if head == 4 { break; }
+    }
+    got := 0;
+    good := true;
+    while got < size {
+        k, error := net.receive(c, room);
+        assert(error == .NONE && k > 0, "the body of a large answer");
+        for i in 0..<k { good = good && room[i] == pattern(got + i); }
+        got += k;
+    }
+    assert(good && got == size, "a large answer");
+}
+
+// Handlers that wait: others go on, and those too when they can.
+test_gate :: () {
+    for k in 0..<60 {
+        ends[k] = open(*server);
+        say(ends[k], "GET /gate HTTP/1.1\r\nHost: a\r\n\r\n");
+    }
+    wait_for(*inside, 60, "sixty handlers at once");
+    one(*server, "beside handlers that wait");
+    for k in 60..<70 {
+        ends[k] = open(*server);
+        say(ends[k], "GET /large HTTP/1.1\r\nHost: a\r\n\r\n");
+    }
+    one(*server, "beside clients that do not take a large answer");
+    atomic.store(*gate, true);
+    for k in 0..<60 { expect(ends[k], "/gate", "a handler that waited"); }
+    for k in 60..<70 { take_large(ends[k], LARGE); }
+    for k in 0..<70 { net.close(ends[k]); }
+    atomic.store(*gate, false);
+}
+
+// With as many connections as there can be, the next one waits for its turn.
+test_full :: (a: net.Address) {
+    s: http.Server;
+    s.handler = answer;
+    s.connections = 4;
+    s.timeout_ms = 20000;
+    assert(http.start_server(*s, a) == .NONE, "a small server");
+    for k in 0..<4 {
+        ends[k] = open(*s);
+        say(ends[k], "GET /x HT");
+    }
+    wait_for(*s.open, 4, "four connections");
+    c := open(*s);
+    say(c, "GET /later HTTP/1.1\r\nHost: a\r\n\r\n");
+    c.timeout_ms = 300;
+    room: [10]u8;
+    n, error := net.receive(c, room);
+    assert(error == .TIMED_OUT, "the fifth waits");
+    c.timeout_ms = 20000;
+    say(ends[2], "TP/1.1\r\nHost: a\r\n\r\n");
+    assert(expect(ends[2], "/x", "one of four"), "it closes, as others wait");
+    net.close(ends[2]);
+    expect(c, "/later", "the fifth");
+    net.close(c);
+    // One that has no request makes room by itself.
+    wait_for(*s.open, 3, "three again");
+    idle := open(*s);
+    wait_for(*s.open, 4, "four again");
+    one(*s, "in place of the one without a request");
+    net.close(idle);
+    for k in 0..<4 { if k != 2 { net.close(ends[k]); } }
+    http.stop_server(*s);
+}
+
+open_gate :: (ms: *s64) {
+    time.sleep_ms(ms.*);
+    atomic.store(*gate, true);
+}
+
+// The server stops: what it works on is answered, and the rest is closed.
+test_stop :: () {
+    c := open(*server);
+    say(c, "GET /gate HTTP/1.1\r\nHost: a\r\n\r\n");
+    slow := open(*server);
+    say(slow, "GET /medium HTTP/1.1\r\nHost: a\r\n\r\n");
+    none := open(*server);
+    wait_for(*inside, 1, "one at the gate");
+    ms := 300;
+    t, ok := thread.start(open_gate, *ms);
+    http.stop_server(*server);
+    assert(atomic.load(*gate) && atomic.load(*inside) == 0, "stop_server waits for the handler");
+    thread.join(t);
+    assert(expect(c, "/gate", "the last answer"), "the connection ends");
+    take_large(slow, MEDIUM);
+    room: [10]u8;
+    n, error := net.receive(none, room);
+    assert(n == 0, "one without a request is closed");
+    net.close(c);
+    net.close(slow);
+    net.close(none);
+}
+
+main :: () -> s64 {
+    server.handler = answer;
+    a, ok := net.parse_ip("127.0.0.1");
+    error := http.start_server(*server, a);
+    if error == .NOT_SUPPORTED { return 0; }        // no network here
+    assert(error == .NONE, http.error_text(error));
+    test_idle();
+    test_slow();
+    test_gate();
+    test_full(a);
+    test_stop();
+    reset_temp();
+    return 0;
+}

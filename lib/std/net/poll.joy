@@ -1,0 +1,70 @@
+// Waiting for many sockets at once, with one thread or with a few. A thread for each
+// connection is simpler, and good for some hundred of them.
+//
+//     p, error := net.open_poller();
+//     net.watch(*p, s, 7);                     // tell once when s has something to receive
+//     room: [64]s64;
+//     while true {
+//         for data in net.wait_events(*p, room) {
+//             if data == 7 { receive_some(s); net.watch(*p, s, 7); }
+//         }
+//     }
+//
+// It is epoll on Linux, kqueue on macOS, and on Windows a completion port with the
+// polls of the driver that all sockets go through (AFD). Files are not for a poller: to
+// read them beside other work, use threads.
+
+WOKEN :: -1;    // the event of wake_poller
+
+Poller :: struct {
+    open: bool;
+    system: SystemPoller;
+}
+
+open_poller :: () -> Poller, Error {
+    p: Poller;
+    code := system_open_poller(*p.system);
+    p.open = code >= 0;
+    return p, error_of(code);
+}
+
+// Closes p, but no socket that it watches. No thread may wait for events of p any more.
+close_poller :: (p: *Poller) {
+    if p.open { system_close_poller(*p.system); }
+    p.open = false;
+}
+
+// Gives one event with data when a receive or an accept of s has something to give, or
+// with write, when a send has room or a connect is done. An error of s and the end
+// of its connection are such a thing too. After the event s is not watched any more. It can be
+// watched for one of the two at a time. A close of s ends that, but an event from just before
+// the close can still come. data is any number from 0.
+watch :: (p: *Poller, s: Socket, data: s64, write: bool = false) -> Error {
+    if !s.open || !p.open { return .OTHER; }
+    #if RACE_CHECKS == 1 { rt_race_give(cast(*u8) p); }
+    return error_of(system_watch(*p.system, s.handle, data, write));
+}
+
+// Waits for events of p, at most ms milliseconds, or with no limit when ms is -1. Gives
+// their data, in room; none when the time is over. Several threads can wait at once: each
+// event goes to one of them, which sees all that was done before the watch.
+wait_events :: (p: *Poller, room: []s64, ms: s64 = -1) -> []s64 {
+    assert(p.open && room.count > 0, "wait_events of std/net needs an open poller, and room for an event");
+    end := end_of(ms);
+    left := ms;
+    while true {
+        n := system_wait_events(*p.system, room, left);
+        #if RACE_CHECKS == 1 { rt_race_take(cast(*u8) p); }
+        if n >= 0 { return room[0..<n]; }
+        // A signal came, or an event that is not for the caller.
+        if ms > 0 { left = ms_left(end); }
+    }
+    return room[0..<0];
+}
+
+// Gives the event WOKEN to a thread that waits for events of p, or to the next one that
+// does. Any thread can call it. Several calls can give one event.
+wake_poller :: (p: *Poller) {
+    #if RACE_CHECKS == 1 { rt_race_give(cast(*u8) p); }
+    system_wake_poller(*p.system);
+}

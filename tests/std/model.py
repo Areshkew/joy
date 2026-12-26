@@ -1075,8 +1075,10 @@ MODELS = {
     "set": model_set,
     "sort": model_sort,
     "str": model_str,
-    "names": lambda out, s: None,       # these six do their own checks
+    "names": lambda out, s: None,       # these eight do their own checks
     "params": lambda out, s: None,
+    "poll": lambda out, s: None,
+    "serve": lambda out, s: None,
     "tcp": lambda out, s: None,
     "udp": lambda out, s: None,
     "tls": lambda out, s: None,
