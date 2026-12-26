@@ -480,6 +480,47 @@ A comparison of two vectors gives a mask: a vector of unsigned integers, in whic
 | `shuffle` | Takes elements of two vectors by their places; fast when these are constant. | `simd.shuffle(a, b, simd.U32x4{0, 4, 1, 5})` |
 | `lookup` | Takes a byte of a table of 16 for each element. | `simd.lookup(u, u)` |
 
+## soa
+
+A list of structs that keeps each member in an array of its own ("structure of arrays"). A loop that needs only one or two members of many items then loads nothing else, and can use vectors. Adding, reading and removing whole items takes longer than with `[..]T`, so use `[..]T` when a program mostly works with whole items.
+
+A list needs a struct with one slice for each member. `columns` writes it, and `#insert` makes it part of the program:
+
+```joy
+soa :: #import "std/soa";
+
+Particle :: struct { x: f32; speed: f32; alive: bool; }
+#insert #run soa.columns("ParticleColumns", type_info(Particle));
+
+main :: () -> s64 {
+    all: soa.List(Particle, ParticleColumns);
+    soa.add(*all, Particle{0, 1.5, true});
+    for *x, i in all.x { x.* += all.speed[i]; }
+    print("%\n", all.x[0]);
+    soa.free_list(*all);
+    return 0;
+}
+```
+
+The member `x` of the items is the slice `all.x`, with one value for each item. A member with a name that the list itself has, such as `count`, is in `all.columns.count`.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `columns` | Gives the text of the struct with the slices. A third argument is the type as the program writes it, for one of another module. | `soa.columns("DateColumns", type_info(time.Date), "time.Date")` |
+| `List` | A list of items of one type, with the struct that `columns` made. | `all: soa.List(Particle, ParticleColumns);` |
+| `add` | Adds an item at the end. | `soa.add(*all, p)` |
+| `get` | Gives an item. | `soa.get(*all, 3)` |
+| `put` | Puts an item in the place of another one. | `soa.put(*all, 3, p)` |
+| `remove` | Removes an item and keeps the order. | `soa.remove(*all, 3)` |
+| `remove_unordered` | Removes an item and puts the last one in its place. | `soa.remove_unordered(*all, 3)` |
+| `reserve` | Makes room for a number of items. | `soa.reserve(*all, 1000)` |
+| `reset` | Makes a list empty, keeping its memory. | `soa.reset(*all)` |
+| `free_list` | Frees a list's memory. | `soa.free_list(*all)` |
+| `operator for` | Goes over the items; each is a copy. | `for p in all { print("%\n", p.x); }` |
+| `ListLoop` | The state of such a loop. | `l := soa.ListLoop(Particle, ParticleColumns){*all, 0};` |
+| `each` | Gives a text once for each member of a struct, with its name for each `@`. It is there for `#insert`. | `soa.each(type_info(Particle), "sum += p.@;\n")` |
+| `LINE` | The bytes of a line of the cache, 64. Each slice starts at such a line. | `cast(s64) all.x.data % soa.LINE` |
+
 ## sort
 
 A stable sort for slices and arrays, and binary search.

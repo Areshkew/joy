@@ -1,0 +1,155 @@
+// soa: lists of structs that keep each member in an array of its own ("structure of
+// arrays"). A loop over one member then loads nothing else, and can use vectors.
+//
+//     soa :: #import "std/soa";
+//     Particle :: struct { x: f32; speed: f32; alive: bool; }
+//     #insert #run soa.columns("ParticleColumns", type_info(Particle));
+//
+//     all: soa.List(Particle, ParticleColumns);
+//     soa.add(*all, Particle{0, 1.5, true});
+//     for *x, i in all.x { x.* += all.speed[i]; }
+
+str :: #import "std/str";
+
+LINE :: 64;     // bytes of a line of the cache: each column starts at a new one
+
+// A list of items of type T. C is the struct that columns made for T. Its members are
+// slices with the values of all items: all.speed[i] is the speed of item i.
+List :: struct (T: Type, C: Type) {
+    using columns: C;
+    count: s64;
+    allocated: s64;         // how many items have room
+    allocator: Allocator;   // what gave block; the context's allocator at the first growth
+    block: *u8;             // the memory of all columns
+}
+
+// The text of a struct with this name, for #insert: it has a slice for each member of
+// the struct item. type is how the program writes the type of the items, when that is
+// not its plain name: "shapes.Circle" for one of another module.
+columns :: (name: string, item: *TypeInfo, type: string = "") -> string {
+    assert(item.kind == .STRUCT, "soa.columns: the items are not structs");
+    b: str.Builder;
+    str.append(*b, name);
+    str.append(*b, " :: struct {\n");
+    items := type;
+    if items.count == 0 { items = item.name; }
+    str.append(*b, each(item, str.replace("    @: []type_of(ITEM{}.@);\n", "ITEM", items)));
+    str.append(*b, "}\n");
+    return str.to_string(*b);
+}
+
+// text once for each member of the struct item, with the member's name for each "@".
+each :: (item: *TypeInfo, text: string) -> string {
+    b: str.Builder;
+    for field in item.fields { str.append(*b, str.replace(text, "@", field.name)); }
+    return str.to_string(*b);
+}
+
+// Adds item at the end of list.
+add :: (list: *List($T, $C), item: T) {
+    k := list.count;
+    if k == list.allocated {
+        if k < 4 { reserve(list, 8); } else { reserve(list, 2 * k); }
+    }
+    list.count = k + 1;
+    #insert #run each(type_info(T), "list.columns.@.data[k] = item.@;\nlist.columns.@.count = k + 1;\n");
+}
+
+// Item i of list.
+get :: (list: *List($T, $C), i: s64) -> T {
+    assert(i >= 0 && i < list.count, "soa: no item with this index");
+    item: T = ---;
+    #insert #run each(type_info(T), "item.@ = list.columns.@.data[i];\n");
+    return item;
+}
+
+// Puts item in the place of item i.
+put :: (list: *List($T, $C), i: s64, item: T) {
+    assert(i >= 0 && i < list.count, "soa: no item with this index");
+    #insert #run each(type_info(T), "list.columns.@.data[i] = item.@;\n");
+}
+
+// Takes item i out of list. The items after it move one place down, so the order stays.
+remove :: (list: *List($T, $C), i: s64) {
+    assert(i >= 0 && i < list.count, "soa: no item with this index");
+    list.count -= 1;
+    #insert #run each(type_info(T), "close_gap(cast(*string) *list.columns.@, i, size_of(type_of(T{}.@)));\n");
+}
+
+// The same, but the last item takes the place of item i: the order changes.
+remove_unordered :: (list: *List($T, $C), i: s64) {
+    put(list, i, get(list, list.count - 1));
+    set_count(list, list.count - 1);
+}
+
+// Makes room for n items, so that adding up to n does not allocate.
+reserve :: (list: *List($T, $C), n: s64) where align_of(T) <= LINE {
+    if n <= list.allocated { return; }
+    if list.allocator.proc == null { list.allocator = context.allocator; }
+    a := list.allocator;
+    size := LINE;
+    #insert #run each(type_info(T), "size += room_of(n, size_of(type_of(T{}.@)));\n");
+    block := a.proc(.ALLOCATE, size, 0, null, a.data);
+    assert(block != null, "out of memory");
+    to := block;
+    while cast(s64) to % LINE != 0 { to = *to[1]; }
+    #insert #run each(type_info(T), "to = move_column(cast(*string) *list.columns.@, to, n, size_of(type_of(T{}.@)));\n");
+    if list.block != null { a.proc(.FREE, 0, 0, list.block, a.data); }
+    list.block = block;
+    list.allocated = n;
+}
+
+// Makes list empty; it keeps its memory.
+reset :: (list: *List($T, $C)) { set_count(list, 0); }
+
+// Gives the memory of list back to its allocator; list is empty again.
+free_list :: (list: *List($T, $C)) {
+    if list.block != null { list.allocator.proc(.FREE, 0, 0, list.block, list.allocator.data); }
+    list.columns = C{};
+    list.count = 0;
+    list.allocated = 0;
+    list.block = null;
+}
+
+// The state of a loop over the items of a list.
+ListLoop :: struct (T: Type, C: Type) {
+    list: *List(T, C);
+    i: s64;             // the next one
+}
+
+// "for x in all" goes over the items; x is a copy of each.
+operator for :: (list: *List($T, $C)) -> ListLoop(T, C) { return .{list, 0}; }
+
+operator for :: (l: *ListLoop($T, $C)) -> T, bool {
+    item: T;
+    if l.i >= l.list.count { return item, false; }
+    l.i += 1;
+    return get(l.list, l.i - 1), true;
+}
+
+#private
+
+// Makes n the number of items, which is not more than before.
+set_count :: (list: *List($T, $C), n: s64) {
+    list.count = n;
+    #insert #run each(type_info(T), "list.columns.@.count = n;\n");
+}
+
+// The bytes of a column with room for n values of size bytes, to the end of a line.
+// One more line keeps the columns from being apart by a power of two: the same place
+// of many such columns has room for only a few in the cache.
+room_of :: (n: s64, size: s64) -> s64 { return (n * size + LINE - 1) / LINE * LINE + LINE; }
+
+// Copies the values of column to a new place with room for n, and gives the place of
+// the next column.
+move_column :: (column: *string, to: *u8, n: s64, size: s64) -> *u8 {
+    str.copy_bytes(to, column.data, column.count * size);
+    column.data = to;
+    return *to[room_of(n, size)];
+}
+
+// Moves the values after value i of column one place down.
+close_gap :: (column: *string, i: s64, size: s64) {
+    column.count -= 1;
+    str.copy_bytes(*column.data[i * size], *column.data[(i + 1) * size], (column.count - i) * size);
+}

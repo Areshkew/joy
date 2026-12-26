@@ -1073,6 +1073,7 @@ MODELS = {
     "os": model_os,
     "random": model_random,
     "set": model_set,
+    "soa": lambda out, s=None: None,
     "sort": model_sort,
     "str": model_str,
     "names": lambda out, s: None,       # these eight do their own checks

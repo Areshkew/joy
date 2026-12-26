@@ -148,6 +148,33 @@ Three things help where the compiler cannot know enough about the memory:
 - **`cpu.prefetch(list, i)`** of `std/cpu` tells the processor that element `i` will be read soon. It helps in a loop that jumps around in much memory, when the program knows the next places before it needs them. In one test, a walk over 256 MB took 307 ms in place of 1863. Where the processor sees the pattern itself, as in a loop from start to end, it does nothing.
 - **The order of an atomic load or store.** `atomic.store(*ready, true, .RELEASE)` and `atomic.load(*ready, .ACQUIRE)` pass on what a thread wrote before, and cost about as much as a plain store and load. Without an order, a store takes several times as long, because all threads then see all such stores in one order.
 
+## An array for each member
+
+A list of structs has all members of an item next to each other. A loop that needs two of ten members still loads all ten, and cannot use vectors. `std/soa` has a list that keeps each member in an array of its own:
+
+```joy run
+soa :: #import "std/soa";
+
+Particle :: struct { x: f32; speed: f32; mass: f32; name: string; }
+#insert #run soa.columns("ParticleColumns", type_info(Particle));
+
+main :: () -> s64 {
+    all: soa.List(Particle, ParticleColumns);
+    for i in 0..<1000 { soa.add(*all, Particle{speed = cast(f32) i, mass = 1, name = "dust"}); }
+
+    x := all.x;                     // the member x of all items
+    speed := all.speed;
+    for i in 0..<x.count { x[i] += speed[i] * 0.5; }
+
+    p := soa.get(*all, 10);
+    print("% %\n", p.name, p.x);    // dust 5.0
+    soa.free_list(*all);
+    return 0;
+}
+```
+
+With a million items of 64 bytes, such a loop over two members takes a ninth of the time that it takes with `[..]Particle`. A whole item at a random place takes eight times as long, because its members are far apart. So use `[..]T` for a list whose items are mostly read and written as a whole.
+
 ## Newer processors
 
 A program for x64 runs on every x64 processor, and so uses no instruction that some do not have. There are two ways to use the newer ones, which work on 32 bytes at a time:
