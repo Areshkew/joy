@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -1466,6 +1467,27 @@ static long sh_sysconf(int n) {
   dprintf(2, "macloader: sysconf(%d) is not in the loader, it fails with EINVAL\n", n);
   return FAIL(A_EINVAL);
 }
+// Only the features of the processor, which are those of the one that qemu imitates.
+static int sh_sysctlbyname(const char *name, void *old, size_t *size, void *new, size_t new_size) {
+  static const struct { const char *name; int type; unsigned long bit; } cpu[] = {
+    { "hw.optional.arm.FEAT_AES", AT_HWCAP, HWCAP_AES }, { "hw.optional.arm.FEAT_PMULL", AT_HWCAP, HWCAP_PMULL },
+    { "hw.optional.arm.FEAT_SHA1", AT_HWCAP, HWCAP_SHA1 }, { "hw.optional.arm.FEAT_SHA256", AT_HWCAP, HWCAP_SHA2 },
+    { "hw.optional.armv8_crc32", AT_HWCAP, HWCAP_CRC32 }, { "hw.optional.arm.FEAT_LSE", AT_HWCAP, HWCAP_ATOMICS },
+    { "hw.optional.arm.FEAT_DotProd", AT_HWCAP, HWCAP_ASIMDDP }, { "hw.optional.arm.FEAT_SHA512", AT_HWCAP, HWCAP_SHA512 },
+    { "hw.optional.arm.FEAT_SHA3", AT_HWCAP, HWCAP_SHA3 }, { "hw.optional.arm.FEAT_I8MM", AT_HWCAP2, HWCAP2_I8MM },
+  };
+  if (new || new_size) return FAIL(A_EPERM);
+  for (size_t i = 0; i < sizeof cpu / sizeof cpu[0]; i++) {
+    if (strcmp(name, cpu[i].name)) continue;
+    int value = (getauxval(cpu[i].type) & cpu[i].bit) != 0;
+    if (size && old && *size < sizeof value) return FAIL(A_ENOMEM);
+    if (old) memcpy(old, &value, sizeof value);
+    if (size) *size = sizeof value;
+    return 0;
+  }
+  dprintf(2, "macloader: sysctlbyname(%s) is not in the loader, it fails with ENOENT\n", name);
+  return FAIL(A_ENOENT);
+}
 static void *check_alloc(void *p) { if (!p) T.err = A_ENOMEM; return p; }
 static void *sh_malloc(size_t n) { return check_alloc(malloc(n)); }
 static void *sh_calloc(size_t a, size_t b) { return check_alloc(calloc(a, b)); }
@@ -1953,7 +1975,7 @@ static const struct shim { const char *name; void *fn; const char *args; } shims
   AS(posix_spawnattr_setflags, sh_at_setflags, "i:px"), AS(posix_spawnattr_setpgroup, sh_at_setpgroup, "i:pi"),
   SH(waitpid, "i:ipx"), SH(wait4, "i:ipxp"), SH(waitid, "i:iipx"), SH(kill, "i:ii"), SH(raise, "i:i"), SH(getpid, "i:"), SH(getppid, "i:"),
   SH(setpgid, "i:ii"), SH(getpgid, "i:i"), SH(mmap, "p:pnxxin"), SH(munmap, "i:pn"), SH(mprotect, "i:pnx"), SH(madvise, "i:pni"),
-  SH(getpagesize, "i:"), SH(sysconf, "n:i"), SH(malloc, "p:n"), SH(calloc, "p:nn"), SH(realloc, "p:pn"), AS(free, free, "v:p"),
+  SH(getpagesize, "i:"), SH(sysconf, "n:i"), SH(sysctlbyname, "i:spppn"), SH(malloc, "p:n"), SH(calloc, "p:nn"), SH(realloc, "p:pn"), AS(free, free, "v:p"),
   AS(memcpy, memmove, "p:ppn"), AS(memmove, memmove, "p:ppn"), AS(memset, memset, "p:pxn"), AS(memcmp, memcmp, "i:ppn"), SH(bzero, "v:pn"),
   AS(strlen, strlen, "n:s"), AS(strcmp, strcmp, "i:ss"), AS(__error, sh_error, "p:"),
   SH(clock_gettime, "i:ip"), SH(clock_gettime_nsec_np, "n:i"), SH(mach_absolute_time, "n:"), SH(mach_timebase_info, "i:p"),
