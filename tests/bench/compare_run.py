@@ -54,7 +54,7 @@ def build(arm, name, joy):
     out = folder / "program"
     env = {"HOME": str(WORK / "home"), "LC_ALL": "C", "PATH": "/usr/bin:/bin"}
     if arm == "joy":
-        steps = [[joy, "build", "--no-debug", "-o", out, source]]
+        steps = [[joy, "build", "--optimize", "-o", out, source]]
     elif arm == "c":
         env["LD_LIBRARY_PATH"] = f"{LLVM / 'x86_64-linux-gnu'}:{LLVM / 'llvm-23' / 'lib'}"
         steps = [[LLVM / "llvm-23" / "bin" / "clang", "-O2", "-march=x86-64", "-o", out, source, "-lm"]]
