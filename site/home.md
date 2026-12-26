@@ -42,11 +42,11 @@ The largest square is 81.
 |---|---:|
 | Time to build a program of 100,000 lines | 0.08 s |
 | Memory that this build uses | 62 MB |
-| Time to build a program of a million lines | 0.5 s |
+| Time to build a program of a million lines | 0.4 s |
 | Size of the compiler with its library | 2.2 MB |
 | Size of a hello world program on Windows, without debug data | 13.5 KB |
 
-Measured on one PC on 24 December 2026, the million lines with Linux and the rest with Windows. The [comparison](comparison.md) has the same numbers for other compilers, and says how they were measured.
+Measured on one PC on 24 and 25 December 2026, the million lines with Linux and the rest with Windows. The [comparison](comparison.md) has the same numbers for other compilers, and says how they were measured.
 
 ## Where it runs
 
@@ -64,6 +64,8 @@ There is no release yet, and the language may still change.
 
 ## News
 
+- **25 December 2026**: `joy build --optimize` makes faster programs. Ten test programs need 1.21 times the time of C, before 2.43.
+- **25 December 2026**: a program of a million lines builds in 0.4 seconds, before in 0.5.
 - **24 December 2026**: `joy build` uses all threads of the processor. A program of a million lines builds in 0.5 seconds, before in 1.4.
 - **24 December 2026**: the [library](../lib/std/README.md) has `exp`, `log`, `pow`, `sin`, `cos`, `tan` and `atan2`. They give the same bits on every system.
 - **24 December 2026**: Joy builds programs for Linux on arm64, and the compiler runs there.
