@@ -506,7 +506,7 @@ and write of 8 bytes by thread 1 at
   sum.joy:7: add_up
 ```
 
-For many small jobs, `std/thread` has a pool of threads. For one number or flag, `std/atomic` needs no lock.
+To run the passes of a loop on all processors, write [`#parallel for`](fast-programs.md#all-processors). For many small jobs, `std/thread` has a pool of threads. For one number or flag, `std/atomic` needs no lock.
 
 ## The network
 

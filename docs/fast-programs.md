@@ -90,6 +90,64 @@ main :: () -> s64 {
 
 An `if` becomes a comparison and a choice: `simd.select(a < b, a, b)` takes the smaller element of each pair.
 
+## All processors
+
+A loop whose passes do not need each other can run on all processors at once. Write `#parallel` before it:
+
+```joy run
+SIZE :: 200;
+
+// How many steps the point (x, y) of the Mandelbrot set takes to get away.
+steps :: (x: f64, y: f64) -> s64 {
+    a := 0.0;
+    b := 0.0;
+    for n in 0..<1000 {
+        if a * a + b * b > 4.0 { return n; }
+        next := a * a - b * b + x;
+        b = 2.0 * a * b + y;
+        a = next;
+    }
+    return 1000;
+}
+
+main :: () -> s64 {
+    rows: [SIZE]s64;                // a sum for each row
+    #parallel for y in 0..<SIZE {
+        for x in 0..<SIZE {
+            rows[y] += steps(cast(f64) x * 3.0 / SIZE - 2.0, cast(f64) y * 3.0 / SIZE - 1.5);
+        }
+    }
+    sum := 0;
+    for r in rows { sum += r; }
+    print("%\n", sum);              // 6941185
+    return 0;
+}
+```
+
+- The body reads the variables around it, but it cannot assign them. Let each pass write its own element of an array, and put these together after the loop. The result is then the same with any number of threads, also for floats.
+- To count something in all passes, use `atomic.add(*count, 1)` of `std/atomic`.
+- Two passes that write the same memory are a mistake that the compiler does not see. `joy build --race` makes a program that finds it.
+- The threads need about 5 microseconds to begin and end a loop. Make the outer loop parallel, not the inner one, and leave a loop alone that takes less than 20 microseconds.
+
+On a processor with 8 cores and 16 threads, a picture of the Mandelbrot set takes a thirteenth of the time of one thread, and the product of two matrices a seventh. A loop that does little with much memory gains less, because all cores share the way to it: adding two lists of 4 million numbers takes half to a fifth of the time.
+
+`joy run` and a program for WebAssembly do the passes in order, on one thread.
+
+## Memory
+
+Three things help where the compiler cannot know enough about the memory:
+
+- **`#no_alias`** after the type of a parameter says that nothing else in the procedure uses its memory. Without it, a loop with vectors first compares the addresses of its lists, and a value from another list may have to be read again after each write. A debug build stops a call where two parameters overlap.
+
+  ```joy
+  mix :: (out: []f32 #no_alias, a: []f32, b: []f32, part: *f32) {
+      for i in 0..<out.count { out[i] = a[i] * part.* + b[i]; }
+  }
+  ```
+
+- **`cpu.prefetch(list, i)`** of `std/cpu` tells the processor that element `i` will be read soon. It helps in a loop that jumps around in much memory, when the program knows the next places before it needs them. In one test, a walk over 256 MB took 307 ms in place of 1863. Where the processor sees the pattern itself, as in a loop from start to end, it does nothing.
+- **The order of an atomic load or store.** `atomic.store(*ready, true, .RELEASE)` and `atomic.load(*ready, .ACQUIRE)` pass on what a thread wrote before, and cost about as much as a plain store and load. Without an order, a store takes several times as long, because all threads then see all such stores in one order.
+
 ## Newer processors
 
 A program for x64 runs on every x64 processor, and so uses no instruction that some do not have. There are two ways to use the newer ones, which work on 32 bytes at a time:
