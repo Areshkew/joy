@@ -99,17 +99,19 @@ test_release :: () @test {
 }
 
 // A lock for two threads of loads and stores alone (Peterson). It is one only when each
-// thread's store comes before its load of the other flag, for both threads.
-Side :: struct { s: *Shared; me: s64; }
+// thread's store comes before its load of the other flag, for both threads. In joy run
+// only one thread runs at a time, and a wait takes long, so half a second is enough.
+Side :: struct { s: *Shared; me: s64; end: s64; rounds: s64; }
 
 count_by_flags :: (a: *Side) {
     s := a.s;
-    for _ in 0..<ROUNDS {
+    while a.rounds < ROUNDS && (a.rounds % 64 != 0 || time.monotonic_ns() < a.end) {
         atomic.store(*s.wants[a.me], true);
         atomic.store(*s.turn, 1 - a.me);
         while atomic.load(*s.wants[1 - a.me]) && atomic.load(*s.turn) != a.me { }
         s.count += 1;
         atomic.store(*s.wants[a.me], false, .RELEASE);
+        a.rounds += 1;
     }
 }
 
@@ -119,14 +121,15 @@ test_sequential :: () @test {
     text, emulated := os.get_env("JOY_TEST_EMULATED", context.temp_allocator);
     if emulated { return; }
     s: Shared;
-    a := Side{*s, 0};
-    b := Side{*s, 1};
+    end := time.monotonic_ns() + 500000000;
+    a := Side{*s, 0, end, 0};
+    b := Side{*s, 1, end, 0};
     first, ok := thread.start(count_by_flags, *a);
     second, ok2 := thread.start(count_by_flags, *b);
     assert(ok && ok2, "a thread does not start");
     thread.join(first);
     thread.join(second);
-    assert(s.count == 2 * ROUNDS, "a lock of sequential loads and stores");
+    assert(s.count == a.rounds + b.rounds, "a lock of sequential loads and stores");
 }
 
 #add_context Settings :: struct { level: s64 = 5; }
@@ -400,6 +403,44 @@ test_pool :: () @test {
     run_pool(5);
 }
 
+// The sum of 0 ..< n, from a loop whose passes write elements of their own.
+loop_sum :: (n: s64) -> s64 {
+    list: [300]s64;
+    #parallel for i in 0..<n {
+        text := cast(*u64) temp_alloc(8);
+        text.* = cast(u64) i;
+        list[i] = cast(s64) text.* + context.level - 6;
+    }
+    sum := 0;
+    for x in list { sum += x; }
+    return sum;
+}
+
+many_loops :: (j: *Job) {
+    with_context { level = 6; } {
+        for n in 0..<300 {
+            if loop_sum(n) != n * (n - 1) / 2 { j.count += 1; }
+        }
+    }
+}
+
+// Loops one after the other, while the threads are awake and asleep, and loops of several
+// threads at the same time.
+test_parallel :: () @test {
+    job: Job;
+    many_loops(*job);
+    with_context { level = 6; } {
+        for k in 0..<5 {
+            time.sleep_ms(3);
+            if loop_sum(300) != 44850 { job.count += 1; }
+        }
+    }
+    assert(job.count == 0, "the passes of a #parallel for");
+    jobs: [4]Job;
+    run_jobs(jobs[0..<4], many_loops);
+    for j in jobs { assert(j.count == 0, "#parallel for on several threads"); }
+}
+
 main :: () -> s64 {
     test_index();
     test_context();
@@ -415,6 +456,7 @@ main :: () -> s64 {
     test_wait_for();
     test_locks_run();
     test_pool();
+    test_parallel();
     assert(thread.processors() >= 1, "no processor");
     jobs: [THREADS]Job;
     for round in 0..<20 {

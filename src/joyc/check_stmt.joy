@@ -24,6 +24,8 @@ CkBodyState :: struct {
     loops: s64;
     defers: s64;
     defer_loops: s64;
+    par: u32;
+    block_flags: u16;
 }
 
 // Checks the body of procedure node n once; a #run may have checked it
@@ -33,7 +35,7 @@ ck_check_body :: (n: u32) {
     if nodes[n].kind != .D_PROC || ck_flag(n, F_FOREIGN) { return; }
     d := node_ref[n];
     if ck_decls[d].kind != .PROC || ck_decls[d].state != 2 || ck_decls[d].body != 0 { return; }
-    s := CkBodyState{w.ck_proc, w.ck_module, w.ck_cur, w.ck_inst_cur, w.ck_silent, w.ck_body_bad, w.ck_local_count, w.ck_local_base, w.ck_locals_end, w.ck_loops, w.ck_defer, w.ck_defer_loops};
+    s := CkBodyState{w.ck_proc, w.ck_module, w.ck_cur, w.ck_inst_cur, w.ck_silent, w.ck_body_bad, w.ck_local_count, w.ck_local_base, w.ck_locals_end, w.ck_loops, w.ck_defer, w.ck_defer_loops, w.ck_par, w.ck_block_flags};
     w.ck_local_base = w.ck_local_count;
     ck_check_body_now(n, d);
     ck_decls[d].body = 1;
@@ -50,6 +52,8 @@ ck_check_body :: (n: u32) {
     w.ck_loops = s.loops;
     w.ck_defer = s.defers;
     w.ck_defer_loops = s.defer_loops;
+    w.ck_par = s.par;
+    w.ck_block_flags = s.block_flags;
 }
 
 // Checks the body of procedure node n (declaration d) now: resets the
@@ -68,6 +72,8 @@ ck_check_body_now :: (n: u32, d: u32) {
     w.ck_loops = 0;
     w.ck_defer = 0;
     w.ck_defer_loops = 0;
+    w.ck_par = 0;
+    w.ck_block_flags = 0;
     // The parameters differ from each other (ck_signature_now), so only
     // the module's names need a look.
     p := nodes[n].a;
@@ -198,6 +204,8 @@ ck_block :: (b: u32) {
     w := cast(*Work) context.user_data;
     ck_go_on();
     saved := w.ck_local_count;
+    flags := w.ck_block_flags;
+    w.ck_block_flags = flags | nodes[b].flags & (F_NO_BOUNDS | F_WRAP);
     s := nodes[b].a;
     while s != 0 {
         ck_statement(s);
@@ -207,6 +215,7 @@ ck_block :: (b: u32) {
         s = nodes[s].next;
     }
     w.ck_local_count = saved;
+    w.ck_block_flags = flags;
 }
 
 // Checks statement s.
@@ -235,7 +244,7 @@ ck_statement :: (s: u32) {
         ck_block(nodes[s].b);
         ck_pop_loop();
     } else if k == .S_FOR {
-        ck_for(s);
+        if ck_flag(s, F_PARALLEL) { ck_parallel(s); } else { ck_for(s); }
     } else if k == .S_BREAK || k == .S_CONTINUE {
         ck_break(s);
     } else if k == .S_RETURN {
@@ -324,6 +333,10 @@ ck_break :: (s: u32) {
         }
         node_ref[s] = cast(u32) j;
         depth = w.ck_loops - j;
+    }
+    if w.ck_par != 0 && depth == 1 && nodes[s].kind == .S_BREAK {
+        ck_fail(t, 627, "'break' cannot leave a #parallel for: its passes run at the same time");
+        return;
     }
     if w.ck_defer > 0 && depth <= w.ck_defer_loops {
         ck_begin(t, 604);
@@ -427,6 +440,7 @@ ck_assign :: (s: u32) {
         ck_fail(ck_tok(target), 607, "the left side of '=' must be a variable, field, array element or dereference");
         return;
     }
+    if !par_may_assign(target) { return; }
     op := nodes[s].op;
     if oper_names[cast(s64) op] != 0 && ty_table[ty].kind == .STRUCT {
         ck_operator_assign(s, ty);
@@ -502,6 +516,7 @@ ck_multi_now :: (s: u32) {
                 ck_fail(ck_tok(v), 607, "the left side of '=' must be a variable, field, array element or dereference");
                 return;
             }
+            if !par_may_assign(v) { return; }
             if tv != ty_fields[f].ty {
                 ck_fail_expected(ck_tok(v), tv, ty_fields[f].ty);
                 return;
@@ -518,6 +533,10 @@ ck_multi_now :: (s: u32) {
 ck_return :: (s: u32) {
     w := cast(*Work) context.user_data;
     t := ck_tok(s);
+    if w.ck_par != 0 {
+        ck_fail(t, 627, "'return' cannot leave a #parallel for: its passes run at the same time");
+        return;
+    }
     if w.ck_defer > 0 {
         ck_fail(t, 604, "a deferred statement may not contain 'return'");
         return;

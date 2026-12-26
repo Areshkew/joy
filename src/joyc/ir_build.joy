@@ -373,6 +373,12 @@ ir_scan :: (n: u32) {
     if k == .NAME || k == .INT { return; }      // most nodes
     if w.ir_known && (k == .S_VAR || k == .S_ASSIGN || k == .S_MULTI || k == .S_FOR) { ir_note_stmt(n); }
     if k == .S_ASSIGN || k == .S_MULTI { vec_scan_places(n); }
+    if k == .S_FOR && ck_flag(n, F_PARALLEL) {
+        par_scan(n);
+        ir_scan(nd.a);
+        ir_scan(nd.b);
+        return;
+    }
     if k == .UNARY {
         if nd.op == .STAR { ir_mark_root(nd.a); }
         ir_scan(nd.a);
@@ -1487,7 +1493,7 @@ ir_stmt :: (s: u32) {
     else if k == .S_IF { ir_if(s); }
     else if k == .S_WHILE { ir_while(s); }
     else if k == .S_FOR {
-        if nodes[s].op != .EOF { ir_for_range(s); } else if nodes[s].b != 0 { ir_for_own(s); } else { ir_for_each(s); }
+        if ck_flag(s, F_PARALLEL) { ir_parallel(s); } else if nodes[s].op != .EOF { ir_for_range(s); } else if nodes[s].b != 0 { ir_for_own(s); } else { ir_for_each(s); }
     } else if k == .S_BREAK || k == .S_CONTINUE {
         lp := w.ir_loop_stack[w.ir_loop_top - 1 - cast(s64) node_ref[s]];
         ir_run_defers(lp.mark);
@@ -1725,21 +1731,26 @@ ir_while :: (s: u32) {
 // after b, so b may be the largest value of the type (joy1's
 // gen_for_range).
 ir_for_range :: (s: u32) {
-    w := cast(*Work) context.user_data;
     if ck_flag(s, F_FOR_REV) {
         ir_for_range_back(s);
         return;
     }
+    start := ir_expr(nodes[s].a);
+    ir_for_up(s, start, ir_expr(nodes[s].b));
+}
+
+// Loop s over a range, from start up to last.
+ir_for_up :: (s: u32, start: u32, last: u32) {
+    w := cast(*Work) context.user_data;
     d := node_ref[s];
     t := ck_decls[d].ty;
     it := ir_ty_of(t);
     signed := ty_table[t].signed;
     inclusive := nodes[s].op == .RANGE;
-    start := ir_expr(nodes[s].a);
-    last := ir_expr(nodes[s].b);
+    loop_block := for_body(s);
     counter := ir_new_var(it);
     ir_set(counter, start);
-    ir_declare_in(d, nodes[s].c);
+    ir_declare_in(d, loop_block);
     head := ir_new_block();
     ir_jump(head);
     ir_enter_head(head);
@@ -1761,7 +1772,7 @@ ir_for_range :: (s: u32) {
     ir_know(o, c, start);
     ir_set_local(d, c);
     next_blk := ir_new_block();
-    ir_loop_body(nodes[s].c, done, next_blk);
+    ir_loop_body(loop_block, done, next_blk);
     if w.ir_cur != 0 { ir_jump(next_blk); }
     ir_enter_sealed(next_blk);
     c2 := ir_read(counter, next_blk);
@@ -2210,6 +2221,8 @@ ir_build_proc :: (n: u32) {
     w.ir_loop_top = 0;
     w.ir_no_bounds = 0;
     ir_known_begin();
+    par := par_of(d);
+    if par != null { par_note(par); }
     ir_scan(nodes[n].c);
     if w.ir_known { ir_note_end(0); }
     w.ir_hidden = 0;
@@ -2235,7 +2248,7 @@ ir_build_proc :: (n: u32) {
         ir_params(n, index);
         ir_apart_checks(n);
         if out_kind != OUT_EXE && ck_flag(n, F_EXPORT) { ir_lazy_init(); }
-        ir_block(nodes[n].c);
+        if par != null { par_build(par, index); } else { ir_block(nodes[n].c); }
         if w.ir_cur != 0 { ir_return(0); }
     }
     w.ir_known = false;

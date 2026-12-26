@@ -1,0 +1,376 @@
+// parallel.joy: "#parallel for i in a..<b { ... }" (docs/language/spec.md, section 42).
+//
+// The parser makes a procedure of the body: a D_PROC node with no name and no parameters
+// in the tree, in c of the S_FOR. The checker checks the body where it stands, so that it
+// sees the variables around the loop. A name of one of these becomes a name of the body
+// (ParVar), and the loop notes it.
+//
+// Where the loop stands, the IR puts what the body needs in a block of the frame:
+//
+//     0   the first value of the range, as 64 bits
+//     8   the address of the context
+//     16  each variable: its value, or its address (ParVar.address)
+//
+// and calls parallel_run of std/thread with the number of passes, the procedure and the
+// block. The procedure does the passes from ..< to, counted from 0, and parallel_run calls
+// it for one piece after the other, on several threads. joy run, a #run and a program for
+// WebAssembly call the procedure once, for all passes.
+
+ParLoop :: struct {
+    loop: u32;          // its S_FOR node
+    outer: u32;         // the #parallel for around it, or 0
+    base: s64;          // the locals from this one on are those of the body
+    first: u32;         // its variables, in the order of the body
+    last: u32;
+    size: s64;          // the bytes of the block
+}
+
+// A variable around a loop that its body uses.
+ParVar :: struct {
+    of: u32;            // its declaration
+    own: u32;           // the one for the body: a LOCAL, whose mag is the number of this record
+    offset: s64;        // in the block
+    address: bool;      // the block has its address, not its value
+    next: u32;
+}
+
+PAR_START :: 0;         // in the block
+PAR_CONTEXT :: 8;
+PAR_VARS :: 16;
+
+par_seen: s64;          // 1: a source file has #parallel; the threads that parse write it
+par_run: u32;           // the declaration of parallel_run, once needed
+par_loop_arena: Arena;
+par_loops: *ParLoop;    // from 1; mag of the declaration of a body is the number of its loop
+par_nloops: s64;
+par_var_arena: Arena;
+par_vars: *ParVar;      // from 1
+par_nvars: s64;
+
+// --- Reading ---
+
+// "#parallel for i in a..<b { ... }"
+parse_parallel :: () -> u32 {
+    w := cast(*Work) context.user_data;
+    work_store(*par_seen, 1);
+    t := advance();
+    n := new_node(.S_FOR, t);
+    w.nodes[n].flags = F_PARALLEL;
+    if !at(.FOR) {
+        fail_expected("'for' after #parallel");
+        return n;
+    }
+    advance();
+    parse_for_rest(n);
+    proc := new_node(.D_PROC, t);
+    w.nodes[proc].c = w.nodes[n].c;
+    w.nodes[n].c = proc;
+    return n;
+}
+
+// Loads std/thread for a program with a #parallel that does not import it.
+par_load :: () {
+    if work_load(*par_seen) == 0 { return; }
+    dir := lib_find("std/thread");
+    if dir == null {
+        write_error("joy: error: cannot find lib/std/thread in the folder of joy or a folder above it\n");
+        exit(EXIT_FILE_ERROR);
+    }
+    if find_module(dir) < 0 { new_module(dir, 0); }
+}
+
+// --- Checking ---
+
+// Finds parallel_run. False when the program does not have std/thread, because only the
+// text of an #insert has a #parallel.
+par_find :: () -> bool {
+    if par_run != 0 { return true; }
+    arena_init(*par_loop_arena);
+    par_loops = cast(*ParLoop) par_loop_arena.base;
+    par_nloops = 1;
+    arena_init(*par_var_arena);
+    par_vars = cast(*ParVar) par_var_arena.base;
+    par_nvars = 1;
+    dir := lib_find("std/thread");
+    m: s64 = -1;
+    if dir != null { m = find_module(dir); }
+    if m < 0 { return false; }
+    par_run = ck_lookup_in(cast(u32) m, intern("parallel_run", 12));
+    return par_run != 0 && ck_signature(par_run);
+}
+
+// Checks "#parallel for" statement s.
+ck_parallel :: (s: u32) {
+    w := cast(*Work) context.user_data;
+    if !ck_may_change() { return; }
+    if nodes[s].op == .EOF || ck_flag(s, F_FOR_REV) || ck_flag(s, F_FOR_PTR) || ck_flag(s, F_INDEX) {
+        ck_fail(ck_tok(s), 627, "#parallel for needs a range, as in '#parallel for i in 0..<n'");
+        return;
+    }
+    if !par_find() {
+        ck_fail(ck_tok(s), 627, "a #parallel for in the text of an #insert needs an '#import \"std/thread\"' in the program");
+        return;
+    }
+    saved := w.ck_local_count;
+    ck_for_head(s);
+    if !w.ck_silent { par_body(s, saved); }
+    w.ck_local_count = saved;
+}
+
+// Checks the body of #parallel for s, whose own locals start at number base, and makes
+// its procedure. Nothing in it can leave the loop, so the loops around it do not count.
+par_body :: (s: u32, base: s64) {
+    w := cast(*Work) context.user_data;
+    n := nodes[s].c;
+    d := ck_literal_instance(n);
+    p := par_nloops;
+    ty_room(*par_loop_arena, p, size_of(ParLoop));
+    par_nloops += 1;
+    par_loops[p].loop = s;
+    par_loops[p].outer = w.ck_par;
+    par_loops[p].base = base;
+    par_loops[p].size = PAR_VARS;
+    ck_decls[d].name = ck_decls[w.ck_proc].name;
+    ck_decls[d].ty = ty_fields[ty_fields[ty_table[ck_decls[par_run].ty].fields].next].ty;
+    ck_decls[d].mag = cast(u64) p;
+    ck_decls[d].state = 2;
+    ck_decls[d].body = 1;
+    body := nodes[n].c;
+    nodes[body].flags = nodes[body].flags | w.ck_block_flags;
+    outer := w.ck_par;
+    loops := w.ck_loops;
+    defers := w.ck_defer;
+    defer_loops := w.ck_defer_loops;
+    w.ck_par = cast(u32) p;
+    w.ck_loops = 0;
+    w.ck_defer = 0;
+    w.ck_defer_loops = 0;
+    if ck_push_loop(s) {
+        ck_block(body);
+        ck_pop_loop();
+    }
+    w.ck_par = outer;
+    w.ck_loops = loops;
+    w.ck_defer = defers;
+    w.ck_defer_loops = defer_loops;
+    par_places(p);
+}
+
+// Gives each variable of loop p its place in the block.
+par_places :: (p: s64) {
+    v := par_loops[p].first;
+    while v != 0 {
+        x := *par_vars[v];
+        t := ck_decls[x.own].ty;
+        if is_vector(t) || is_aggregate(t) && ty_table[t].kind != .SLICE && ty_table[t].kind != .RESIZABLE { x.address = true; }
+        x.offset = par_loops[p].size;
+        par_loops[p].size += 8;
+        if !x.address { par_loops[p].size += (ty_table[t].size - 1) / 8 * 8; }
+        v = x.next;
+    }
+}
+
+// The declaration that the code being checked has for local d, which is number i of the
+// locals and may be a variable around #parallel for p.
+par_local :: (p: u32, d: u32, i: s64) -> u32 {
+    if p == 0 || i >= par_loops[p].base { return d; }
+    if ck_decls[d].kind != .LOCAL && ck_decls[d].kind != .PARAM { return d; }
+    of := par_local(par_loops[p].outer, d, i);
+    v := par_loops[p].first;
+    while v != 0 {
+        if par_vars[v].of == of { return par_vars[v].own; }
+        v = par_vars[v].next;
+    }
+    x := par_nvars;
+    ty_room(*par_var_arena, x, size_of(ParVar));
+    par_nvars += 1;
+    own := ck_new_decl(.LOCAL, ck_decls[of].name, ck_decls[of].node, ck_decls[of].module);
+    ck_decls[own].ty = ck_decls[of].ty;
+    ck_decls[own].mag = cast(u64) x;
+    par_vars[x].of = of;
+    par_vars[x].own = own;
+    if par_loops[p].first == 0 { par_loops[p].first = cast(u32) x; } else { par_vars[par_loops[p].last].next = cast(u32) x; }
+    par_loops[p].last = cast(u32) x;
+    return own;
+}
+
+// The record of declaration d when it is a variable around the #parallel for whose body
+// has it, or 0.
+par_var_of :: (d: u32) -> s64 {
+    if d == 0 || ck_decls[d].kind != .LOCAL { return 0; }
+    return cast(s64) ck_decls[d].mag;
+}
+
+// "*e" in the body of a #parallel for: a variable around it gives its address.
+par_take :: (e: u32) {
+    w := cast(*Work) context.user_data;
+    if w.ck_par == 0 { return; }
+    v := par_var_of(ir_root(e));
+    while v != 0 {
+        par_vars[v].address = true;
+        v = par_var_of(par_vars[v].of);
+    }
+}
+
+// May the program assign place e? Not when it is, or is in, a variable around the
+// #parallel for whose body assigns it. The elements of an array may be assigned.
+par_may_assign :: (e: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    if w.ck_par == 0 { return true; }
+    x := e;
+    while true {
+        k := nodes[x].kind;
+        if !(k == .FIELD && !ck_flag(x, F_CK_DEREF) && !ck_flag(x, F_CK_MODULE)) && !(k == .INDEX && is_vector(node_type[nodes[x].a])) { break; }
+        x = nodes[x].a;
+    }
+    if nodes[x].kind != .NAME || ck_flag(x, F_CK_CONTEXT) || par_var_of(node_ref[x]) == 0 { return true; }
+    ck_fail_name(ck_tok(x), 628, "'", ck_nm(x), "' is a variable around this #parallel for, whose passes run at the same time: they cannot assign it");
+    return false;
+}
+
+// --- The IR where the loop stands ---
+
+// The loop whose body is procedure d, or null.
+par_of :: (d: u32) -> *ParLoop {
+    if ck_decls[d].mag == 0 { return null; }
+    return *par_loops[ck_decls[d].mag];
+}
+
+// The variables that the body of #parallel for s gets by address are in memory.
+par_scan :: (s: u32) {
+    w := cast(*Work) context.user_data;
+    v := par_of(node_ref[nodes[s].c]).first;
+    while v != 0 {
+        x := *par_vars[v];
+        if x.address { w.ir_decl_mem[x.of] = IR_IN_MEMORY | IR_CHANGES | IR_NEGATIVE; }
+        v = x.next;
+    }
+}
+
+// Builds #parallel for s: the block and the call.
+ir_parallel :: (s: u32) {
+    w := cast(*Work) context.user_data;
+    d := node_ref[nodes[s].c];
+    p := par_of(d);
+    t := ck_decls[node_ref[s]].ty;
+    start := ir_int_cast(ir_expr(nodes[s].a), t, ty_s64);
+    count := ir_emit2(.SUB, .I64, ir_int_cast(ir_expr(nodes[s].b), t, ty_s64), start);
+    if nodes[s].op == .RANGE { count = ir_emit2(.ADD, .I64, count, ir_const(.I64, 1)); }
+    block := ir_frame(p.size, 8);
+    ir_store(block, start);
+    ir_store(ir_ptr_add(block, PAR_CONTEXT), w.ir_ctx);
+    v := p.first;
+    while v != 0 {
+        x := *par_vars[v];
+        place := ir_ptr_add(block, x.offset);
+        from := w.ir_decl_val[x.of];
+        vt := ck_decls[x.of].ty;
+        if x.address {
+            ir_store(place, from);
+        } else if is_aggregate(vt) {
+            ir_emit(.COPY, .NONE, place, from, cast(u32) ty_table[vt].size);
+        } else if (w.ir_decl_mem[x.of] & IR_IN_MEMORY) != 0 {
+            ir_store(place, ir_load(ir_ty_of(vt), from));
+        } else {
+            ir_store(place, ir_get(from));
+        }
+        v = x.next;
+    }
+    if ir_run_mode || ir_ct_mode || target_arch == TARGET_WASM32 {
+        par_call(d, block, ir_const(.I64, 0), count);
+    } else {
+        par_call(par_run, count, ir_emit(.FUNC, .PTR, d, 0, 0), block);
+    }
+}
+
+// A call of procedure d with the context and three arguments.
+par_call :: (d: u32, a: u32, b: u32, c: u32) {
+    w := cast(*Work) context.user_data;
+    first := w.ir_nargs;
+    ir_room(*w.ir_arg_arena, first + 4, 4);
+    w.ir_args[first] = w.ir_ctx;
+    w.ir_args[first + 1] = a;
+    w.ir_args[first + 2] = b;
+    w.ir_args[first + 3] = c;
+    w.ir_nargs += 4;
+    ir_emit(.CALL, .NONE, d, cast(u32) first, 4);
+}
+
+// --- The IR of the body ---
+
+// What the notes of ir_scan do not say about the variables of loop p, whose body is a
+// procedure that is built next.
+par_note :: (p: *ParLoop) {
+    w := cast(*Work) context.user_data;
+    d := node_ref[p.loop];
+    if !par_from_0(p.loop) { w.ir_decl_mem[d] = w.ir_decl_mem[d] | IR_NEGATIVE; }
+    v := p.first;
+    while v != 0 {
+        x := *par_vars[v];
+        w.ir_decl_mem[x.own] = IR_NEGATIVE;
+        if x.address { w.ir_decl_mem[x.own] = IR_IN_MEMORY | IR_CHANGES | IR_NEGATIVE; }
+        v = x.next;
+    }
+}
+
+// Does the range of loop s start at the constant 0?
+par_from_0 :: (s: u32) -> bool {
+    a := nodes[s].a;
+    return ck_flag(a, F_CK_CONST) && ck_consts[node_ref[a]].bits == 0;
+}
+
+// Builds the body of loop p: a procedure (block, from, to), whose first parameter has
+// number index. It reads what the block has and does the passes from ..< to.
+par_build :: (p: *ParLoop, index: u32) {
+    w := cast(*Work) context.user_data;
+    block := ir_emit_in(1, .PARAM, .PTR, index, 1, 0);      // 1: nobody writes to it (#no_alias)
+    from := ir_emit_in(1, .PARAM, .I64, index + 1, 0, 0);
+    to := ir_emit_in(1, .PARAM, .I64, index + 2, 0, 0);
+    par_context(ir_load(.PTR, ir_ptr_add(block, PAR_CONTEXT)));
+    v := p.first;
+    while v != 0 {
+        x := *par_vars[v];
+        place := ir_ptr_add(block, x.offset);
+        if x.address { place = ir_load(.PTR, place); }
+        t := ck_decls[x.own].ty;
+        if x.address || is_aggregate(t) {
+            w.ir_decl_mem[x.own] = w.ir_decl_mem[x.own] | IR_IN_MEMORY;
+            w.ir_decl_val[x.own] = place;
+            if dbg_vars { ir_describe(x.own); }
+        } else {
+            ir_declare(x.own);
+            ir_set_local(x.own, ir_load(ir_ty_of(t), place));
+        }
+        v = x.next;
+    }
+    s := p.loop;
+    ir_know(.GES, from, ir_const(.I64, 0));
+    if !par_from_0(s) {
+        start := ir_load(.I64, block);
+        from = ir_emit2(.ADD, .I64, start, from);
+        to = ir_emit2(.ADD, .I64, start, to);
+    }
+    if nodes[s].op == .RANGE { to = ir_emit2(.SUB, .I64, to, ir_const(.I64, 1)); }
+    t := ck_decls[node_ref[s]].ty;
+    ir_for_up(s, ir_int_cast(from, ty_s64, t), ir_int_cast(to, ty_s64, t));
+}
+
+// The context of the body: a copy of that at address outer, but with the temporary
+// memory and the number of the thread that runs it.
+par_context :: (outer: u32) {
+    w := cast(*Work) context.user_data;
+    ct := ck_decls[ck_rt_context].ty;
+    copy := ir_temp(ct);
+    ir_emit(.COPY, .NONE, copy, outer, cast(u32) ty_table[ct].size);
+    f := ty_table[ct].fields;
+    while f != 0 {
+        nm := *names[ty_fields[f].name];
+        text := []u8{nm.text, cast(s64) nm.len};
+        if same_text(text, "temp_allocator") || same_text(text, "thread_index") {
+            offset := ty_fields[f].offset;
+            ir_emit(.COPY, .NONE, ir_ptr_add(copy, offset), ir_ptr_add(w.ir_ctx, offset), cast(u32) ty_table[ty_fields[f].ty].size);
+        }
+        f = ty_fields[f].next;
+    }
+    w.ir_ctx = copy;
+}

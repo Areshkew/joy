@@ -1,0 +1,135 @@
+// The threads of "#parallel for i in 0..<n { ... }" (docs/language/spec.md, section 42).
+//
+// They start at the first such loop of the program, one less than there are processors,
+// and wait for the next loop at the end of each: a short time awake, then asleep. The
+// thread of the loop does passes too. A loop inside of another one, or on another thread
+// while a loop runs, does its passes on its own thread.
+
+#private
+
+PARALLEL_PIECES :: 256;     // a loop has at most so many pieces, with any number of threads
+PARALLEL_CLOSED :: 0x100000000;
+PARALLEL_LOOKS :: 10000;    // how often a thread looks before it sleeps: 0.1 to 0.5 ms
+
+ParallelTeam :: struct {
+    // The loop. Its thread writes these while the team is closed.
+    work: (*u8, s64, s64);
+    data: *u8;
+    count: s64;
+    piece: s64;             // passes in a piece
+    threads: s64;
+    busy: bool;             // a loop has the team
+    next: s64 #align 64;    // the first pass that nobody took
+    // The threads in the loop, without its own, and PARALLEL_CLOSED while none can join.
+    gate: s64 #align 64;
+    number: s64 #align 64;  // of the loop
+    m: Mutex;
+    more: Condition;        // a loop began
+    idle: Condition;        // no thread is in the loop
+    asleep: s64;            // threads that wait for more
+    waits: bool;            // the thread of the loop waits for idle
+}
+
+team: ParallelTeam;
+
+// Does the passes 0 ..< count of a loop: work(data, from, to) for each piece. The
+// compiler puts a call of it where the loop stands.
+parallel_run :: (count: s64, work: (*u8, s64, s64), data: *u8) {
+    if count < 2 || atomic.swap(*team.busy, true) {
+        work(data, 0, count);
+        return;
+    }
+    t := *team;
+    if t.threads == 0 { parallel_start(t); }
+    t.work = work;
+    t.data = data;
+    t.count = count;
+    t.piece = (count - 1) / PARALLEL_PIECES + 1;
+    t.next = 0;
+    if t.threads > 1 {
+        atomic.add(*t.gate, -PARALLEL_CLOSED);
+        lock(*t.m);
+        atomic.store(*t.number, t.number + 1);
+        asleep := t.asleep;
+        unlock(*t.m);
+        if asleep > 0 { broadcast(*t.more); }
+    }
+    parallel_pieces(t);
+    if t.threads > 1 { parallel_end(t); }
+    atomic.store(*t.busy, false);
+}
+
+// Starts the threads of the team.
+parallel_start :: (t: *ParallelTeam) {
+    t.threads = 1;
+    t.gate = PARALLEL_CLOSED;
+    for i in 1..<processors() {
+        helper, ok := start(parallel_thread, t);
+        if !ok { break; }
+        t.threads += 1;
+    }
+}
+
+// Waits until no thread is in the loop, and none can join it.
+parallel_end :: (t: *ParallelTeam) {
+    atomic.add(*t.gate, PARALLEL_CLOSED);
+    for i in 0..<PARALLEL_LOOKS {
+        if atomic.load(*t.gate) == PARALLEL_CLOSED { return; }
+        parallel_rest();
+    }
+    lock(*t.m);
+    atomic.store(*t.waits, true);
+    while atomic.load(*t.gate) != PARALLEL_CLOSED { wait(*t.idle, *t.m); }
+    atomic.store(*t.waits, false);
+    unlock(*t.m);
+}
+
+// What each thread of the team does until the program ends.
+parallel_thread :: (t: *ParallelTeam) {
+    seen := 0;
+    while true {
+        seen = parallel_next(t, seen);
+        if atomic.add(*t.gate, 1) < PARALLEL_CLOSED {
+            parallel_pieces(t);
+            reset_temp();
+        }
+        if atomic.add(*t.gate, -1) == PARALLEL_CLOSED + 1 && atomic.load(*t.waits) {
+            lock(*t.m);
+            unlock(*t.m);
+            signal(*t.idle);
+        }
+    }
+}
+
+// Waits for a loop after number seen. Gives its number.
+parallel_next :: (t: *ParallelTeam, seen: s64) -> s64 {
+    for i in 0..<PARALLEL_LOOKS {
+        number := atomic.load(*t.number);
+        if number != seen { return number; }
+        parallel_rest();
+    }
+    lock(*t.m);
+    t.asleep += 1;
+    while t.number == seen { wait(*t.more, *t.m); }
+    t.asleep -= 1;
+    number := t.number;
+    unlock(*t.m);
+    return number;
+}
+
+// Takes pieces of the loop and does them until none is left.
+parallel_pieces :: (t: *ParallelTeam) {
+    count := t.count;
+    piece := t.piece;
+    while true {
+        // Not atomic.add: with --race it would say that one piece comes before the next.
+        from := cast(s64) atomic.add8(cast(*u8) *t.next, cast(u64) piece);
+        if from >= count { break; }
+        to := from + piece;
+        if to > count { to = count; }
+        t.work(t.data, from, to);
+    }
+}
+
+// A short rest between two looks at a value that another thread will change.
+parallel_rest :: () #asm x64 { pause; } #asm arm64 { isb; } { }
