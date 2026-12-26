@@ -1,0 +1,603 @@
+// check_steps: random programs do the same with and without the steps of an
+// optimizing build (docs/language/spec.md, 31.17). run_steps.joy does this with
+// the programs of the test suites; check_opt.joy looks at the checks.
+//
+// The programs are made to be hard for these steps:
+//
+// - small procedures that call each other, with early returns, deferred
+//   statements, and structs, slices and pointers as parameters and results;
+// - more numbers in use at the same time than there are registers, integers and
+//   floats, some in memory because a pointer points at them;
+// - loops in loops, variables that change places on each pass, values that a
+//   loop does not change, and the same expression more than once;
+// - arrays, globals and structs that change through one name and are read
+//   through another.
+//
+// Every sum may wrap, every index is in range, and a counter ends long loops, so
+// a program always runs to its end. Each is built without debug checks and with
+// no step, with all steps, and with each step off by itself, and joy run runs
+// it. All must write the same.
+//
+// Usage: joy run tests/joyc/check_steps.joy [-- [--joyc <exe>] [--target <name>] [--count N] [--seed S]]
+// Work files go to tests/work/check_steps/, check_steps-linux/ and so on.
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+random :: #import "std/random";
+
+HELPERS :: 40;
+PROCEDURES :: 60;
+
+// The types of variables: numbers, then structs.
+S64 :: 0;
+S32 :: 1;
+U8 :: 2;
+U32 :: 3;
+F64 :: 4;
+F32 :: 5;
+NUMBERS :: 6;
+P :: 6;             // { a: s64; b: s32; c: f64; }
+Q :: 7;             // { x: f32; y: f32; }, which a register holds
+R :: 8;             // { p: P; n: s64; q: Q; }
+TYPES :: 9;
+
+Variable :: struct { name: string; t: s64; fixed: bool; }
+
+// A small procedure: its parameters and what it returns.
+Helper :: struct {
+    name: string;
+    takes: [6]s64;      // types, or POINTER + type, or SLICE
+    count: s64;
+    gives: s64;         // a type, or TWO: an s64 and an f64
+}
+
+POINTER :: 100;
+SLICE :: 200;
+TWO :: 300;
+
+r: random.Random;
+b: str.Builder;
+variables: [..]Variable;
+helpers: [..]Helper;
+made: s64;
+loops: s64;
+result: s64;            // the type that the procedure being made returns
+usable: s64;            // the helpers that it may call
+
+chance :: (percent: s64) -> bool { return random.below(*r, 100) < percent; }
+below :: (n: s64) -> s64 { return random.below(*r, n); }
+pick :: (list: ..string) -> string { return random.choice(*r, list); }
+out :: (text: string) { str.append(*b, text); }
+
+type_name :: (t: s64) -> string {
+    names := kit.words("s64", "s32", "u8", "u32", "f64", "f32", "P", "Q", "R");
+    return names[t];
+}
+
+new_name :: () -> string {
+    made += 1;
+    return fmt.sprint("v%", made);
+}
+
+// --- Expressions ---
+
+constant :: (t: s64) -> string {
+    if t == F64 || t == F32 { return pick("0.0", "1.0", "0.5", "2.0", "(-1.5)", "3.25", "100.0", "0.001"); }
+    if t == U8 { return pick("0", "1", "3", "7", "200", "255"); }
+    if t == U32 { return pick("0", "1", "2", "5", "31", "1000", "4294967295", "2147483648"); }
+    if t == S32 { return pick("0", "1", "2", "(-1)", "10", "1000", "(-77)", "2147483647"); }
+    return pick("0", "1", "2", "3", "(-1)", "8", "10", "255", "4096", "1000003", "(-5)", "5000000000", "9223372036854775807");
+}
+
+// A place with a value of number type t: a variable or a member of one.
+leaf :: (t: s64) -> string {
+    for try in 0..<12 {
+        v := random.choice(*r, variables);
+        if v.t == t { return v.name; }
+        if v.t == P && t == S64 { return fmt.sprint("%.a", v.name); }
+        if v.t == P && t == S32 { return fmt.sprint("%.b", v.name); }
+        if v.t == P && t == F64 { return fmt.sprint("%.c", v.name); }
+        if v.t == Q && t == F32 { return fmt.sprint("%.%", v.name, pick("x", "y")); }
+        if v.t == R && t == S64 { return fmt.sprint("%.%", v.name, pick("n", "p.a")); }
+        if v.t == R && t == F64 { return fmt.sprint("%.p.c", v.name); }
+        if v.t == R && t == F32 { return fmt.sprint("%.q.%", v.name, pick("x", "y")); }
+    }
+    if t == S64 && chance(30) { return pick("total", "whole.n", "whole.p.a"); }
+    if t == F64 && chance(30) { return pick("scale", "whole.p.c"); }
+    return constant(t);
+}
+
+// A value of number type t that is no constant: the compiler computes with
+// constants itself, and gives an error for a result that does not fit.
+named :: (t: s64, value: string) -> string {
+    for c in value { if c >= #char "a" && c <= #char "z" { return value; } }
+    return fmt.sprint("one_%", type_name(t));
+}
+
+// A value of number type t from one of another type. A float is made small
+// first: a large one has no integer.
+convert :: (t: s64, depth: s64) -> string {
+    from := below(NUMBERS);
+    if from == F64 || from == F32 {
+        if t == F64 || t == F32 { return fmt.sprint("cast(%) (%)", type_name(t), named(from, expression(from, depth))); }
+        return fmt.sprint("cast(%) small(cast(f64) (%))", type_name(t), named(from, expression(from, depth)));
+    }
+    return fmt.sprint("cast(%) (%)", type_name(t), named(from, expression(from, depth)));
+}
+
+// An index for an array of 32 elements.
+index :: (depth: s64) -> string {
+    if chance(35) { return fmt.sprint("(% * % + %) & 31", named(S64, leaf(S64)), pick("4", "8", leaf(S64)), leaf(S64)); }
+    return fmt.sprint("(%) & 31", expression(S64, depth));
+}
+
+expression :: (t: s64, depth: s64) -> string {
+    if t >= NUMBERS { return struct_value(t, depth); }
+    if depth <= 0 || chance(15) {
+        if chance(25) { return constant(t); }
+        return leaf(t);
+    }
+    k := below(20);
+    d := depth - 1;
+    if k == 0 { return convert(t, d); }
+    if k < 3 { return call(t, d); }
+    if k < 6 { return element(t, d); }
+    if t == F64 || t == F32 {
+        if k == 6 { return fmt.sprint("(-(%))", expression(t, d)); }
+        if k == 7 && t == F64 { return fmt.sprint("math.sqrt(%)", expression(t, d)); }
+        return fmt.sprint("(% % %)", named(t, expression(t, d)), pick("+", "-", "*", "+", "*", "/"), expression(t, d));
+    }
+    if k == 6 { return fmt.sprint("(% % %)", named(t, expression(t, d)), pick("/", "%"), pick("2", "3", "7", "8", "10", "100")); }
+    if k == 7 { return fmt.sprint("(% % ((%) | 1))", named(t, expression(t, d)), pick("/", "%"), expression(t, d)); }
+    if k == 8 { return fmt.sprint("(% % %)", named(t, expression(t, d)), pick("<<", ">>"), 1 + below(7)); }
+    if k == 9 { return fmt.sprint("(% % ((%) & 7))", named(t, expression(t, d)), pick("<<", ">>"), expression(t, d)); }
+    if k == 10 && t == U32 {
+        v := named(U32, leaf(U32));
+        n := 1 + below(31);
+        return fmt.sprint("((% >> %) | (% << %))", v, n, v, 32 - n);
+    }
+    if k == 11 { return fmt.sprint("(~(% | %))", named(t, leaf(t)), expression(t, d)); }
+    return fmt.sprint("(% % %)", named(t, expression(t, d)), pick("+", "-", "*", "+", "+", "&", "|", "^"), expression(t, d));
+}
+
+// An element of an array, a slice or a global array.
+element :: (t: s64, depth: s64) -> string {
+    i := index(depth);
+    if t == S64 { return fmt.sprint("%[%]", pick("longs", "x"), i); }
+    if t == F64 { return fmt.sprint("%[%]", pick("reals", "y"), i); }
+    if t == U8 { return fmt.sprint("bytes[%]", i); }
+    if t == F32 { return fmt.sprint("pairs[%].%", i, pick("x", "y")); }
+    return expression(t, depth);
+}
+
+struct_value :: (t: s64, depth: s64) -> string {
+    for try in 0..<4 {
+        v := random.choice(*r, variables);
+        if v.t == t && chance(60) { return v.name; }
+        if v.t == R && t == P { return fmt.sprint("%.p", v.name); }
+        if v.t == R && t == Q { return fmt.sprint("%.q", v.name); }
+    }
+    if depth > 0 && chance(40) { return call(t, depth - 1); }
+    d := depth - 1;
+    if t == Q && chance(25) { return fmt.sprint("pairs[%]", index(0)); }
+    if t == P { return fmt.sprint("P{%, %, %}", expression(S64, d), expression(S32, d), expression(F64, d)); }
+    if t == Q { return fmt.sprint("Q{%, %}", expression(F32, d), expression(F32, d)); }
+    return fmt.sprint("R{%, %, %}", struct_value(P, d), expression(S64, d), struct_value(Q, d));
+}
+
+// A call of a small procedure that gives a t, or another value when there is none.
+call :: (t: s64, depth: s64) -> string {
+    for try in 0..<10 {
+        if usable == 0 { break; }
+        h := helpers[below(usable)];
+        if h.gives != t { continue; }
+        return call_of(h, depth);
+    }
+    if t >= NUMBERS {
+        if t == P { return "whole.p"; }
+        if t == Q { return "whole.q"; }
+        return "whole";
+    }
+    return leaf(t);
+}
+
+call_of :: (h: Helper, depth: s64) -> string {
+    c: str.Builder;
+    str.append(*c, h.name);
+    str.append(*c, "(");
+    for k in 0..<h.count {
+        if k > 0 { str.append(*c, ", "); }
+        t := h.takes[k];
+        if t == SLICE {
+            str.append(*c, pick("x", "longs[0..<32]"));
+        } else if t >= POINTER {
+            str.append(*c, pointer_to(t - POINTER));
+        } else {
+            str.append(*c, expression(t, depth));
+        }
+    }
+    str.append(*c, ")");
+    return str.to_string(*c);
+}
+
+// The address of a variable of type t that may change, or of a global.
+pointer_to :: (t: s64) -> string {
+    for try in 0..<8 {
+        v := random.choice(*r, variables);
+        if v.t == t && !v.fixed { return fmt.sprint("*%", v.name); }
+    }
+    if t == S64 { return pick("*total", "*whole.n", "*longs[5]"); }
+    if t == F64 { return pick("*scale", "*whole.p.c"); }
+    if t == P { return "*whole.p"; }
+    return "*whole";
+}
+
+condition :: (depth: s64) -> string {
+    if depth > 0 && chance(30) { return fmt.sprint("(%) % (%)", condition(depth - 1), pick("&&", "||"), condition(depth - 1)); }
+    t := below(NUMBERS);
+    return fmt.sprint("% % %", expression(t, 1), pick("<", "<=", ">", ">=", "==", "!="), expression(t, 1));
+}
+
+// --- Statements ---
+
+block :: (depth: s64, count: s64) {
+    n := variables.count;
+    out(" {\n");
+    for i in 0..<count { statement(depth); }
+    out("}\n");
+    variables.count = n;
+}
+
+declare :: (t: s64) {
+    name := new_name();
+    out(fmt.sprint("%: % = %;\n", name, type_name(t), expression(t, 2)));
+    array_add(*variables, Variable{name, t, false});
+}
+
+// Changes a variable or a member of one.
+assign :: () {
+    v := random.choice(*r, variables);
+    if v.fixed { return; }
+    if v.t >= NUMBERS {
+        if chance(40) { out(fmt.sprint("% = %;\n", v.name, expression(v.t, 2))); return; }
+        if v.t == P { out(fmt.sprint("%.% = %;\n", v.name, "a", expression(S64, 2))); }
+        if v.t == P && chance(50) { out(fmt.sprint("%.c = %;\n", v.name, expression(F64, 1))); }
+        if v.t == Q { out(fmt.sprint("%.% = %;\n", v.name, pick("x", "y"), expression(F32, 2))); }
+        if v.t == R { out(fmt.sprint("%.%;\n", v.name, pick(fmt.sprint("n += %", expression(S64, 1)), fmt.sprint("p = %", struct_value(P, 1)), "q.x += 1.0"))); }
+        return;
+    }
+    out(fmt.sprint("% % %;\n", v.name, pick("=", "=", "+=", "-=", "*="), expression(v.t, 2)));
+}
+
+// Two variables of one type change places.
+swap :: () {
+    v := random.choice(*r, variables);
+    w := random.choice(*r, variables);
+    if v.fixed || w.fixed || v.t != w.t { return; }
+    name := new_name();
+    out(fmt.sprint("% := %;\n% = %;\n% = %;\n", name, v.name, v.name, w.name, w.name, name));
+}
+
+loop :: (depth: s64) {
+    n := variables.count;
+    name := new_name();
+    loops += 1;
+    k := below(4);
+    if k == 0 {
+        out(fmt.sprint("% := %;\nwhile % {\nif tick() { break; }\n", name, below(4), fmt.sprint("% < %", name, pick("9", "17", fmt.sprint("(%) & 15", leaf(S64))))));
+        array_add(*variables, Variable{name, S64, true});
+        for i in 0..below(4) { statement(depth - 1); }
+        out(fmt.sprint("% += %;\n}\n", name, 1 + below(3)));
+    } else if k == 1 {
+        out(fmt.sprint("for %, % in % {\nif tick() { break; }\n", name, fmt.sprint("%i", name), "x"));
+        array_add(*variables, Variable{name, S64, true});
+        array_add(*variables, Variable{fmt.sprint("%i", name), S64, true});
+        for i in 0..below(4) { statement(depth - 1); }
+        out("}\n");
+    } else {
+        back := "";
+        if chance(25) { back = "<"; }
+        out(fmt.sprint("for % % in %..<% {\nif tick() { break; }\n", back, name, below(3), pick("6", "12", "32", "n", fmt.sprint("((%) & 15)", leaf(S64)))));
+        array_add(*variables, Variable{name, S64, true});
+        if chance(50) { out(fmt.sprint("%[(% * n + %) & 31] %= %;\n", "longs", leaf(S64), name, pick("+", "-", ""), expression(S64, 1))); }
+        if chance(40) { out(fmt.sprint("reals[(% * n + %) & 31] += % * y[(% * 4 + %) & 31];\n", leaf(S64), name, leaf(F64), leaf(S64), name)); }
+        for i in 0..below(4) { statement(depth - 1); }
+        out("}\n");
+    }
+    loops -= 1;
+    variables.count = n;
+}
+
+leave :: () {
+    if loops > 0 && chance(60) { out(fmt.sprint("if % { % }\n", condition(1), pick("break;", "continue;"))); return; }
+    out(fmt.sprint("if % { ", condition(1)));
+    give();
+    out(" }\n");
+}
+
+// A return statement.
+give :: () {
+    if result == TWO { out(fmt.sprint("return %, %;", expression(S64, 2), expression(F64, 2))); return; }
+    out(fmt.sprint("return %;", expression(result, 2)));
+}
+
+statement :: (depth: s64) {
+    k := below(24);
+    if k < 5 { declare(below(TYPES)); return; }
+    if k < 11 { assign(); return; }
+    if k == 11 { swap(); return; }
+    if k < 14 {
+        t := random.choice(*r, longs_or_reals);
+        if t == S64 { out(fmt.sprint("longs[%] = %;\n", index(1), expression(S64, 2))); } else { out(fmt.sprint("reals[%] = %;\n", index(1), expression(F64, 2))); }
+        return;
+    }
+    if k == 14 { out(fmt.sprint("%;\n", pick(fmt.sprint("total += %", expression(S64, 1)), fmt.sprint("whole.p = %", struct_value(P, 1)), fmt.sprint("scale = %", expression(F64, 1))))); return; }
+    if k == 15 { leave(); return; }
+    if k == 16 && usable > 0 {
+        h := helpers[below(usable)];
+        if h.gives != TWO { return; }
+        name := new_name();
+        out(fmt.sprint("%, %f := %;\n", name, name, call_of(h, 1)));
+        array_add(*variables, Variable{name, S64, false});
+        array_add(*variables, Variable{fmt.sprint("%f", name), F64, false});
+        return;
+    }
+    if k == 17 && depth > 0 { choose(depth); return; }
+    if depth <= 0 { assign(); return; }
+    if k < 21 {
+        out(fmt.sprint("if %", condition(1)));
+        block(depth - 1, 1 + below(3));
+        if chance(50) {
+            out("else");
+            block(depth - 1, 1 + below(3));
+        }
+        return;
+    }
+    loop(depth);
+}
+
+longs_or_reals: [2]s64;
+
+// A switch with a few cases.
+choose :: (depth: s64) {
+    out(fmt.sprint("switch (%) & 3 {\n", named(S64, expression(S64, 1))));
+    for i in 0..<3 {
+        n := variables.count;
+        out(fmt.sprint("case %:\n", i));
+        for k in 0..below(2) { statement(depth - 1); }
+        variables.count = n;
+    }
+    out("case:\ntotal += 1;\n}\n");
+}
+
+// --- Procedures ---
+
+// A small procedure: a few statements, or only a return.
+helper :: (n: s64) {
+    h: Helper;
+    h.name = fmt.sprint("h%", n);
+    h.count = 1 + below(5);
+    h.gives = below(TYPES);
+    if chance(12) { h.gives = TWO; }
+    variables.count = 0;
+    out(fmt.sprint("% :: (", h.name));
+    for k in 0..<h.count {
+        h.takes[k] = below(TYPES);
+        if chance(25) { h.takes[k] = POINTER + random.choice(*r, pointed); }
+        if k == h.count - 1 { h.takes[k] = S64; }
+        name := fmt.sprint("a%", k);
+        if k > 0 { out(", "); }
+        t := h.takes[k];
+        if t >= POINTER {
+            out(fmt.sprint("%: *%", name, type_name(t - POINTER)));
+            array_add(*variables, Variable{fmt.sprint("%.*", name), t - POINTER, false});
+        } else {
+            out(fmt.sprint("%: %", name, type_name(t)));
+            array_add(*variables, Variable{name, t, true});
+        }
+    }
+    given := "s64, f64";
+    if h.gives != TWO { given = type_name(h.gives); }
+    out(fmt.sprint(") -> % #wrap {\n", given));
+    result = h.gives;
+    usable = helpers.count;
+    // The names that expressions use for slices.
+    out("x := longs[0..<32];\ny := reals[0..<32];\n");
+    if chance(20) { out("defer total += 3;\n"); }
+    if chance(60) { for i in 0..<below(3) { statement(0); } }
+    if chance(30) { leave(); }
+    give();
+    out("\n}\n");
+    array_add(*helpers, h);
+}
+
+procedure :: (n: s64) {
+    out(fmt.sprint("p% :: (a: s64, c: f64, n: s64, x: []s64, y: []f64, q: P) -> s64 #wrap {\n", n));
+    variables.count = 0;
+    array_add(*variables, Variable{"a", S64, true});
+    array_add(*variables, Variable{"c", F64, true});
+    array_add(*variables, Variable{"n", S64, true});
+    array_add(*variables, Variable{"q", P, true});
+    result = S64;
+    usable = helpers.count;
+    first := variables.count;
+    count := 6 + below(14);
+    if n % 3 == 0 { count += 14; }
+    for i in 0..<count { declare(random.choice(*r, kinds)); }
+    last := variables.count;
+    for i in 0..2 + below(4) { statement(3); }
+    out("sum := 0;\n");
+    for v in variables[first..<last] { sum_of(v); }
+    out("return sum;\n}\n");
+}
+
+kinds: [12]s64;     // the types of the variables at the start of a procedure
+pointed: [5]s64;
+
+// Adds all numbers of variable v to sum.
+sum_of :: (v: Variable) {
+    if v.t == F64 || v.t == F32 { out(fmt.sprint("sum = mix(sum, bits(cast(f64) %));\n", v.name)); return; }
+    if v.t < NUMBERS { out(fmt.sprint("sum = mix(sum, cast(s64) %);\n", v.name)); return; }
+    if v.t == P { out(fmt.sprint("sum = mix(sum, % + cast(s64) % + bits(%));\n", fmt.sprint("%.a", v.name), fmt.sprint("%.b", v.name), fmt.sprint("%.c", v.name))); return; }
+    if v.t == Q { out(fmt.sprint("sum = mix(sum, bits(cast(f64) %.x) + bits(cast(f64) %.y));\n", v.name, v.name)); return; }
+    out(fmt.sprint("sum = mix(sum, %.p.a + %.n + bits(cast(f64) %.q.y));\n", v.name, v.name, v.name));
+}
+
+HEAD :: #string END
+math :: #import "std/math";
+P :: struct { a: s64; b: s32; c: f64; }
+Q :: struct { x: f32; y: f32; }
+R :: struct { p: P; n: s64; q: Q; }
+ticks := 0;
+total := 0;
+scale := 1.5;
+whole: R;
+one_s64 := 1;
+one_s32: s32 = 1;
+one_u8: u8 = 1;
+one_u32: u32 = 1;
+one_f64 := 1.0;
+one_f32: f32 = 1.0;
+longs: [32]s64;
+reals: [32]f64;
+bytes: [32]u8;
+pairs: [32]Q;
+tick :: () -> bool { ticks += 1; return ticks > 3000; }
+mix :: (a: s64, b: s64) -> s64 #wrap { return a * 31 + b; }
+// The bits of a float; those of a NaN can differ.
+bits :: (a: f64) -> s64 { v := a; if v != v { return 77; } return (cast(*s64) *v).*; }
+// A number that every integer type can be made of.
+small :: (a: f64) -> f64 { if a > 0.0 && a < 200.0 { return a; } return 1.0; }
+start :: () #wrap {
+    ticks = 0;
+    total = 5;
+    scale = 1.5;
+    whole = R{P{1, 2, 3.0}, 4, Q{5.0, 6.0}};
+    for i in 0..<32 {
+        longs[i] = i * 77 - 300;
+        reals[i] = cast(f64) i * 0.75 - 4.0;
+        bytes[i] = cast(u8) (i * 9);
+        pairs[i] = Q{cast(f32) i, 0.5};
+    }
+}
+all :: () -> s64 #wrap {
+    sum := total + bits(scale) + whole.p.a + whole.n + bits(whole.p.c) + bits(cast(f64) whole.q.x);
+    for v in longs { sum = mix(sum, v); }
+    for v in reals { sum = mix(sum, bits(v)); }
+    return sum;
+}
+END;
+
+program :: (seed: s64) -> string {
+    random.set_seed(*r, seed);
+    b = str.Builder{};
+    made = 0;
+    loops = 0;
+    helpers.count = 0;
+    out(HEAD);
+    for n in 0..<HELPERS { helper(n); }
+    for n in 0..<PROCEDURES { procedure(n); }
+    out("main :: () -> s64 {\n");
+    for n in 0..<PROCEDURES {
+        for k in 0..<3 {
+            out(fmt.sprint("start();\nprint(\"% % \", p%(%, %, ", n, k, n, pick("0", "1", "7", "(-3)", "100"), pick("0.0", "1.5", "(-2.25)")));
+            out(fmt.sprint("%, longs[0..<32], reals[0..<32], P{%, 5, 0.5}));\nprint(\"%%\\n\", all());\n", pick("0", "4", "8", "13"), below(50)));
+        }
+    }
+    out("return 0;\n}\n");
+    return str.to_string(*b);
+}
+
+// --- Runs ---
+
+STEPS :: 2;             // the steps of src/joyc/opt.joy
+
+step_name :: (k: s64) -> string {
+    if k == 0 { return "checks"; }
+    return "inline";
+}
+
+// The options of build k, of 2 + STEPS.
+way :: (k: s64) -> [..]string {
+    if k == 0 { return kit.words("--no-debug", "--no-opt", "checks"); }
+    if k == 1 { return kit.words("--optimize", "--verify"); }
+    return kit.words("--optimize", "--verify", "--no-opt", step_name(k - 2));
+}
+
+// The number of the first line in which two texts differ.
+first_difference :: (a: string, c: string) -> s64 {
+    x := kit.lines(a);
+    y := kit.lines(c);
+    i := 0;
+    while i < x.count && i < y.count && str.equal(x[i], y[i]) { i += 1; }
+    return i + 1;
+}
+
+main :: () -> s64 {
+    root := kit.root();
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(root, "build", "joyc", kit.exe_name("joyc"))));
+    count := kit.int_option(*o, "--count", 2);
+    seed := kit.int_option(*o, "--seed", 1);
+    system := kit.target_option(*o);
+    kit.rest(*o);
+    longs_or_reals[0] = S64;
+    longs_or_reals[1] = F64;
+    for k in 0..<TYPES { kinds[k] = k; }
+    kinds[9] = S64;
+    kinds[10] = F64;
+    kinds[11] = F64;
+    pointed[0] = S64;
+    pointed[1] = F64;
+    pointed[2] = P;
+    pointed[3] = R;
+    pointed[4] = S64;
+    work := kit.path(root, "tests", "work", fmt.sprint("check_steps%", kit.target_suffix(system)));
+    kit.remove_tree(work);
+
+    ways := 2 + STEPS;
+    builds: [..]os.Command;
+    runs: [..]os.Command;
+    for i in 0..<count {
+        folder := kit.path(work, fmt.sprint("s%", seed + i));
+        kit.make_dirs(folder);
+        source := kit.path(folder, "p.joy");
+        kit.write(source, program(seed + i));
+        for k in 0..<ways {
+            exe := kit.path(folder, kit.exe_name(fmt.sprint("k%", k)));
+            w := kit.words(joyc, "build", "--no-trace", "--target", kit.target_name(system), "-o", exe);
+            for option in way(k) { array_add(*w, option); }
+            array_add(*w, source);
+            array_add(*builds, os.Command{words = w, timeout_ms = 60000});
+            array_add(*runs, os.Command{words = kit.program(exe, system), timeout_ms = 60000});
+        }
+        array_add(*runs, os.Command{words = kit.words(joyc, "run", source), timeout_ms = 60000});
+    }
+    failed := 0;
+    for one, i in os.run_processes(builds) {
+        if one.exit_code == 0 { continue; }
+        failed += 1;
+        print("FAIL % does not build with %: %\n", builds[i].words[builds[i].words.count - 1], kit.join(way(i % ways), " "), one.errors[0..<smaller(one.errors.count, 600)]);
+    }
+    if failed > 0 { return 1; }
+    results := os.run_processes(runs);
+    for one, i in results {
+        k := i % (ways + 1);
+        want := results[i - k];
+        if one.exit_code == want.exit_code && str.equal(one.output, want.output) && one.exit_code == 0 { continue; }
+        failed += 1;
+        what := "joy run";
+        if k < ways { what = kit.join(way(k), " "); }
+        print("FAIL program % with %: exit %, not %, and line % differs\n%\n", seed + i / (ways + 1), what, one.exit_code, want.exit_code,
+            first_difference(one.output, want.output), one.errors[0..<smaller(one.errors.count, 300)]);
+        kit.write(kit.path(work, fmt.sprint("s%", seed + i / (ways + 1)), fmt.sprint("k%.txt", k)), one.output);
+        kit.write(kit.path(work, fmt.sprint("s%", seed + i / (ways + 1)), "k0.txt"), want.output);
+    }
+    print("check_steps: % random programs in % ways, % failed\n", count, ways + 1, failed);
+    if failed > 0 { return 1; }
+    return 0;
+}
+
+smaller :: (a: s64, c: s64) -> s64 { if a < c { return a; } return c; }

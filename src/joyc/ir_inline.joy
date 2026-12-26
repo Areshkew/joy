@@ -1,0 +1,176 @@
+// ir_inline.joy: joyc's IR builder, a call of a small procedure in an
+// optimizing build (opt.joy). The body of the procedure is built in place of
+// the call:
+//
+// - its parameters are new variables with the values of the arguments, or
+//   the copies of aggregates that the call would pass;
+// - a return sets the variable or the frame object of the result, and goes to
+//   the code behind the call;
+// - the context is that of the caller, as a call passes it on.
+//
+// The syntax tree of the procedure is walked again for each call, so nothing
+// of another procedure's IR has to be kept, and each thread can do it alone.
+//
+// Code that is put in place has no line records of its own: in a stack trace
+// it is a part of the caller, at the line of the call. The place that a failed
+// check names is that of the check.
+
+IR_INLINE_SIZE :: 16;       // the most nodes that the body of a small procedure has
+IR_INLINE_LOOP :: 40;       // the same for a call in a loop
+IR_INLINE_DEPTH :: 6;       // calls in place inside calls in place
+IR_INLINE_ROOM :: 20000;    // no more calls in place when a procedure has so many instructions
+
+// What the builder knows of the procedure that it is in, kept while it builds
+// another one in place of a call.
+IrHere :: struct {
+    proc: u32;
+    hidden: u32;
+    ctx: u32;
+    target: u32;
+    no_bounds: s64;
+    wrap: s64;
+    defer_base: s64;
+    result: u32;
+    done: u32;
+    last: u32;
+}
+
+// Is a call of procedure d, of type pt, built in place?
+ir_inline_wanted :: (d: u32, pt: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    if !opt_step(OPT_INLINE) || ir_ct_mode || ir_run_mode || ty_table[pt].c_abi { return false; }
+    if ck_decls[d].kind != .PROC || d == ck_rt_type_info || ck_is_entry(d) { return false; }
+    if w.ir_inline_depth == IR_INLINE_DEPTH || w.ir_nins > IR_INLINE_ROOM || d == w.ir_proc { return false; }
+    for k in 0..<w.ir_inline_depth {
+        if w.ir_inline_in[k] == d { return false; }
+    }
+    most := IR_INLINE_SIZE;
+    if w.ir_loop_top > 0 { most = IR_INLINE_LOOP; }
+    return ir_inline_left(nodes[ck_decls[d].node].c, most) >= 0;
+}
+
+// left less the nodes of n and below it, or a number below 0 when there are
+// more. A loop is more than any number: its calls cost little next to it.
+ir_inline_left :: (n: u32, left: s64) -> s64 {
+    if n == 0 || left < 0 { return left; }
+    k := nodes[n].kind;
+    if k == .S_WHILE || k == .S_FOR || k == .S_WITH { return -1; }
+    if ck_flag(n, F_CK_CONST) { return left; }
+    if k == .NAME || k == .INT { return left - 1; }
+    rest := left;
+    if k != .S_BLOCK && k != .S_EXPR && k != .S_RETURN && k != .CAST { rest -= 1; }
+    if k == .FIELD || k == .DEREF || k == .CAST || k == .NAMED || k == .S_VAR || k == .S_EXPR || k == .S_DEFER || k == .UNARY {
+        return ir_inline_left(nodes[n].a, rest);
+    }
+    if k == .CALL { rest -= 2; }
+    rest = ir_inline_list_left(nodes[n].a, rest);
+    if k == .LITERAL || k == .S_RETURN || k == .S_BLOCK || k == .VARARGS { return rest; }
+    rest = ir_inline_list_left(nodes[n].b, rest);
+    if k == .SLICING || k == .S_IF { return ir_inline_left(nodes[n].c, rest); }
+    return rest;
+}
+
+// The same for the list that starts with n.
+ir_inline_list_left :: (n: u32, left: s64) -> s64 {
+    rest := left;
+    x := n;
+    while x != 0 && rest >= 0 {
+        rest = ir_inline_left(x, rest);
+        x = nodes[x].next;
+    }
+    return rest;
+}
+
+// Builds call e of procedure d, of type pt, in place. The result is that of
+// ir_call.
+ir_inline_call :: (e: u32, d: u32, pt: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    rt := ty_table[pt].ret;
+    base := w.ir_nstk;
+    ir_call_push_args(e, pt, true);
+    here := IrHere{w.ir_proc, w.ir_hidden, w.ir_ctx, w.ir_target, w.ir_no_bounds, w.ir_wrap, w.ir_defer_base,
+                   w.ir_inline_result, w.ir_inline_done, w.ir_inline_last};
+    w.ir_hidden = 0;
+    w.ir_inline_result = 0;
+    if rt != 0 && is_aggregate(rt) { w.ir_hidden = ir_temp(rt); } else if rt != 0 { w.ir_inline_result = ir_new_var(ir_ty_of(rt)) + 1; }
+    n := ck_decls[d].node;
+    body := nodes[n].c;
+    w.ir_inline_in[w.ir_inline_depth] = here.proc;
+    w.ir_inline_depth += 1;
+    w.ir_proc = d;
+    w.ir_no_bounds = 0;
+    w.ir_wrap = 0;
+    w.ir_defer_base = w.ir_ndefers;
+    w.ir_inline_done = 0;
+    w.ir_inline_last = nodes[body].a;
+    while w.ir_inline_last != 0 && nodes[w.ir_inline_last].next != 0 { w.ir_inline_last = nodes[w.ir_inline_last].next; }
+    mark := w.ir_nstk;
+    ir_scan(body);
+    if w.ir_known { ir_note_end(mark); }
+    ir_inline_params(n, base);
+    w.ir_nstk = base;
+    ir_block(body);
+    if w.ir_inline_done != 0 {
+        if w.ir_cur != 0 { ir_jump(w.ir_inline_done); }
+        ir_enter_sealed(w.ir_inline_done);
+    }
+    v := w.ir_hidden;
+    if w.ir_inline_result != 0 { v = ir_get(w.ir_inline_result - 1); }
+    w.ir_inline_depth -= 1;
+    w.ir_proc = here.proc;
+    w.ir_hidden = here.hidden;
+    w.ir_ctx = here.ctx;
+    w.ir_target = here.target;
+    w.ir_no_bounds = here.no_bounds;
+    w.ir_wrap = here.wrap;
+    w.ir_defer_base = here.defer_base;
+    w.ir_inline_result = here.result;
+    w.ir_inline_done = here.done;
+    w.ir_inline_last = here.last;
+    return v;
+}
+
+// Gives each parameter of procedure node n its variable or frame object, with
+// the arguments on ir_stk from base up: values, and addresses of copies.
+ir_inline_params :: (n: u32, base: s64) {
+    w := cast(*Work) context.user_data;
+    i := base;
+    p := nodes[n].a;
+    while p != 0 {
+        if !ck_flag(p, F_CT_PARAM) {
+            d := node_ref[p];
+            t := ck_decls[d].ty;
+            v := w.ir_stk[i];
+            i += 1;
+            if is_aggregate(t) {
+                w.ir_decl_mem[d] = w.ir_decl_mem[d] | IR_IN_MEMORY;
+                w.ir_decl_val[d] = v;
+            } else if (w.ir_decl_mem[d] & IR_IN_MEMORY) != 0 {
+                w.ir_decl_val[d] = ir_temp(t);
+                ir_store(w.ir_decl_val[d], v);
+            } else {
+                w.ir_decl_val[d] = ir_new_var(ir_ty_of(t));
+                ir_set(w.ir_decl_val[d], v);
+            }
+        }
+        p = nodes[p].next;
+    }
+}
+
+// The end of return statement s of the procedure being built, whose result is
+// v or in ir_hidden. In a call in place, the last statement of the body goes
+// on with the code behind the call, and any other jumps there.
+ir_leave :: (s: u32, v: u32) {
+    w := cast(*Work) context.user_data;
+    if w.ir_inline_depth == 0 {
+        ir_return(v);
+        return;
+    }
+    if w.ir_inline_result != 0 { ir_set(w.ir_inline_result - 1, v); }
+    if s == w.ir_inline_last {
+        w.ir_ndefers = w.ir_defer_base;
+        return;
+    }
+    if w.ir_inline_done == 0 { w.ir_inline_done = ir_new_block(); }
+    ir_jump(w.ir_inline_done);
+}

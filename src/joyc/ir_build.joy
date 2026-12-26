@@ -1191,6 +1191,7 @@ ir_call :: (e: u32) -> u32 {
     if direct != 0 {
         v, done := ir_call_here(e, direct, pt);
         if done { return v; }
+        if ir_inline_wanted(direct, pt) { return ir_inline_call(e, direct, pt); }
     }
     fv: u32 = 0;
     if direct == 0 { fv = ir_expr(callee); }
@@ -1204,7 +1205,7 @@ ir_call :: (e: u32) -> u32 {
         res = ir_temp(rt);
         ir_stk_push(res);
     }
-    ir_call_push_args(e, pt);
+    ir_call_push_args(e, pt, false);
     if unix_c { ir_c_args(base, pt, direct != 0 && ck_c_varargs(direct)); }
     if mode == IR_RET_PAIR {
         res = ir_c_temp(rt);
@@ -1237,8 +1238,9 @@ ir_call :: (e: u32) -> u32 {
 
 // The argument values of call e of procedure type pt onto ir_stk, in
 // parameter order, then the C varargs. An aggregate for a procedure of
-// ir_unix_c is one value, for ir_c_args or a64_c_args.
-ir_call_push_args :: (e: u32, pt: u32) {
+// ir_unix_c is one value, for ir_c_args or a64_c_args. in_place is for
+// ir_inline_call: each aggregate is the address of a copy.
+ir_call_push_args :: (e: u32, pt: u32, in_place: bool) {
     unix_c := ir_unix_c(pt);
     if ir_args_in_order(e) {
         f := ty_table[pt].fields;
@@ -1247,12 +1249,12 @@ ir_call_push_args :: (e: u32, pt: u32) {
             // An argument for a compile-time parameter makes no code.
             while arg != 0 && ck_flag(arg, F_CK_CTARG) { arg = nodes[arg].next; }
             if arg == 0 || ck_flag(arg, F_CK_CVARARGS) { break; }
-            ir_stk_push(ir_call_arg(arg, ty_fields[f].ty, unix_c));
+            ir_stk_push(ir_call_arg(arg, ty_fields[f].ty, unix_c, in_place));
             f = ty_fields[f].next;
             arg = nodes[arg].next;
         }
     } else {
-        ir_call_args_written(e, pt);
+        ir_call_args_written(e, pt, in_place);
     }
     // C varargs are the last argument (ck_c_varargs_args).
     last := nodes[e].b;
@@ -1270,7 +1272,7 @@ ir_c_varargs :: (x: u32) {
         t := node_type[a];
         v: u32 = 0;
         if is_aggregate(t) {
-            v = ir_call_arg(a, t, ir_unix_target());
+            v = ir_call_arg(a, t, ir_unix_target(), false);
         } else {
             v = ir_c_widen(ir_expr(a), t);
             if ty_table[t].kind == .FLOAT && ty_table[t].size == 4 { v = ir_emit(.FEXT, .F64, v, 0, 0); }
@@ -1294,7 +1296,7 @@ ir_c_widen :: (v: u32, t: u32) -> u32 {
 // aggregate, or the address of a copy for a larger one. With unix_c, a
 // copy with aux IR_AUX_C for each aggregate, and a value of less than 32
 // bits is widened: code that clang makes needs that.
-ir_call_arg :: (arg: u32, arg_ty: u32, unix_c: bool) -> u32 {
+ir_call_arg :: (arg: u32, arg_ty: u32, unix_c: bool, in_place: bool) -> u32 {
     w := cast(*Work) context.user_data;
     if !is_aggregate(arg_ty) {
         if unix_c { return ir_c_widen(ir_expr(arg), arg_ty); }
@@ -1307,14 +1309,14 @@ ir_call_arg :: (arg: u32, arg_ty: u32, unix_c: bool) -> u32 {
         w.ir_ins[whole].c = arg_ty;
         return whole;
     }
-    if ir_in_reg(arg_ty) {
+    if ir_in_reg(arg_ty) && !in_place {
         p := ir_agg(arg);
         return ir_load(ir_int_ty(ty_table[arg_ty].size), p);
     }
     // The ABI wants the caller's copy 16-byte aligned (cg_find_private uses
     // the aux).
     copy: u32 = 0;
-    if ty_table[arg_ty].align > 16 {
+    if ty_table[arg_ty].align > 16 || in_place {
         copy = ir_temp(arg_ty);
     } else {
         copy = ir_emit_in(1, .ALLOC, .PTR, cast(u32) ty_table[arg_ty].size, 16, 0);
@@ -1362,7 +1364,7 @@ ir_args_in_order :: (e: u32) -> bool {
 // Pushes the arguments of call e (procedure type pt) in parameter order,
 // computed in written order: a slot per argument, then each argument in
 // turn, the one with the smallest key first.
-ir_call_args_written :: (e: u32, pt: u32) {
+ir_call_args_written :: (e: u32, pt: u32, in_place: bool) {
     w := cast(*Work) context.user_data;
     slots := w.ir_nstk;
     m := 0;
@@ -1396,20 +1398,26 @@ ir_call_args_written :: (e: u32, pt: u32) {
             }
             a = nodes[a].next;
         }
-        v := ir_call_arg(best_arg, best_ty, ir_unix_c(pt));
+        v := ir_call_arg(best_arg, best_ty, ir_unix_c(pt), in_place);
         w.ir_stk[slots + best] = v;
     }
 }
 
 // --- Statements ---
 
+// The code of statement s starts here, for the line table (dbg.joy). A call in
+// place is at the line of the call (ir_inline.joy).
+ir_line :: (s: u32) {
+    w := cast(*Work) context.user_data;
+    if w.ir_cur != 0 && w.ir_inline_depth == 0 { ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0); }
+}
+
 // Builds statement s: a line instruction, then the code for its kind.
 // break and continue run the deferred statements first.
 ir_stmt :: (s: u32) {
     w := cast(*Work) context.user_data;
     k := nodes[s].kind;
-    // Where the statement's code starts, for the line table (dbg.joy).
-    if w.ir_cur != 0 && k != .S_BLOCK { ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0); }
+    if k != .S_BLOCK { ir_line(s); }
     if k == .S_VAR { ir_var_stmt(s); }
     else if k == .S_ASSIGN { ir_assign(s); }
     else if k == .S_MULTI { ir_multi(s); }
@@ -1635,7 +1643,7 @@ ir_while :: (s: u32) {
     head := ir_new_block();
     ir_jump(head);
     ir_enter_head(head);
-    ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
+    ir_line(s);     // each pass starts at the loop's line
     body := ir_new_block();
     done := ir_new_block();
     ir_cond(nodes[s].a, body, done);
@@ -1669,7 +1677,7 @@ ir_for_range :: (s: u32) {
     head := ir_new_block();
     ir_jump(head);
     ir_enter_head(head);
-    ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
+    ir_line(s);     // each pass starts at the loop's line
     c := ir_read(counter, head);
     o := IrOp.LTU;
     if inclusive {
@@ -1722,7 +1730,7 @@ ir_for_range_back :: (s: u32) {
     head := ir_new_block();
     ir_jump(head);
     ir_enter_head(head);
-    ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
+    ir_line(s);     // each pass starts at the loop's line
     c := ir_read(counter, head);
     o := IrOp.GTU;
     if inclusive {
@@ -1791,7 +1799,7 @@ ir_for_each :: (s: u32) {
     head := ir_new_block();
     ir_jump(head);
     ir_enter_head(head);
-    ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
+    ir_line(s);     // each pass starts at the loop's line
     i := ir_read(index, head);
     body := ir_new_block();
     done := ir_new_block();
@@ -1861,7 +1869,7 @@ ir_for_own :: (s: u32) {
     head := ir_new_block();
     ir_jump(head);
     ir_enter_head(head);
-    ir_emit(.LINE, .NONE, cast(u32) ck_tok(s), 0, 0);    // each pass starts at the loop's line
+    ir_line(s);     // each pass starts at the loop's line
     w.ir_target = state;
     r := ir_call(call);
     body := ir_new_block();
@@ -1913,6 +1921,7 @@ ir_return_stmt :: (s: u32) {
     pt := ck_decls[w.ir_proc].ty;
     rt := ty_table[pt].ret;
     mode := ir_ret_mode(pt);
+    if w.ir_inline_depth > 0 && mode == IR_RET_REG { mode = IR_RET_HIDDEN; }
     v: u32 = 0;
     place: u32 = 0;     // the address of an aggregate returned in a register
     if mode == IR_RET_VAL {
@@ -1945,8 +1954,8 @@ ir_return_stmt :: (s: u32) {
         if place == 0 { place = v; }
         ir_frame_check(s, rt, place);
     }
-    ir_run_defers(0);
-    ir_return(v);
+    ir_run_defers(w.ir_defer_base);
+    ir_leave(s, v);
 }
 
 // Are bounds checks made here: not in #no_bounds_check, and not turned off
@@ -2086,7 +2095,7 @@ ir_build_proc :: (n: u32) {
     w.ir_no_bounds = 0;
     ir_known_begin();
     ir_scan(nodes[n].c);
-    if w.ir_known { ir_note_end(); }
+    if w.ir_known { ir_note_end(0); }
     w.ir_hidden = 0;
     index: u32 = 0;
     if ty_table[pt].c_abi {

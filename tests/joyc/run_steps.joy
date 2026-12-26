@@ -1,0 +1,146 @@
+// run_steps: a program does the same with and without the steps of an
+// optimizing build (docs/language/spec.md, 31.17).
+//
+// It builds each program of tests/joy2, tests/joy1, tests/joy0 and
+// tests/bench/run that a test runs
+//
+// - without debug checks and with no step: this is what the others are
+//   compared with;
+// - with --optimize, all steps;
+// - and with --each, also with each step off by itself.
+//
+// The exit code, the standard output and the standard error must be the same.
+// They have no stack traces: a call in place is not in one.
+//
+// Usage: joy run tests/joyc/run_steps.joy [-- [--joyc <exe>] [--target <name>] [--each] [--jobs n] [name part ...]]
+// Work files go to tests/work/steps/, steps-linux/ and so on.
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+json :: #import "std/json";
+
+#load "../kit/joy2/tests.joy";
+
+STEPS :: 2;             // the steps of src/joyc/opt.joy
+
+Program :: struct {
+    path: string;
+    name: string;
+    folder: string;
+    input: string;
+}
+
+// What a run gave.
+Result :: struct {
+    code: s64;
+    out: string;
+    err: string;
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
+    jobs := kit.int_option(*o, "--jobs", kit.cpu_count());
+    each := kit.flag(*o, "--each");
+    system := kit.target_option(*o);
+    parts := kit.rest(*o);
+    work := kit.path(kit.root(), "tests", "work", fmt.sprint("steps%", kit.target_suffix(system)));
+    programs := find_programs(work, system, parts);
+    if programs.count == 0 {
+        print("run_steps: no program\n");
+        return 1;
+    }
+    ways: [..][..]string;
+    array_add(*ways, kit.words("--no-debug", "--no-opt", "checks"));
+    array_add(*ways, kit.words("--optimize", "--verify"));
+    if each {
+        for k in 0..<STEPS { array_add(*ways, kit.words("--optimize", "--verify", "--no-opt", step_name(k))); }
+    }
+    failed := 0;
+    want: []Result;
+    for way, i in ways {
+        got := results(joyc, programs, way, system, jobs);
+        if i == 0 {
+            want = got;
+            continue;
+        }
+        for p, k in programs {
+            if got[k].code == want[k].code && str.equal(got[k].out, want[k].out) && str.equal(got[k].err, want[k].err) { continue; }
+            failed += 1;
+            print("FAIL % with %:\n  exit % %%\n  not  % %%\n", p.name, kit.join(way, " "),
+                got[k].code, shown(got[k].out), shown(got[k].err), want[k].code, shown(want[k].out), shown(want[k].err));
+        }
+    }
+    print("run_steps: % programs in % ways, % failed\n", programs.count, ways.count, failed);
+    if failed > 0 { return 1; }
+    return 0;
+}
+
+step_name :: (k: s64) -> string {
+    if k == 0 { return "checks"; }
+    return "inline";
+}
+
+// A space and the start of text, in quotes.
+shown :: (text: string) -> string { return fmt.sprint(" %", j2_bytes_repr_prefix(text, 300)); }
+
+// The programs whose path has one of parts in it, or all.
+find_programs :: (work: string, system: kit.System, parts: []string) -> [..]Program {
+    folders: [..]string;
+    array_add(*folders, kit.path(kit.root(), "tests", "joy2"));
+    array_add(*folders, kit.path(kit.root(), "tests", "joy1"));
+    array_add(*folders, kit.path(kit.root(), "tests", "joy0"));
+    list: [..]Program;
+    for file in j2_find_tests(folders) {
+        head := j2_header(file);
+        if str.equal(head.kind, "error") || head.build_only || !j2_for_target(head, kit.target_name(system)) { continue; }
+        t := j2_load(file, kit.path(work, j2_work_name(file)), ".exe");
+        add(*list, Program{file, t.name, t.work, t.stdin_s}, parts);
+    }
+    for file in kit.files_under(kit.path(kit.root(), "tests", "bench", "run"), ".joy") {
+        name := fmt.sprint("bench/%", os.base_name(file));
+        add(*list, Program{file, name, kit.path(work, "bench", os.base_name(file)), ""}, parts);
+    }
+    return list;
+}
+
+add :: (list: *[..]Program, p: Program, parts: []string) {
+    chosen := parts.count == 0;
+    for part in parts { if str.find(p.name, part) >= 0 { chosen = true; } }
+    if chosen { array_add(list, p); }
+}
+
+// Builds each program with the options way and runs it.
+results :: (joyc: string, programs: []Program, way: []string, system: kit.System, jobs: s64) -> []Result {
+    builds: [..]os.Command;
+    for p in programs {
+        kit.make_dirs(p.folder);
+        c: os.Command;
+        w := kit.words(joyc, "build", "--no-trace", "--target", kit.target_name(system), "-o", kit.path(p.folder, "t.exe"));
+        for option in way { array_add(*w, option); }
+        array_add(*w, p.path);
+        c.words = w;
+        c.directory = p.folder;
+        c.timeout_ms = 60000;
+        array_add(*builds, c);
+    }
+    list: [..]Result;
+    runs: [..]os.Command;
+    for r, i in os.run_processes(builds, jobs) {
+        array_add(*list, Result{r.exit_code, "", ""});
+        if r.exit_code != 0 { list[i].err = fmt.sprint("build: %", r.errors); }
+        c: os.Command;
+        c.words = kit.program(kit.path(programs[i].folder, "t.exe"), system);
+        if r.exit_code != 0 { c.words = kit.words(joyc, "help"); }
+        c.input = programs[i].input;
+        c.directory = programs[i].folder;
+        c.timeout_ms = 60000;
+        array_add(*runs, c);
+    }
+    for r, i in os.run_processes(runs, jobs) {
+        if list[i].code == 0 { list[i] = Result{r.exit_code, r.output, r.errors}; }
+    }
+    return list;
+}
