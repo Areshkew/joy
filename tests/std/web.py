@@ -288,7 +288,7 @@ class Raw(socketserver.StreamRequestHandler):
                 self.wfile.write(piece)
                 time.sleep(0.02 if isinstance(data, list) else 0)
             if close == "wait":
-                time.sleep(3)
+                time.sleep(6)       # longer than the client waits
             if close:
                 return
 
@@ -360,7 +360,8 @@ def fetch(words, ms, lines):
 
 def test_client(words):
     s, url = raw_server([(data, close) for data, close, want in CLIENT])
-    out = fetch(words, 1000, [("GET", "%s/%d" % (url, n), "") for n in range(len(CLIENT))])
+    # A slow machine may need more than a second for an answer in pieces.
+    out = fetch(words, 3000, [("GET", "%s/%d" % (url, n), "") for n in range(len(CLIENT))])
     for n, ((data, close, want), got) in enumerate(zip(CLIENT, out)):
         if not isinstance(want, str):
             want = ["NONE", str(want[0]), "%s/%d" % (url, n), str(len(want[1])), str(zlib.crc32(want[1]))]

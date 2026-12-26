@@ -10,8 +10,11 @@ OPT_CHECKS :: 1;        // checks that cannot fail make no code (ir_known.joy)
 OPT_INLINE :: 2;        // the body of a small procedure in place of its call (ir_inline.joy)
 OPT_REGISTERS :: 4;     // a value keeps its register in the whole procedure (cg_color.joy)
 OPT_SCALARS :: 8;       // variables in place of small frame objects (opt_scalars.joy)
+OPT_VALUES :: 16;       // a value that is there already is not worked out again (opt_values.joy)
+OPT_LOOPS :: 32;        // less to do in each pass of a loop (opt_loops.joy)
+OPT_INSTRUCTIONS :: 64; // cheaper instructions that do the same (opt_instructions.joy)
 
-OPT_STEPS :: 4;
+OPT_STEPS :: 7;
 
 opt_on: bool;           // --optimize
 opt_off: s64;           // the steps that --no-opt turned off
@@ -23,6 +26,15 @@ opt_step :: (step: s64) -> bool { return (opt_on || step == OPT_CHECKS) && (opt_
 opt_ir :: () {
     if ir_ct_mode || ir_run_mode || dbg_vars { return; }
     if opt_step(OPT_SCALARS) { opt_scalars(); }
+    if opt_step(OPT_LOOPS) { lo_turn(); }
+    if opt_step(OPT_VALUES) { opt_values(); }
+    if opt_step(OPT_LOOPS) { lo_hoist(); }
+    if opt_better_instructions() { opt_instructions(); }
+}
+
+// Is the step instructions taken? An engine for WebAssembly does it by itself.
+opt_better_instructions :: () -> bool {
+    return opt_step(OPT_INSTRUCTIONS) && target_arch != TARGET_WASM32 && !ir_ct_mode && !ir_run_mode && !dbg_vars;
 }
 
 // The name of step k, whose bit is 1 << k.
@@ -30,7 +42,10 @@ opt_name :: (k: s64) -> *u8 {
     if k == 0 { return "checks"; }
     if k == 1 { return "inline"; }
     if k == 2 { return "registers"; }
-    return "scalars";
+    if k == 3 { return "scalars"; }
+    if k == 4 { return "values"; }
+    if k == 5 { return "loops"; }
+    return "instructions";
 }
 
 // The bit of the step with the name name, or 0.
@@ -39,4 +54,178 @@ opt_named :: (name: *u8) -> s64 {
         if same_cstr(name, opt_name(k)) { return cast(s64) 1 << cast(s64) k; }
     }
     return 0;
+}
+
+// --- For the steps that change the IR ---
+
+// The method of Braun et al. (ir.joy) again, for new variables in a finished
+// procedure. A step goes over the blocks in reverse post order (ir_rpo_list). A
+// variable can be read from the predecessors of a block when all of them are done:
+// until then the block is not sealed.
+opt_unseal :: () {
+    w := cast(*Work) context.user_data;
+    for blk in 1..<w.ir_nblocks {
+        w.ir_blocks[blk].sealed = false;
+        w.ir_blocks[blk].inc = 0;
+    }
+}
+
+// Seals block blk if it is not, and the first done blocks have all its
+// predecessors.
+opt_seal :: (blk: u32, done: s64) {
+    w := cast(*Work) context.user_data;
+    e := w.ir_blocks[blk].pred;
+    while e != 0 {
+        if cast(s64) w.ir_rpo[w.ir_edges[e].from] > done { return; }
+        e = w.ir_edges[e].next;
+    }
+    ir_seal(blk);
+}
+
+// The same for the blocks that follow blk, the last one done.
+opt_seal_after :: (blk: u32, done: s64) {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[blk];
+    if b.term == .JMP || b.term == .BR { opt_seal(b.t1, done); }
+    if b.term == .BR { opt_seal(b.t2, done); }
+}
+
+// Moves the constants to the start of the entry block: a value that was in
+// memory can now be used before the place where its constant was made.
+opt_constants_first :: () {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[1];
+    i := b.first;
+    b.first = 0;
+    rest: u32 = 0;
+    rest_last: u32 = 0;
+    b.last = 0;
+    while i != 0 {
+        after := ir_next(i);
+        if w.ir_ins[i].op == .CONST {
+            ir_append(1, i);
+        } else {
+            ir_set_next(i, 0);
+            if rest == 0 { rest = i; } else { ir_set_next(rest_last, i); }
+            rest_last = i;
+        }
+        i = after;
+    }
+    if rest == 0 { return; }
+    if b.last == 0 { b.first = rest; } else { ir_set_next(b.last, rest); }
+    b.last = rest_last;
+}
+
+// Takes away the edge from block from to block to, and what the phis of to have
+// for it.
+opt_cut_edge :: (from: u32, to: u32) {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[to];
+    before: u32 = 0;
+    e := b.pred;
+    k := 0;
+    while w.ir_edges[e].from != from {
+        before = e;
+        e = w.ir_edges[e].next;
+        k += 1;
+    }
+    if before == 0 { b.pred = w.ir_edges[e].next; } else { w.ir_edges[before].next = w.ir_edges[e].next; }
+    if b.pred_last == e { b.pred_last = before; }
+    b.npreds -= 1;
+    p := b.phis;
+    while p != 0 {
+        x := *w.ir_ins[p];
+        x.b -= 1;
+        for j in cast(s64) x.a + k..<cast(s64) x.a + cast(s64) x.b { w.ir_phiops[j] = w.ir_phiops[j + 1]; }
+        p = ir_next(p);
+    }
+}
+
+// Takes away the instructions whose value nothing uses, and those of blocks that
+// nothing reaches. The constants stay: ir_const finds them again.
+opt_sweep :: () {
+    w := cast(*Work) context.user_data;
+    w.opt_used = ir_tmp_alloc(w.ir_nins);
+    base := w.ir_nstk;
+    for blk in 1..<w.ir_nblocks {
+        b := *w.ir_blocks[blk];
+        if b.dead { continue; }
+        if b.term != .JMP { opt_use(b.cond); }
+        i := b.first;
+        while i != 0 {
+            if !opt_only_value(i) { opt_use(i); }
+            i = ir_next(i);
+        }
+    }
+    while w.ir_nstk > base {
+        w.ir_nstk -= 1;
+        opt_use_operands(w.ir_stk[w.ir_nstk]);
+    }
+    for blk in 1..<w.ir_nblocks {
+        b := *w.ir_blocks[blk];
+        b.phis = opt_keep_used(b.phis);
+        i := b.first;
+        b.first = 0;
+        b.last = 0;
+        while i != 0 {
+            after := ir_next(i);
+            if w.opt_used[i] != 0 { ir_append(cast(u32) blk, i); }
+            i = after;
+        }
+    }
+    for v in 1..<w.ir_nins {
+        if w.opt_used[v] == 0 {
+            w.ir_ins[v].op = .NOP;
+            w.ir_ins[v].ty = .NONE;
+        }
+    }
+}
+
+// The list of phis from p on without those that nothing uses.
+opt_keep_used :: (p: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    first: u32 = 0;
+    last: u32 = 0;
+    i := p;
+    while i != 0 {
+        after := ir_next(i);
+        if w.opt_used[i] != 0 {
+            if first == 0 { first = i; } else { ir_set_next(last, i); }
+            ir_set_next(i, 0);
+            last = i;
+        }
+        i = after;
+    }
+    return first;
+}
+
+// Does instruction i do nothing but make a value? A division can stop the
+// program, and a parameter keeps its place.
+opt_only_value :: (i: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    if x.op >= .DIVS && x.op <= .REMU { return w.ir_ins[x.b].op == .CONST && cg_const_bits(cast(s64) x.b) != 0; }
+    return x.op >= .ALLOC && x.op <= .LOAD || x.op >= .OUT_OF_FRAME && x.op <= .ROL;
+}
+
+// Value v is used, and so are its operands (opt_use_operands).
+opt_use :: (v: u32) {
+    w := cast(*Work) context.user_data;
+    if w.opt_used[v] != 0 { return; }
+    w.opt_used[v] = 1;
+    ir_stk_push(v);
+}
+
+// The operands of instruction i are used.
+opt_use_operands :: (i: u32) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    u := ir_uses(x.op);
+    if (u & 1) != 0 { opt_use(x.a); }
+    if (u & 2) != 0 { opt_use(x.b); }
+    if x.op == .CALL || x.op == .CALLI {
+        for j in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c { opt_use(w.ir_args[j]); }
+    } else if x.op == .PHI {
+        for j in cast(s64) x.a..<cast(s64) x.a + cast(s64) x.b { opt_use(w.ir_phiops[j]); }
+    }
 }

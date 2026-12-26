@@ -170,6 +170,11 @@ a64_fixed_mem :: (v: s64) -> A64_Mem {
 // The place that the address in value a names.
 a64_addr :: (a: s64, p: s64) -> A64_Mem {
     w := cast(*Work) context.user_data;
+    if w.cg_fold[a] > 1 {
+        y := *w.cg_addrs[w.cg_fold[a]];
+        if w.ir_ins[y.base].op == .ALLOC { return a64_at(A64_SP, w.cg_slot[cast(s64) y.base] + y.disp); }
+        return a64_at(cg_reg(cast(s64) y.base, p), y.disp);
+    }
     if w.cg_fold[a] != 0 {
         x := *w.ir_ins[a];
         return a64_at(cg_reg(cast(s64) x.a, p), cg_const_value(cast(s64) x.b));
@@ -559,6 +564,8 @@ a64_ins :: (i: s64) {
         a64_mulo(i, a, b, p);
     } else if op == .MULC {
         a64_mulc(i, a, b, p);
+    } else if op >= .MULHS && op <= .ROL {
+        a64_better(i, op, a, b, p);
     } else if op >= .DIVS && op <= .REMU {
         a64_div(i, op, a, b, p);
     } else if op == .SHL || op == .SHRS || op == .SHRU {
@@ -576,15 +583,9 @@ a64_ins :: (i: s64) {
     } else if op >= .SEXT && op <= .BITS {
         a64_convert(i, op, a, p);
     } else if op == .LOAD {
-        m := a64_addr(a, p);
-        base := a;
-        if w.cg_fold[a] != 0 { base = cast(s64) w.ir_ins[a].a; }
-        d := a64_dest(i, base, 0, p);
-        a64_ls_mem(true, ir_size_of_ty(x.ty), d, m);
-        cg_def(i, d);
+        a64_load_ins(i, a, p);
     } else if op == .STORE {
-        rb := a64_reg0(b, p);
-        a64_ls_mem(false, ir_size_of_ty(w.ir_ins[b].ty), rb, a64_addr(a, p));
+        a64_store_ins(a, b, p);
     } else if op == .COPY {
         ma := a64_addr(a, p);
         a64_copy(ma, a64_addr(b, p), cast(s64) x.c);
@@ -595,6 +596,71 @@ a64_ins :: (i: s64) {
     }
     // NOP, CONST, PARAM, ALLOC, GLOBAL, STR, FUNC, PHI and an ADD that
     // cg_fixed_addr or cg_fold takes make no code here.
+}
+
+// Does address a have an index as a part of the load or store (cg_find_addresses)?
+a64_has_index :: (a: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    return w.cg_fold[a] > 1 && w.cg_addrs[w.cg_fold[a]].index != 0;
+}
+
+// A load or store of register r at base + index, or base + index * size.
+a64_ls_two :: (load: bool, size: s64, r: s64, base: s64, index: s64, shift: s64) {
+    if shift == 0 { a64_ls_index(load, size, r, base, index); } else { a64_ls_scaled(load, size, r, base, index); }
+}
+
+// MULHS, MULHU or ROL instruction i of a and b at position p.
+a64_better :: (i: s64, op: IrOp, a: s64, b: s64, p: s64) {
+    w := cast(*Work) context.user_data;
+    size := ir_size_of_ty(w.ir_ins[i].ty);
+    ra := cg_reg(a, p);
+    if op == .ROL {
+        dt := a64_dest(i, a, 0, p);
+        a64_ror(size, dt, ra, size * 8 - cg_const_bits(b));
+        cg_def(i, dt);
+        return;
+    }
+    rb := cg_reg(b, p);
+    d := a64_dest(i, a, b, p);
+    if op == .MULHS { a64_smulh(d, ra, rb); } else { a64_umulh(d, ra, rb); }
+    cg_def(i, d);
+}
+
+// STORE instruction: value b to address a at position p.
+a64_store_ins :: (a: s64, b: s64, p: s64) {
+    w := cast(*Work) context.user_data;
+    rb := a64_reg0(b, p);
+    size := ir_size_of_ty(w.ir_ins[b].ty);
+    if a64_has_index(a) {
+        y := w.cg_addrs[w.cg_fold[a]];
+        base := cg_reg(cast(s64) y.base, p);
+        a64_ls_two(false, size, rb, base, cg_reg(cast(s64) y.index, p), y.shift);
+        return;
+    }
+    a64_ls_mem(false, size, rb, a64_addr(a, p));
+}
+
+// LOAD instruction i from address a at position p.
+a64_load_ins :: (i: s64, a: s64, p: s64) {
+    w := cast(*Work) context.user_data;
+    size := ir_size_of_ty(w.ir_ins[i].ty);
+    f := w.cg_fold[a];
+    if a64_has_index(a) {
+        y := w.cg_addrs[f];
+        rb := cg_reg(cast(s64) y.base, p);
+        ri := cg_reg(cast(s64) y.index, p);
+        di := a64_dest(i, cast(s64) y.base, cast(s64) y.index, p);
+        a64_ls_two(true, size, di, rb, ri, y.shift);
+        cg_def(i, di);
+        return;
+    }
+    m := a64_addr(a, p);
+    base := a;
+    if f == 1 { base = cast(s64) w.ir_ins[a].a; }
+    if f > 1 { base = cast(s64) w.cg_addrs[f].base; }
+    d := a64_dest(i, base, 0, p);
+    a64_ls_mem(true, size, d, m);
+    cg_def(i, d);
 }
 
 // A register for the result i of an instruction on a and b (0: none), whose

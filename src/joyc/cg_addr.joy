@@ -1,0 +1,129 @@
+// cg_addr.joy: the addresses of the step instructions (opt.joy). A pointer plus an
+// index, shifted by 0 to 3, plus a constant is made by the instruction that reads
+// or writes there, as [base + index * 8 + 16], and not by ones before it.
+//
+// An address becomes a part of the instructions that use it when all of them read
+// or write there, in the loop that it is made in. Its ADD makes no code then
+// (cg_fold), and each of these instructions uses its base and its index.
+
+CgAddr :: struct {
+    base: u32;
+    index: u32;     // 0: none
+    shift: s64;
+    disp: s64;
+}
+
+CG_ADDR_FAR :: 0x40000000;      // constants from here on stay in their ADD
+
+// Before the uses get their positions: cg_unum is known, the lists are not.
+cg_find_addresses :: () {
+    w := cast(*Work) context.user_data;
+    n := w.ir_nins;
+    w.cg_addr_uses = cg_words(n);
+    w.cg_addr_size = cg_words(n);
+    found := 0;
+    for u in 0..<w.cg_nlay {
+        i := cast(s64) w.ir_blocks[w.cg_order[u]].first;
+        while i != 0 {
+            if cg_address_use(i, u) { found += 1; }
+            i = cast(s64) ir_next(cast(u32) i);
+        }
+    }
+    if found == 0 { return; }
+    w.cg_addrs = cast(*CgAddr) cg_words((found + 2) * size_of(CgAddr) / 8);
+    w.cg_naddrs = 2;                    // cg_fold is 0 or 1 for others
+    v := n - 1;
+    // An address that another was made from comes after it: its uses are fewer then.
+    while v > 0 {
+        if w.cg_addr_uses[v] != 0 && w.cg_addr_uses[v] == w.cg_unum[v] { cg_make_address(v); }
+        v -= 1;
+    }
+}
+
+// Does instruction i, in the block at layout index u, read or write at an address
+// that may be a part of it? Counts that use, with the bytes that it is for: -1 when
+// they are not the same for all uses.
+cg_address_use :: (i: s64, u: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    size := -1;
+    if x.op == .LOAD {
+        size = ir_size_of_ty(x.ty);
+    } else if x.op == .STORE && x.b != x.a {
+        size = ir_size_of_ty(w.ir_ins[x.b].ty);
+    } else if x.op != .ZERO || x.c > 128 {
+        return false;
+    }
+    a := cast(s64) x.a;
+    if w.ir_ins[a].op != .ADD || w.ir_ins[a].ty != .PTR || cg_fixed_addr(a) { return false; }
+    if w.cg_inloop[w.cg_lay[cast(s64) ir_blk(x.a)] - 1] != w.cg_inloop[u] { return false; }
+    if w.cg_addr_uses[a] == 0 { w.cg_addr_size[a] = size; } else if w.cg_addr_size[a] != size { w.cg_addr_size[a] = -1; }
+    w.cg_addr_uses[a] += 1;
+    return true;
+}
+
+// Takes the constants off address p: gives what they are added to. Not off one that
+// has other uses than address v, and so a register of its own.
+cg_take_constants :: (p0: s64, v: s64, y: *CgAddr) -> s64 {
+    w := cast(*Work) context.user_data;
+    p := p0;
+    while w.ir_ins[p].op == .ADD && w.ir_ins[p].ty == .PTR && w.ir_ins[w.ir_ins[p].b].op == .CONST {
+        if p != v && w.cg_unum[p] != 1 && !cg_fixed_addr(p) { break; }
+        c := cg_const_value(cast(s64) w.ir_ins[p].b);
+        if c > CG_ADDR_FAR || c < -CG_ADDR_FAR { break; }
+        y.disp += c;
+        p = cast(s64) w.ir_ins[p].a;
+    }
+    return p;
+}
+
+// Makes address v a part of its uses, if the target can.
+cg_make_address :: (v: s64) {
+    w := cast(*Work) context.user_data;
+    y := *w.cg_addrs[w.cg_naddrs];
+    y.index = 0;
+    y.shift = 0;
+    y.disp = 0;
+    p := cg_take_constants(v, v, y);
+    if w.ir_ins[p].op == .ADD && w.ir_ins[p].ty == .PTR && w.ir_ins[w.ir_ins[p].b].op != .CONST && (p == v || w.cg_unum[p] == 1) {
+        y.index = w.ir_ins[p].b;
+        s := *w.ir_ins[y.index];
+        if s.op == .SHL && w.ir_ins[s.b].op == .CONST && cg_const_bits(cast(s64) s.b) <= 3 {
+            y.shift = cg_const_bits(cast(s64) s.b);
+            y.index = s.a;
+        }
+        p = cg_take_constants(cast(s64) w.ir_ins[p].a, v, y);
+    }
+    y.base = cast(u32) p;
+    n := w.cg_unum[v];
+    far := y.disp > CG_ADDR_FAR || y.disp < -CG_ADDR_FAR;
+    data := w.ir_ins[p].op == .GLOBAL || w.ir_ins[p].op == .STR;
+    // The address of a global is made again for each use.
+    if p == v || far || data && (y.index == 0 || n > 2) || !tg_can_address(y, w.cg_addr_size[v]) { return; }
+    w.cg_unum[p] += n;
+    if y.index != 0 { w.cg_unum[cast(s64) y.index] += n; }
+    cg_let_go(cast(s64) w.ir_ins[v].a);
+    cg_let_go(cast(s64) w.ir_ins[v].b);
+    w.ir_ins[v].op = .NOP;
+    w.cg_fold[v] = w.cg_naddrs;
+    w.cg_naddrs += 1;
+}
+
+// One use less of value v: a sum or a shift that has no other makes no code.
+cg_let_go :: (v: s64) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[v];
+    w.cg_unum[v] -= 1;
+    if w.cg_unum[v] != 0 || x.op != .ADD && x.op != .SHL { return; }
+    cg_let_go(cast(s64) x.a);
+    cg_let_go(cast(s64) x.b);
+    x.op = .NOP;
+}
+
+// Is x the base of the address that instruction i has as a part, and needed in a
+// register: a global plus an index?
+cg_base_in_register :: (i: s64, x: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    f := w.cg_fold[cast(s64) w.ir_ins[i].a];
+    return f > 1 && w.cg_addrs[f].index != 0 && cast(s64) w.cg_addrs[f].base == x && w.ir_ins[x].op != .ALLOC;
+}

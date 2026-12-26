@@ -1,0 +1,415 @@
+// opt_values.joy: the step values of an optimizing build (opt.joy): a value that
+// is there already is not worked out again. It changes the finished IR of a
+// procedure:
+//
+// - an operation on constants becomes a constant, and one that changes nothing,
+//   such as x + 0, becomes its operand;
+// - an operation with the same operands as one before it that is on every way to
+//   it becomes that one;
+// - so does a read of memory when nothing that can write there is between them,
+//   and a read of what a STORE wrote becomes the stored value.
+//
+// What can write is found with one more variable of the method of Braun et al.
+// (ir.joy), the state of the memory: every STORE, COPY, ZERO and call gives it a
+// new value, its own number, and every read has the value there. A state in which
+// two ways come together is a phi, but not when nothing was written on them.
+
+VA_STEPS :: 40;         // the writes that a read looks past, at most
+VA_BUCKETS :: 1024;
+
+// The step, after ir_finish.
+opt_values :: () {
+    w := cast(*Work) context.user_data;
+    ir_number_blocks();
+    ir_dominators();
+    va_tree();
+    va_states();
+    w.va_room = w.ir_nins + w.ir_nins / 4 + 64;
+    w.va_next = cast(*u32) ir_tmp_alloc(w.va_room * 4);
+    w.va_heads = cast(*u32) ir_tmp_alloc(VA_BUCKETS * 4);
+    w.va_base = cast(*u32) ir_tmp_alloc(w.va_room * 4);
+    w.va_offset = cast(*s64) ir_tmp_alloc(w.va_room * 8);
+    va_find_private();
+    w.ir_k_front = true;
+    opt_constants_first();
+    for k in 0..<w.ir_rpo_count { va_block(w.ir_rpo_list[k]); }
+    w.ir_k_front = false;
+    va_branches();
+    ir_finish();
+    opt_sweep();
+}
+
+// --- What is before what ---
+
+// va_in and va_out: block a dominates block b when the number of b is from
+// va_in[a] on and below va_out[a].
+va_tree :: () {
+    w := cast(*Work) context.user_data;
+    w.va_in = cast(*u32) ir_tmp_alloc(w.ir_nblocks * 4);
+    w.va_out = cast(*u32) ir_tmp_alloc(w.ir_nblocks * 4);
+    size := cast(*u32) ir_tmp_alloc(w.ir_nblocks * 4);
+    free := cast(*u32) ir_tmp_alloc(w.ir_nblocks * 4);
+    k := w.ir_rpo_count - 1;
+    while k > 0 {
+        b := w.ir_rpo_list[k];
+        size[b] += 1;
+        size[w.ir_idom[b]] += size[b];
+        k -= 1;
+    }
+    w.va_out[1] = size[1] + 1;
+    free[1] = 1;
+    for j in 1..<w.ir_rpo_count {
+        b := w.ir_rpo_list[j];
+        d := w.ir_idom[b];
+        w.va_in[b] = free[d];
+        w.va_out[b] = free[d] + size[b];
+        free[d] += size[b];
+        free[b] = w.va_in[b] + 1;
+    }
+}
+
+// Does block a dominate block b?
+va_before :: (a: u32, b: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    return w.va_in[a] <= w.va_in[b] && w.va_in[b] < w.va_out[a];
+}
+
+// --- The state of the memory ---
+
+// Can instruction i write memory?
+va_writes :: (op: IrOp) -> bool { return op == .STORE || op == .COPY || op == .ZERO || op == .CALL || op == .CALLI; }
+
+// The address that write s starts at, 0 for a call.
+va_target :: (s: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    if w.ir_ins[s].op == .CALL || w.ir_ins[s].op == .CALLI { return 0; }
+    return w.ir_ins[s].a;
+}
+
+// The bytes that it writes, 0 for a call.
+va_length :: (s: u32) -> s64 {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[s];
+    if x.op == .STORE { return ir_size_of_ty(w.ir_ins[ir_find(x.b)].ty); }
+    if x.op == .CALL || x.op == .CALLI { return 0; }
+    return cast(s64) x.c;
+}
+
+// va_state: the state of the memory before each read and each write.
+va_states :: () {
+    w := cast(*Work) context.user_data;
+    w.va_count = w.ir_nins;
+    w.va_state = cast(*u32) ir_tmp_alloc(w.ir_nins * 4);
+    memory := ir_new_var(.I64);
+    opt_unseal();
+    for k in 1..w.ir_rpo_count {
+        blk := w.ir_rpo_list[k - 1];
+        opt_seal(blk, k - 1);
+        i := w.ir_blocks[blk].first;
+        while i != 0 {
+            op := w.ir_ins[i].op;
+            writes := va_writes(op);
+            if writes || op == .LOAD { w.va_state[i] = ir_read(memory, blk); }
+            if writes { ir_write(memory, blk, i); }
+            i = ir_next(i);
+        }
+        opt_seal_after(blk, k);
+    }
+    ir_remove_trivial();
+}
+
+// The value that address p is a constant offset from, and the offset.
+va_split :: (p: u32) -> u32, s64 {
+    w := cast(*Work) context.user_data;
+    v := ir_find(p);
+    offset := 0;
+    while w.ir_ins[v].op == .ADD {
+        b := ir_find(w.ir_ins[v].b);
+        if w.ir_ins[b].op != .CONST { break; }
+        offset += cg_const_value(cast(s64) b);
+        v = ir_find(w.ir_ins[v].a);
+    }
+    return v, offset;
+}
+
+// The value that address p was made from: a frame object, a global, a string, or
+// any other address.
+va_origin :: (p: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    v := ir_find(p);
+    while w.ir_ins[v].op == .ADD && w.ir_ins[v].ty == .PTR { v = ir_find(w.ir_ins[v].a); }
+    return v;
+}
+
+// va_private: 1 for each frame object whose address is only used to read and
+// write it. Then no other address leads to it.
+va_find_private :: () {
+    w := cast(*Work) context.user_data;
+    w.va_known = w.ir_nins;
+    w.va_private = ir_tmp_alloc(w.va_known);
+    i := w.ir_blocks[1].first;
+    while i != 0 {
+        if w.ir_ins[i].op == .ALLOC && w.ir_ins[i].aux == 0 { w.va_private[i] = 1; }
+        i = ir_next(i);
+    }
+    for k in 0..<w.ir_rpo_count {
+        b := *w.ir_blocks[w.ir_rpo_list[k]];
+        p := b.phis;
+        while p != 0 {
+            for j in cast(s64) w.ir_ins[p].a..<cast(s64) w.ir_ins[p].a + cast(s64) w.ir_ins[p].b { va_goes_out(w.ir_phiops[j]); }
+            p = ir_next(p);
+        }
+        i = b.first;
+        while i != 0 {
+            x := *w.ir_ins[i];
+            u := ir_uses(x.op);
+            known := x.op == .LOAD || x.op == .STORE || x.op == .COPY || x.op == .ZERO || x.op == .ADD && x.ty == .PTR;
+            if (u & 1) != 0 && !known { va_goes_out(x.a); }
+            if (u & 2) != 0 && x.op != .COPY { va_goes_out(x.b); }
+            if x.op == .CALL || x.op == .CALLI {
+                for j in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c { va_goes_out(w.ir_args[j]); }
+            }
+            i = ir_next(i);
+        }
+        if b.term == .RET { va_goes_out(b.cond); }
+    }
+}
+
+// Value v is used as more than an address of memory.
+va_goes_out :: (v: u32) {
+    w := cast(*Work) context.user_data;
+    if v != 0 && w.ir_ins[v].ty == .PTR { w.va_private[va_origin(v)] = 0; }
+}
+
+// Is value v such a frame object?
+va_alone :: (v: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    return cast(s64) v < w.va_known && w.va_private[v] != 0;
+}
+
+// Are the m bytes at p and the n bytes at q known to be apart? n is 0 for the
+// memory that a call can write.
+va_apart :: (p: u32, m: s64, q: u32, n: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    a := va_origin(p);
+    if w.ir_ins[a].op == .STR || n == 0 && va_alone(a) { return true; }
+    if n == 0 { return false; }
+    v, i := va_split(p);
+    u, j := va_split(q);
+    if v == u { return i + m <= j || j + n <= i; }
+    b := va_origin(q);
+    if a == b { return false; }
+    if va_alone(a) || va_alone(b) { return true; }
+    x := *w.ir_ins[a];
+    y := *w.ir_ins[b];
+    if x.op == .GLOBAL && y.op == .GLOBAL { return x.a != y.a; }
+    return x.op == .GLOBAL && y.op == .ALLOC || x.op == .ALLOC && (y.op == .GLOBAL || y.op == .ALLOC);
+}
+
+// --- The walk ---
+
+// Takes the instructions of block blk again, those that are still needed.
+va_block :: (blk: u32) {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[blk];
+    i := b.first;
+    b.first = 0;
+    b.last = 0;
+    while i != 0 {
+        after := ir_next(i);
+        x := *w.ir_ins[i];
+        u := ir_uses(x.op);
+        if (u & 1) != 0 { x.a = ir_find(x.a); }
+        if (u & 2) != 0 { x.b = ir_find(x.b); }
+        v := i;
+        if x.op == .LOAD {
+            v = va_load(i, blk);
+        } else if va_plain(x.op) {
+            v = va_simple(i);
+            if v == i { v = va_seen(i, blk); }
+        }
+        if v == i { ir_append(blk, i); } else { ir_set_alias(i, v); }
+        i = after;
+    }
+}
+
+// Is the result of op always the same for the same operands? A compare for a
+// branch is left out: it only sets the flags. And so are addresses at a constant
+// offset, which are a part of the instruction that uses them (va_seen).
+va_plain :: (op: IrOp) -> bool {
+    return op >= .ADD && op <= .BITS || op >= .SQRT && op <= .MULC;
+}
+
+// The value with the same operation and operands as instruction i that is on every
+// way to it, or i, which later ones find then.
+va_seen :: (i: u32, blk: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    if x.op >= .EQ && x.op <= .FGE || x.op == .ADD && x.ty == .PTR && w.ir_ins[x.b].op == .CONST { return i; }
+    h := va_bucket(x.op, x.ty, x.a, x.b);
+    k := w.va_heads[h];
+    while k != 0 {
+        y := *w.ir_ins[k];
+        if y.op == x.op && y.ty == x.ty && y.a == x.a && y.b == x.b && va_before(ir_blk(k), blk) { return k; }
+        k = w.va_next[k];
+    }
+    va_keep(i, h);
+    return i;
+}
+
+// The list of the values with this operation, type and operands.
+va_bucket :: (op: IrOp, t: IrTy, a: u32, b: u32) -> s64 {
+    h := (cast(u64) a << 32 | cast(u64) b) * 0x9E3779B97F4A7C15 + (cast(u64) op << 8 | cast(u64) t);
+    return cast(s64) ((h * 0x9E3779B97F4A7C15) >> 40) & (VA_BUCKETS - 1);
+}
+
+// Puts instruction i in list h.
+va_keep :: (i: u32, h: s64) {
+    w := cast(*Work) context.user_data;
+    if cast(s64) i >= w.va_room { return; }
+    w.va_next[i] = w.va_heads[h];
+    w.va_heads[h] = i;
+}
+
+// What LOAD i reads, if it is known: a value that was stored there, or one that
+// was read there in the same state. Else i.
+va_load :: (i: u32, blk: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    size := ir_size_of_ty(x.ty);
+    base, offset := va_split(x.a);
+    s := ir_find(w.va_state[i]);
+    for step in 0..<VA_STEPS {
+        if cast(s64) s >= w.va_count || !va_writes(w.ir_ins[s].op) { break; }
+        y := *w.ir_ins[s];
+        if y.op == .STORE || y.op == .ZERO {
+            b, o := va_split(y.a);
+            if y.op == .STORE && b == base && o == offset && w.ir_ins[ir_find(y.b)].ty == x.ty { return ir_find(y.b); }
+            if y.op == .ZERO && b == base && o <= offset && offset + size <= o + cast(s64) y.c { return ir_zero_of(x.ty); }
+        }
+        if !va_apart(x.a, size, va_target(s), va_length(s)) { break; }
+        s = ir_find(w.va_state[s]);
+    }
+    w.va_state[i] = s;
+    w.va_base[i] = base;
+    w.va_offset[i] = offset;
+    h := va_bucket(.LOAD, x.ty, base, cast(u32) (cast(u64) offset & 0xFFFFFFFF) ^ s);
+    k := w.va_heads[h];
+    while k != 0 {
+        if w.ir_ins[k].op == .LOAD && w.ir_ins[k].ty == x.ty && w.va_base[k] == base && w.va_offset[k] == offset
+                && w.va_state[k] == s && va_before(ir_blk(k), blk) {
+            return k;
+        }
+        k = w.va_next[k];
+    }
+    va_keep(i, h);
+    return i;
+}
+
+// --- Operations that can be done now ---
+
+// The value of instruction i when it is a constant or one of its operands, or i.
+// It also changes i to a simpler one: a constant goes to the right side, and x + 1
+// + 2 becomes x + 3.
+va_simple :: (i: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    a := *w.ir_ins[x.a];
+    if x.op >= .SEXT && x.op <= .BITS { return va_convert(i, x, a); }
+    if (ir_uses(x.op) & 2) == 0 || x.op >= .SQRT { return i; }
+    int := ir_is_int_ty(a.ty);
+    if !int && x.ty != .PTR { return i; }
+    turns := x.op == .ADD && int || x.op >= .MUL && x.op <= .XOR && (x.op < .DIVS || x.op > .REMU);
+    if turns && a.op == .CONST && w.ir_ins[x.b].op != .CONST {
+        v := x.a;
+        x.a = x.b;
+        x.b = v;
+        a = *w.ir_ins[x.a];
+    }
+    b := *w.ir_ins[x.b];
+    if b.op != .CONST {
+        if x.a == x.b && (x.op == .SUB || x.op == .XOR) { return ir_zero_of(x.ty); }
+        return i;
+    }
+    k := cg_const_value(cast(s64) x.b);
+    if int && a.op == .CONST {
+        done, r := va_work_out(x.op, a.ty, cg_const_value(cast(s64) x.a), k);
+        if done { return ir_const(x.ty, cast(u64) r); }
+        return i;
+    }
+    if x.op == .SUB {
+        x.op = .ADD;
+        k = 0 - k;
+        x.b = ir_const(x.ty, cast(u64) k);
+    }
+    if x.op == .ADD && a.op == .ADD && w.ir_ins[ir_find(a.b)].op == .CONST {
+        k += cg_const_value(cast(s64) ir_find(a.b));
+        x.a = ir_find(a.a);
+        x.b = ir_const(w.ir_ins[x.b].ty, cast(u64) k);
+        k = cg_const_value(cast(s64) x.b);
+    }
+    if k == 0 && (x.op == .ADD || x.op == .OR || x.op == .XOR || x.op >= .SHL && x.op <= .SHRU) { return x.a; }
+    if k == 0 && (x.op == .MUL || x.op == .AND) { return ir_zero_of(x.ty); }
+    if k == 1 && (x.op == .MUL || x.op == .DIVS || x.op == .DIVU) || k == -1 && x.op == .AND { return x.a; }
+    return i;
+}
+
+// a op b for two integers of type t, and whether it can be worked out here.
+va_work_out :: (op: IrOp, t: IrTy, a: s64, b: s64) -> bool, s64 {
+    x := ir_trunc_bits(cast(u64) a, t);
+    y := ir_trunc_bits(cast(u64) b, t);
+    if op == .ADD { return true, cast(s64) (x + y); }
+    if op == .SUB { return true, cast(s64) (x - y); }
+    if op == .MUL { return true, cast(s64) (x * y); }
+    if op == .AND { return true, a & b; }
+    if op == .OR { return true, a | b; }
+    if op == .XOR { return true, a ^ b; }
+    r := false;
+    if op == .EQ { r = a == b; }
+    else if op == .NE { r = a != b; }
+    else if op == .LTS { r = a < b; }
+    else if op == .LES { r = a <= b; }
+    else if op == .GTS { r = a > b; }
+    else if op == .GES { r = a >= b; }
+    else if op == .LTU { r = x < y; }
+    else if op == .LEU { r = x <= y; }
+    else if op == .GTU { r = x > y; }
+    else if op == .GEU { r = x >= y; }
+    else if op == .SHL && b >= 0 && b < 64 { return true, cast(s64) (x << cast(u64) b); }
+    else if op == .SHRU && b >= 0 && b < 64 { return true, cast(s64) (x >> cast(u64) b); }
+    else { return false, 0; }
+    if r { return true, 1; }
+    return true, 0;
+}
+
+// va_simple for a conversion x of value a.
+va_convert :: (i: u32, x: *IrIns, a: *IrIns) -> u32 {
+    if a.op == .CONST && ir_is_int_ty(a.ty) {
+        if x.op == .SEXT { return ir_const(x.ty, cast(u64) cg_const_value(cast(s64) x.a)); }
+        if x.op == .ZEXT || x.op == .TRUNC || x.op == .BITS { return ir_const(x.ty, ir_trunc_bits(cast(u64) cg_const_bits(cast(s64) x.a), a.ty)); }
+        return i;
+    }
+    // There and back again.
+    if !(x.op == .TRUNC && (a.op == .SEXT || a.op == .ZEXT) || x.op == .BITS && a.op == .BITS) { return i; }
+    w := cast(*Work) context.user_data;
+    from := ir_find(a.a);
+    if w.ir_ins[from].ty == x.ty { return from; }
+    return i;
+}
+
+// A branch on a constant goes one way.
+va_branches :: () {
+    w := cast(*Work) context.user_data;
+    for k in 0..<w.ir_rpo_count {
+        blk := w.ir_rpo_list[k];
+        b := *w.ir_blocks[blk];
+        if b.term != .BR { continue; }
+        c := ir_find(b.cond);
+        if w.ir_ins[c].op != .CONST { continue; }
+        gone := b.t1;
+        if cg_const_bits(cast(s64) c) != 0 { gone = b.t2; } else { b.t1 = b.t2; }
+        b.term = .JMP;
+        b.cond = 0;
+        opt_cut_edge(blk, gone);
+    }
+}

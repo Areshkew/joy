@@ -1,0 +1,269 @@
+// opt_instructions.joy: the step instructions of an optimizing build (opt.joy):
+// operations of a processor that are cheaper and give the same. This file changes
+// the finished IR of a procedure:
+//
+// - a multiplication by a power of two becomes a shift;
+// - a division by a constant d becomes a multiplication by a number near 2^p / d
+//   and a shift by p, and the remainder is what the quotient times d leaves;
+// - two shifts whose results are joined, x << n | x >> (32 - n), become a rotate.
+//
+// The code generator takes the rest of the step: an address of a pointer and an
+// index is a part of the instruction that uses it (cg_find_addresses).
+//
+// The numbers of a division. Let M = floor(2^p / d) + 1 and e = M * d - 2^p, so e
+// is 1 to d. Then n * M / 2^p is n / d + n * e / (d * 2^p). It has the same whole
+// part as n / d when n * e is below 2^p, as the whole part of n / d is at least
+// 1 / d below the next number. in_magic looks for the smallest p that is enough
+// for every n of the type. For a negative n the shift rounds down, away from 0,
+// so 1 is added.
+
+// A division of the block that is done now: x / d is quotient.
+InQuotient :: struct {
+    x: u32;
+    quotient: u32;
+    d: u64;
+    signed: bool;
+}
+
+IN_QUOTIENTS :: 16;     // so many are kept for a remainder of the same x and d
+
+// The step, after the others.
+opt_instructions :: () {
+    w := cast(*Work) context.user_data;
+    ir_number_blocks();
+    w.in_quotients = cast(*InQuotient) ir_tmp_alloc(IN_QUOTIENTS * size_of(InQuotient));
+    w.ir_k_front = true;
+    opt_constants_first();
+    for k in 0..<w.ir_rpo_count { in_block(w.ir_rpo_list[k]); }
+    w.ir_k_front = false;
+    ir_finish();
+    opt_sweep();
+}
+
+// Takes the instructions of block blk again, with better ones for some.
+in_block :: (blk: u32) {
+    w := cast(*Work) context.user_data;
+    w.in_blk = blk;
+    w.in_nquotients = 0;
+    b := *w.ir_blocks[blk];
+    i := b.first;
+    b.first = 0;
+    b.last = 0;
+    while i != 0 {
+        after := ir_next(i);
+        x := *w.ir_ins[i];
+        u := ir_uses(x.op);
+        if (u & 1) != 0 { x.a = ir_find(x.a); }
+        if (u & 2) != 0 { x.b = ir_find(x.b); }
+        v := i;
+        if x.op == .MUL {
+            v = in_multiply(i);
+        } else if x.op >= .DIVS && x.op <= .REMU {
+            v = in_divide(i);
+        } else if x.op == .ADD || x.op == .OR || x.op == .XOR {
+            in_rotate(x);
+        }
+        if v == i { ir_append(blk, i); } else { ir_set_alias(i, v); }
+        i = after;
+    }
+}
+
+// A new instruction in the block that is done now.
+in_put :: (op: IrOp, t: IrTy, a: u32, b: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    return ir_emit_in(w.in_blk, op, t, a, b, 0);
+}
+
+// The same with a constant as the second operand.
+in_put_const :: (op: IrOp, t: IrTy, a: u32, k: s64) -> u32 { return in_put(op, t, a, ir_const(t, cast(u64) k)); }
+
+// The n with 2^n = v, or -1.
+in_power :: (v: u64) -> s64 {
+    if v == 0 || (v & (v - 1)) != 0 { return -1; }
+    n := 0;
+    while v >> cast(u64) n != 1 { n += 1; }
+    return n;
+}
+
+// MUL i by a power of two.
+in_multiply :: (i: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    if w.ir_ins[x.a].op == .CONST {
+        a := x.a;
+        x.a = x.b;
+        x.b = a;
+    }
+    if w.ir_ins[x.b].op != .CONST { return i; }
+    n := in_power(cast(u64) cg_const_bits(cast(s64) x.b));
+    if n < 0 { return i; }
+    if n == 0 { return x.a; }
+    x.op = .SHL;
+    x.b = ir_const(x.ty, cast(u64) n);
+    return i;
+}
+
+// An instruction x that joins the two parts of a rotate.
+in_rotate :: (x: *IrIns) {
+    w := cast(*Work) context.user_data;
+    if x.ty != .I32 && x.ty != .I64 { return; }
+    left := *w.ir_ins[x.a];
+    right := *w.ir_ins[x.b];
+    if left.op == .SHRU {
+        left = right;
+        right = *w.ir_ins[x.a];
+    }
+    if left.op != .SHL || right.op != .SHRU { return; }
+    n := ir_find(left.b);
+    m := ir_find(right.b);
+    if ir_find(left.a) != ir_find(right.a) || w.ir_ins[n].op != .CONST || w.ir_ins[m].op != .CONST { return; }
+    nv := cg_const_value(cast(s64) n);
+    mv := cg_const_value(cast(s64) m);
+    if nv <= 0 || mv <= 0 || nv + mv != ir_size_of_ty(x.ty) * 8 { return; }
+    x.op = .ROL;
+    x.a = ir_find(left.a);
+    x.b = n;
+}
+
+// DIVS, DIVU, REMS or REMU i by a constant.
+in_divide :: (i: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    x := w.ir_ins[i];
+    if w.ir_ins[x.b].op != .CONST { return i; }
+    signed := x.op == .DIVS || x.op == .REMS;
+    k := cg_const_value(cast(s64) x.b);
+    d := ir_trunc_bits(cast(u64) k, x.ty);
+    if signed && k < 0 { d = cast(u64) (0 - k); }
+    top: u64 = 1;
+    if d < 2 || d >= top << 63 { return i; }
+    n := in_power(d);
+    if x.op == .REMU && n > 0 { return in_put_const(.AND, x.ty, x.a, cast(s64) (d - 1)); }
+    if x.op == .REMS && n > 0 && n < 31 {
+        near := in_put_const(.AND, x.ty, in_raised(x.a, n, x.ty), -(cast(s64) d));
+        return in_put(.SUB, x.ty, x.a, near);
+    }
+    q := in_quotient(x.a, d, x.ty, signed);
+    if x.op == .DIVU { return q; }
+    if x.op == .DIVS {
+        if k > 0 { return q; }
+        return in_put(.NEG, x.ty, q, 0);
+    }
+    if n > 0 { return in_put(.SUB, x.ty, x.a, in_put_const(.SHL, x.ty, q, n)); }
+    return in_put(.SUB, x.ty, x.a, in_put_const(.MUL, x.ty, q, cast(s64) d));
+}
+
+// x / d for a d of 2 and more, made now or found.
+in_quotient :: (x: u32, d: u64, t: IrTy, signed: bool) -> u32 {
+    w := cast(*Work) context.user_data;
+    for k in 0..<w.in_nquotients {
+        y := *w.in_quotients[k];
+        if y.x == x && y.d == d && y.signed == signed { return y.quotient; }
+    }
+    q: u32 = 0;
+    n := in_power(d);
+    if n > 0 && signed {
+        q = in_put_const(.SHRS, t, in_raised(x, n, t), n);
+    } else if n > 0 {
+        q = in_put_const(.SHRU, t, x, n);
+    } else if t != .I64 {
+        q = in_put(.TRUNC, t, in_narrow(x, d, signed), 0);
+    } else if signed {
+        q = in_signed(x, d);
+    } else {
+        q = in_unsigned(x, d);
+    }
+    if w.in_nquotients < IN_QUOTIENTS {
+        y := *w.in_quotients[w.in_nquotients];
+        y.x = x;
+        y.quotient = q;
+        y.d = d;
+        y.signed = signed;
+        w.in_nquotients += 1;
+    }
+    return q;
+}
+
+// x, or x + 2^n - 1 when it is negative: a shift of that to the right by n is the
+// signed x / 2^n, as the shift rounds down.
+in_raised :: (x: u32, n: s64, t: IrTy) -> u32 {
+    width := ir_size_of_ty(t) * 8;
+    s := x;
+    if n > 1 { s = in_put_const(.SHRS, t, x, width - 1); }
+    return in_put(.ADD, t, x, in_put_const(.SHRU, t, s, width - n));
+}
+
+// M without its bit 64, the number s with p = bits + s, and whether M has bit 64,
+// for a division by d of numbers below 2^(bits - less).
+in_magic :: (d: u64, bits: s64, less: s64) -> u64, s64, bool {
+    one: u64 = 1;
+    // 2^bits = q * d + r
+    q := (0 - d) / d + 1;
+    r := (0 - d) % d;
+    if bits == 32 {
+        q = (one << 32) / d;
+        r = (one << 32) % d;
+    }
+    s := 0;
+    over := false;
+    while d - r > one << cast(u64) (s + less) {
+        if bits == 64 && q >> 63 != 0 { over = true; }
+        q = q * 2;
+        if r >= d - r {
+            r = r - (d - r);
+            q += 1;
+        } else {
+            r = r * 2;
+        }
+        s += 1;
+    }
+    return q + 1, s, over;
+}
+
+// x / d in 64 bits, for an x of 32 bits or less.
+in_narrow :: (x: u32, d: u64, signed: bool) -> u32 {
+    if signed {
+        m, s, over := in_magic(d, 32, 1);
+        long := in_put(.SEXT, .I64, x, 0);
+        q := in_put_const(.SHRS, .I64, in_put_const(.MUL, .I64, long, cast(s64) m), 32 + s);
+        return in_put(.ADD, .I64, q, in_put_const(.SHRU, .I64, long, 63));
+    }
+    um, us, uover := in_magic(d, 32, 0);
+    wide := in_put(.ZEXT, .I64, x, 0);
+    one: u64 = 1;
+    if um <= one << 32 { return in_put_const(.SHRU, .I64, in_put_const(.MUL, .I64, wide, cast(s64) um), 32 + us); }
+    // With p = 64 any e is small enough.
+    return in_put_const(.MULHU, .I64, wide, cast(s64) ((0 - d) / d + 2));
+}
+
+// The signed x / d of 64 bits.
+in_signed :: (x: u32, d: u64) -> u32 {
+    m, s, over := in_magic(d, 64, 1);
+    q := in_put_const(.MULHS, .I64, x, cast(s64) m);
+    // MULHS takes an M of 2^63 and more as M - 2^64.
+    if cast(s64) m < 0 { q = in_put(.ADD, .I64, q, x); }
+    if s > 0 { q = in_put_const(.SHRS, .I64, q, s); }
+    return in_put(.ADD, .I64, q, in_put_const(.SHRU, .I64, x, 63));
+}
+
+// The unsigned x / d of 64 bits.
+in_unsigned :: (x: u32, d: u64) -> u32 {
+    m, s, over := in_magic(d, 64, 0);
+    if !over {
+        q := in_put_const(.MULHU, .I64, x, cast(s64) m);
+        if s > 0 { q = in_put_const(.SHRU, .I64, q, s); }
+        return q;
+    }
+    if (d & 1) == 0 {
+        // Half of x and of d: then M always fits.
+        n := 0;
+        while (d >> cast(u64) n & 1) == 0 { n += 1; }
+        hm, hs, hover := in_magic(d >> cast(u64) n, 64, n);
+        h := in_put_const(.MULHU, .I64, in_put_const(.SHRU, .I64, x, n), cast(s64) hm);
+        if hs > 0 { h = in_put_const(.SHRU, .I64, h, hs); }
+        return h;
+    }
+    // x * M / 2^64 is t + x, which may not fit: half of x - t, plus t, is half of it.
+    t := in_put_const(.MULHU, .I64, x, cast(s64) m);
+    sum := in_put(.ADD, .I64, in_put_const(.SHRU, .I64, in_put(.SUB, .I64, x, t), 1), t);
+    return in_put_const(.SHRU, .I64, sum, s - 1);
+}

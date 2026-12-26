@@ -1,0 +1,517 @@
+// opt_loops.joy: the step loops of an optimizing build (opt.joy). It changes the
+// finished IR of a procedure in two parts:
+//
+// - lo_turn: a loop that tests its condition at the start and jumps back there
+//   gets the test before the loop and at each place that goes on with the next
+//   pass. A pass then has one jump less, and a loop that begins has a first pass.
+// - lo_hoist: a value that is the same in every pass is worked out before the
+//   loop.
+//
+// A loop is known by its first block, the head: the block that all ways into the
+// loop lead to.
+
+LO_COPY :: 16;          // the instructions of a head that is copied, at most
+LO_COPIES :: 48;        // and those of all its copies
+LO_DEEP :: 6;           // the operands of operands that move with a value
+LO_WRITES :: 64;        // the writes of a loop that a read is compared with, at most
+
+// --- The loops of a procedure ---
+
+// lo_head: the head of the innermost loop that each block is in, or 0. lo_up: the
+// head of the loop around the loop with that head. Needs the reverse post order
+// and the dominators. False if there is no loop.
+lo_find :: () -> bool {
+    w := cast(*Work) context.user_data;
+    most := w.ir_nblocks + w.ir_nedges;     // lo_split makes one block for an edge
+    w.lo_head = cast(*u32) ir_tmp_alloc(most * 4);
+    w.lo_up = cast(*u32) ir_tmp_alloc(most * 4);
+    some := false;
+    // Inner loops first: the head of one comes later than that around it.
+    k := w.ir_rpo_count - 1;
+    while k >= 0 {
+        h := w.ir_rpo_list[k];
+        base := w.ir_nstk;
+        e := w.ir_blocks[h].pred;
+        while e != 0 {
+            from := w.ir_edges[e].from;
+            if ir_dominates(h, from) { ir_stk_push(from); }
+            e = w.ir_edges[e].next;
+        }
+        if w.ir_nstk > base { some = true; }
+        while w.ir_nstk > base {
+            w.ir_nstk -= 1;
+            lo_put(w.ir_stk[w.ir_nstk], h);
+        }
+        k -= 1;
+    }
+    return some;
+}
+
+// Block blk is in the loop with head h, and so are the blocks before it.
+lo_put :: (blk: u32, h: u32) {
+    w := cast(*Work) context.user_data;
+    b := blk;
+    if w.lo_head[b] == 0 {
+        w.lo_head[b] = h;
+        if b == h { return; }
+    } else {
+        // Go on before the outermost loop that is known around it.
+        b = w.lo_head[b];
+        while w.lo_up[b] != 0 { b = w.lo_up[b]; }
+        if b == h { return; }
+        w.lo_up[b] = h;
+    }
+    e := w.ir_blocks[b].pred;
+    while e != 0 {
+        ir_stk_push(w.ir_edges[e].from);
+        e = w.ir_edges[e].next;
+    }
+}
+
+// Is block blk in the loop with head h?
+lo_inside :: (blk: u32, h: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    b := w.lo_head[blk];
+    while b != 0 && b != h { b = w.lo_up[b]; }
+    return b == h;
+}
+
+// Puts a new block on edge e to block to, which only goes on there.
+lo_split :: (e: u32, to: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    from := w.ir_edges[e].from;
+    n := ir_new_block();
+    b := *w.ir_blocks[from];
+    if b.t1 == to { b.t1 = n; } else { b.t2 = n; }
+    ir_add_edge(from, n);
+    w.ir_edges[e].from = n;
+    m := *w.ir_blocks[n];
+    m.term = .JMP;
+    m.t1 = to;
+    m.sealed = true;
+    h := w.lo_head[to];
+    while h != 0 && !lo_inside(from, h) { h = w.lo_up[h]; }
+    w.lo_head[n] = h;
+    return n;
+}
+
+// --- The test at the end ---
+
+// Turns the loops that lo_turns takes. The values of their heads have a copy for
+// each way to the head then, so they become variables (ir_read, ir_write): a use of
+// one reads the variable, and the end of a block with a copy sets it.
+lo_turn :: () {
+    w := cast(*Work) context.user_data;
+    ir_number_blocks();
+    ir_dominators();
+    if !lo_find() { return; }
+    w.lo_count = w.ir_nins;
+    w.lo_var = cast(*u32) ir_tmp_alloc(w.ir_nins * 4);
+    w.lo_copy = cast(*u32) ir_tmp_alloc(w.ir_nins * 4);
+    w.lo_nsets = 0;
+    if w.lo_set_arena.base == null {
+        arena_init(*w.lo_set_arena);
+        w.lo_sets = cast(*LoSet) w.lo_set_arena.base;
+    }
+    some := false;
+    for k in 0..<w.ir_rpo_count {
+        h := w.ir_rpo_list[k];
+        if w.lo_head[h] == h && lo_turns(h) {
+            lo_turn_loop(h);
+            some = true;
+        }
+    }
+    if !some { return; }
+    lo_rename();
+    ir_finish();
+    opt_sweep();
+}
+
+// Is the loop with head h turned? Its head must end with a branch out of the loop
+// and be small, without a write or a call.
+lo_turns :: (h: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[h];
+    if b.term != .BR || b.t1 == h || b.t2 == h { return false; }
+    if lo_inside(b.t1, h) == lo_inside(b.t2, h) { return false; }
+    count := 0;
+    i := b.first;
+    while i != 0 {
+        op := w.ir_ins[i].op;
+        if va_writes(op) || op == .CONST || op == .PARAM || op == .ALLOC { return false; }
+        if op != .LINE { count += 1; }
+        i = ir_next(i);
+    }
+    return count <= LO_COPY && count * cast(s64) b.npreds <= LO_COPIES;
+}
+
+// Copies head h to the end of each block before it. Nothing goes to h then.
+lo_turn_loop :: (h: u32) {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[h];
+    p := b.phis;
+    while p != 0 {
+        w.lo_var[p] = ir_new_var(w.ir_ins[p].ty) + 1;
+        p = ir_next(p);
+    }
+    i := b.first;
+    while i != 0 {
+        if w.ir_ins[i].ty != .NONE { w.lo_var[i] = ir_new_var(w.ir_ins[i].ty) + 1; }
+        i = ir_next(i);
+    }
+    e := b.pred;
+    k := 0;
+    while e != 0 {
+        after := w.ir_edges[e].next;
+        from := w.ir_edges[e].from;
+        if w.ir_blocks[from].term != .JMP { from = lo_split(e, h); }
+        lo_copy_head(h, from, k);
+        k += 1;
+        e = after;
+    }
+    b.pred = 0;
+    b.pred_last = 0;
+    b.npreds = 0;
+    opt_cut_edge(h, b.t1);
+    opt_cut_edge(h, b.t2);
+    b.phis = 0;
+    b.first = 0;
+    b.last = 0;
+    b.term = .FAIL;
+    b.cond = 0;
+    b.dead = true;
+}
+
+// Copies head h to the end of block to, its predecessor number k.
+lo_copy_head :: (h: u32, to: u32, k: s64) {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[h];
+    p := b.phis;
+    while p != 0 {
+        w.lo_copy[p] = w.ir_phiops[cast(s64) w.ir_ins[p].a + k];
+        lo_set(to, w.lo_var[p] - 1, w.lo_copy[p]);
+        p = ir_next(p);
+    }
+    i := b.first;
+    while i != 0 {
+        x := *w.ir_ins[i];
+        u := ir_uses(x.op);
+        a := x.a;
+        c := x.b;
+        if (u & 1) != 0 { a = lo_here(a, h); }
+        if (u & 2) != 0 { c = lo_here(c, h); }
+        n := ir_emit_in(to, x.op, x.ty, a, c, x.c);
+        w.ir_ins[n].aux = x.aux;
+        if x.op >= .ADDO && x.op <= .MULC { w.ir_nover += 1; }
+        w.lo_copy[i] = n;
+        if x.ty != .NONE { lo_set(to, w.lo_var[i] - 1, n); }
+        i = ir_next(i);
+    }
+    t := *w.ir_blocks[to];
+    t.term = .BR;
+    t.cond = lo_here(b.cond, h);
+    t.t1 = b.t1;
+    t.t2 = b.t2;
+    lo_edge_like(to, b.t1, h);
+    lo_edge_like(to, b.t2, h);
+}
+
+// Value v of the copy of head h that is being made.
+lo_here :: (v: u32, h: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    if cast(s64) v < w.lo_count && ir_blk(v) == h && w.lo_var[v] != 0 { return w.lo_copy[v]; }
+    return v;
+}
+
+// Adds an edge from block from to block to, where the phis have the same as for the
+// edge from block like.
+lo_edge_like :: (from: u32, to: u32, like: u32) {
+    w := cast(*Work) context.user_data;
+    k := 0;
+    e := w.ir_blocks[to].pred;
+    while w.ir_edges[e].from != like {
+        e = w.ir_edges[e].next;
+        k += 1;
+    }
+    p := w.ir_blocks[to].phis;
+    while p != 0 {
+        x := *w.ir_ins[p];
+        n := cast(s64) x.b;
+        start := w.ir_nphiops;
+        ir_room(*w.ir_phiop_arena, start + n + 1, 4);
+        for j in 0..<n { w.ir_phiops[start + j] = w.ir_phiops[cast(s64) x.a + j]; }
+        w.ir_phiops[start + n] = w.ir_phiops[start + k];
+        w.ir_nphiops = start + n + 1;
+        x.a = cast(u32) start;
+        x.b = cast(u32) n + 1;
+        p = ir_next(p);
+    }
+    ir_add_edge(from, to);
+}
+
+// The variable var gets value v at the end of block blk.
+LoSet :: struct {
+    blk: u32;
+    var: u32;
+    v: u32;
+}
+
+// Notes that var gets v at the end of blk.
+lo_set :: (blk: u32, var: u32, v: u32) {
+    w := cast(*Work) context.user_data;
+    ir_room(*w.lo_set_arena, w.lo_nsets, size_of(LoSet));
+    s := *w.lo_sets[w.lo_nsets];
+    s.blk = blk;
+    s.var = var;
+    s.v = v;
+    w.lo_nsets += 1;
+}
+
+// Puts reads of the variables in place of the values of the old heads. The phis
+// come last: they read at the ends of the blocks before them.
+lo_rename :: () {
+    w := cast(*Work) context.user_data;
+    // The sets of each block are together (lo_copy_head).
+    first := cast(*u32) ir_tmp_alloc(w.ir_nblocks * 4);
+    for s in 0..<w.lo_nsets {
+        blk := w.lo_sets[s].blk;
+        if first[blk] == 0 { first[blk] = cast(u32) s + 1; }
+    }
+    phis := w.ir_nins;      // those that ir_read makes come behind
+    ir_number_blocks();
+    opt_unseal();
+    opt_constants_first();
+    w.ir_k_front = true;
+    for k in 1..w.ir_rpo_count {
+        blk := w.ir_rpo_list[k - 1];
+        opt_seal(blk, k - 1);
+        b := *w.ir_blocks[blk];
+        i := b.first;
+        while i != 0 {
+            lo_rename_in(i, blk);
+            i = ir_next(i);
+        }
+        if b.term != .JMP && b.cond != 0 { b.cond = lo_read(b.cond, blk); }
+        if first[blk] != 0 { lo_do_sets(cast(s64) first[blk] - 1, blk); }
+        opt_seal_after(blk, k);
+    }
+    for k in 0..<w.ir_rpo_count {
+        blk := w.ir_rpo_list[k];
+        p := w.ir_blocks[blk].phis;
+        while p != 0 {
+            if cast(s64) p < phis {
+                e := w.ir_blocks[blk].pred;
+                j := cast(s64) w.ir_ins[p].a;
+                while e != 0 {
+                    v := lo_read(w.ir_phiops[j], w.ir_edges[e].from);
+                    w.ir_phiops[j] = v;
+                    j += 1;
+                    e = w.ir_edges[e].next;
+                }
+            }
+            p = ir_next(p);
+        }
+    }
+    w.ir_k_front = false;
+}
+
+// The sets of block blk, from number s on: all values are read before the first
+// variable changes.
+lo_do_sets :: (s: s64, blk: u32) {
+    w := cast(*Work) context.user_data;
+    mark := w.ir_nstk;
+    k := s;
+    while k < w.lo_nsets && w.lo_sets[k].blk == blk {
+        ir_stk_push(lo_read(w.lo_sets[k].v, blk));
+        k += 1;
+    }
+    for j in s..<k { ir_write(w.lo_sets[j].var, blk, w.ir_stk[mark + j - s]); }
+    w.ir_nstk = mark;
+}
+
+// Value v in block blk, before the end of it: that of its variable, if it has one.
+lo_read :: (v: u32, blk: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    if cast(s64) v < w.lo_count && w.lo_var[v] != 0 { return ir_read(w.lo_var[v] - 1, blk); }
+    return v;
+}
+
+// The operands of instruction i of block blk.
+lo_rename_in :: (i: u32, blk: u32) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    u := ir_uses(x.op);
+    if (u & 1) != 0 { x.a = lo_read(x.a, blk); }
+    if (u & 2) != 0 { x.b = lo_read(x.b, blk); }
+    if x.op == .CALL || x.op == .CALLI {
+        for j in cast(s64) x.b..<cast(s64) x.b + cast(s64) x.c { w.ir_args[j] = lo_read(w.ir_args[j], blk); }
+    }
+}
+
+// --- Values that are the same in every pass ---
+
+// Moves them in front of their loops.
+lo_hoist :: () {
+    w := cast(*Work) context.user_data;
+    ir_number_blocks();
+    ir_dominators();
+    if !lo_find() { return; }
+    // Every loop gets a block before it, from which nothing else is reached.
+    for k in 0..<w.ir_rpo_count {
+        h := w.ir_rpo_list[k];
+        if w.lo_head[h] != h { continue; }
+        e := lo_way_in(h);
+        if e != 0 && w.ir_blocks[w.ir_edges[e].from].term != .JMP { lo_split(e, h); }
+    }
+    ir_number_blocks();
+    ir_dominators();
+    lo_find();
+    va_find_private();
+    lo_find_writes();
+    opt_constants_first();
+    for k in 0..<w.ir_rpo_count {
+        blk := w.ir_rpo_list[k];
+        if w.lo_head[blk] != 0 { lo_hoist_block(blk); }
+    }
+    ir_finish();
+    opt_sweep();
+}
+
+// The one edge into the loop with head h from outside of it, or 0.
+lo_way_in :: (h: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    way: u32 = 0;
+    e := w.ir_blocks[h].pred;
+    while e != 0 {
+        if !lo_inside(w.ir_edges[e].from, h) {
+            if way != 0 { return 0; }
+            way = e;
+        }
+        e = w.ir_edges[e].next;
+    }
+    return way;
+}
+
+// Moves the instructions of block blk, in a loop, that can go out of it.
+lo_hoist_block :: (blk: u32) {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[blk];
+    i := b.first;
+    b.first = 0;
+    b.last = 0;
+    sure := w.lo_head[blk] == blk;      // does this place run whenever the loop does?
+    while i != 0 {
+        after := ir_next(i);
+        to: u32 = 0;
+        h := w.lo_head[blk];
+        while h != 0 && lo_goes(i, h, sure && h == blk) {
+            to = w.ir_edges[lo_way_in(h)].from;
+            h = w.lo_up[h];
+        }
+        if to != 0 { lo_move(i, to); } else { ir_append(blk, i); }
+        op := w.ir_ins[i].op;
+        if op == .CALL || op == .CALLI || op >= .ADDO && op <= .MULC || op >= .DIVS && op <= .REMU { sure = false; }
+        i = after;
+    }
+}
+
+// Does instruction i go in front of the loop with head h? Its value must be the
+// same in every pass, and worth a register. sure: it runs whenever the loop does.
+lo_goes :: (i: u32, h: u32, sure: bool) -> bool {
+    w := cast(*Work) context.user_data;
+    if lo_way_in(h) == 0 { return false; }
+    x := *w.ir_ins[i];
+    if x.op == .LOAD { return (sure || lo_always_there(x.a)) && lo_can_move(x.a, h, 0) && lo_never_written(i, h); }
+    if !lo_moves(i) || x.op <= .FUNC { return false; }
+    // One with a constant is made in place, or in the instruction that uses it.
+    if x.op == .ADD || x.op == .SUB || x.op == .AND || x.op == .OR || x.op == .XOR {
+        if w.ir_ins[x.a].op == .CONST || w.ir_ins[x.b].op == .CONST { return false; }
+    } else if x.op == .BITS || x.op == .TRUNC || x.op == .ZEXT || x.op == .SEXT || x.op == .NEG || x.op == .NOT {
+        return false;
+    }
+    return lo_can_move(i, h, 0);
+}
+
+// Can instruction i run where it did not before? Not one that can stop the
+// program, nor a compare, which sets the flags for its branch.
+lo_moves :: (i: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    if x.op >= .DIVS && x.op <= .REMU {
+        k := w.ir_ins[x.b].op == .CONST;
+        return k && cg_const_value(cast(s64) x.b) != 0 && cg_const_value(cast(s64) x.b) != -1;
+    }
+    return x.op >= .GLOBAL && x.op <= .FDIV || x.op == .FNEG || x.op >= .SEXT && x.op <= .BITS || x.op >= .SQRT && x.op <= .CTZ;
+}
+
+// Is value v known before the loop with head h, or can it be worked out there?
+lo_can_move :: (v: u32, h: u32, depth: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    if !lo_inside(ir_blk(v), h) { return true; }
+    if depth == LO_DEEP || !lo_moves(v) { return false; }
+    x := *w.ir_ins[v];
+    u := ir_uses(x.op);
+    return ((u & 1) == 0 || lo_can_move(x.a, h, depth + 1)) && ((u & 2) == 0 || lo_can_move(x.b, h, depth + 1));
+}
+
+// Is there memory to read at address p at any time: in a frame object, a global, a
+// string or a parameter in memory?
+lo_always_there :: (p: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    v, offset := va_split(p);
+    x := *w.ir_ins[v];
+    return x.op == .ALLOC || x.op == .GLOBAL || x.op == .STR || x.op == .PARAM && offset >= 0 && offset < cast(s64) x.c;
+}
+
+// lo_writes: the instructions that write memory.
+lo_find_writes :: () {
+    w := cast(*Work) context.user_data;
+    w.lo_writes = cast(*u32) ir_tmp_alloc(w.ir_nins * 4);
+    w.lo_nwrites = 0;
+    for k in 0..<w.ir_rpo_count {
+        i := w.ir_blocks[w.ir_rpo_list[k]].first;
+        while i != 0 {
+            if va_writes(w.ir_ins[i].op) {
+                w.lo_writes[w.lo_nwrites] = i;
+                w.lo_nwrites += 1;
+            }
+            i = ir_next(i);
+        }
+    }
+}
+
+// Does no write in the loop with head h change what LOAD i reads?
+lo_never_written :: (i: u32, h: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    count := 0;
+    for k in 0..<w.lo_nwrites {
+        s := w.lo_writes[k];
+        if !lo_inside(ir_blk(s), h) { continue; }
+        count += 1;
+        if count > LO_WRITES || !va_apart(x.a, ir_size_of_ty(x.ty), va_target(s), va_length(s)) { return false; }
+    }
+    return true;
+}
+
+// Moves instruction i to the end of block to, with copies of the operands that are
+// not known there.
+lo_move :: (i: u32, to: u32) {
+    w := cast(*Work) context.user_data;
+    x := *w.ir_ins[i];
+    u := ir_uses(x.op);
+    if (u & 1) != 0 { x.a = lo_operand(x.a, to); }
+    if (u & 2) != 0 { x.b = lo_operand(x.b, to); }
+    ir_append(to, i);
+}
+
+// Value v, or a copy of it at the end of block to when it is not known there.
+lo_operand :: (v: u32, to: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    if ir_dominates(ir_blk(v), to) { return v; }
+    x := *w.ir_ins[v];
+    n := ir_new_ins(x.op, x.ty, x.a, x.b, x.c);
+    w.ir_ins[n].aux = x.aux;
+    lo_move(n, to);
+    return n;
+}
