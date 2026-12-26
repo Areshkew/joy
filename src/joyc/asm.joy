@@ -1,0 +1,715 @@
+// asm.joy: assembly, "name :: (p: *f32, n: s64) -> f32 #asm x64 { ... } { body }" (spec,
+// section 40), for every processor: reading, the checks, the registers, and its place in
+// the code of the procedure. asm_x64.joy and asm_arm64.joy make the instructions.
+//
+// The body of the procedure is always there. It is what other targets, joy run and #run
+// use. For the processor of a block, the IR of the procedure is its parameters, one CALL
+// of the procedure itself with aux IR_AUX_ASM, and the return of its result. The code
+// generator puts the arguments in the registers of asm_assign and then the instructions in
+// the place of the call (asm_emit).
+//
+// The checker makes each instruction once too, for its errors. It does so for the blocks of
+// all processors, so a block has no faults that only another build finds.
+
+F_ASM_ARM64 :: 1;       // ASM: for arm64
+F_ASM_LOCK :: 1;        // ASM_INS: after "lock", "rep" or "repne"
+F_ASM_REP :: 2;
+F_ASM_REPNE :: 4;
+F_ASM_COND :: 8;        // ASM_INS: "b.eq"; NAME: a condition; its number is in b
+F_ASM_LABEL :: 1;       // NAME: a label; node_ref has its number
+F_ASM_NAME :: 2;        // NAME: a parameter or register of the block; node_ref has its declaration
+
+AsmKind :: enum u8 { REG; FREG; MEM; IMM; LABEL; LIST; COND; SHIFT; }
+
+// An operand of the instruction at hand.
+AsmOp :: struct {
+    kind: AsmKind;      // FREG: a register for floats and vectors
+    reg: s64;           // REG, FREG: its number, as in cg.joy; LIST: the first; MEM: the base, -1 for none;
+                        // SHIFT: 0 lsl, 1 lsr, 2 asr, 3 ror
+    size: s64;          // the bytes of the register, or those that the text gives for the memory, 0 for none
+    elem: s64;          // the size of an element of a vector; 0: no vector
+    signed: bool;       // the type is one with a sign
+    index: s64;         // MEM: the register that is added, -1 for none
+    scale: s64;         // MEM: its factor
+    value: s64;         // IMM, COND: the number; MEM: what is added; LABEL: its number; LIST: how
+                        // many registers; SHIFT: by how many bits
+    lane: s64;          // FREG: one element of it, -1 for all
+}
+
+ASM_OPS :: 5;           // the most operands of an instruction
+ASM_REGS :: 64;         // the most registers with a name
+
+// --- Reading ---
+
+// The blocks "#asm x64 { ... }" before the body of procedure node proc: ASM nodes, one for
+// each processor.
+parse_asm_blocks :: (proc: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    first: u32 = 0;
+    last: u32 = 0;
+    seen: [2]bool;
+    while at(.ASM) && !w.ps_failed {
+        t := w.ps_i;
+        if (w.nodes[proc].flags & F_INLINE) != 0 { ps_error(t, 568, "a procedure with #asm cannot be #inline"); }
+        n := parse_asm();
+        cpu := cast(s64) w.nodes[n].flags;
+        if seen[cpu] { ps_error(t, 568, "this procedure has two #asm blocks for the same processor"); }
+        seen[cpu] = true;
+        append(*first, *last, n);
+    }
+    return first;
+}
+
+// "#asm x64 { ... }": an ASM node.
+parse_asm :: () -> u32 {
+    w := cast(*Work) context.user_data;
+    asm_seen = true;
+    n := new_node(.ASM, advance());
+    t := expect_kind(.NAME, "x64 or arm64 after #asm");
+    if w.ps_failed { return n; }
+    if same_text(asm_text(t), "arm64") {
+        w.nodes[n].flags = F_ASM_ARM64;
+    } else if !same_text(asm_text(t), "x64") {
+        ps_error(t, 568, "#asm knows no such processor; it can be x64 or arm64");
+        return n;
+    }
+    expect(.LBRACE);
+    first: u32 = 0;
+    last: u32 = 0;
+    while !w.ps_failed && !at(.RBRACE) { append(*first, *last, parse_asm_line()); }
+    expect(.RBRACE);
+    w.nodes[n].a = first;
+    return n;
+}
+
+// The text of name token t.
+asm_text :: (t: s64) -> string {
+    w := cast(*Work) context.user_data;
+    nm := *w.names[w.tokens[t].val];
+    return []u8{nm.text, cast(s64) nm.len};
+}
+
+// Is s one of the words of list, which have a space between them?
+asm_listed :: (list: string, s: string) -> bool {
+    from := 0;
+    for k in 0..list.count {
+        if k == list.count || list[k] == #char " " {
+            if same_text([]u8{*list[from], k - from}, s) { return true; }
+            from = k + 1;
+        }
+    }
+    return false;
+}
+
+// "name: type;", a label "name:", or an instruction.
+parse_asm_line :: () -> u32 {
+    w := cast(*Work) context.user_data;
+    t := expect_kind(.NAME, "an instruction, a label or a register");
+    if w.ps_failed { return new_node(.ASM_LABEL, t); }
+    if at(.COLON) {
+        advance();
+        if !asm_type_ahead() { return new_node(.ASM_LABEL, t); }
+        n := new_node(.ASM_LOCAL, t);
+        w.nodes[n].b = parse_type();
+        expect(.SEMI);
+        return n;
+    }
+    flags: u16 = 0;
+    if at(.NAME) {
+        if asm_listed("lock", asm_text(t)) { flags = F_ASM_LOCK; }
+        if asm_listed("rep repe repz", asm_text(t)) { flags = F_ASM_REP; }
+        if asm_listed("repne repnz", asm_text(t)) { flags = F_ASM_REPNE; }
+        if flags != 0 { t = advance(); }
+    }
+    n := new_node(.ASM_INS, t);
+    if at(.DOT) {
+        advance();
+        c := expect_kind(.NAME, "a condition after '.'");
+        cc := asm_condition(asm_text(c));
+        if !w.ps_failed && (cc < 0 || !asm_listed("b", asm_text(t))) {
+            ps_error(c, 569, "only b can have a condition after a '.': eq, ne, hs, lo, mi, pl, vs, vc, hi, ls, ge, lt, gt or le");
+        }
+        w.nodes[n].b = cast(u32) cc;
+        flags = flags | F_ASM_COND;
+    }
+    w.nodes[n].flags = flags;
+    first: u32 = 0;
+    last: u32 = 0;
+    while !w.ps_failed && !at(.SEMI) {
+        append(*first, *last, parse_asm_operand());
+        if !at(.COMMA) { break; }
+        advance();
+    }
+    expect(.SEMI);
+    w.nodes[n].a = first;
+    return n;
+}
+
+// After "name:", is there a type and then a ';'? An instruction that needs no operands looks
+// the same, after a label.
+asm_type_ahead :: () -> bool {
+    w := cast(*Work) context.user_data;
+    if at(.STAR) { return true; }
+    if !at(.NAME) { return false; }
+    i := w.ps_i;
+    if w.tk_kinds[i + 1] == .DOT && w.tk_kinds[i + 2] == .NAME { return w.tk_kinds[i + 3] == .SEMI; }
+    if w.tk_kinds[i + 1] != .SEMI { return false; }
+    s := asm_text(i);
+    return !asm_listed("ret nop cbw cwde cdqe cwd cdq cqo pause clc stc cmc cld lahf sahf ud2 cpuid rdtsc rdtscp xgetbv", s)
+        && !asm_listed("lfence mfence sfence movsb movsw movsd movsq stosb stosw stosd stosq lodsb lodsw lodsd lodsq", s)
+        && !asm_listed("scasb scasw scasd scasq cmpsb cmpsw cmpsd cmpsq vzeroupper vzeroall", s)
+        && !asm_listed("yield wfe wfi sev sevl isb clrex", s);
+}
+
+// An operand: an expression, "[address]", "{a, b}", or one of them with a type before it. On
+// arm64 also a shift, "lsl 3".
+parse_asm_operand :: () -> u32 {
+    w := cast(*Work) context.user_data;
+    i := w.ps_i;
+    if at(.LBRACKET) {
+        n := new_node(.ASM_MEM, advance());
+        w.nodes[n].a = parse_expression(1);
+        expect(.RBRACKET);
+        return n;
+    }
+    if at(.LBRACE) {
+        n := new_node(.ASM_LIST, advance());
+        first: u32 = 0;
+        last: u32 = 0;
+        while !w.ps_failed {
+            append(*first, *last, parse_asm_operand());
+            if !at(.COMMA) { break; }
+            advance();
+        }
+        expect(.RBRACE);
+        w.nodes[n].a = first;
+        return n;
+    }
+    if at(.NAME) && w.tk_kinds[i + 1] == .INT {
+        n := new_node(.ASM_SHIFT, advance());
+        s := asm_text(i);
+        if asm_listed("lsr", s) { w.nodes[n].flags = 1; }
+        else if asm_listed("asr", s) { w.nodes[n].flags = 2; }
+        else if asm_listed("ror", s) { w.nodes[n].flags = 3; }
+        else if !asm_listed("lsl", s) { ps_error(i, 569, "before a number there can only be lsl, lsr, asr or ror"); }
+        w.nodes[n].a = parse_expression(1);
+        return n;
+    }
+    if at(.NAME) && (w.tk_kinds[i + 1] == .NAME || w.tk_kinds[i + 1] == .DOT && w.tk_kinds[i + 2] == .NAME && w.tk_kinds[i + 3] == .NAME) {
+        n := new_node(.ASM_SIZED, i);
+        w.nodes[n].b = parse_type();
+        e := parse_expression(1);
+        w.nodes[n].a = e;
+        if w.nodes[e].kind == .INDEX {
+            // "F32x4 v0[1]" is element 1 of "F32x4 v0".
+            w.nodes[n].a = w.nodes[e].a;
+            w.nodes[e].a = n;
+            return e;
+        }
+        return n;
+    }
+    return parse_expression(1);
+}
+
+// --- The tables ---
+
+// An instruction with one kind of operands. What the marks and letters mean is at the top of
+// the tables (asm_x64_table.joy, asm_arm64_table.joy).
+AsmRow :: struct {
+    name: u32;
+    next: u32;          // the next one with this name, 0 for none
+    code: s64;
+    digit: s64;         // the number after '/', -1 for none
+    marks: s64;         // asm_bit of each mark of its group
+    implied: s64;       // the registers it uses without naming them
+    count: s64;         // its operands: the letter of each, and the figure before it or 0
+    letter: [ASM_OPS]u8;
+    figure: [ASM_OPS]u8;
+}
+
+asm_ready: bool;        // asm_init has run
+asm_seen: bool;         // a source file has #asm
+asm_row_arena: Arena;
+asm_rows: *AsmRow;      // from 1 up
+asm_row_count: s64;
+// Per processor (0 x64, 1 arm64) and name: its first row, and what it says as the name of a
+// register: 1 + its number, and its size from bit 8 up.
+asm_name_arena: [2]Arena;
+asm_reg_arena: [2]Arena;
+asm_first: [2]*u32;
+asm_named_reg: [2]*u32;
+asm_name_room: s64;     // the names that these have a place for
+asm_mov: u32;           // the name mov
+
+// Makes the tables. The names go into the table of names of the program, which only the
+// main thread may change (ck_may_change).
+asm_init :: () {
+    asm_ready = true;
+    arena_init(*asm_row_arena);
+    asm_rows = cast(*AsmRow) asm_row_arena.base;
+    arena_alloc(*asm_row_arena, size_of(AsmRow));
+    asm_row_count = 1;
+    for k in 0..<2 {
+        arena_init(*asm_name_arena[k]);
+        arena_init(*asm_reg_arena[k]);
+        asm_first[k] = cast(*u32) asm_name_arena[k].base;
+        asm_named_reg[k] = cast(*u32) asm_reg_arena[k].base;
+    }
+    asm_registers(0, "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15", 0, 8);
+    asm_registers(0, "eax ecx edx ebx esp ebp esi edi r8d r9d r10d r11d r12d r13d r14d r15d", 0, 4);
+    asm_registers(0, "ax cx dx bx sp bp si di r8w r9w r10w r11w r12w r13w r14w r15w", 0, 2);
+    asm_registers(0, "al cl dl bl spl bpl sil dil r8b r9b r10b r11b r12b r13b r14b r15b", 0, 1);
+    asm_registers(0, "xmm0 xmm1 xmm2 xmm3 xmm4 xmm5 xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15", CG_X0, 16);
+    asm_registers(0, "ymm0 ymm1 ymm2 ymm3 ymm4 ymm5 ymm6 ymm7 ymm8 ymm9 ymm10 ymm11 ymm12 ymm13 ymm14 ymm15", CG_X0, 32);
+    asm_x64_rows();
+    asm_registers(1, "x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 x16 x17 x18 x19 x20 x21 x22 x23 x24 x25 x26 x27 x28 x29 x30 xzr", 0, 8);
+    asm_registers(1, "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30 wzr", 0, 4);
+    asm_vector_registers(#char "v", 16);
+    asm_vector_registers(#char "q", 16);
+    asm_vector_registers(#char "d", 8);
+    asm_vector_registers(#char "s", 4);
+    asm_vector_registers(#char "h", 2);
+    asm_vector_registers(#char "b", 1);
+    asm_arm64_rows();
+    asm_mov = intern("mov", 3);
+    asm_name_room = work_main.name_count;
+    for k in 0..<2 { asm_name_place(k, cast(u32) asm_name_room); }
+    ck_nodes_room();
+}
+
+// Makes room for name in the tables by name of processor cpu.
+asm_name_place :: (cpu: s64, name: u32) {
+    arena_commit(*asm_name_arena[cpu], cast(s64) name * 4 + 4);
+    arena_commit(*asm_reg_arena[cpu], cast(s64) name * 4 + 4);
+}
+
+// The names of the registers of processor cpu from first up, all of size bytes.
+asm_registers :: (cpu: s64, list: string, first: s64, size: s64) {
+    from := 0;
+    r := first;
+    for k in 0..list.count {
+        if k == list.count || list[k] == #char " " {
+            name := intern(*list[from], k - from);
+            asm_name_place(cpu, name);
+            asm_named_reg[cpu][name] = cast(u32) (r + 1 | size << 8);
+            r += 1;
+            from = k + 1;
+        }
+    }
+}
+
+// The names c0 to c31 of the vector registers of arm64, of which each stands for size bytes.
+asm_vector_registers :: (c: u8, size: s64) {
+    name: [3]u8;
+    name[0] = c;
+    for k in 0..<32 {
+        count := 2;
+        name[1] = cast(u8) (48 + k % 10);
+        if k >= 10 {
+            count = 3;
+            name[1] = cast(u8) (48 + k / 10);
+            name[2] = cast(u8) (48 + k % 10);
+        }
+        asm_registers(1, []u8{*name[0], count}, A64_V0 + k, size);
+    }
+}
+
+// The bit of a mark: a letter, '+' or '='.
+asm_bit :: (c: u8) -> s64 {
+    if c >= #char "a" { return 1 << (cast(s64) c - 97 + 26); }
+    if c >= #char "A" { return 1 << (cast(s64) c - 65); }
+    if c == #char "+" { return 1 << 52; }
+    return 1 << 53;
+}
+
+// Has row r the mark c?
+asm_has :: (r: *AsmRow, c: u8) -> bool { return (r.marks & asm_bit(c)) != 0; }
+
+// Adds a row for the instruction called name of processor cpu, with the operands of
+// pattern: letters, each with a figure before it or not.
+asm_row :: (cpu: s64, name: string, code: s64, pattern: string, marks: string) -> *AsmRow {
+    figures := "01248thqe";
+    if cpu == 1 { figures = "0123486><*="; }
+    k := cast(u32) asm_row_count;
+    r := cast(*AsmRow) arena_alloc(*asm_row_arena, size_of(AsmRow));
+    asm_row_count += 1;
+    r.name = intern(name.data, name.count);
+    r.code = code;
+    r.digit = -1;
+    for c in marks { r.marks = r.marks | asm_bit(c); }
+    for c in pattern {
+        figure := false;
+        for f in figures { if f == c { figure = true; } }
+        if figure {
+            r.figure[r.count] = c;
+        } else {
+            r.letter[r.count] = c;
+            r.count += 1;
+        }
+    }
+    asm_name_place(cpu, r.name);
+    link := *asm_first[cpu][r.name];
+    while link.* != 0 { link = *asm_rows[link.*].next; }
+    link.* = k;
+    return r;
+}
+
+// The value of hexadecimal digit c, or -1.
+asm_hex :: (c: u8) -> s64 {
+    if c >= #char "0" && c <= #char "9" { return cast(s64) c - 48; }
+    if c >= #char "A" && c <= #char "F" { return cast(s64) c - 55; }
+    return -1;
+}
+
+// --- The registers ---
+
+// 1 for a block for arm64, 0 for x64.
+asm_cpu :: (x: u32) -> s64 { return cast(s64) (nodes[x].flags & F_ASM_ARM64); }
+
+// Is a value of type ty in a register for floats and vectors?
+asm_float :: (ty: u32) -> bool { return is_float(ty) || is_vector(ty); }
+
+// The registers that a block for processor cpu can use: not the stack pointer, and on arm64
+// not those of the system and v8 to v15, whose lower halves a procedure has to keep.
+asm_usable :: (cpu: s64) -> s64 {
+    if cpu == 0 { return 0xFFFFFFFF & ~cg_bit(X64_RSP); }
+    return 0x1FFBFFFF | 0xFF << 32 | -1 << 48;
+}
+
+// Those that a procedure for processor cpu has to keep for its caller.
+asm_kept :: (cpu: s64) -> s64 {
+    if cpu != 0 { return 0x1FF80000; }
+    kept := cg_bit(X64_RBX) | cg_bit(X64_RBP) | 0xF000;
+    if target_os == TARGET_WINDOWS { kept = kept | cg_bit(X64_RSI) | cg_bit(X64_RDI) | X64_SAVED_XMM; }
+    return kept;
+}
+
+// Those that the moves of arguments may change (cg_parallel_moves, tg_load).
+asm_scratch :: (cpu: s64) -> s64 {
+    if cpu == 0 { return cg_bit(CG_R10) | cg_bit(CG_R11); }
+    return 0x38000 | -1 << 56;
+}
+
+// A register of pool, first one that a procedure need not keep; -1 when it is empty.
+asm_pick :: (pool: s64, kept: s64) -> s64 {
+    p := pool & ~kept;
+    if p == 0 { p = pool; }
+    for r in 0..<64 {
+        if (p & cg_bit(r)) != 0 { return r; }
+    }
+    return -1;
+}
+
+// Gives the parameters of procedure node n and the registers with a name in its block x
+// their registers (asm_decls, asm_regs): none that the text names itself, which are in b
+// and c of x. A parameter stays where it arrives when it can. False when there are too few.
+asm_assign :: (n: u32, x: u32, arrives: bool) -> bool {
+    w := cast(*Work) context.user_data;
+    cpu := asm_cpu(x);
+    free := asm_usable(cpu) & ~(cast(s64) nodes[x].b | cast(s64) nodes[x].c << 32);
+    pt := ck_decls[node_ref[n]].ty;
+    w.asm_count = 0;
+    cg_place_start();
+    if arrives && !ty_table[pt].c_abi { cg_place_next(false); }
+    p := nodes[n].a;
+    while p != 0 {
+        if !ck_flag(p, F_CT_PARAM) {
+            ty := ck_decls[node_ref[p]].ty;
+            r := -1;
+            if arrives { r = cg_place_next(asm_float(ty) && !ir_by_address(pt, ty)); }
+            if r < 0 || (free & ~asm_scratch(cpu) & asm_class(cpu, ty) & cg_bit(r)) == 0 { r = -1; }
+            if r >= 0 { free = free & ~cg_bit(r); }
+            if w.asm_count == ASM_REGS { return false; }
+            w.asm_decls[w.asm_count] = node_ref[p];
+            w.asm_regs[w.asm_count] = r;
+            w.asm_count += 1;
+        }
+        p = nodes[p].next;
+    }
+    w.asm_params = w.asm_count;
+    s := nodes[x].a;
+    while s != 0 {
+        if nodes[s].kind == .ASM_LOCAL {
+            if w.asm_count == ASM_REGS { return false; }
+            w.asm_decls[w.asm_count] = node_ref[s];
+            w.asm_regs[w.asm_count] = -1;
+            w.asm_count += 1;
+        }
+        s = nodes[s].next;
+    }
+    for k in 0..<w.asm_count {
+        if w.asm_regs[k] >= 0 { continue; }
+        pool := free & asm_class(cpu, ck_decls[w.asm_decls[k]].ty);
+        if k < w.asm_params { pool = pool & ~asm_scratch(cpu); }
+        r := asm_pick(pool, asm_kept(cpu));
+        if r < 0 { return false; }
+        free = free & ~cg_bit(r);
+        w.asm_regs[k] = r;
+    }
+    w.asm_used = asm_usable(cpu) & ~free;
+    return true;
+}
+
+// The registers of processor cpu for a value of type ty.
+asm_class :: (cpu: s64, ty: u32) -> s64 {
+    floats := 0xFFFF0000;
+    if cpu != 0 { floats = -1 << 32; }
+    if asm_float(ty) { return floats; }
+    return ~floats;
+}
+
+// The register of the parameter or register with a name that is declaration d.
+asm_reg_of :: (d: u32) -> s64 {
+    w := cast(*Work) context.user_data;
+    for k in 0..<w.asm_count {
+        if w.asm_decls[k] == d { return w.asm_regs[k]; }
+    }
+    cg_internal("a name without a register");
+    return 0;
+}
+
+// --- Operands ---
+
+// The operands of instruction s of a block for processor cpu, to asm_ops. Gives what is
+// wrong with one, or null.
+asm_operands :: (cpu: s64, s: u32) -> *u8 {
+    w := cast(*Work) context.user_data;
+    w.asm_nops = 0;
+    e := nodes[s].a;
+    while e != 0 {
+        if w.asm_nops == ASM_OPS { return "too many operands"; }
+        why := asm_operand(cpu, e, *w.asm_ops[w.asm_nops]);
+        if why != null { return why; }
+        w.asm_nops += 1;
+        e = nodes[e].next;
+    }
+    return null;
+}
+
+// Operand e to o. Gives what is wrong with it, or null.
+asm_operand :: (cpu: s64, e: u32, o: *AsmOp) -> *u8 {
+    none: AsmOp;
+    o.* = none;
+    o.index = -1;
+    o.scale = 1;
+    o.lane = -1;
+    k := nodes[e].kind;
+    if ck_is_marked_const(e) {
+        o.kind = .IMM;
+        o.value = asm_const(e);
+        return null;
+    }
+    if k == .ASM_SHIFT {
+        o.kind = .SHIFT;
+        o.reg = cast(s64) nodes[e].flags;
+        o.value = asm_const(nodes[e].a);
+        return null;
+    }
+    if k == .NAME {
+        asm_name(cpu, e, o);
+        return null;
+    }
+    if k == .ASM_SIZED {
+        why := asm_operand(cpu, nodes[e].a, o);
+        if why != null { return why; }
+        was := o.kind;
+        asm_set_type(o, node_type[e]);
+        if o.kind != was { return "a register for numbers and pointers cannot hold a float or a vector, nor the other way round"; }
+        return null;
+    }
+    if k == .ASM_MEM {
+        if nodes[e].b != 0 { asm_set_type(o, node_type[e]); }
+        o.kind = .MEM;
+        o.reg = -1;
+        why := asm_address(cpu, nodes[e].a, o);
+        if why == null && o.reg < 0 { return "an address starts with a register that has no factor"; }
+        return why;
+    }
+    if k == .INDEX {
+        why := asm_operand(cpu, nodes[e].a, o);
+        if why != null { return why; }
+        if !ck_is_marked_const(nodes[e].b) { return "the number of an element is a constant"; }
+        o.lane = asm_const(nodes[e].b);
+        if o.elem == 0 || o.lane < 0 || o.lane >= o.size / o.elem { return "the vector has no such element"; }
+        return null;
+    }
+    if k == .ASM_LIST { return asm_list(cpu, nodes[e].a, o); }
+    return "an operand is a register, a number, a label or memory in [ ]";
+}
+
+// Name e, a condition, a label or a register, to o.
+asm_name :: (cpu: s64, e: u32, o: *AsmOp) {
+    if ck_flag(e, F_ASM_COND) {
+        o.kind = .COND;
+        o.value = cast(s64) nodes[e].b;
+    } else if ck_flag(e, F_ASM_LABEL) {
+        o.kind = .LABEL;
+        o.value = cast(s64) node_ref[e];
+    } else if ck_flag(e, F_ASM_NAME) {
+        o.reg = asm_reg_of(node_ref[e]);
+        asm_set_type(o, ck_decls[node_ref[e]].ty);
+    } else {
+        code := cast(s64) asm_named_reg[cpu][ck_nm(e)];
+        o.reg = (code & 0xFF) - 1;
+        o.size = code >> 8;
+        if (asm_class(cpu, ty_f64) & cg_bit(o.reg)) != 0 { o.kind = .FREG; }
+    }
+}
+
+// The value of constant e.
+asm_const :: (e: u32) -> s64 { return cast(s64) ck_consts[node_ref[e]].bits; }
+
+// Operand o is a value of type ty.
+asm_set_type :: (o: *AsmOp, ty: u32) {
+    o.size = ty_table[ty].size;
+    o.elem = 0;
+    o.kind = .REG;
+    if asm_float(ty) { o.kind = .FREG; }
+    if is_vector(ty) { o.elem = ty_table[ty_table[ty].elem].size; }
+    o.signed = is_int(ty) && ty_table[ty].signed;
+}
+
+// "{a, b}", the vectors from operand first on, to o: registers one after the other.
+asm_list :: (cpu: s64, first: u32, o: *AsmOp) -> *u8 {
+    one: AsmOp;
+    e := first;
+    n := 0;
+    while e != 0 {
+        why := asm_operand(cpu, e, *one);
+        if why != null { return why; }
+        if n == 0 { o.* = one; }
+        next := o.reg + n;
+        if next > 63 { next -= 32; }    // v0 comes after v31
+        if one.kind != .FREG || one.reg != next || one.elem != o.elem { return "a list has vectors of one type, in registers that follow each other"; }
+        n += 1;
+        e = nodes[e].next;
+    }
+    o.kind = .LIST;
+    o.value = n;
+    return null;
+}
+
+// Adds expression e to the address o. Gives what is wrong with it, or null.
+asm_address :: (cpu: s64, e: u32, o: *AsmOp) -> *u8 {
+    k := nodes[e].kind;
+    op := nodes[e].op;
+    a := nodes[e].a;
+    b := nodes[e].b;
+    if ck_is_marked_const(e) {
+        o.value += asm_const(e);
+        return null;
+    }
+    if k == .BINARY && op == .PLUS {
+        why := asm_address(cpu, a, o);
+        if why != null { return why; }
+        return asm_address(cpu, b, o);
+    }
+    if k == .BINARY && op == .MINUS && ck_is_marked_const(b) {
+        o.value -= asm_const(b);
+        return asm_address(cpu, a, o);
+    }
+    factor := 1;
+    reg := e;
+    if k == .BINARY && op == .STAR {
+        reg = a;
+        by := b;
+        if ck_is_marked_const(a) {
+            reg = b;
+            by = a;
+        }
+        if !ck_is_marked_const(by) { return "a factor in an address is a constant"; }
+        factor = asm_const(by);
+    }
+    one: AsmOp;
+    why := asm_operand(cpu, reg, *one);
+    if why != null { return why; }
+    if one.kind != .REG || one.size != 8 { return "an address is made of registers of 8 bytes and constants"; }
+    if o.reg < 0 && factor == 1 {
+        o.reg = one.reg;
+    } else if o.index < 0 {
+        o.index = one.reg;
+        o.scale = factor;
+    } else {
+        return "an address has at most two registers, and one of them can have a factor";
+    }
+    return null;
+}
+
+// --- The code ---
+
+// The block of procedure node n for the target, or 0: compile-time code, joy run and
+// WebAssembly use the body.
+asm_of :: (n: u32) -> u32 {
+    if ir_ct_mode || ir_run_mode || target_arch == TARGET_WASM32 { return 0; }
+    x := nodes[nodes[n].c].next;
+    while x != 0 && (asm_cpu(x) == 1) != (target_arch == TARGET_ARM64) { x = nodes[x].next; }
+    return x;
+}
+
+// The IR of procedure node n with block x for the target. The first parameter has index
+// first.
+ir_asm :: (n: u32, x: u32, first: u32) {
+    w := cast(*Work) context.user_data;
+    pt := ck_decls[w.ir_proc].ty;
+    asm_assign(n, x, true);
+    base := w.ir_nstk;
+    index := first;
+    p := nodes[n].a;
+    while p != 0 {
+        if !ck_flag(p, F_CT_PARAM) {
+            v: u32 = 0;
+            v, index = ir_value_param(pt, ck_decls[node_ref[p]].ty, index);
+            ir_stk_push(v);
+        }
+        p = nodes[p].next;
+    }
+    count := w.ir_nstk - base;
+    args := w.ir_nargs;
+    ir_room(*w.ir_arg_arena, args + count, 4);
+    for i in 0..<count { w.ir_args[args + i] = w.ir_stk[base + i]; }
+    w.ir_nargs += count;
+    w.ir_nstk = base;
+    v := ir_emit(.CALL, ir_ret_ty(pt), w.ir_proc, cast(u32) args, cast(u32) count);
+    w.ir_ins[v].aux = IR_AUX_ASM;
+    if ir_ret_ty(pt) == .NONE { v = 0; }
+    ir_return(v);
+}
+
+// The instructions of the block of the procedure at hand, whose arguments are in their
+// registers.
+asm_emit :: () {
+    w := cast(*Work) context.user_data;
+    x := asm_of(ck_decls[w.ir_proc].node);
+    cpu := asm_cpu(x);
+    w.cg_callee_used = w.cg_callee_used | (w.asm_used & asm_kept(cpu));
+    w.asm_wide = false;
+    n := 0;
+    s := nodes[x].a;
+    while s != 0 {
+        if nodes[s].kind == .ASM_LABEL { n += 1; }
+        s = nodes[s].next;
+    }
+    w.asm_labels = cg_words(n + 1);
+    for k in 0..n { w.asm_labels[k] = obj_label(); }
+    w.asm_end = w.asm_labels[n];
+    s = nodes[x].a;
+    while s != 0 {
+        if nodes[s].kind == .ASM_LABEL {
+            obj_place(w.asm_labels[node_ref[s]]);
+        } else if nodes[s].kind == .ASM_INS {
+            dbg_line(obj_pos(), ck_tok(s));
+            if asm_make(cpu, s) != null { cg_internal("an instruction of #asm has an error"); }
+        }
+        s = nodes[s].next;
+    }
+    obj_place(w.asm_end);
+    if w.asm_wide { x64_vzeroupper(); }
+}
+
+// Makes instruction s of a block for processor cpu. Gives what is wrong with it, or null.
+asm_make :: (cpu: s64, s: u32) -> *u8 {
+    why := asm_operands(cpu, s);
+    if why != null { return why; }
+    if cpu == 1 { return asm_arm64_make(s); }
+    return asm_x64_make(s);
+}

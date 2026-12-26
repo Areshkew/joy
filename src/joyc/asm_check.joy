@@ -1,0 +1,300 @@
+// asm_check.joy: the checks of assembly (asm.joy): the names, the types and the constants
+// in the blocks of a procedure, and that the processor has each instruction.
+
+// Checks the blocks of procedure node n, whose parameters are declared.
+ck_asm :: (n: u32) {
+    w := cast(*Work) context.user_data;
+    x := nodes[nodes[n].c].next;
+    if x == 0 { return; }
+    if !asm_ready {
+        if !ck_may_change() { return; }
+        asm_init();
+    }
+    if !ck_asm_signature(n) { return; }
+    while x != 0 {
+        count := w.ck_local_count;
+        end := w.ck_locals_end;
+        ck_asm_block(n, x);
+        ck_go_on();
+        w.ck_local_count = count;
+        w.ck_locals_end = end;
+        x = nodes[x].next;
+    }
+}
+
+// Can parameters and results of the types of procedure node n be in registers?
+ck_asm_signature :: (n: u32) -> bool {
+    p := nodes[n].a;
+    while p != 0 {
+        if !ck_flag(p, F_CT_PARAM) && !ck_asm_type(ck_decls[node_ref[p]].ty, 16) {
+            ck_fail_type(ck_tok(p), 568, "a parameter of a procedure with #asm is a number, a bool, an enum, a pointer or a vector of 16 bytes, not ", ck_decls[node_ref[p]].ty, "");
+            return false;
+        }
+        p = nodes[p].next;
+    }
+    ret := ty_table[ck_decls[node_ref[n]].ty].ret;
+    if ret != 0 && !ck_asm_type(ret, 16) {
+        ck_fail_type(ck_tok(nodes[n].b), 568, "a procedure with #asm returns a number, a bool, an enum, a pointer or a vector of 16 bytes, not ", ret, "");
+        return false;
+    }
+    return true;
+}
+
+// Does a value of type ty fit in one register, when those for vectors have most bytes?
+ck_asm_type :: (ty: u32, most: s64) -> bool {
+    k := ty_table[ty].kind;
+    if k == .VECTOR { return ty_table[ty].size <= most; }
+    return k == .INT || k == .FLOAT || k == .BOOL || k == .ENUM || k == .POINTER || k == .PROC;
+}
+
+// Checks block x of procedure node n.
+ck_asm_block :: (n: u32, x: u32) {
+    w := cast(*Work) context.user_data;
+    bad := w.ck_body_bad;
+    w.ck_body_bad = false;
+    cpu := asm_cpu(x);
+    p := nodes[n].a;
+    while p != 0 {
+        ck_asm_free(x, p, cpu);
+        ck_go_on();
+        p = nodes[p].next;
+    }
+    labels: u32 = 0;
+    s := nodes[x].a;
+    while s != 0 {
+        if nodes[s].kind == .ASM_LOCAL { ck_asm_local(x, s, cpu); }
+        if nodes[s].kind == .ASM_LABEL {
+            if ck_asm_free(x, s, cpu) && ck_lookup_own(ck_nm(s)) != 0 {
+                ck_fail_name(ck_tok(s), 404, "'", ck_nm(s), "' is already declared; Joy-1 has no shadowing");
+            }
+            node_ref[s] = labels;
+            labels += 1;
+        }
+        ck_go_on();
+        s = nodes[s].next;
+    }
+    w.asm_named = 0;
+    s = nodes[x].a;
+    while s != 0 {
+        e := nodes[s].a;
+        while e != 0 && nodes[s].kind == .ASM_INS {
+            if nodes[e].next == 0 && cpu == 1 && a64_asm_conditional(s) { ck_asm_condition(e); }
+            ck_asm_operand(x, e, cpu);
+            e = nodes[e].next;
+        }
+        if nodes[s].kind == .ASM_INS { ck_asm_implied(s, cpu); }
+        ck_go_on();
+        s = nodes[s].next;
+    }
+    nodes[x].b = cast(u32) (w.asm_named & 0xFFFFFFFF);
+    nodes[x].c = cast(u32) (w.asm_named >> 32 & 0xFFFFFFFF);
+    ck_asm_result(n, x, cpu);
+    // On WebAssembly a pointer has 4 bytes, and only the names are checked.
+    if !w.ck_body_bad && target_arch != TARGET_WASM32 {
+        if asm_assign(n, x, false) {
+            ck_asm_encode(x, cpu);
+        } else {
+            ck_fail(ck_tok(x), 570, "the assembly needs more registers than there are");
+        }
+    }
+    w.ck_body_bad = w.ck_body_bad || bad;
+}
+
+// Does the text of block x of procedure node n name the register of the result? It has to.
+ck_asm_result :: (n: u32, x: u32, cpu: s64) {
+    w := cast(*Work) context.user_data;
+    ret := ty_table[ck_decls[node_ref[n]].ty].ret;
+    if ret == 0 || w.ck_body_bad { return; }
+    name: *u8 = "rax";
+    bit := cg_bit(X64_RAX);
+    if asm_float(ret) { name = "xmm0"; bit = cg_bit(CG_X0); }
+    if cpu == 1 {
+        name = "x0";
+        bit = 1;
+        if asm_float(ret) { name = "v0"; bit = cg_bit(A64_V0); }
+    }
+    if (w.asm_named & bit) != 0 { return; }
+    ck_begin(ck_tok(x), 570);
+    err_text("the result has to be in ");
+    err_text(name);
+    err_text(", which this assembly does not name");
+    err_finish();
+}
+
+// "name: type;", s in block x: a register with a name.
+ck_asm_local :: (x: u32, s: u32, cpu: s64) {
+    if !ck_asm_free(x, s, cpu) { return; }
+    most := 32;
+    if cpu == 1 { most = 16; }
+    ty := ck_resolve_type(nodes[s].b);
+    if ck_complete(ty, ck_tok(s)) {
+        if ck_asm_type(ty, most) {
+            node_ref[s] = ck_declare_local(ck_nm(s), ck_tok(s), ty, 0);
+        } else {
+            ck_fail_type(ck_tok(s), 570, "no register of the processor holds a value of type ", ty, "");
+        }
+    }
+    w := cast(*Work) context.user_data;
+    if w.ck_silent { ck_declare_bad(ck_nm(s)); }
+}
+
+// Can the name of s be a new one in block x? Not that of a register, nor that of a label
+// before s.
+ck_asm_free :: (x: u32, s: u32, cpu: s64) -> bool {
+    if asm_register(cpu, ck_nm(s)) != 0 {
+        ck_fail_name(ck_tok(s), 570, "'", ck_nm(s), "' is the name of a register of the processor");
+        return false;
+    }
+    if ck_asm_label(x, ck_nm(s), s) != 0 {
+        ck_fail_name(ck_tok(s), 404, "'", ck_nm(s), "' is already declared; Joy-1 has no shadowing");
+        return false;
+    }
+    return true;
+}
+
+// The label of block x called name that is before stop (0: anywhere), or 0.
+ck_asm_label :: (x: u32, name: u32, stop: u32) -> u32 {
+    s := nodes[x].a;
+    while s != 0 && s != stop {
+        if nodes[s].kind == .ASM_LABEL && ck_nm(s) == name { return s; }
+        s = nodes[s].next;
+    }
+    return 0;
+}
+
+// What name says as the name of a register of processor cpu (asm_named_reg), or 0.
+asm_register :: (cpu: s64, name: u32) -> s64 {
+    if cast(s64) name >= asm_name_room { return 0; }
+    return cast(s64) asm_named_reg[cpu][name];
+}
+
+// The last operand e of an instruction that needs a condition: marks it when it is one.
+ck_asm_condition :: (e: u32) {
+    if nodes[e].kind != .NAME { return; }
+    nm := *names[ck_nm(e)];
+    cc := asm_condition([]u8{nm.text, cast(s64) nm.len});
+    if cc < 0 { return; }
+    nodes[e].b = cast(u32) cc;
+    ck_set_flag(e, F_ASM_COND);
+}
+
+// Finds what the names in operand e of block x are, and the values of its constants.
+ck_asm_operand :: (x: u32, e: u32, cpu: s64) {
+    w := cast(*Work) context.user_data;
+    k := nodes[e].kind;
+    if w.ck_silent { return; }
+    if k == .NAME && (ck_flag(e, F_ASM_COND) || ck_asm_name(x, e, cpu)) { return; }
+    if k == .ASM_SIZED {
+        node_type[e] = ck_resolve_type(nodes[e].b);
+        ck_asm_operand(x, nodes[e].a, cpu);
+        if !w.ck_silent && !ck_asm_type(node_type[e], 32) { ck_fail_type(ck_tok(e), 570, "no register of the processor holds a value of type ", node_type[e], ""); }
+        return;
+    }
+    if k == .INDEX {
+        // "u32 [p]": memory with a type. Else "v[0]", an element.
+        ty := ck_type_expr(nodes[e].a);
+        if ty != 0 {
+            nodes[e].kind = .ASM_MEM;
+            node_type[e] = ty;
+            named := nodes[e].a;
+            nodes[e].a = nodes[e].b;
+            nodes[e].b = named;
+            if ty != ty_err && !ck_asm_type(ty, 32) { ck_fail_type(ck_tok(nodes[e].b), 570, "no register of the processor holds a value of type ", ty, ""); }
+        }
+        ck_asm_operand(x, nodes[e].a, cpu);
+        if ty == 0 { ck_asm_operand(x, nodes[e].b, cpu); }
+        return;
+    }
+    if k == .ASM_MEM || k == .ASM_LIST || k == .ASM_SHIFT {
+        a := nodes[e].a;
+        while a != 0 {
+            ck_asm_operand(x, a, cpu);
+            a = nodes[a].next;
+        }
+        return;
+    }
+    if ck_is_constant(e) {
+        if ck_fold(e) { ck_mark_const(e, w.cv_neg, cv_bits(w.cv_neg, w.cv_mag)); }
+        return;
+    }
+    if k == .BINARY {
+        ck_asm_operand(x, nodes[e].a, cpu);
+        ck_asm_operand(x, nodes[e].b, cpu);
+        return;
+    }
+    if k == .NAME {
+        ck_fail_name(ck_tok(e), 570, "'", ck_nm(e), "' is no register, parameter, label or constant");
+        return;
+    }
+    ck_fail(ck_tok(e), 569, "an operand is a register, a number, a label or memory in [ ]");
+}
+
+// Is NAME node e a register, a parameter, a register with a name or a label?
+ck_asm_name :: (x: u32, e: u32, cpu: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    name := ck_nm(e);
+    code := asm_register(cpu, name);
+    if code != 0 {
+        bit := cg_bit((code & 0xFF) - 1);
+        w.asm_named = w.asm_named | bit;
+        if (asm_usable(cpu) & bit) == 0 && !(cpu == 1 && (code & 0xFF) - 1 == A64_ZR) {
+            ck_fail_name(ck_tok(e), 570, "assembly cannot use '", name, "': the system or the caller needs it");
+        }
+        return true;
+    }
+    d := ck_lookup_local(name);
+    if d != 0 {
+        if ck_decls[d].ty == ty_err { ck_failed(); }
+        node_ref[e] = d;
+        ck_set_flag(e, F_ASM_NAME);
+        return true;
+    }
+    l := ck_asm_label(x, name, 0);
+    if l == 0 { return false; }
+    node_ref[e] = node_ref[l];
+    ck_set_flag(e, F_ASM_LABEL);
+    return true;
+}
+
+// Adds the registers that instruction s uses without naming them to asm_named.
+ck_asm_implied :: (s: u32, cpu: s64) {
+    w := cast(*Work) context.user_data;
+    if cast(s64) ck_nm(s) >= asm_name_room { return; }
+    count := 0;
+    e := nodes[s].a;
+    while e != 0 {
+        count += 1;
+        e = nodes[e].next;
+    }
+    row := asm_first[cpu][ck_nm(s)];
+    while row != 0 {
+        r := *asm_rows[row];
+        if r.count == count { w.asm_named = w.asm_named | r.implied; }
+        row = r.next;
+    }
+    if (nodes[s].flags & (F_ASM_REP | F_ASM_REPNE)) != 0 { w.asm_named = w.asm_named | cg_bit(X64_RCX); }
+}
+
+// Makes each instruction of block x, only for its errors.
+ck_asm_encode :: (x: u32, cpu: s64) {
+    w := cast(*Work) context.user_data;
+    code := w.obj_code;
+    if w.asm_room.base == null { arena_init(*w.asm_room); }
+    w.obj_code = w.asm_room;
+    w.asm_dry = true;
+    s := nodes[x].a;
+    while s != 0 {
+        if nodes[s].kind == .ASM_INS {
+            why := asm_make(cpu, s);
+            w.obj_code.used = 0;
+            if why != null {
+                ck_fail(ck_tok(s), 569, why);
+                ck_go_on();
+            }
+        }
+        s = nodes[s].next;
+    }
+    w.asm_dry = false;
+    w.asm_room = w.obj_code;
+    w.obj_code = code;
+}

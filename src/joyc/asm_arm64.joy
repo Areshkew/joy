@@ -1,0 +1,416 @@
+// asm_arm64.joy: the instructions of #asm for arm64 (asm.joy), from the rows of
+// asm_arm64_table.joy. Each is one word: the code of the row, and a field for each operand.
+
+// What a64_asm_fits gives when the operands do not fit the row, and when the text has to
+// say the type of a vector for that.
+A64_ASM_NO :: -1;
+A64_ASM_SAY :: -2;
+
+// Adds the instructions of entries, "name:code", as a group of asm_arm64_rows.
+asm_arm64 :: (pattern: string, marks: string, entries: string) {
+    upper: [16]u8;
+    k := 0;
+    while k < entries.count {
+        from := k;
+        while entries[k] != #char ":" { k += 1; }
+        name := []u8{*entries[from], k - from};
+        code := 0;
+        k += 1;
+        while k < entries.count && entries[k] != #char " " {
+            code = code << 4 | asm_hex(entries[k]);
+            k += 1;
+        }
+        k += 1;
+        asm_row(1, name, code, pattern, marks);
+        for c in marks {
+            if c != #char "T" { continue; }
+            for i in 0..<name.count { upper[i] = name[i]; }
+            upper[name.count] = #char "2";
+            asm_row(1, []u8{*upper[0], name.count + 1}, code | 0x40000000, pattern, marks);
+        }
+    }
+}
+
+// The number of condition name (as in b.eq), or -1.
+asm_condition :: (name: string) -> s64 {
+    list := "eqnehslomiplvsvchilsgeltgtlealnvcscc";
+    if name.count != 2 { return -1; }
+    for k in 0..<list.count / 2 {
+        if list[2 * k] == name[0] && list[2 * k + 1] == name[1] {
+            if k >= 16 { return k - 14; }       // cs is hs, cc is lo
+            return k;
+        }
+    }
+    return -1;
+}
+
+// Is the last operand of instruction s, one for arm64, a condition?
+a64_asm_conditional :: (s: u32) -> bool {
+    if cast(s64) ck_nm(s) >= asm_name_room { return false; }
+    row := asm_first[1][ck_nm(s)];
+    if row == 0 { return false; }
+    r := *asm_rows[row];
+    return r.count > 0 && (r.letter[r.count - 1] == #char "c" || r.letter[r.count - 1] == #char "C");
+}
+
+// Makes instruction s, whose operands are in asm_ops. Gives what is wrong with it, or null.
+asm_arm64_make :: (s: u32) -> *u8 {
+    w := cast(*Work) context.user_data;
+    row: u32 = 0;
+    if cast(s64) ck_nm(s) < asm_name_room { row = asm_first[1][ck_nm(s)]; }
+    if row == 0 || (nodes[s].flags & (F_ASM_LOCK | F_ASM_REP | F_ASM_REPNE)) != 0 { return "#asm knows no such instruction for arm64"; }
+    if asm_has(*asm_rows[row], #char "A") { return "assembly cannot call or jump to an address"; }
+    to := w.asm_ops[0];
+    if w.asm_nops == 2 && to.kind == .REG && w.asm_ops[1].kind == .IMM && ck_nm(s) == asm_mov {
+        size := a64_asm_size(*to);
+        if to.reg == A64_ZR || !a64_asm_number(size, w.asm_ops[1].value) { return "the number does not fit in the register"; }
+        a64_mov_ri(size, to.reg, w.asm_ops[1].value);
+        return null;
+    }
+    best: *u8 = "no form of this instruction takes these operands";
+    while row != 0 {
+        r := *asm_rows[row];
+        code := a64_asm_fits(r);
+        if code >= 0 { return a64_asm_put(r, s, code); }
+        if code == A64_ASM_SAY { best = "say the type of the vector, as in F32x4 v0"; }
+        row = r.next;
+    }
+    return best;
+}
+
+// Makes instruction s by row r: code has its operands.
+a64_asm_put :: (r: *AsmRow, s: u32, code: s64) -> *u8 {
+    w := cast(*Work) context.user_data;
+    if asm_has(r, #char "U") {
+        if !w.asm_dry && nodes[s].next != 0 { a64_b(w.asm_end); }
+        return null;
+    }
+    if asm_has(r, #char "J") {
+        if w.asm_dry { return null; }
+        label := w.asm_labels[w.asm_ops[r.count - 1].value];
+        if ck_flag(s, F_ASM_COND) { a64_bcc(cast(s64) nodes[s].b, label); } else { a64_jump(code, label); }
+        return null;
+    }
+    a64_word(code);
+    return null;
+}
+
+// Is v a number for an integer of size bytes?
+a64_asm_number :: (size: s64, v: s64) -> bool { return size == 8 || v >= -2147483648 && v <= 0xFFFFFFFF; }
+
+// The bytes of the register of integer operand o: no register has fewer than 4.
+a64_asm_size :: (o: *AsmOp) -> s64 {
+    if o.size < 4 { return 4; }
+    return o.size;
+}
+
+// The instruction of row r with the operands in asm_ops, or A64_ASM_NO or A64_ASM_SAY when
+// they do not fit it.
+a64_asm_fits :: (r: *AsmRow) -> s64 {
+    w := cast(*Work) context.user_data;
+    more := w.asm_nops - r.count;
+    if more < 0 || more > 1 { return A64_ASM_NO; }
+    ints := 0;
+    floats := 0;
+    elem := 0;
+    say := false;
+    // The sizes that the operands have in common.
+    for k in 0..<r.count {
+        o := *w.asm_ops[k];
+        c := r.letter[k];
+        if !a64_asm_kind(c, o.kind) { return A64_ASM_NO; }
+        if o.kind != .REG && o.kind != .FREG && o.kind != .LIST { continue; }
+        if asm_one_of(c, "DNMAPROXWT") && o.elem == 0 && r.figure[k] != #char "0" { say = true; }
+        if r.figure[k] != 0 && c != #char "T" { continue; }
+        if asm_one_of(c, "dnma") {
+            if ints != 0 && ints != a64_asm_size(o) { return A64_ASM_NO; }
+            ints = a64_asm_size(o);
+        } else if asm_one_of(c, "FGHI") {
+            if floats != 0 && floats != o.size { return A64_ASM_NO; }
+            floats = o.size;
+        } else if o.elem != 0 {
+            if elem != 0 && elem != o.elem { return A64_ASM_NO; }
+            elem = o.elem;
+        }
+    }
+    if floats != 0 && floats != 4 && floats != 8 { return A64_ASM_NO; }
+    code := r.code;
+    if asm_has(r, #char "S") && ints == 8 { code = code | 0x80000000; }
+    if asm_has(r, #char "Z") && ints == 8 { code = code | 0x40000000; }
+    if asm_has(r, #char "F") && floats == 8 { code = code | 0x400000; }
+    if elem != 0 && !say {
+        if !asm_has(r, "bh.s...d"[elem - 1]) { return A64_ASM_NO; }
+        if asm_has(r, #char "E") { code = code | a64_vec_size(elem); }
+        if asm_has(r, #char "f") && elem == 8 { code = code | 0x400000; }
+        if asm_has(r, #char "G") { code = code | a64_vec_size(elem) >> 12; }
+        if asm_has(r, #char "K") { code = code | elem << 16; }
+        if asm_has(r, #char "Y") { code = code | elem << 19; }
+    }
+    for k in 0..<r.count {
+        bits := a64_asm_field(r, k, ints, elem);
+        if bits < 0 && !say { return A64_ASM_NO; }
+        code = code | bits;
+    }
+    if more == 1 {
+        bits := a64_asm_last(r, *w.asm_ops[r.count], ints, elem);
+        if bits < 0 { return A64_ASM_NO; }
+        code = code ^ bits;
+    }
+    if say { return A64_ASM_SAY; }
+    if a64_asm_clash(r, code, more) { return A64_ASM_NO; }
+    if asm_has(r, #char "N") { code = code | (code >> 5 & 31) << 16; }
+    return code;
+}
+
+// Has code, of row r, a register in two places where processors differ in what they do? That
+// is: two registers of ldp; the register of the address when a number is added to it (more)
+// and it is also loaded or stored; the result of stxr and another one.
+a64_asm_clash :: (r: *AsmRow, code: s64, more: s64) -> bool {
+    if r.count < 2 { return false; }
+    c := r.letter[r.count - 1];
+    d := code & 31;
+    n := code >> 5 & 31;
+    a := code >> 10 & 31;
+    if c == #char "B" && (code & 0x3FC00000) == 0x08000000 {
+        m := code >> 16 & 31;
+        return m == d || m == n || m == a && r.count == 4;
+    }
+    if c == #char "Q" && (code & 0x400000) != 0 && a == d { return true; }
+    if more == 0 || c != #char "S" && c != #char "Q" || r.letter[0] != #char "d" { return false; }
+    return n == d || c == #char "Q" && n == a;
+}
+
+// Can an operand of kind kind stand for letter c?
+a64_asm_kind :: (c: u8, kind: AsmKind) -> bool {
+    if kind == .REG { return asm_one_of(c, "dnma"); }
+    if kind == .FREG { return asm_one_of(c, "DNMAFGHIPROXW"); }
+    if kind == .MEM { return asm_one_of(c, "SQBV"); }
+    if kind == .IMM { return asm_one_of(c, "ilwstbefgrvuxyzkphoq"); }
+    if kind == .LIST { return c == #char "T" || c == #char "U"; }
+    if kind == .COND { return c == #char "c" || c == #char "C"; }
+    return kind == .LABEL && c == #char "L";
+}
+
+// What the figure f says for a size, when that of the elements of the others is elem.
+a64_asm_figure :: (f: u8, elem: s64) -> s64 {
+    if f == #char ">" { return elem * 2; }
+    if f == #char "*" { return elem * 4; }
+    if f == #char "<" { return elem / 2; }
+    if f == #char "=" || f == 0 { return elem; }
+    if f == #char "6" { return 16; }
+    return cast(s64) f - 48;
+}
+
+// Operand k in its field of row r, when integers have ints bytes and elements elem; -1 when
+// it does not fit.
+a64_asm_field :: (r: *AsmRow, k: s64, ints: s64, elem: s64) -> s64 {
+    w := cast(*Work) context.user_data;
+    o := *w.asm_ops[k];
+    c := r.letter[k];
+    f := r.figure[k];
+    want := a64_asm_figure(f, elem);
+    if o.kind == .REG {
+        // In an instruction with one of these numbers 31 is the stack pointer.
+        last := r.letter[r.count - 1];
+        if o.reg == A64_ZR && (last == #char "i" || last == #char "l") { return -1; }
+        size := a64_asm_size(o);
+        if f == #char "=" && want < 8 { want = 4; }
+        if f != 0 && size != want { return -1; }
+        return o.reg << a64_asm_place(c);
+    }
+    if o.kind == .FREG { return a64_asm_vector(o, c, f, want); }
+    if o.kind == .LIST {
+        if c == #char "U" {
+            if o.value > 4 || o.size != 16 { return -1; }
+            return o.reg - A64_V0 << 5 | o.value - 1 << 13;
+        }
+        if o.value != cast(s64) f - 48 { return -1; }
+        return o.reg - A64_V0;
+    }
+    if o.kind == .MEM {
+        if o.reg == A64_ZR || o.index == A64_ZR { return -1; }
+        size := want;
+        if f == 0 { size = ints; }
+        return a64_asm_memory(o, c, size);
+    }
+    if o.kind == .COND {
+        if c == #char "C" {
+            if o.value >= 14 { return -1; }
+            return (o.value ^ 1) << 12;
+        }
+        return o.value << 12;
+    }
+    if o.kind == .LABEL { return 0; }
+    if asm_one_of(c, "rvq") { return a64_asm_vector_number(c, o.value, elem); }
+    return a64_asm_value(k, c, o.value, ints);
+}
+
+// Where the field of a register with letter c starts.
+a64_asm_place :: (c: u8) -> s64 {
+    if asm_one_of(c, "nNGPO") { return 5; }
+    if asm_one_of(c, "mMHX") { return 16; }
+    if asm_one_of(c, "aAI") { return 10; }
+    return 0;
+}
+
+// The field of o, a register for floats and vectors with letter c and figure f, which has to
+// have the size want; -1 when it does not fit.
+a64_asm_vector :: (o: *AsmOp, c: u8, f: u8, want: s64) -> s64 {
+    field := o.reg - A64_V0 << a64_asm_place(c);
+    k := o.lane;
+    if asm_one_of(c, "PROXW") {
+        if k < 0 || o.elem == 0 || o.elem * (k + 1) > 16 || o.elem != want { return -1; }
+        if c == #char "O" { return field | k * want << 11; }
+        if c == #char "P" || c == #char "R" { return field | a64_lane(want, k); }
+        if c == #char "W" {
+            at_byte := k * want;
+            field = field | (at_byte & 7) << 10 | (at_byte >> 3) << 30;
+            if want == 2 { field = field | 0x4000; }
+            if want == 4 { field = field | 0x8000; }
+            if want == 8 { field = field | 0x8400; }
+            return field;
+        }
+        // The number of the element is in the bits H, L and M, and M is also the highest bit
+        // of the register.
+        if want == 1 || want == 2 && o.reg >= A64_V0 + 16 { return -1; }
+        if want == 8 { return field | k << 11; }
+        if want == 4 { return field | (k & 1) << 21 | (k >> 1) << 11; }
+        return field | (k & 3) << 20 | (k >> 2) << 11;
+    }
+    if k >= 0 { return -1; }
+    if asm_one_of(c, "FGHI") {
+        if f != 0 && o.size != want { return -1; }
+        return field;
+    }
+    if o.size != 16 || f != #char "0" && o.elem != want { return -1; }
+    return field;
+}
+
+// The memory o for letter c in the fields of a load or store of size bytes; -1 when it does
+// not fit.
+a64_asm_memory :: (o: *AsmOp, c: u8, size: s64) -> s64 {
+    base := o.reg << 5;
+    if o.size != 0 && size != 0 && o.size != size && c != #char "Q" { return -1; }
+    if c == #char "B" || c == #char "V" {
+        if o.value != 0 || o.index >= 0 { return -1; }
+        return base;
+    }
+    if c == #char "Q" {
+        if o.index >= 0 || o.value % size != 0 || o.value < -64 * size || o.value >= 64 * size { return -1; }
+        return base | (o.value / size & 0x7F) << 15;
+    }
+    if o.index >= 0 {
+        if o.value != 0 || o.scale != 1 && o.scale != size { return -1; }
+        base = base | 0x206800 | o.index << 16;
+        if o.scale != 1 { base = base | 0x1000; }
+        return base;
+    }
+    if o.value >= 0 && o.value % size == 0 && o.value / size < 4096 { return base | 0x1000000 | o.value / size << 10; }
+    if o.value < -256 || o.value > 255 { return -1; }
+    return base | (o.value & 0x1FF) << 12;
+}
+
+// Number v for letter c, operand k, in an instruction on integers of ints bytes; -1 when it
+// does not fit.
+a64_asm_value :: (k: s64, c: u8, v: s64, ints: s64) -> s64 {
+    w := cast(*Work) context.user_data;
+    bits := ints * 8;
+    long := 0;
+    if ints == 8 { long = 0x400000; }
+    if ints == 0 { bits = 64; }
+    if c == #char "l" {
+        mask := -1;
+        if a64_asm_number(ints, v) { mask = a64_bit_mask(ints, v); }
+        if mask < 0 { return -1; }
+        return mask << 10;
+    }
+    if c == #char "i" {
+        if v < 0 || !a64_fits12(v) { return -1; }
+        if v > 0xFFF { return 0x400000 | v >> 12 << 10; }
+        return v << 10;
+    }
+    if v < 0 { return -1; }
+    if c == #char "o" { if v == 0 { return 0; } return -1; }
+    if c == #char "w" && v < 0x10000 { return v << 5; }
+    if c == #char "y" && v < 32 { return v << 16; }
+    if c == #char "z" && v < 16 { return v; }
+    if c == #char "k" && v < 16 { return v << 8; }
+    if c == #char "p" && v < 32 { return v; }
+    if c == #char "x" && v < 16 { return v << 11; }
+    if c == #char "h" && v < bits { return (v & 31) << 19 | v >> 5 << 31; }
+    if c == #char "e" || c == #char "g" {
+        first := w.asm_ops[k - 1].value;
+        if v < 1 || first + v > bits { return -1; }
+        if c == #char "g" { return v - 1 << 10; }
+        return first + v - 1 << 10;
+    }
+    if v >= bits { return -1; }
+    if c == #char "u" { return long | v << 10; }
+    if c == #char "b" { return long | v << 16; }
+    if c == #char "s" { return long | v << 16 | bits - 1 << 10; }
+    if c == #char "f" { return long | (bits - v) % bits << 16; }
+    if c == #char "t" { return long | (bits - v) % bits << 16 | bits - 1 - v << 10; }
+    return -1;
+}
+
+// Number v for the elements of a vector, which have elem bytes; -1 when it does not fit.
+a64_asm_vector_number :: (c: u8, v: s64, elem: s64) -> s64 {
+    if c == #char "r" {
+        if v < 1 || v > elem * 8 { return -1; }
+        return elem * 16 - v << 16;
+    }
+    if c == #char "v" {
+        if v < 0 || v >= elem * 8 { return -1; }
+        return elem * 8 + v << 16;
+    }
+    // movi: the same 8 bits in each element, or for those of 8 bytes one bit for each byte.
+    byte := v;
+    op := 0x4F000400;
+    if elem == 1 { op = 0x4F00E400; }
+    if elem == 2 { op = 0x4F008400; }
+    if elem == 8 {
+        op = 0x6F00E400;
+        byte = 0;
+        for k in 0..<8 {
+            part := v >> cast(u64) (8 * k) & 0xFF;
+            if part == 0xFF { byte = byte | 1 << cast(u64) k; } else if part != 0 { return -1; }
+        }
+    }
+    if byte < 0 || byte > 255 { return -1; }
+    return op | byte >> 5 << 16 | (byte & 31) << 5;
+}
+
+// The bits that change in an instruction of row r when o comes after its operands: a shift,
+// or what is added to the register of the address. -1 when it does not fit.
+a64_asm_last :: (r: *AsmRow, o: *AsmOp, ints: s64, elem: s64) -> s64 {
+    w := cast(*Work) context.user_data;
+    if o.kind == .SHIFT {
+        v := o.value;
+        if asm_has(r, #char "H") {
+            if o.reg != 0 || v < 0 || v % 16 != 0 || v >= ints * 8 { return -1; }
+            return v / 16 << 21;
+        }
+        if !asm_has(r, #char "o") || o.reg == 3 && !asm_has(r, #char "r") || v < 0 || v >= ints * 8 { return -1; }
+        return o.reg << 22 | v << 10;
+    }
+    m := *w.asm_ops[r.count - 1];
+    c := r.letter[r.count - 1];
+    if !asm_has(r, #char "p") || m.value != 0 || m.index >= 0 { return -1; }
+    if c == #char "V" {
+        if o.kind == .REG && o.size == 8 && o.reg != A64_ZR { return 0x800000 | o.reg << 16; }
+        size := w.asm_ops[0].value * 16;
+        if asm_has(r, #char "R") { size = w.asm_ops[0].value * elem; }
+        if r.letter[0] == #char "W" { size = elem; }
+        if o.kind != .IMM || o.value != size { return -1; }
+        return 0x9F0000;
+    }
+    if o.kind != .IMM { return -1; }
+    size := a64_asm_figure(r.figure[r.count - 1], 0);
+    if r.figure[r.count - 1] == 0 { size = ints; }
+    if c == #char "Q" {
+        if o.value % size != 0 || o.value < -64 * size || o.value >= 64 * size { return -1; }
+        return 0x1800000 | (o.value / size & 0x7F) << 15;
+    }
+    if o.value < -256 || o.value > 255 { return -1; }
+    return 0x1000400 | (o.value & 0x1FF) << 12;
+}

@@ -1,0 +1,958 @@
+// check_asm: checks every instruction of #asm (src/joyc/asm_x64_table.joy and
+// asm_arm64_table.joy) against LLVM's assembler. For each row of the tables it writes the
+// instruction with registers, memory, numbers and sizes of each kind that the row allows,
+// once as a procedure of a Joy program and once as text for clang. It compares what
+// llvm-objdump reads in the two object files. Both assemblers can pick different codes for
+// one instruction, so the bytes are not compared.
+//
+// Then it changes one operand of random ones of these instructions, --count for each
+// processor. joyc refuses most of them. LLVM must take each one that joyc takes, and read
+// the same in it.
+//
+// It also checks the errors of wrong blocks (WRONG), and that docs/assembly.md has the names
+// of all instructions of the tables and no other.
+//
+// Usage: joy run tests/joyc/check_asm.joy -- [--joyc file] [--count N] [--seed S] [--jobs N]
+// Work files go to tests/work/asm. It needs clang and llvm-objdump, in the PATH or in
+// C:\Program Files\LLVM\bin.
+
+#load "../../src/joyc/asm_x64_table.joy";
+#load "../../src/joyc/asm_arm64_table.joy";
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+random :: #import "std/random";
+
+// --- The rows ---
+
+Row :: struct {
+    name: string;
+    letters: string;
+    figures: string;    // of the same length: the figure before each letter, or a space
+    marks: string;
+    vex: bool;
+}
+
+rows: [..]Row;
+
+// What the tables call. A group whose names start with v has each instruction twice.
+asm_x64 :: (start: string, pattern: string, marks: string, entries: string) {
+    for e in str.split(entries, " ") {
+        name := str.split(e, ":")[0];
+        letters, figures := operands_of(pattern);
+        two := has(marks, #char "+") || has(marks, #char "=");
+        array_add(*rows, Row{name, letters, figures, marks, two || has(marks, #char "V")});
+        if !two { continue; }
+        array_add(*rows, Row{name[1..<name.count], letters, figures, marks, false});
+        if has(marks, #char "+") {
+            r := *rows[rows.count - 2];
+            r.letters = cat(letters[0..<1], "V", letters[1..<letters.count]);
+            r.figures = cat(figures[0..<1], " ", figures[1..<figures.count]);
+        }
+    }
+}
+
+operands_of :: (pattern: string) -> string, string {
+    letters: str.Builder;
+    figures: str.Builder;
+    figure := " ";
+    for k in 0..<pattern.count {
+        if has("01248thqe", pattern[k]) {
+            figure = pattern[k..<k + 1];
+        } else {
+            str.append(*letters, pattern[k..<k + 1]);
+            str.append(*figures, figure);
+            figure = " ";
+        }
+    }
+    return str.to_string(*letters), str.to_string(*figures);
+}
+
+has :: (s: string, c: u8) -> bool {
+    for x in s { if x == c { return true; } }
+    return false;
+}
+
+cat :: (parts: ..string) -> string { return kit.join(parts, ""); }
+
+// --- The instructions ---
+
+joy_text: str.Builder;
+llvm_text: str.Builder;
+lines: [..]string;          // the text of each for Joy
+
+put :: (joy: string, llvm: string) {
+    array_add(*lines, joy);
+    str.append(*joy_text, "    "); str.append(*joy_text, joy); str.append(*joy_text, ";\n");
+    str.append(*llvm_text, llvm); str.append(*llvm_text, "\n");
+}
+
+// An instruction with its operands, for Joy and for LLVM.
+Made :: struct {
+    name: string;
+    joy: [..]string;
+    llvm: [..]string;
+    any: [..]bool;      // arm64: this operand can be any register of 16 bytes
+}
+
+made: [..]Made;
+
+put_operands :: (m: Made) {
+    put(cat(m.name, " ", kit.join(m.joy, ", ")), cat(m.name, " ", kit.join(m.llvm, ", ")));
+}
+
+R8: [..]string; R16: [..]string; R32: [..]string; R64: [..]string;
+
+int_name :: (size: s64, r: s64) -> string {
+    if size == 1 { return R8[r]; }
+    if size == 2 { return R16[r]; }
+    if size == 4 { return R32[r]; }
+    return R64[r];
+}
+
+// The registers of the operands of variant v.
+pick :: (v: s64, k: s64) -> s64 {
+    sets := "123:89;<<=>?57@=";     // four in a row for each variant, as the bytes 0x30 + number
+    r := cast(s64) sets[(v & 3) * 4 + (k & 3)] - 48;
+    return r & 15;
+}
+
+ADDRESSES: [..]string;
+
+joy_type :: (size: s64) -> string {
+    if size == 1 { return "u8 "; }
+    if size == 2 { return "u16 "; }
+    if size == 4 { return "u32 "; }
+    if size == 8 { return "u64 "; }
+    if size == 16 { return "U8x16 "; }
+    return "U8x32 ";
+}
+
+llvm_type :: (size: s64) -> string {
+    if size == 1 { return "byte ptr "; }
+    if size == 2 { return "word ptr "; }
+    if size == 4 { return "dword ptr "; }
+    if size == 8 { return "qword ptr "; }
+    if size == 16 { return "xmmword ptr "; }
+    return "ymmword ptr ";
+}
+
+number :: (c: u8, size: s64, v: s64) -> s64 {
+    if c == #char "k" { return numbers(5, -3, 127, -128)[v & 3]; }
+    if c == #char "i" { return numbers(5, 200, 3, 17)[v & 3]; }
+    if size == 1 { return numbers(100, -100, 7, 250)[v & 3]; }
+    if size == 2 { return numbers(1000, -1000, 300, 60000)[v & 3]; }
+    if size == 4 { return numbers(100000, -100000, 300, 4000000000)[v & 3]; }
+    return numbers(100000, -100000, 300, 2147483647)[v & 3];
+}
+
+numbers :: (list: ..s64) -> [..]s64 {
+    out: [..]s64;
+    for n in list { array_add(*out, n); }
+    return out;
+}
+
+// Row r with integers of size bytes and vectors of wide, variant v; memory: the operand that
+// can be in memory is.
+variant :: (r: *Row, size: s64, wide: s64, v: s64, memory: bool, before: string) {
+    m: Made;
+    m.name = cat(before, r.name);
+    for k in 0..<r.letters.count {
+        c := r.letters[k];
+        f := r.figures[k];
+        bytes := size;
+        if has("xUXNVs", c) { bytes = wide; }
+        if f >= #char "1" && f <= #char "8" { bytes = cast(s64) f - 48; }
+        if f == #char "t" { bytes = 16; }
+        if f == #char "h" { bytes = wide / 2; }
+        if f == #char "q" { bytes = wide / 4; }
+        if f == #char "e" { bytes = wide / 8; }
+        a := "";
+        b := "";
+        if has("ikj", c) {
+            a = fmt.sprint("%", number(c, size, v));
+            b = a;
+        } else if c == #char "c" {
+            a = "cl";
+            b = "cl";
+        } else if has("MN", c) || memory && has("mnX", c) {
+            place := ADDRESSES[v];
+            a = cat(joy_type(bytes), place);
+            b = cat(llvm_type(bytes), place);
+            if f == #char "0" { a = place; b = place; }
+        } else if has("xUXVs", c) {
+            if f != #char " " { bytes = 16; }
+            name := "xmm%";
+            if bytes == 32 { name = "ymm%"; }
+            a = fmt.sprint(name, pick(v, k));
+            b = a;
+        } else {
+            if c == #char "n" { bytes = 4; }
+            a = int_name(bytes, pick(v, k));
+            b = a;
+        }
+        array_add(*m.joy, a);
+        array_add(*m.llvm, b);
+    }
+    put_operands(m);
+    if before.count == 0 { array_add(*made, m); }
+}
+
+// All variants of row r.
+each_variant :: (r: *Row) {
+    if has(r.marks, #char "J") {
+        label := fmt.sprint("l%", lines.count);
+        put(cat(label, ": ", r.name, " ", label), cat(".L", label, ": ", r.name, " .L", label));
+        return;
+    }
+    if has(r.marks, #char "O") {
+        if has(r.marks, #char "T") {
+            if r.name[0] == #char "c" || str.starts_with(r.name, "scas") {
+                put(cat("repe ", r.name), cat("repe ", r.name));
+                put(cat("repne ", r.name), cat("repne ", r.name));
+            } else {
+                put(cat("rep ", r.name), cat("rep ", r.name));
+            }
+        }
+        put(r.name, r.name);
+        return;
+    }
+    sizes := numbers(8);
+    if has(r.marks, #char "B") { sizes = numbers(1, 2, 4, 8); }
+    if has(r.marks, #char "w") { sizes = numbers(2, 4, 8); }
+    if has(r.marks, #char "d") { sizes = numbers(4, 8); }
+    if has(r.marks, #char "H") { sizes = numbers(2, 4); }
+    wides := numbers(16);
+    if r.vex && has(r.marks, #char "L") { wides = numbers(16, 32); }
+    if has(r.marks, #char "Y") { wides = numbers(32); }
+    only := has(r.letters, #char "M") || has(r.letters, #char "N");
+    both := has(r.letters, #char "m") || has(r.letters, #char "n") || has(r.letters, #char "X");
+    for size in sizes { for wide in wides {
+        // mov of a number to a register is the shortest instruction that does it.
+        if !only && !(str.equal(r.name, "mov") && has(r.letters, #char "j")) {
+            for v in 0..<4 { variant(r, size, wide, v, false, ""); }
+        }
+        if !only && !both { continue; }
+        for v in 0..<ADDRESSES.count { variant(r, size, wide, v, true, ""); }
+        if has(r.marks, #char "K") && r.letters[0] != #char "r" { variant(r, size, wide, 2, true, "lock "); }
+    } }
+}
+
+// --- arm64 ---
+
+Row64 :: struct {
+    name: string;
+    letters: string;
+    figures: string;
+    marks: string;
+}
+
+rows64: [..]Row64;
+
+// What the tables call.
+asm_arm64 :: (pattern: string, marks: string, entries: string) {
+    letters: str.Builder;
+    figures: str.Builder;
+    figure := " ";
+    for k in 0..<pattern.count {
+        if has("0123486><*=", pattern[k]) {
+            figure = pattern[k..<k + 1];
+        } else {
+            str.append(*letters, pattern[k..<k + 1]);
+            str.append(*figures, figure);
+            figure = " ";
+        }
+    }
+    for e in str.split(entries, " ") {
+        name := str.split(e, ":")[0];
+        array_add(*rows64, Row64{name, str.to_string(*letters), str.to_string(*figures), marks});
+        if has(marks, #char "T") { array_add(*rows64, Row64{cat(name, "2"), str.to_string(*letters), str.to_string(*figures), marks}); }
+    }
+}
+
+// The sizes at hand: those of integers, floats and elements.
+Sizes :: struct {
+    ints: s64;
+    floats: s64;
+    elem: s64;
+}
+
+// The size that figure f of letter c says.
+sized :: (z: Sizes, c: u8, f: u8) -> s64 {
+    if f == #char ">" { return z.elem * 2; }
+    if f == #char "*" { return z.elem * 4; }
+    if f == #char "<" { return z.elem / 2; }
+    if f == #char "=" { return z.elem; }
+    if f == #char "6" { return 16; }
+    if f == #char "0" { return 1; }
+    if f != #char " " && c != #char "T" { return cast(s64) f - 48; }
+    if has("dnmaSQ", c) { return z.ints; }
+    if has("FGHI", c) { return z.floats; }
+    return z.elem;
+}
+
+// The name of a type of vectors with elements of size bytes for Joy, and for LLVM.
+vector_type :: (size: s64) -> string {
+    if size == 1 { return "U8x16 "; }
+    if size == 2 { return "U16x8 "; }
+    if size == 4 { return "U32x4 "; }
+    return "U64x2 ";
+}
+
+arrangement :: (size: s64, half: bool) -> string {
+    if half { return cat(".", fmt.sprint("%", 8 / size), element(size)); }
+    return cat(".", fmt.sprint("%", 16 / size), element(size));
+}
+
+element :: (size: s64) -> string {
+    if size == 1 { return "b"; }
+    if size == 2 { return "h"; }
+    if size == 4 { return "s"; }
+    return "d";
+}
+
+scalar :: (size: s64) -> string {
+    if size == 16 { return "q"; }
+    return element(size);
+}
+
+// Registers for the operands of variant v: none that a procedure cannot use.
+pick64 :: (v: s64, k: s64) -> s64 {
+    if v == 0 { return numbers(1, 2, 3, 4)[k]; }
+    if v == 1 { return numbers(27, 13, 0, 21)[k]; }
+    return numbers(16, 28, 9, 12)[k];
+}
+
+pick_vector :: (v: s64, k: s64, low: bool) -> s64 {
+    if low { return numbers(3, 7, 0, 5)[(v + k) & 3]; }
+    if v == 0 { return numbers(1, 2, 3, 4)[k]; }
+    if v == 1 { return numbers(31, 19, 0, 24)[k]; }
+    return numbers(7, 30, 16, 5)[k];
+}
+
+CONDITIONS: [..]string;
+
+// The numbers to try for letter c, in an instruction of size z.
+numbers64 :: (c: u8, z: Sizes, v: s64) -> s64 {
+    bits := z.ints * 8;
+    if bits == 0 { bits = 64; }
+    e := z.elem * 8;
+    if c == #char "i" { return numbers(0, 1, 4095, 4096, 0xFFF000)[v % 5]; }
+    if c == #char "l" { return numbers(1, 0xFF00, 0x7FFFFFFE, 0x55555555 | bits / 64 * 0x5555555500000000, 0xFFFFFF)[v % 5]; }
+    if c == #char "w" { return numbers(0, 1, 0xABCD, 0xFFFF, 77)[v % 5]; }
+    if c == #char "y" { return numbers(0, 1, 31, 16, 5)[v % 5]; }
+    if c == #char "z" || c == #char "x" { return numbers(0, 1, 15, 8, 5)[v % 5]; }
+    if c == #char "k" { return numbers(11, 9, 10, 15, 14)[v % 5]; }
+    if c == #char "p" { return numbers(0, 1, 16, 17, 5)[v % 5]; }
+    if c == #char "h" { return numbers(0, 1, 31, bits - 1, bits / 2)[v % 5]; }
+    if has("ustbf", c) { return numbers(1, 5, bits - 2, bits / 2, 3)[v % 5]; }
+    if c == #char "e" || c == #char "g" { return numbers(1, bits - 5, 2, bits / 2, 7)[v % 5]; }
+    if c == #char "r" { return numbers(1, e, e / 2, e - 1, 3)[v % 5]; }
+    if c == #char "v" { return numbers(0, e - 1, e / 2, 1, 3)[v % 5]; }
+    if c == #char "q" && z.elem == 8 { return numbers(0, 0xFF, -1, 0xFF00FF, -256)[v % 5]; }
+    if c == #char "q" { return numbers(0, 1, 255, 0xA5, 96)[v % 5]; }
+    return 0;
+}
+
+// The memory of a load or store of size bytes: base + number, or base + register * factor.
+memory64 :: (c: u8, size: s64, v: s64, base: s64) -> string, string {
+    if c == #char "B" || c == #char "V" { return fmt.sprint("[x%]", base), fmt.sprint("[x%]", base); }
+    n := numbers(0, size, size * 63, -size, -256)[v % 5];
+    if c == #char "Q" { n = numbers(0, size, size * 63, -size, -64 * size)[v % 5]; }
+    if c == #char "S" {
+        if v == 5 { n = 4095 * size; }
+        if v == 6 { n = 255; }
+        if v == 7 { return fmt.sprint("[x% + x9]", base), fmt.sprint("[x%, x9]", base); }
+        if v == 8 && size > 1 { return fmt.sprint("[x% + x10*%]", base, size), fmt.sprint("[x%, x10, lsl %]", base, bit_of(size)); }
+    }
+    return fmt.sprint("[x% + %]", base, n), fmt.sprint("[x%, %]", base, n);
+}
+
+bit_of :: (size: s64) -> s64 {
+    n := 0;
+    while 1 << n < size { n += 1; }
+    return n;
+}
+
+// Operand k of row r in variant v, for Joy and for LLVM.
+operand64 :: (r: *Row64, k: s64, z: Sizes, v: s64) -> string, string {
+    c := r.letters[k];
+    f := r.figures[k];
+    size := sized(z, c, f);
+    if has("dnma", c) {
+        name := "w";
+        if size == 8 { name = "x"; }
+        last := r.letters[r.letters.count - 1];
+        text := fmt.sprint("%", cat(name, fmt.sprint("%", pick64(v % 3, k & 3))));
+        if v == 4 && k == 1 && last != #char "i" && last != #char "l" { text = cat(name, "zr"); }
+        return text, text;
+    }
+    n := pick_vector(v % 3, k & 3, has("X", r.letters[r.letters.count - 1]) && size == 2 && c == #char "X");
+    if has("FGHI", c) {
+        text := cat(scalar(size), fmt.sprint("%", n));
+        return text, text;
+    }
+    if has("DNMA", c) {
+        // Of an instruction with two sizes of elements, one side is half a vector: the lower
+        // one, or in the form with a 2 the upper one.
+        half := false;
+        if has(r.marks, #char "T") {
+            half = has("N", c) && r.letters[0] == #char "D";
+            if c == #char "M" { half = true; }
+            half = size == narrow(r, z) && r.name[r.name.count - 1] != #char "2";
+        }
+        llvm := cat(fmt.sprint("v%", n), arrangement(size, half));
+        if str.equal(r.name, "faddp") && r.letters[0] == #char "F" && size == 4 { llvm = fmt.sprint("v%.2s", n); }
+        if str.starts_with(r.name, "pmull") && f == #char "0" { llvm = fmt.sprint("v%.1q", n); }
+        return cat(vector_type(size), fmt.sprint("v%", n)), llvm;
+    }
+    if has("PROXW", c) {
+        lane := numbers(0, 16 / size - 1, 8 / size, 1, 0)[v];
+        group := element(size);
+        if f == #char "4" && c == #char "X" { group = "4b"; }
+        llvm := fmt.sprint("v%.%[%]", n, group, lane);
+        if c == #char "W" { llvm = fmt.sprint("{v%.%}[%]", n, group, lane); }
+        return cat(vector_type(size), fmt.sprint("v%[%]", n, lane)), llvm;
+    }
+    if c == #char "T" || c == #char "U" {
+        count := cast(s64) f - 48;
+        n = numbers(1, 31, 20)[v % 3];
+        if c == #char "U" { count = 1 + v % 4; size = 1; }
+        joy: [..]string;
+        llvm: [..]string;
+        for i in 0..<count {
+            array_add(*joy, cat(vector_type(size), fmt.sprint("v%", (n + i) % 32)));
+            array_add(*llvm, cat(fmt.sprint("v%", (n + i) % 32), arrangement(size, false)));
+        }
+        return cat("{", kit.join(joy, ", "), "}"), cat("{", kit.join(llvm, ", "), "}");
+    }
+    if has("SQBV", c) {
+        joy, llvm := memory64(c, size, v, pick64(v % 3, k & 3));
+        return joy, llvm;
+    }
+    if c == #char "c" || c == #char "C" {
+        text := CONDITIONS[(v * 3) % 14];
+        return text, text;
+    }
+    if c == #char "o" && r.name[0] == #char "f" { return "0", "0.0"; }
+    text := fmt.sprint("%", numbers64(c, z, v));
+    return text, text;
+}
+
+// The size of the smaller elements of row r.
+narrow :: (r: *Row64, z: Sizes) -> s64 {
+    least := 16;
+    for k in 0..<r.letters.count {
+        if !has("DNM", r.letters[k]) || r.figures[k] == #char "0" { continue; }
+        size := sized(z, r.letters[k], r.figures[k]);
+        if size < least { least = size; }
+    }
+    return least;
+}
+
+// All variants of row r with the sizes z.
+variants64 :: (r: *Row64, z: Sizes) {
+    n := 5;
+    if r.letters.count == 0 { n = 1; }
+    if has(r.letters, #char "S") { n = 9; }
+    for v in 0..<n {
+        joy: [..]string;
+        llvm: [..]string;
+        any: [..]bool;
+        plain := false;
+        for k in 0..<r.letters.count {
+            a, b := operand64(r, k, z, v);
+            if str.find(a, " + 0]") > 0 { plain = true; }
+            array_add(*joy, a);
+            array_add(*llvm, b);
+            array_add(*any, has("DNMAFGHI", r.letters[k]) && has("06", r.figures[k]));
+        }
+        if !has(r.marks, #char "T") && !(str.equal(r.name, "faddp") && r.letters.count == 2) { array_add(*made, Made{r.name, joy, llvm, any}); }
+        text := cat(r.name, " ", kit.join(joy, ", "));
+        other := cat(r.name, " ", kit.join(llvm, ", "));
+        put(text, other);
+        // What can come last.
+        bits := z.ints * 8;
+        if has(r.marks, #char "o") {
+            how := kit.words("lsl", "lsr", "asr", "ror")[v & 3];
+            if v == 3 && !has(r.marks, #char "r") { how = "lsl"; }
+            more := fmt.sprint(", % %", how, numbers(1, 7, bits - 1, 13, bits / 2)[v]);
+            put(cat(text, more), cat(other, more));
+        }
+        if has(r.marks, #char "H") {
+            more := fmt.sprint(", lsl %", numbers(16, bits - 16, 0, 16, bits - 16)[v]);
+            put(cat(text, more), cat(other, more));
+        }
+        if !has(r.marks, #char "p") { continue; }
+        c := r.letters[r.letters.count - 1];
+        if c == #char "V" {
+            count := cast(s64) r.figures[0] - 48;
+            size := count * 16;
+            if has(r.marks, #char "R") { size = count * z.elem; }
+            if r.letters[0] == #char "W" { size = z.elem; }
+            put(fmt.sprint("%, %", text, size), fmt.sprint("%, %", other, size));
+            put(cat(text, ", x11"), cat(other, ", x11"));
+        } else if plain {
+            size := sized(z, c, r.figures[r.figures.count - 1]);
+            for by in numbers(size, -size, size * 15) {
+                put(fmt.sprint("%, %", text, by), fmt.sprint("%, %", kit.replace(other, ", 0]", "]"), by));
+            }
+        }
+    }
+}
+
+// All forms of row r.
+each_form :: (r: *Row64) {
+    if has(r.marks, #char "J") {
+        label := fmt.sprint("l%", lines.count);
+        before := "";
+        if has(r.letters, #char "d") { before = "x5, "; }
+        if has(r.letters, #char "h") {
+            before = "x5, 40, ";
+            put(cat(label, "b: ", r.name, " w7, 3, ", label, "b"), cat(".L", label, "b: ", r.name, " w7, 3, .L", label, "b"));
+        }
+        put(cat(label, ": ", r.name, " ", before, label), cat(".L", label, ": ", r.name, " ", before, ".L", label));
+        if !str.equal(r.name, "b") { return; }
+        for c in CONDITIONS { put(cat("b.", c, " ", label), cat("b.", c, " .L", label)); }
+        return;
+    }
+    ints := numbers(0);
+    floats := numbers(0);
+    elems: [..]s64;
+    for k in 0..<r.letters.count {
+        if r.figures[k] == #char " " && has("dnma", r.letters[k]) { ints = numbers(4, 8); }
+        if r.figures[k] == #char " " && has("FGHI", r.letters[k]) { floats = numbers(4, 8); }
+    }
+    if has(r.marks, #char "b") { array_add(*elems, 1); }
+    if has(r.marks, #char "h") { array_add(*elems, 2); }
+    if has(r.marks, #char "s") { array_add(*elems, 4); }
+    if has(r.marks, #char "d") { array_add(*elems, 8); }
+    if elems.count == 0 { array_add(*elems, 0); }
+    for a in ints { for b in floats { for c in elems {
+        // An address of 64 bits, whatever the element is.
+        variants64(r, Sizes{a, b, c});
+    } } }
+}
+
+// --- The two assemblers ---
+
+WORK: string;
+JOYC: string;
+WORKERS: s64;
+LLVM :: "C:\\Program Files\\LLVM\\bin";
+
+tool :: (name: string) -> string {
+    p := kit.path(LLVM, kit.exe_name(name));
+    if os.exists(p) { return p; }
+    return name;
+}
+
+run :: (command: ..string) -> string {
+    r := kit.run(command);
+    if r.exit_code != 0 {
+        fmt.eprint("% failed:\n", command[0]);
+        text := cat(r.output, r.errors);
+        if text.count > 6000 { text = text[0..<6000]; }
+        fmt.eprint("%\n", text);
+        os.exit(1);
+    }
+    return r.output;
+}
+
+// The instructions of the symbol called name in object file p, without addresses.
+disassembly :: (p: string, name: string) -> [..]string {
+    out: [..]string;
+    text := run(tool("llvm-objdump"), "-d", "--no-show-raw-insn", "--no-leading-addr", "--x86-asm-syntax=intel", cat("--disassemble-symbols=", name), p);
+    for line in str.split(text, "\n") {
+        t := str.trim(line);
+        if t.count == 0 || line[0] != 9 && line[0] != 32 { continue; }
+        at := str.find(t, " #");
+        if at >= 0 { t = str.trim(t[0..<at]); }
+        t = one_space(t);
+        // A prefix can be on a line of its own.
+        if out.count > 0 && prefix(out[out.count - 1]) {
+            out[out.count - 1] = cat(out[out.count - 1], " ", t);
+        } else {
+            array_add(*out, t);
+        }
+    }
+    return out;
+}
+
+// Are a, of joyc, and b, of LLVM, the same instruction? The code of joyc starts with skip
+// instructions more. On x64 the instructions before a jump can have another length, so its
+// address is not compared. "xchg a, b" is "xchg b, a". LLVM swaps the two registers of a sum
+// when the instruction gets shorter.
+same :: (a: string, b: string, skip: s64) -> bool {
+    if a[0] == #char "j" { return str.equal(str.split(a, " ")[0], str.split(b, " ")[0]); }
+    at_a := str.find(a, "<all+0x");
+    at_b := str.find(b, "<all+0x");
+    if at_a >= 0 && at_b >= 0 {
+        if hex(a[at_a + 7..<a.count]) - hex(b[at_b + 7..<b.count]) != skip * 4 { return false; }
+        return str.equal(a[0..<str.find(a, " 0x")], b[0..<str.find(b, " 0x")]);
+    }
+    if str.starts_with(a, "xchg ") {
+        parts := str.split(a[5..<a.count], ", ");
+        if str.equal(cat("xchg ", parts[1], ", ", parts[0]), b) { return true; }
+    }
+    if str.equal(a, b) { return true; }
+    parts := str.split(a, ", ");
+    if parts.count == 3 && a[0] == #char "v" && str.equal(cat(parts[0], ", ", parts[2], ", ", parts[1]), b) {
+        return !high(parts[1]) && high(parts[2]);
+    }
+    return false;
+}
+
+// Is register t one of xmm8 to ymm15?
+high :: (t: string) -> bool { return t.count == 5 || t[t.count - 1] >= #char "8"; }
+
+// The number that t starts with, in hexadecimal digits.
+hex :: (t: string) -> s64 {
+    n := 0;
+    for c in t {
+        d := str.find_byte("0123456789abcdef", c);
+        if d < 0 { break; }
+        n = n * 16 + d;
+    }
+    return n;
+}
+
+prefix :: (t: string) -> bool {
+    for p in kit.words("lock", "rep", "repe", "repne") { if str.equal(t, p) { return true; } }
+    return false;
+}
+
+// Text t with one space in the place of tabs and spaces.
+one_space :: (t: string) -> string {
+    b: str.Builder;
+    gap := false;
+    for c in t {
+        if c == 32 || c == 9 { gap = true; continue; }
+        if gap { str.append(*b, " "); }
+        gap = false;
+        str.append_byte(*b, c);
+    }
+    return str.to_string(*b);
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    JOYC = kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
+    WORK = kit.path(kit.root(), "tests", "work", "asm");
+    kit.make_dirs(WORK);
+    R64 = kit.words("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15");
+    R32 = kit.words("eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d");
+    R16 = kit.words("ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w");
+    R8 = kit.words("al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b");
+    ADDRESSES = kit.words("[rbx]", "[rbp + 8]", "[r12 + r13*4 + 1000]", "[r13]", "[rax + r11*8 - 3]", "[rsi + rdi]");
+    asm_x64_rows();
+    for r in rows {
+        if !has(r.marks, #char "E") && !has(r.marks, #char "A") { row := r; each_variant(*row); }
+    }
+    count := kit.int_option(*o, "--count", 10000);
+    WORKERS = kit.int_option(*o, "--jobs", kit.cpu_count());
+    g := random.make(kit.int_option(*o, "--seed", 1));
+    failed := compare("x64", rows.count);
+    failed += others(*g, "x64", count);
+    forget();
+    made.count = 0;
+    CONDITIONS = kit.words("eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le");
+    asm_arm64_rows();
+    for r in rows64 {
+        if !has(r.marks, #char "U") && !has(r.marks, #char "A") { row := r; each_form(*row); }
+    }
+    failed += compare("arm64", rows64.count);
+    failed += others(*g, "arm64", count);
+    failed += errors();
+    failed += document_names();
+    if failed > 0 { return 1; }
+    return 0;
+}
+
+// --- Errors, and the list in the document ---
+
+// The error, then the procedure.
+WRONG :: #string END
+E0570 a1 :: (rax: s64) -> s64 #asm x64 { mov rax, rax; } { return rax; }
+E0570 a2 :: (v1: s64) -> s64 #asm arm64 { mov x0, 1; } { return v1; }
+E0570 a3 :: (n: s64) -> s64 #asm x64 { mov rcx, n; } { return n; }
+E0570 a4 :: (n: s64) -> f64 #asm x64 { mov rax, n; } { return 0; }
+E0570 a5 :: (n: s64) -> f64 #asm arm64 { mov x0, n; } { return 0; }
+E0568 a6 :: (n: S) #asm x64 { nop; } { }
+E0568 a7 :: (n: s64) -> string #asm x64 { nop; } { return ""; }
+E0568 a8 :: (n: s64) -> s64, s64 #asm x64 { nop; } { return 0, 0; }
+E0568 a9 :: (n: U8x32) #asm x64 { nop; } { }
+E0569 b1 :: () #asm x64 { frob; } { }
+E0569 b2 :: (n: s64) #asm x64 { add n, u32 n; } { }
+E0569 b3 :: (n: *s64) #asm x64 { inc [n]; } { }
+E0570 b4 :: (n: *s64) #asm x64 { mov rsp, n; } { }
+E0570 b5 :: () #asm x64 { jmp nowhere; } { }
+E0569 b6 :: (n: *s64) #asm x64 { call n; } { }
+E0569 b7 :: (n: *s64) #asm x64 { push n; } { }
+E0404 b8 :: () #asm x64 { here: here: jmp here; } { }
+E0404 b9 :: (n: s64) #asm x64 { n: s64; nop; } { }
+E0570 c1 :: () #asm x64 { rbx: s64; nop; } { }
+E0570 c2 :: () #asm x64 { t: string; nop; } { }
+E0570 c3 :: () #asm arm64 { t: U8x32; nop; } { }
+E0569 c4 :: (n: *s64) #asm x64 { mov u8 [n], 256; } { }
+E0569 c5 :: (n: *s64) #asm x64 { mov eax, [n + rcx*3]; } { }
+E0569 c6 :: (n: *s64) #asm x64 { mov eax, [n + rcx + rdx]; } { }
+E0569 c7 :: (n: *s64) #asm x64 { lock mov [n], eax; } { }
+E0569 c8 :: () #asm x64 { rep add eax, 1; } { }
+E0570 c9 :: () #asm arm64 { mov x18, 1; } { }
+E0570 d1 :: () #asm arm64 { mov x29, 1; } { }
+E0570 d2 :: () #asm arm64 { fmov d8, d1; } { }
+E0569 d3 :: () #asm arm64 { add v0, v1, v2; } { }
+E0569 d4 :: () #asm x64 { add rax, 1.5; } { }
+E0569 d5 :: () #asm x64 { vaddps ymm0, ymm1, xmm2; } { }
+E0569 d6 :: (n: s32) #asm x64 { lea rax, [n]; } { }
+E0570 d7 :: () #asm x64 { a: s64; b: s64; c: s64; d: s64; e: s64; f: s64; g: s64; h: s64; i: s64; j: s64; k: s64; l: s64; m: s64; n: s64; o: s64; p: s64; nop; } { }
+E0569 d8 :: () #asm arm64 { and x1, x2, 5; } { }
+E0569 d9 :: () #asm arm64 { add x1, x2, x3, lsl 64; } { }
+E0569 e1 :: () #asm arm64 { add x1, x2, x3, ror 3; } { }
+E0569 e2 :: () #asm arm64 { ldp x1, x1, [x2]; } { }
+E0569 e3 :: () #asm arm64 { ldr x1, [x1], 8; } { }
+E0569 e4 :: () #asm arm64 { stxr w1, x1, [x2]; } { }
+E0569 e5 :: () #asm arm64 { mov U32x4 v0[4], w1; } { }
+E0569 e6 :: () #asm arm64 { bl x1; } { }
+E0569 e7 :: () #asm arm64 { ld2 {U32x4 v0, U32x4 v2}, [x1]; } { }
+E0569 e8 :: () #asm arm64 { lock add x1, x2, x3; } { }
+E0569 e9 :: () #asm arm64 { ldr x1, [xzr]; } { }
+END;
+
+// Has each procedure of WRONG its error, and no other?
+errors :: () -> s64 {
+    want: [..]string;
+    text: str.Builder;
+    str.append(*text, "U8x32 :: #vector [32]u8; U32x4 :: #vector [4]u32; S :: struct { a: s64; } main :: () -> s64 { return 0; }\n");
+    for line in kit.lines(WRONG) {
+        if line.count == 0 { continue; }
+        array_add(*want, line[0..<5]);
+        str.append(*text, line[6..<line.count]);
+        str.append(*text, "\n");
+    }
+    file := kit.path(WORK, "wrong.joy");
+    kit.write(file, str.to_string(*text));
+    r := kit.run(kit.words(JOYC, "check", file));
+    failed := 0;
+    seen: [..]s64;
+    for w in want { array_add(*seen, 0); }
+    for line in kit.lines(r.errors) {
+        k := str.find(line, ".joy:");
+        if k < 0 { continue; }
+        i := decimal(line[k + 5..<line.count]) - 2;
+        if i < 0 || i >= want.count || str.find(line, want[i]) < 0 {
+            print("wrong error: %\n", line);
+            failed += 1;
+            continue;
+        }
+        seen[i] += 1;
+    }
+    for n, i in seen {
+        if n != 1 {
+            print("line % of WRONG has % errors, not one\n", i + 1, n);
+            failed += 1;
+        }
+    }
+    print("% wrong procedures, % problems\n", want.count, failed);
+    return failed;
+}
+
+listed :: (names: []string, name: string) -> bool {
+    for n in names { if str.equal(n, name) { return true; } }
+    return false;
+}
+
+// The names in the code blocks of docs/assembly.md after heading from, up to heading to.
+document :: (from: string, to: string) -> [..]string {
+    out: [..]string;
+    inside := false;
+    code := false;
+    for line in kit.lines(kit.read(kit.path(kit.root(), "docs", "assembly.md"))) {
+        if str.equal(line, from) { inside = true; continue; }
+        if to.count > 0 && str.equal(line, to) { break; }
+        if str.starts_with(line, "```") { code = !code; continue; }
+        if inside && code { for n in str.split(line, " ") { array_add(*out, n); } }
+    }
+    return out;
+}
+
+// Compares the names of the tables with those of the document. There a name stands for the
+// one with a v before it, or with a 2 after it, too.
+document_names :: () -> s64 {
+    x64: [..]string;
+    arm64: [..]string;
+    for r in rows { if !has(r.marks, #char "A") { array_add(*x64, r.name); } }
+    for r in rows64 { if !has(r.marks, #char "A") { array_add(*arm64, r.name); } }
+    failed := 0;
+    names := document("## Instructions of x64", "## Instructions of arm64");
+    for n in x64 {
+        if !listed(names, n) && !(n[0] == #char "v" && listed(names, n[1..<n.count])) { print("docs/assembly.md: % is missing\n", n); failed += 1; }
+    }
+    for n in names { if !listed(x64, n) { print("docs/assembly.md: x64 has no %\n", n); failed += 1; } }
+    names = document("## Instructions of arm64", "");
+    for n in arm64 {
+        if !listed(names, n) && !(n[n.count - 1] == #char "2" && listed(names, n[0..<n.count - 1])) { print("docs/assembly.md: % is missing\n", n); failed += 1; }
+    }
+    for n in names { if !listed(arm64, n) { print("docs/assembly.md: arm64 has no %\n", n); failed += 1; } }
+    return failed;
+}
+
+// Takes away the instructions of put.
+forget :: () {
+    lines.count = 0;
+    joy_text.bytes.count = 0;
+    llvm_text.bytes.count = 0;
+}
+
+// Compares count instructions of made of which one operand is another one.
+others :: (g: *random.Random, cpu: string, count: s64) -> s64 {
+    // joyc stops after 100 errors, so each file has 100 instructions.
+    tried: [..]Made;
+    commands: [..]os.Command;
+    for i in 0..<count / 100 {
+        forget();
+        for k in 0..<100 {
+            m := another(g);
+            put_operands(m);
+            array_add(*tried, m);
+        }
+        file := kit.path(WORK, fmt.sprint("refused%.joy", i));
+        kit.write(file, program(cpu));
+        array_add(*commands, os.Command{words = kit.words(JOYC, "check", "--obj", "--target", target_of(cpu), file)});
+    }
+    results := os.run_processes(commands, WORKERS);
+    forget();
+    for r, i in results {
+        refused: [100]bool;
+        for line in str.split(r.errors, "\n") {
+            // The first instruction is on line 8.
+            k := str.find(line, ".joy:");
+            if k >= 0 { refused[decimal(line[k + 5..<line.count]) - 8] = true; }
+        }
+        for k in 0..<100 { if !refused[k] { put_operands(tried[i * 100 + k]); } }
+    }
+    return compare(cpu, 0);
+}
+
+is_condition :: (t: string) -> bool {
+    for c in CONDITIONS { if str.equal(c, t) { return true; } }
+    return false;
+}
+
+// An instruction of made with an operand of another one.
+another :: (g: *random.Random) -> Made {
+    while true {
+        from := made[random.below(g, made.count)];
+        other := made[random.below(g, made.count)];
+        if from.joy.count == 0 || other.joy.count == 0 { continue; }
+        m := Made{name = from.name};
+        for x in from.joy { array_add(*m.joy, x); }
+        for x in from.llvm { array_add(*m.llvm, x); }
+        a := random.below(g, from.joy.count);
+        b := random.below(g, other.joy.count);
+        // A condition in another place is an unknown name.
+        if is_condition(other.joy[b]) && !is_condition(from.joy[a]) { continue; }
+        m.joy[a] = other.joy[b];
+        m.llvm[a] = other.llvm[b];
+        if from.any.count > 0 { m.llvm[a] = written(from.name, from.llvm[a], other.llvm[b], from.any[a]); }
+        // The shortest instruction for a number is that of joyc.
+        if str.equal(m.name, "mov") && m.joy.count == 2 && (m.joy[1][0] == #char "-" || m.joy[1][0] <= #char "9") { continue; }
+        return m;
+    }
+    return Made{};
+}
+
+// How LLVM writes operand t of arm64 in the place of operand slot of the instruction called
+// name, which any says takes any register of 16 bytes.
+written :: (instruction: string, slot: string, t: string, any: bool) -> string {
+    if str.equal(t, "0") && str.starts_with(instruction, "fcm") { return "0.0"; }
+    if str.equal(t, "0.0") && !str.starts_with(instruction, "fcm") { return "0"; }
+    if str.starts_with(instruction, "tb") && t[0] == #char "{" {
+        text := t;
+        for end in kit.words(".8h", ".4s", ".2d") { text = kit.replace(text, end, ".16b"); }
+        return text;
+    }
+    whole := str.starts_with(instruction, "ldr") || str.starts_with(instruction, "str");
+    if (any || whole) && (t[0] == #char "v" || t[0] == #char "q") && str.find_byte(t, #char "[") < 0 {
+        point := str.find_byte(slot, #char ".");
+        digits := fmt.sprint("%", decimal(t[1..<t.count]));
+        if point < 0 { return cat("q", digits); }
+        return cat("v", digits, slot[point..<slot.count]);
+    }
+    lane := str.find_byte(t, #char "[");
+    if lane == 0 && str.find_byte(slot, #char ",") < 0 { return kit.replace(t, ", 0]", "]"); }
+    if lane <= 0 { return t; }
+    // An element is "v1.s[2]", but "{v1.s}[2]" in ld1 and "v1.4b[2]" in sdot.
+    from := 0;
+    end := lane;
+    if t[0] == #char "{" { from = 1; end -= 1; }
+    name := t[from..<end];
+    if str.equal(instruction, "sdot") || str.equal(instruction, "udot") { name = kit.replace(name, ".s", ".4b"); } else { name = kit.replace(name, ".4b", ".s"); }
+    if str.equal(instruction, "ld1") || str.equal(instruction, "st1") { return cat("{", name, "}", t[lane..<t.count]); }
+    return cat(name, t[lane..<t.count]);
+}
+
+decimal :: (t: string) -> s64 {
+    n := 0;
+    for c in t {
+        if c < 48 || c > 57 { break; }
+        n = n * 10 + cast(s64) c - 48;
+    }
+    return n;
+}
+
+// The program with the instructions of put for Joy.
+program :: (cpu: string) -> string {
+    return cat("U8x16 :: #vector [16]u8;\nU8x32 :: #vector [32]u8;\nU16x8 :: #vector [8]u16;\nU32x4 :: #vector [4]u32;\nU64x2 :: #vector [2]u64;\n",
+        "all :: () #export #asm ", cpu, " {\n    ", mark_of(cpu), ";\n", str.to_string(*joy_text), "} {}\n");
+}
+
+// The instruction before all others.
+mark_of :: (cpu: string) -> string {
+    if str.equal(cpu, "arm64") { return "brk 4660"; }
+    return "ud2";
+}
+
+target_of :: (cpu: string) -> string {
+    if str.equal(cpu, "arm64") { return "linux-arm64"; }
+    return "windows-x64";
+}
+
+// Builds the instructions with both assemblers and compares them. Gives the number of those
+// that differ.
+compare :: (cpu: string, count: s64) -> s64 {
+    end := mark_of(cpu);
+    syntax := ".intel_syntax noprefix\n";
+    triple := "--target=x86_64-pc-windows-msvc";
+    extra := kit.words("-march=x86-64-v3", "-maes", "-msha", "-mpclmul", "-mvpclmulqdq", "-mvaes", "-madx", "-mrdrnd", "-mrdseed", "-mclflushopt", "-mprfchw");
+    if str.equal(cpu, "arm64") {
+        syntax = "";
+        triple = "--target=aarch64-pc-windows-msvc";
+        extra = kit.words("-march=armv8.6-a+crypto+sha3+sha2+aes+i8mm+dotprod+crc+lse+rcpc");
+    }
+    base := kit.path(WORK, cpu);
+    kit.write(cat(base, ".joy"), program(cpu));
+    kit.write(cat(base, ".s"), cat(syntax, ".globl all\nall:\n", end, "\n", str.to_string(*llvm_text)));
+    run(JOYC, "build", "--obj", "--target", target_of(cpu), "-o", cat(base, "_joy.o"), cat(base, ".joy"));
+    command := kit.words(tool("clang"), triple, "-c", "-o", cat(base, "_llvm.o"), cat(base, ".s"));
+    for x in extra { array_add(*command, x); }
+    run(..command);
+    ours := disassembly(cat(base, "_joy.o"), "all");
+    theirs := disassembly(cat(base, "_llvm.o"), "all");
+    // The code of the procedure starts with the registers that it saves.
+    skip := 0;
+    while !str.starts_with(ours[skip], end[0..<3]) { skip += 1; }
+    failed := 0;
+    for k in 0..<lines.count {
+        a := ours[skip + 1 + k];
+        b := theirs[1 + k];
+        if same(a, b, skip) { continue; }
+        failed += 1;
+        if failed <= 40 { print("%: joyc has '%', LLVM '%'\n", lines[k], a, b); }
+    }
+    print("%: % rows, % instructions, % differ\n", cpu, count, lines.count, failed);
+    return failed;
+}
