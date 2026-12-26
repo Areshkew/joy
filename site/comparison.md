@@ -73,29 +73,29 @@ Most projects are smaller. The same test with 35,600 lines takes Joy 0.04 s from
 
 ## How fast the programs run
 
-Ten small programs with the same algorithm in each language, on Linux on 25 December 2026. All five make an optimized program, Joy with `joy build --optimize`.
+Ten small programs with the same algorithm in each language, on Linux on 26 December 2026. All five make an optimized program, Joy with `joy build --optimize`.
 
 | Program | Joy | C | Rust | Go | Blood |
 |---|---:|---:|---:|---:|---:|
-| `nbody`: moves planets | **164 ms** | 153 ms | 125 ms | 186 ms | 153 ms |
-| `spectral`: multiplies vectors by a large matrix | **94 ms** | 93 ms | 93 ms | 94 ms | 102 ms |
-| `mandelbrot`: draws a fractal | **47 ms** | 49 ms | 46 ms | 48 ms | 47 ms |
-| `matrix`: multiplies two matrices | **326 ms** | 120 ms | 112 ms | 382 ms | 114 ms |
-| `fannkuch`: turns parts of a small array around | **139 ms** | 149 ms | 104 ms | 149 ms | 101 ms |
-| `sort`: sorts 3 million numbers | **188 ms** | 167 ms | 173 ms | 179 ms | 174 ms |
-| `map`: fills and reads a hash map | **148 ms** | 127 ms | 140 ms | 168 ms | 159 ms |
-| `sha256`: computes a checksum | **484 ms** | 412 ms | 394 ms | 472 ms | 419 ms |
-| `words`: counts the words of a text | **311 ms** | 261 ms | 261 ms | 292 ms | 291 ms |
-| `trees`: makes and frees many small blocks of memory | **284 ms** | 211 ms | 215 ms | 263 ms | 201 ms |
-| All ten, C = 1 | **1.21** | 1.00 | 0.94 | 1.24 | 0.99 |
+| `nbody`: moves planets | **170 ms** | 159 ms | 131 ms | 196 ms | 159 ms |
+| `spectral`: multiplies vectors by a large matrix | **99 ms** | 98 ms | 98 ms | 99 ms | 108 ms |
+| `mandelbrot`: draws a fractal | **49 ms** | 52 ms | 48 ms | 50 ms | 49 ms |
+| `matrix`: multiplies two matrices | **114 ms** | 126 ms | 119 ms | 404 ms | 121 ms |
+| `fannkuch`: turns parts of a small array around | **155 ms** | 157 ms | 109 ms | 155 ms | 105 ms |
+| `sort`: sorts 3 million numbers | **193 ms** | 174 ms | 182 ms | 188 ms | 182 ms |
+| `map`: fills and reads a hash map | **182 ms** | 155 ms | 166 ms | 202 ms | 194 ms |
+| `sha256`: computes a checksum | **497 ms** | 429 ms | 409 ms | 495 ms | 441 ms |
+| `words`: counts the words of a text | **334 ms** | 278 ms | 276 ms | 311 ms | 311 ms |
+| `trees`: makes and frees many small blocks of memory | **315 ms** | 230 ms | 232 ms | 276 ms | 218 ms |
+| All ten, C = 1 | **1.09** | 1.00 | 0.94 | 1.23 | 0.99 |
 
 The three programs below show Joy next to C on Windows, on the same day. Joy's debug build and tcc do not optimize. `joy build --optimize` and clang with `-O2` do. The times include the start of the program, about 4 ms.
 
 | Program | Joy, debug | tcc | Joy `--optimize` | clang `-O2` |
 |---|---:|---:|---:|---:|
-| `qoa`: packs and unpacks sound | 13.0 ms | 15.1 ms | 8.0 ms | 7.4 ms |
-| `fuzzy-match`: searches 13,164 file names | 28.5 ms | 46.5 ms | 22.3 ms | 13.5 ms |
-| `real`: many small texts, maps and lists | 16.1 ms | 5.3 ms | 4.8 ms | 5.6 ms |
+| `qoa`: packs and unpacks sound | 10.2 ms | 15.3 ms | 7.9 ms | 7.4 ms |
+| `fuzzy-match`: searches 13,164 file names | 28.7 ms | 47.0 ms | 22.2 ms | 13.4 ms |
+| `real`: many small texts, maps and lists | 16.1 ms | 5.3 ms | 4.8 ms | 5.5 ms |
 
 A debug build of Joy looks for memory that is not freed, freed twice or used after it is freed. The C builds do not. That is why `real` is slow in a debug build.
 
@@ -117,7 +117,7 @@ The server of Joy has a thread for each connection. The others share a few threa
 - **tcc** builds the large program a little faster than Joy with one thread, and uses a quarter of the memory. With one thread Joy needs more than twice its time.
 - **Blood** checks a million lines faster than Joy after a small change. **Go** and **Rust** use less memory to build them.
 - **tcc** and **Vox** make a smaller hello world. Without debug data Joy's is 13.5 KB, still larger than both.
-- **C, Rust and Blood** make faster programs. Over the ten programs above Joy needs 1.21 times the time of C, and for `matrix` 2.7 times. For `matrix` they use the vector instructions of the processor, and Joy does not yet. C3, D, Odin, BL and Zig have an optimizing build too, which is not measured here.
+- **C, Rust and Blood** make faster programs. Over the ten programs above Joy needs 1.09 times the time of C. It loses most with `trees`, 1.37 times, and `words`, 1.20 times. C3, D, Odin, BL and Zig have an optimizing build too, which is not measured here.
 - **Blood** has the fastest web server of the four. With 512 connections **Rust** is faster than Joy too, and the slowest answers of Joy take longest of all.
 - **Go and Zig** build programs for many more systems. Joy has [four](home.md).
 - **Go, D and Zig** have years of releases, large libraries and many users. Joy has no release yet.
@@ -167,7 +167,7 @@ The test with a million lines ran on the same PC, with Linux in WSL 2:
 | Blood | 0.0.22, with clang 23.1.8 | `blood build --dev app.main -o app.out` |
 | Rust | 1.100.1 | `cargo build --bin app` |
 
-The ten programs and the web servers ran on the same Linux, with the same versions of Go, Blood and Rust, clang 23.1.8 for C, and Joy at commit `d1d012f` for the programs and `5897227` for the web server:
+The ten programs and the web servers ran on the same Linux, with the same versions of Go, Blood and Rust, clang 23.1.8 for C, and Joy at commit `5d46d2d` for the programs and `5897227` for the web server:
 
 - **The processor level**: everything is made for each x86-64 processor, so with nothing newer than SSE2. The library that Blood adds to a program is made for newer ones (x86-64-v3), and there is no other.
 - **The commands**: `joy build --optimize`, `clang -O2`, `rustc -C opt-level=3`, `go build` and `blood build --release`. The web server of Joy is made with `--no-debug`, and that of Blood also has `--lto=thin`.

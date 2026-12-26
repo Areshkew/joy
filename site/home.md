@@ -64,6 +64,8 @@ There is no release yet, and the language may still change.
 
 ## News
 
+- **26 December 2026**: `joy build --optimize` uses the vector instructions of the processor for loops over arrays. Ten test programs need 1.09 times the time of C, before 1.21. A new guide tells [how to make a program fast](../docs/fast-programs.md).
+- **26 December 2026**: Joy has [vectors](../docs/fast-programs.md) as a type, and procedures can be written in [assembly](../docs/assembly.md).
 - **25 December 2026**: `joy build --optimize` makes faster programs. Ten test programs need 1.21 times the time of C, before 2.43.
 - **25 December 2026**: a program of a million lines builds in 0.4 seconds, before in 0.5.
 - **24 December 2026**: `joy build` uses all threads of the processor. A program of a million lines builds in 0.5 seconds, before in 1.4.
