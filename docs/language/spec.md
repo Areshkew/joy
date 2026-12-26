@@ -774,3 +774,25 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 ## 38. Instructions of the processor
 
 **38.1** The library `"instruction"` in `#library` is no file: a call of one of its procedures is one or a few instructions, in place of a call. `sqrt`, from `f64` to `f64`, is the square root, rounded to nearest. `leading_zeros` and `trailing_zeros`, from `u64` to `s64`, count the 0 bits above the highest and below the lowest 1 bit, and give 64 for 0. They give the same result on every target and at compile time; only the sign of a NaN can differ. They can only be called by their names, not used as values (E0553). `std/math` has a procedure for each. Tests: `tests/joy2/lang/066_instructions.joy`, `tests/joy2/reject/lang_087_instruction_value.joy`, `tests/std/run_std.joy`
+
+## 39. Vectors
+
+**39.1** `#vector [N]T` is a vector type: `N` elements of the integer or float type `T`, together 16 or 32 bytes. Any other size or type of elements is an error (E0565). It is a type of its own, neither `[N]T` nor a struct. It works the same on every target. Where the processor has registers for vectors, `joyc` uses them; elsewhere it does the same with single numbers. In a polymorphic procedure, `#vector [$N]$T` takes both from an argument. Tests: `tests/joy2/lang/072_vector_operators.joy`, `tests/joy2/lang/073_vector_values.joy`, `tests/joy2/reject/lang_103_vector_size.joy`, `tests/joy2/reject/lang_104_vector_of_bool.joy`
+
+**39.2** A vector is a value like a number: a variable, a parameter, a result, a member or an element of an array can be one, and a copy is a new value. In memory it has the layout of `[N]T`, at a multiple of 16. `v[i]` is element `i`, which can be changed when `v` is a variable, and `*v` and `*v[i]` are addresses. The index is checked like that of an array (13.7). `for` does not go over a vector (E0616). Tests: `tests/joy2/lang/073_vector_values.joy`, `tests/joy2/lang/074_vector_bounds.joy`, `tests/joy2/reject/lang_111_vector_loop.joy`
+
+**39.3** `+` `-` `*` work on two vectors of the same type, element by element, and give that type. So do `/` for floats, and `&` `|` `^` for integers. `+=` `-=` `*=` `/=` do so too. A result that does not fit an element wraps in every build: 9.1 is not for vectors. There is no `/` or `%` for vectors of integers (E0516). A number and a vector do not mix (E0501): `cast(V) x` makes a vector of the number (39.7). Tests: `tests/joy2/lang/072_vector_operators.joy`, `tests/joy2/reject/lang_105_vector_divide.joy`, `tests/joy2/reject/lang_106_vector_and_number.joy`
+
+**39.4** `==` `!=` `<` `<=` `>` `>=` compare two vectors of the same type element by element. The result is not a `bool` but a vector of unsigned integers, with elements of the same size. An element of it has all bits set where the comparison is true, else it is 0. A comparison with a NaN is false, but `!=` is true. With `m := a < b`, `(x & m) | (y & ~m)` takes `x` where `a < b`, and else `y`. Tests: `tests/joy2/lang/072_vector_operators.joy`
+
+**39.5** `<<` and `>>` shift each element of a vector of integers by one count, a number of any integer type. `>>` keeps the sign of signed elements. Only the low 6 bits of the count matter. With a count that is not less than the bits of an element, `<<` gives 0, and `>>` gives 0, or -1 for a negative element. Tests: `tests/joy2/lang/072_vector_operators.joy`, `tests/joy2/reject/lang_110_vector_shift.joy`
+
+**39.6** Prefix `-` negates each element, and prefix `~` flips the bits of a vector of integers. `-` of the least integer is that integer again, and `-` of a float changes only its sign. Tests: `tests/joy2/lang/072_vector_operators.joy`
+
+**39.7** A literal `V{a, b, ...}` of a vector type has one value for each element, in order, and `V{}` has 0 in every element. Another number of values, and a value with a name, are errors (E0566). `cast(V) x`, where `x` is a number, gives each element the value `cast(T) x`. A constant `x` gets the type `T`. Tests: `tests/joy2/lang/073_vector_values.joy`, `tests/joy2/reject/lang_107_vector_literal.joy`, `tests/joy2/reject/lang_108_vector_names.joy`
+
+**39.8** `print` writes a vector as it writes an array. Its type info has the kind `VECTOR`, with `elem` and `count` (26.1). A `#run` can give a vector, or an array or struct with vectors, and such a constant can be used like any other. A global or a member of a vector type starts as 0 and cannot have a starting value (E0422, E0424). Tests: `tests/joy2/lang/073_vector_values.joy`
+
+**39.9** Between Joy procedures a vector of 16 bytes is passed and returned in a register where the target has one for it. Any other is passed as a struct of its size. The code of a program cannot tell the difference. Tests: `tests/joy2/lang/073_vector_values.joy`
+
+**39.10** A vector, or a struct with one, cannot be passed to a C procedure by value, nor to a `#c_abi` or `#export` one, or returned from it (E0563). A pointer to one can. Tests: `tests/joy2/reject/lang_109_vector_to_c.joy`

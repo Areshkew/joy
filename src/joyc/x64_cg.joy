@@ -43,7 +43,9 @@ x64_load :: (v: s64, r: s64) {
     op := x.op;
     if op == .CONST {
         bits := cg_const_bits(v);
-        if r >= CG_X0 {
+        if x.ty == .V128 {
+            x64_vec_constant(r - CG_X0, bits);
+        } else if r >= CG_X0 {
             if bits == 0 {
                 x64_xorp_rr(4, r - CG_X0, r - CG_X0);
             } else if x.ty == .F32 {
@@ -89,16 +91,23 @@ x64_load :: (v: s64, r: s64) {
 // Stores register r, which holds value v, to v's slot.
 x64_store :: (v: s64, r: s64) {
     w := cast(*Work) context.user_data;
-    if r >= CG_X0 {
+    if r == X64_WAIT {
+        x64_copy_stack(cg_slot_of(v), x64_wait_slot(), 16);
+    } else if r >= CG_X0 {
         x64_movs_mr(ir_size_of_ty(w.ir_ins[v].ty), cg_slot_mem(v), r - CG_X0);
     } else {
         x64_mov_mr(8, cg_slot_mem(v), r);
     }
 }
 
-// Moves the 8 bytes of register s to register d, integer or xmm registers.
+// Moves the 8 bytes of register s to register d, integer or xmm registers, or all 16
+// between two of xmm. One of them can be X64_WAIT then.
 x64_move :: (d: s64, s: s64) {
-    if d >= CG_X0 && s >= CG_X0 {
+    if d == X64_WAIT {
+        x64_movs_mr(16, x64_mem(X64_RSP, x64_wait_slot()), s - CG_X0);
+    } else if s == X64_WAIT {
+        x64_movs_rm(16, d - CG_X0, x64_mem(X64_RSP, x64_wait_slot()));
+    } else if d >= CG_X0 && s >= CG_X0 {
         x64_mova_rr(d - CG_X0, s - CG_X0);
     } else if d >= CG_X0 {
         x64_movq_xr(8, d - CG_X0, s);
@@ -475,6 +484,10 @@ x64_ins :: (i: s64) {
         cg_zero(a, cast(s64) x.c, p);
     } else if op == .CALL || op == .CALLI {
         cg_call(i, p);
+    } else if op == .VEC1 {
+        x64_vec_one(i, a, p);
+    } else if op == .VEC2 {
+        x64_vec_two(i, a, b, p);
     }
     // NOP, CONST, PARAM, ALLOC, GLOBAL, STR, FUNC, PHI and an ADD that
     // cg_fixed_addr or cg_fold takes make no code here.
@@ -520,7 +533,7 @@ x64_fix :: (i: s64) {
         fix.ban_a = cx | ax;
         fix.want_a = X64_RDI + 1;
     } else {
-        fix.late = op == .SUB || op == .SUBO || op == .SUBC || op == .FSUB || op == .FDIV;
+        fix.late = op == .SUB || op == .SUBO || op == .SUBC || op == .FSUB || op == .FDIV || op == .VEC2 && !x64_vec_turns(cast(s64) x.c);
     }
 }
 
@@ -1191,7 +1204,8 @@ cg_zero :: (a: s64, n: s64, p: s64) {
     w.cg_callee_used = w.cg_callee_used | (cg_bit(X64_RDI) & cg_callee_mask);
 }
 
-// Value x to [rsp + off], 8 bytes (4 for an f32), through r11 when needed.
+// Value x to [rsp + off], 8 bytes (4 for an f32, 16 for a V128), through r11 when
+// needed.
 x64_put :: (x: s64, off: s64) {
     w := cast(*Work) context.user_data;
     m := x64_mem(X64_RSP, off);
@@ -1199,6 +1213,10 @@ x64_put :: (x: s64, off: s64) {
     if w.cg_vreg[x] != 0 {
         r := w.cg_vreg[x] - 1;
         if r >= CG_X0 { x64_movs_mr(ir_size_of_ty(t), m, r - CG_X0); } else { x64_mov_mr(8, m, r); }
+        return;
+    }
+    if t == .V128 {
+        x64_vec_put(x, off);
         return;
     }
     if w.cg_home[x] != 0 {

@@ -12,16 +12,17 @@ TyKind :: enum u8 {
     NONE; ERR; INT; FLOAT; BOOL; POINTER; SLICE; ARRAY; STRUCT; ENUM; PROC; TUPLE;
     TYPE;   // Joy-2: a type as a value, its index in the type table
     RESIZABLE;  // Joy-2: [..]T, a struct of four members (ck_resizable_of)
+    VECTOR;     // Joy-2: #vector [N]T, 16 or 32 bytes of numbers (check_vector.joy)
 }
 
 CkType :: struct {
     kind: TyKind;
     signed: bool;       // INT, and an ENUM with a signed base
     c_abi: bool;        // PROC: the C rules, no context argument (#c_abi)
-    count: u32;         // ARRAY: the length; PROC: parameters; TUPLE: values
+    count: u32;         // ARRAY, VECTOR: the length; PROC: parameters; TUPLE: values
     size: s64;
     align: s64;
-    elem: u32;          // POINTER, SLICE, ARRAY: the element; ENUM: the base type
+    elem: u32;          // POINTER, SLICE, ARRAY, VECTOR: the element; ENUM: the base type
     ret: u32;           // PROC: the return type, 0 for none, a TUPLE for several
     fields: u32;        // STRUCT, PROC, TUPLE: first field; ENUM: first value
     name: u32;          // built-in types, STRUCT, ENUM: the name index
@@ -29,8 +30,8 @@ CkType :: struct {
                         // the layout is done (check.joy)
     pointer: u32;       // *T, once made
     slice: u32;         // []T, once made
-    arrays: u32;        // the first [N]T with this element; they link through next
-    next: u32;          // the next [N]T of the same element, or the next PROC or TUPLE
+    arrays: u32;        // the first [N]T or #vector [N]T with this element; they link through next
+    next: u32;          // the next one of the same element, or the next PROC or TUPLE
     resizable: u32;     // [..]T, once made (Joy-2)
     image: u32;         // the bytes a new value starts with (ck_default_image):
                         // 0 not worked out yet, 1 all zero, else a string's index + 2
@@ -217,15 +218,22 @@ slice_of :: (t: u32) -> u32 {
 }
 
 // [n]t. The size of t must be known.
-array_of :: (t: u32, n: s64) -> u32 {
+array_of :: (t: u32, n: s64) -> u32 { return ty_fixed_of(.ARRAY, t, n, ty_table[t].align); }
+
+// #vector [n]t, at a multiple of 16, which an allocator gives. An instruction that
+// reads or writes one takes any address.
+vector_of :: (t: u32, n: s64) -> u32 { return ty_fixed_of(.VECTOR, t, n, 16); }
+
+// The ARRAY or VECTOR type of n elements t. Made once and kept.
+ty_fixed_of :: (kind: TyKind, t: u32, n: s64, align: s64) -> u32 {
     if t == ty_err { return ty_err; }
     a := ty_table[t].arrays;
     while a != 0 {
-        if cast(s64) ty_table[a].count == n { return a; }
+        if cast(s64) ty_table[a].count == n && ty_table[a].kind == kind { return a; }
         a = ty_table[a].next;
     }
     if !ck_may_change() { return ty_err; }
-    a = ty_new(.ARRAY, n * ty_table[t].size, ty_table[t].align);
+    a = ty_new(kind, n * ty_table[t].size, align);
     ty_table[a].elem = t;
     ty_table[a].count = cast(u32) n;
     ty_table[a].next = ty_table[t].arrays;
@@ -319,6 +327,15 @@ is_int :: (t: u32) -> bool { return ty_table[t].kind == .INT; }
 is_float :: (t: u32) -> bool { return ty_table[t].kind == .FLOAT; }
 // Is type t an enum type?
 is_enum :: (t: u32) -> bool { return ty_table[t].kind == .ENUM; }
+// Is type t a vector type?
+is_vector :: (t: u32) -> bool { return ty_table[t].kind == .VECTOR; }
+// Is type t a fixed array or a vector, whose elements are in it?
+is_fixed :: (t: u32) -> bool { return ty_table[t].kind == .ARRAY || ty_table[t].kind == .VECTOR; }
+// The type of the elements of a vector type, and any other type itself.
+lane_of :: (t: u32) -> u32 {
+    if ty_table[t].kind == .VECTOR { return ty_table[t].elem; }
+    return t;
+}
 
 // The #c_abi form of procedure type t; other types stay.
 c_abi_of :: (t: u32) -> u32 {
@@ -327,10 +344,11 @@ c_abi_of :: (t: u32) -> u32 {
 }
 
 // Values kept in memory and handled by address: structs, arrays, slices,
-// tuples and [..]T. All other values fit in a register.
+// tuples and [..]T, and vectors that the target has no register for. All other values
+// fit in a register.
 is_aggregate :: (t: u32) -> bool {
     k := ty_table[t].kind;
-    return k == .STRUCT || k == .ARRAY || k == .SLICE || k == .TUPLE || k == .RESIZABLE;
+    return k == .STRUCT || k == .ARRAY || k == .SLICE || k == .TUPLE || k == .RESIZABLE || (k == .VECTOR && !vec_in_reg(t));
 }
 
 // Has #align given a value of type t more alignment than its members need?
@@ -376,7 +394,8 @@ ck_type :: (t: u32) {
     } else if k == .RESIZABLE {
         err_text("[..]");
         ck_type(ty_table[t].elem);
-    } else if k == .ARRAY {
+    } else if k == .ARRAY || k == .VECTOR {
+        if k == .VECTOR { err_text("#vector "); }
         err_text("[");
         err_dec(cast(s64) ty_table[t].count);
         err_text("]");

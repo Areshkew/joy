@@ -1,0 +1,342 @@
+// ir_vector.joy: joyc's IR builder, the vector types #vector [N]T (Joy-2,
+// docs/language/spec.md, section 39).
+//
+// Where the target has registers of 16 bytes for them (vec_on), a vector of 16
+// bytes is one value of type V128, and VEC1 and VEC2 work on whole vectors. Any
+// other vector is in memory, as an array is. An operator then works on its parts,
+// one after the other, and its result is in a new frame object. A part is 16
+// bytes where the target has those registers, else one element: joy run, #run
+// and the other targets work on plain numbers.
+//
+// So the value of a vector expression, here, is a V128 or an address (vec_operand).
+
+// The operation of a VEC1 or VEC2, in the low 8 bits of its c. The type of the
+// elements is in the next 8 bits, and a constant operand in the 16 bits above.
+VecOp :: enum u8 {
+    NONE;
+    // Of two vectors. EQ to UNEQ give all bits set where it is true. SHL to SHRS
+    // take the count from the low 64 bits of b.
+    ADD; SUB; MUL; DIV; AND; OR; XOR;
+    EQ; GTS; LT; LE; UNEQ;
+    SHL; SHRU; SHRS;
+    LOW;            // the elements of the low halves in turn: a0 b0 a1 b1 ...
+    MUL_EVEN;       // the products of 64 bits of the elements 0 and 2, u32
+    PACK_S;         // the i16 of a, then those of b, as i8 with the nearest value
+    PACK_U;         // the same as u8
+    // Of one
+    TO;             // a number as element 0; the others can be anything
+    FROM;           // element 0 as a number
+    SHUFFLE;        // four elements of 4 bytes: 2 bits of the constant for the place of each
+    SHUFFLE_LOW;    // the same for the four low elements of 2 bytes
+    WORD;           // the element of 2 bytes with the number of the constant, as an i32
+    SHL_BY; SHRU_BY; SHRS_BY;   // by the constant
+}
+
+// Does the target have registers of 16 bytes for vectors, in code that joyc makes
+// for the processor?
+vec_on :: () -> bool { return target_arch == TARGET_X64 && !ir_ct_mode && !ir_run_mode; }
+
+// Is vector type t one value of type V128?
+vec_in_reg :: (t: u32) -> bool { return ty_table[t].size == 16 && vec_on(); }
+
+// The c of a VEC1 or VEC2.
+vec_code :: (op: VecOp, t: IrTy, k: s64) -> u32 { return cast(u32) (cast(s64) op | cast(s64) t << 8 | k << 16); }
+
+// a op b on vectors with elements of type t.
+vec_two :: (op: VecOp, t: IrTy, a: u32, b: u32) -> u32 { return ir_emit(.VEC2, .V128, a, b, vec_code(op, t, 0)); }
+
+// op on vector a, with constant k.
+vec_one :: (op: VecOp, t: IrTy, a: u32, k: s64) -> u32 { return ir_emit(.VEC1, .V128, a, 0, vec_code(op, t, k)); }
+
+// The low bits of v, size bytes, in every element of that size of 8 bytes.
+vec_spread :: (v: u64, size: s64) -> u64 {
+    r := v;
+    if size == 1 { r = (r & 0xFF) * 0x0101010101010101; }
+    if size == 2 { r = (r & 0xFFFF) * 0x0001000100010001; }
+    if size == 4 { r = (r & 0xFFFFFFFF) * 0x0000000100000001; }
+    return r;
+}
+
+// The V128 with the bytes of lo, then those of hi. A constant V128 has the same 8
+// bytes twice.
+vec_const :: (lo: u64, hi: u64) -> u32 {
+    if lo == hi { return ir_const(.V128, lo); }
+    return vec_two(.LOW, .I64, ir_const(.V128, lo), ir_const(.V128, hi));
+}
+
+// The V128 with the constant bits in every element of type t.
+vec_all :: (t: IrTy, bits: u64) -> u32 { return ir_const(.V128, vec_spread(bits, ir_size_of_ty(t))); }
+
+// --- Parts ---
+
+// The IR type of a part of a vector in memory with elements of type elem.
+vec_part_ty :: (elem: u32) -> IrTy {
+    if vec_on() { return .V128; }
+    return ir_ty_of(elem);
+}
+
+// A frame object for a vector of type t: every read and write of one takes any
+// address.
+vec_temp :: (t: u32) -> u32 { return ir_frame(ty_table[t].size, 8); }
+
+// The value of vector expression e, as an operand: a V128 or an address.
+vec_operand :: (e: u32) -> u32 {
+    if vec_in_reg(node_type[e]) { return ir_expr(e); }
+    return ir_agg(e);
+}
+
+// Can expression e change no variable: does it have no call?
+vec_quiet :: (e: u32) -> bool {
+    if e == 0 { return true; }
+    nd := *nodes[e];
+    k := nd.kind;
+    if k == .NAME || k == .INT || k == .FLOAT || ck_flag(e, F_CK_CONST) { return true; }
+    if k == .BINARY || k == .INDEX { return vec_quiet(nd.a) && vec_quiet(nd.b); }
+    return (k == .UNARY || k == .FIELD || k == .DEREF || k == .CAST) && vec_quiet(nd.a);
+}
+
+// Operand e of an operator whose other operand b is worked out after it: a copy
+// when that can change the variable that e is in.
+vec_first :: (e: u32, b: u32) -> u32 {
+    t := node_type[e];
+    x := vec_operand(e);
+    k := nodes[e].kind;
+    place := k == .NAME || k == .FIELD || k == .INDEX || k == .DEREF || k == .TARGET;
+    if vec_in_reg(t) || !place || vec_quiet(b) { return x; }
+    r := vec_temp(t);
+    ir_emit(.COPY, .NONE, r, x, cast(u32) ty_table[t].size);
+    return r;
+}
+
+// x op y for the parts x and y of vectors with elements of type elem. For a shift
+// y is the count, a number.
+vec_part :: (op: Tk, elem: u32, x: u32, y: u32) -> u32 {
+    if vec_on() {
+        if op == .SHL || op == .SHR { return x64_vec_shift(op, elem, x, y); }
+        return x64_vec_binary(op, elem, x, y);
+    }
+    if ck_is_comparison(op) {
+        it := ir_int_ty(ty_table[elem].size);
+        v := ir_emit2(ir_compare_op(op, elem), .I8, x, y);
+        if it != .I8 { v = ir_emit(.ZEXT, it, v, 0, 0); }
+        return ir_emit(.NEG, it, v, 0, 0);
+    }
+    if op == .SHL || op == .SHR { return vec_part_shift(op, elem, x, y); }
+    w := cast(*Work) context.user_data;
+    w.ir_wrap += 1;
+    v := ir_arith(op, elem, x, y, 0);
+    w.ir_wrap -= 1;
+    return v;
+}
+
+// x << count or x >> count for the element x, with the low 6 bits of the count, in
+// 64 bits: the count can be more than the bits of the element.
+vec_part_shift :: (op: Tk, elem: u32, x: u32, count: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    t := ir_ty_of(elem);
+    signed := ty_table[elem].signed;
+    v := x;
+    if t != .I64 { if signed { v = ir_emit(.SEXT, .I64, x, 0, 0); } else { v = ir_emit(.ZEXT, .I64, x, 0, 0); } }
+    n := count;
+    if w.ir_ins[n].ty != .I64 { n = ir_emit(.ZEXT, .I64, n, 0, 0); }
+    n = ir_emit2(.AND, .I64, n, ir_const(.I64, 63));
+    o := IrOp.SHL;
+    if op == .SHR { if signed { o = .SHRS; } else { o = .SHRU; } }
+    v = ir_emit2(o, .I64, v, n);
+    if t != .I64 { v = ir_emit(.TRUNC, t, v, 0, 0); }
+    return v;
+}
+
+// x op y for operands of vector type t, with a result of type rt.
+vec_apply :: (op: Tk, t: u32, rt: u32, x: u32, y: u32) -> u32 {
+    elem := ty_table[t].elem;
+    if vec_in_reg(t) { return vec_part(op, elem, x, y); }
+    r := vec_temp(rt);
+    part := vec_part_ty(elem);
+    k := 0;
+    while k < ty_table[t].size {
+        a := ir_load(part, ir_ptr_add(x, k));
+        b := y;
+        if op != .SHL && op != .SHR { b = ir_load(part, ir_ptr_add(y, k)); }
+        ir_store(ir_ptr_add(r, k), vec_part(op, elem, a, b));
+        k += ir_size_of_ty(part);
+    }
+    return r;
+}
+
+// --- Expressions ---
+
+// Does expression e of a vector type make a new value here (vec_value)?
+vec_makes :: (e: u32) -> bool {
+    k := nodes[e].kind;
+    if ck_flag(e, F_CK_BLOB) { return vec_in_reg(node_type[e]); }
+    return k == .UNARY || k == .BINARY || k == .LITERAL || k == .CAST;
+}
+
+// The value of such an expression.
+vec_value :: (e: u32) -> u32 {
+    k := nodes[e].kind;
+    if ck_flag(e, F_CK_BLOB) { return ir_load(.V128, ir_blob(e)); }
+    if k == .UNARY { return vec_unary(e); }
+    if k == .BINARY { return vec_binary(e); }
+    if k == .LITERAL { return vec_literal(e); }
+    return vec_cast(e);
+}
+
+// Binary expression e, arithmetic or a comparison of vectors.
+vec_binary :: (e: u32) -> u32 {
+    op := nodes[e].op;
+    b := nodes[e].b;
+    x := vec_first(nodes[e].a, b);
+    y: u32 = 0;
+    if op == .SHL || op == .SHR { y = ir_expr(b); } else { y = vec_operand(b); }
+    return vec_apply(op, node_type[nodes[e].a], node_type[e], x, y);
+}
+
+// p.* op= b for a vector of type t in memory.
+vec_change :: (p: u32, op: Tk, t: u32, b: u32) {
+    y: u32 = 0;
+    if op == .SHL || op == .SHR { y = ir_expr(b); } else { y = vec_operand(b); }
+    ir_emit(.COPY, .NONE, p, vec_apply(op, t, t, p, y), cast(u32) ty_table[t].size);
+}
+
+// -v or ~v, for expression e.
+vec_unary :: (e: u32) -> u32 {
+    t := node_type[e];
+    elem := ty_table[t].elem;
+    x := vec_operand(nodes[e].a);
+    if vec_in_reg(t) { return vec_unary_part(nodes[e].op, elem, x); }
+    r := vec_temp(t);
+    part := vec_part_ty(elem);
+    k := 0;
+    while k < ty_table[t].size {
+        ir_store(ir_ptr_add(r, k), vec_unary_part(nodes[e].op, elem, ir_load(part, ir_ptr_add(x, k))));
+        k += ir_size_of_ty(part);
+    }
+    return r;
+}
+
+// The same for part x.
+vec_unary_part :: (op: Tk, elem: u32, x: u32) -> u32 {
+    t := ir_ty_of(elem);
+    if !vec_on() {
+        if op == .TILDE { return ir_emit(.NOT, t, x, 0, 0); }
+        if is_float(elem) { return ir_emit(.FNEG, t, x, 0, 0); }
+        return ir_emit(.NEG, t, x, 0, 0);
+    }
+    if op == .TILDE { return vec_two(.XOR, t, x, vec_all(.I64, 0xFFFFFFFFFFFFFFFF)); }
+    if is_float(elem) { return vec_two(.XOR, t, x, vec_all(t, cast(u64) 1 << cast(u64) (ty_table[elem].size * 8 - 1))); }
+    return vec_two(.SUB, t, vec_all(t, 0), x);
+}
+
+// cast(#vector [N]T) x, for expression e: x as a T in every element.
+vec_cast :: (e: u32) -> u32 {
+    a := nodes[e].a;
+    t := node_type[e];
+    if node_type[a] == t { return vec_operand(a); }
+    elem := ty_table[t].elem;
+    v := ir_cast_value(ir_expr(a), node_type[a], elem);
+    if vec_on() { v = x64_vec_splat(ir_ty_of(elem), v); }
+    if vec_in_reg(t) { return v; }
+    r := vec_temp(t);
+    part := vec_part_ty(elem);
+    k := 0;
+    while k < ty_table[t].size {
+        ir_store(ir_ptr_add(r, k), v);
+        k += ir_size_of_ty(part);
+    }
+    return r;
+}
+
+// Literal e of a vector type: its values, or zeros.
+vec_literal :: (e: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    t := node_type[e];
+    if nodes[e].a == 0 && vec_in_reg(t) { return ir_zero_of(.V128); }
+    base := w.ir_nstk;
+    v := nodes[e].a;
+    while v != 0 {
+        ir_stk_push(ir_expr(v));
+        v = nodes[v].next;
+    }
+    r: u32 = 0;
+    part := vec_part_ty(ty_table[t].elem);
+    if vec_in_reg(t) {
+        r = vec_of_values(ir_ty_of(ty_table[t].elem), base);
+    } else {
+        r = vec_temp(t);
+        if nodes[e].a == 0 { ir_emit(.ZERO, .NONE, r, 0, cast(u32) ty_table[t].size); }
+        k := 0;
+        while nodes[e].a != 0 && k < ty_table[t].size {
+            i := base + k / ty_table[ty_table[t].elem].size;
+            x := w.ir_stk[i];
+            if part == .V128 { x = vec_of_values(ir_ty_of(ty_table[t].elem), i); }
+            ir_store(ir_ptr_add(r, k), x);
+            k += ir_size_of_ty(part);
+        }
+    }
+    w.ir_nstk = base;
+    return r;
+}
+
+// The V128 of the values of type t on ir_stk from base up. It changes them.
+vec_of_values :: (t: IrTy, base: s64) -> u32 {
+    w := cast(*Work) context.user_data;
+    size := ir_size_of_ty(t);
+    n := 16 / size;
+    same := true;
+    constant := true;
+    half: [2]u64;
+    for k in 0..<n {
+        v := w.ir_stk[base + k];
+        if v != w.ir_stk[base] { same = false; }
+        if w.ir_ins[v].op != .CONST {
+            constant = false;
+        } else {
+            half[k * 2 / n] = half[k * 2 / n] | cast(u64) cg_const_bits(cast(s64) v) << cast(u64) (k % (n / 2) * size * 8);
+        }
+    }
+    if constant { return vec_const(half[0], half[1]); }
+    if same { return x64_vec_splat(t, w.ir_stk[base]); }
+    for k in 0..<n { w.ir_stk[base + k] = vec_one(.TO, t, w.ir_stk[base + k], 0); }
+    while n > 1 {
+        n = n / 2;
+        for k in 0..<n { w.ir_stk[base + k] = vec_two(.LOW, t, w.ir_stk[base + k], w.ir_stk[base + k + n]); }
+    }
+    return w.ir_stk[base];
+}
+
+// v[i] for index expression e of a V128 that is not in memory: a constant i in the
+// vector takes the element out, any other goes through memory.
+vec_element :: (e: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    a := nodes[e].a;
+    t := node_type[a];
+    elem := ty_table[t].elem;
+    x := ir_expr(a);
+    i := ir_index64(nodes[e].b);
+    if w.ir_ins[i].op == .CONST {
+        k := cg_const_value(cast(s64) i);
+        if k >= 0 && k < cast(s64) ty_table[t].count { return x64_vec_get(ir_ty_of(elem), x, k); }
+    }
+    if ir_bounds_on() { ir_check_below(.LTU, i, ir_const(.I64, cast(u64) ty_table[t].count), ck_tok(e)); }
+    p := vec_temp(t);
+    ir_store(p, x);
+    return ir_load(ir_ty_of(elem), ir_elem(p, i, ty_table[elem].size));
+}
+
+// Are the elements of e read in memory? Only a V128 can be in a register.
+vec_in_memory :: (e: u32) -> bool {
+    if !is_vector(node_type[e]) || !vec_in_reg(node_type[e]) { return true; }
+    return ck_is_place(e) && !ir_is_var(e) && !(nodes[e].kind == .INDEX && !vec_in_memory(nodes[e].a));
+}
+
+// Statement s assigns: with v[i] = x the variable v is in memory.
+vec_scan_places :: (s: u32) {
+    n := nodes[s].a;
+    if nodes[s].kind == .S_MULTI { n = nodes[s].b; }
+    while n != 0 {
+        if nodes[n].kind == .INDEX && is_vector(node_type[nodes[n].a]) { ir_mark_root(n); }
+        n = nodes[n].next;
+    }
+}

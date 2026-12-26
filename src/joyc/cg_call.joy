@@ -19,6 +19,7 @@ cg_call_reg: s64;           // the procedure value of a CALLI
 cg_hidden_reg: s64;         // the address for a result with aux IR_AUX_RESULT
 cg_temp_reg: s64;           // a register for single instructions, never given to a value
 cg_phi_reg: s64;            // another one, which tg_put leaves as it is
+cg_wide_reg: s64;           // the same for both, for a V128
 
 // --- Where parameters and arguments go ---
 
@@ -61,7 +62,9 @@ cg_place_value :: (v: s64) -> s64 {
         w.cg_place_slots += size / 8;
         return place;
     }
-    return cg_place_next(cg_is_float(x.ty));
+    place := cg_place_next(cg_is_float(x.ty));
+    if place < 0 && x.ty == .V128 { w.cg_place_slots += 1; }        // two slots
+    return place;
 }
 
 // The number of arguments that call instruction x passes: not the place
@@ -152,6 +155,7 @@ cg_call_args :: (i: s64, p: s64) -> s64 {
     first := cast(s64) x.b;
     n := cg_arg_count(x);
     nm := 0;
+    w.cg_wide_moves = false;
     cg_place_start();
     for k in 0..<n {
         v := cast(s64) w.ir_args[first + k];
@@ -161,6 +165,7 @@ cg_call_args :: (i: s64, p: s64) -> s64 {
         } else if place < 0 {
             tg_put(v, cg_shadow + 8 * (-1 - place));
         } else if w.cg_vreg[v] != 0 {
+            if w.ir_ins[v].ty == .V128 { w.cg_wide_moves = true; }
             w.cg_mv_src[nm] = w.cg_vreg[v] - 1;
             w.cg_mv_dst[nm] = place;
             nm += 1;
@@ -236,9 +241,11 @@ cg_parallel_moves :: (n: s64) {
             k := 0;
             while !w.cg_mv_todo[k] { k += 1; }
             r := w.cg_mv_dst[k];
-            tg_move(cg_temp_reg, r);
+            temp := cg_temp_reg;
+            if w.cg_wide_moves && cg_is_freg(r) { temp = cg_wide_reg; }
+            tg_move(temp, r);
             for j in 0..<n {
-                if w.cg_mv_todo[j] && w.cg_mv_src[j] == r { w.cg_mv_src[j] = cg_temp_reg; }
+                if w.cg_mv_todo[j] && w.cg_mv_src[j] == r { w.cg_mv_src[j] = temp; }
             }
         }
     }
@@ -289,10 +296,16 @@ cg_phi_copies :: (b: s64, s: s64) {
     cg_phi_moves(n, dst, src, sslot, todo);
 }
 
+// Is value v a V128?
+cg_is_wide :: (v: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    return w.ir_ins[v].ty == .V128;
+}
+
 // The n copies of cg_phi_copies: value src[j] into the place dst[j]
 // where todo[j] is set; sslot[j] is the place src[j] is in, or
 // CG_NOWHERE. A copy waits while another still reads its place; in a
-// cycle one place goes to cg_phi_reg first (src 0).
+// cycle one place goes to cg_phi_reg first (src 0), or a V128 to cg_wide_reg (src -1).
 cg_phi_moves :: (n: s64, dst: *s64, src: *s64, sslot: *s64, todo: *s64) {
     left := true;
     while left {
@@ -305,11 +318,13 @@ cg_phi_moves :: (n: s64, dst: *s64, src: *s64, sslot: *s64, todo: *s64) {
                     if q != j && todo[q] != 0 && sslot[q] == dst[j] { blocked = true; }
                 }
                 if !blocked {
+                    temp := cg_phi_reg;
+                    if src[j] < 0 { temp = cg_wide_reg; }
                     if dst[j] < 0 {
                         d := -dst[j] - 1;
-                        if src[j] == 0 { tg_move(d, cg_phi_reg); } else { cg_copy_to(src[j], d); }
+                        if src[j] <= 0 { tg_move(d, temp); } else { cg_copy_to(src[j], d); }
                     } else {
-                        if src[j] == 0 { tg_store_at(dst[j], cg_phi_reg); } else { tg_put(src[j], dst[j]); }
+                        if src[j] <= 0 { tg_store_at(dst[j], temp); } else { tg_put(src[j], dst[j]); }
                     }
                     todo[j] = 0;
                     done_one = true;
@@ -321,10 +336,17 @@ cg_phi_moves :: (n: s64, dst: *s64, src: *s64, sslot: *s64, todo: *s64) {
         if left && !done_one {
             j := 0;
             while todo[j] == 0 { j += 1; }
-            if dst[j] < 0 { tg_move(cg_phi_reg, -dst[j] - 1); } else { tg_load_at(cg_phi_reg, dst[j]); }
+            temp := cg_phi_reg;
+            wide := false;       // is it a V128 that is there now?
+            for q in 0..<n {
+                if todo[q] != 0 && sslot[q] == dst[j] && cg_is_wide(src[q]) { wide = true; }
+            }
+            if wide { temp = cg_wide_reg; }
+            if dst[j] < 0 { tg_move(temp, -dst[j] - 1); } else { tg_load_at(temp, dst[j]); }
             for q in 0..<n {
                 if todo[q] != 0 && sslot[q] == dst[j] {
                     src[q] = 0;
+                    if wide { src[q] = -1; }
                     sslot[q] = CG_NOWHERE;
                 }
             }

@@ -434,7 +434,7 @@ ck_check_name :: (e: u32, d: u32) -> u32 {
         // A #run constant of a type other than an integer or Type (ct.joy).
         if !ck_const_eval(d, t) { return ty_err; }
         if dd.ty != 0 && dd.ty != ty_type {
-            if is_aggregate(dd.ty) {
+            if is_aggregate(dd.ty) || is_vector(dd.ty) {
                 ck_set_flag(e, F_CK_BLOB);
                 node_ref[e] = cast(u32) dd.mag;
             } else {
@@ -739,11 +739,12 @@ ck_unary :: (e: u32, expected: u32) -> u32 {
             s := ck_operator_set(ty, op);
             if s != 0 { return ck_operator_call(e, a, s, 0); }
         }
-        if op == .TILDE && !is_int(ty) {
+        lane := lane_of(ty);
+        if op == .TILDE && !is_int(lane) {
             ck_fail_op(t, op, "needs an integer, got ", ty);
             return ty_err;
         }
-        if !is_int(ty) && !is_float(ty) {
+        if !is_int(lane) && !is_float(lane) {
             ck_fail_op(t, op, "needs an integer or a float, got ", ty);
             return ty_err;
         }
@@ -784,7 +785,7 @@ ck_is_place :: (e: u32) -> bool {
     if k == .FIELD { return ck_flag(e, F_CK_DEREF) || ck_is_place(nodes[e].a); }
     if k == .INDEX {
         a := nodes[e].a;
-        if ty_table[node_type[a]].kind == .ARRAY { return ck_is_place(a); }
+        if is_fixed(node_type[a]) { return ck_is_place(a); }
         return true;
     }
     return k == .DEREF || k == .TARGET;
@@ -810,6 +811,7 @@ ck_binary :: (e: u32, expected: u32) -> u32 {
         if ty == ty_err || nodes[e].kind != .BINARY { return ty; }
         if ck_tag_operand(e, ty) { return ty_bool; }
         k := ty_table[ty].kind;
+        if k == .VECTOR { return ck_vector_mask(ty); }
         ok := k == .INT || k == .FLOAT || k == .ENUM;
         if op == .EQ || op == .NE {
             ok = ok || k == .BOOL || k == .POINTER || k == .PROC || k == .TYPE;
@@ -826,7 +828,7 @@ ck_binary :: (e: u32, expected: u32) -> u32 {
         if left == ty_err { return ty_err; }
         right := ck_value(b, 0);
         if right == ty_err { return ty_err; }
-        if !is_int(left) || !is_int(right) {
+        if !is_int(lane_of(left)) || !is_int(right) {
             ck_fail_op(t, op, "needs integers", 0);
             return ty_err;
         }
@@ -838,12 +840,14 @@ ck_binary :: (e: u32, expected: u32) -> u32 {
         ck_flags_fold(e);
         return ty;
     }
+    lane := lane_of(ty);
+    if lane != ty && !ck_vector_can(op, ty, t) { return ty_err; }
     if op == .PLUS || op == .MINUS || op == .STAR || op == .SLASH {
-        if !is_int(ty) && !is_float(ty) {
+        if !is_int(lane) && !is_float(lane) {
             ck_fail_op(t, op, "needs integers or floats, got ", ty);
             return ty_err;
         }
-    } else if !is_int(ty) {
+    } else if !is_int(lane) {
         ck_fail_op(t, op, "needs integers, got ", ty);
         return ty_err;
     }
@@ -1056,7 +1060,7 @@ ck_index :: (e: u32) -> u32 {
         return ty_err;
     }
     k := ty_table[bt].kind;
-    if k != .ARRAY && k != .SLICE && k != .POINTER && k != .RESIZABLE {
+    if k != .ARRAY && k != .SLICE && k != .POINTER && k != .RESIZABLE && k != .VECTOR {
         ck_fail_type(t, 522, "cannot index a value of type ", bt, "");
         return ty_err;
     }
@@ -1093,10 +1097,13 @@ ck_cast :: (e: u32) -> u32 {
     t := ck_tok(e);
     target := ck_resolve_type(nodes[e].b);
     if !ck_complete(target, t) { return ty_err; }
-    source := ck_value(nodes[e].a, 0);
+    k := ty_table[target].kind;
+    // cast(#vector [N]T) x gives each element the value x, a number.
+    want: u32 = 0;
+    if k == .VECTOR { want = ty_table[target].elem; }
+    source := ck_value(nodes[e].a, want);
     if source == ty_err { return ty_err; }
     s := ty_table[source].kind;
-    k := ty_table[target].kind;
     if ck_flag(e, F_CHECKED) {
         // cast_checked(T) x (Joy-2): an integer T, from an integer, an enum
         // or a float; the program stops if the value does not fit.
@@ -1113,7 +1120,7 @@ ck_cast :: (e: u32) -> u32 {
     }
     number := s == .INT || s == .FLOAT;
     ok := source == target
-        || (number && (k == .INT || k == .FLOAT))
+        || (number && (k == .INT || k == .FLOAT || k == .VECTOR))
         || (s == .POINTER && k == .POINTER)
         || (s == .POINTER && target == ty_s64)
         || (source == ty_s64 && k == .POINTER)
@@ -1155,7 +1162,7 @@ ck_literal :: (e: u32, expected: u32) -> u32 {
     ty := expected;
     if nodes[e].b == 0 {
         k := ty_table[ty].kind;
-        if ty == 0 || (k != .STRUCT && k != .SLICE) {
+        if ty == 0 || (k != .STRUCT && k != .SLICE && k != .VECTOR) {
             ck_fail(t, 525, "'.{' needs a struct or slice type from the context");
             return ty_err;
         }
@@ -1163,6 +1170,7 @@ ck_literal :: (e: u32, expected: u32) -> u32 {
         ty = ck_resolve_type(nodes[e].b);
     }
     if !ck_complete(ty, t) { return ty_err; }
+    if is_vector(ty) { return ck_vector_literal(e, ty); }
     fields: u32 = 0;
     if ty_table[ty].kind == .STRUCT {
         fields = ty_table[ty].fields;
