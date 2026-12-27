@@ -47,6 +47,7 @@ The other targets are `windows-x64`, `linux-arm64`, `macos-arm64` and `wasm32-wa
 | [language/spec.md](language/spec.md) | The rules of the language, as numbered clauses, each with the tests that check it |
 | [../lib/std/README.md](../lib/std/README.md) | The standard library: every module and procedure, with examples |
 | [packages.md](packages.md) | How to use packages |
+| [compatibility.md](compatibility.md) | What stays the same in later versions |
 | [c-headers.md](c-headers.md) | How to use a C library: Joy declarations from its header |
 | [fast-programs.md](fast-programs.md) | How to make a program fast: `--optimize`, vectors, all processors at once and newer processors |
 | [assembly.md](assembly.md) | How to write a procedure in assembly, with the list of instructions |

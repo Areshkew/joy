@@ -60,7 +60,7 @@ Measured on one PC on 26 December 2026, the million lines with Linux and the res
 
 Windows, Linux and macOS each build programs for every system in this table. One case is left out: a WebAssembly program with `#run` in it does not build on a Mac.
 
-There is no release yet, and the language may still change.
+There is no release yet, and the language may still change. From the first release on, [new versions keep your programs working](../docs/compatibility.md).
 
 ## News
 

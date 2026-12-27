@@ -6,6 +6,8 @@ Each module is imported with a name, then its names are used through that name:
 str :: #import "std/str";
 ```
 
+This page lists what a program can use: the names in the tables, and the members of a type that its row names. These stay as they are in later versions (`../../docs/compatibility.md`). A program can reach more names of a module. They are for the library itself and can change in any version.
+
 `Maybe` and `some` are in the runtime and need no import. The `windows`, `linux`, `macos` and `wasi` modules hold internal bindings and are not listed here. The names below are the same on Windows, Linux, macOS and WASI, unless the table says otherwise. A file named `*_windows.joy`, `*_linux.joy`, `*_macos.joy` or `*_wasi.joy` has the part for that system. Examples assume the variables they use exist, as shown by the call itself.
 
 A few modules have parameters: constants that your program can give another value, at the import, for the whole program (`../../docs/language/spec.md`, 4.8):
@@ -67,52 +69,36 @@ Formats values as text, into a builder, a new string, or standard error.
 | `sprint` | Gives formatted text as a new string. | `fmt.sprint("%", 1)` |
 | `eprint` | Writes formatted text to standard error. | `fmt.eprint("%", 1)` |
 | `format_int` | Formats an integer in a base with a width and fill. | `fmt.format_int(255, 16, 4, #char "0")` |
-| `magnitude` | Gives the absolute value of an s64 as a u64. | `fmt.magnitude(-5)` |
 | `pad_left` | Pads text on the left to a width. | `fmt.pad_left("ab", 4)` |
 | `pad_right` | Pads text on the right to a width. | `fmt.pad_right("ab", 4, #char ".")` |
 | `append_any` | Adds a value as print writes it, by its type. | `fmt.append_any(*b, 42)` |
-| `append_pointer` | Adds a pointer as null or hex. | `fmt.append_pointer(*b, 0)` |
-| `append_enum` | Adds an enum value by its name. | `fmt.append_enum(*b, info, cast(*u8) *c)` |
-| `append_list` | Adds items as a bracketed list. | `fmt.append_list(*b, s64, cast(*u8) *arr[0], 3)` |
-| `load_int` | Loads an integer of a given size and sign. | `fmt.load_int(p, 8, true)` |
-| `append_f64` | Adds a float as print writes it. | `fmt.append_f64(*b, 1.5)` |
 
 ## hash
 
 Utilities for hashing with FNV-1a, CRC-32, Adler-32, SHA-256 and SHA-1. SHA-256 and CRC-32 use the instructions that the processor has for them, if it has them.
 
-Constants: `FNV64_OFFSET`, `FNV64_PRIME`, `FNV32_OFFSET`, `FNV32_PRIME`, `CRC32_TABLE`, `SHA256_K`.
-
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
 | `fnv1a64` | Gives the 64-bit FNV-1a hash of bytes. | `hash.fnv1a64("abc")` |
 | `fnv1a32` | Gives the 32-bit FNV-1a hash of bytes. | `hash.fnv1a32("abc")` |
-| `Crc32Table` | Holds the CRC-32 table. | `ct: hash.Crc32Table;` |
-| `crc32_make_table` | Makes the CRC-32 table. | `hash.crc32_make_table()` |
 | `crc32` | Gives the CRC-32 of bytes. | `hash.crc32("abc")` |
 | `crc32_update` | Continues a CRC-32 with more bytes. | `hash.crc32_update(hash.crc32("ab"), "c")` |
 | `adler32` | Gives the Adler-32 of bytes, as zlib has it. | `hash.adler32("abc")` |
-| `Digest` | A SHA-256 hash, 32 bytes. | `dg: hash.Digest;` |
+| `Sha256Digest` | A SHA-256 hash: 32 bytes in `bytes`. | `dg: hash.Sha256Digest;` |
 | `Sha256` | The state of a SHA-256 hash given in parts. | `h: hash.Sha256;` |
-| `Sha256Constants` | Holds the SHA-256 round constants. | `sc: hash.Sha256Constants;` |
-| `sha256_make_constants` | Makes the SHA-256 round constants. | `hash.sha256_make_constants()` |
 | `sha256_begin` | Starts a SHA-256 hash. | `hash.sha256_begin(*h)` |
 | `sha256_add` | Adds data to a SHA-256 hash. | `hash.sha256_add(*h, "abc")` |
 | `sha256_end` | Ends a SHA-256 hash and gives its digest. | `hash.sha256_end(*h)` |
 | `sha256` | Gives the SHA-256 hash of data. | `hash.sha256("abc")` |
-| `rotr` | Rotates a u32 right by n bits. | `hash.rotr(1, 1)` |
-| `sha256_block` | Runs the SHA-256 compression function on a block. | `hash.sha256_block(*h)` |
-| `Sha1Digest` | A SHA-1 hash, 20 bytes. | `sd: hash.Sha1Digest;` |
+| `Sha1Digest` | A SHA-1 hash: 20 bytes in `bytes`. | `sd: hash.Sha1Digest;` |
 | `Sha1` | The state of a SHA-1 hash given in parts. | `sh: hash.Sha1;` |
 | `sha1_begin` | Starts a SHA-1 hash. | `hash.sha1_begin(*sh)` |
 | `sha1_add` | Adds data to a SHA-1 hash. | `hash.sha1_add(*sh, "abc")` |
 | `sha1_end` | Ends a SHA-1 hash and gives its digest. | `hash.sha1_end(*sh)` |
 | `sha1` | Gives the SHA-1 hash of data. | `hash.sha1("abc")` |
-| `rotl` | Rotates a u32 left by n bits. | `hash.rotl(1, 1)` |
-| `sha1_block` | Runs the SHA-1 compression function on a block. | `hash.sha1_block(*sh)` |
-| `digest_hex` | Gives a SHA-256 digest as 64 hex digits. | `hash.digest_hex(hash.sha256("abc"))` |
+| `sha256_hex` | Gives a SHA-256 digest as 64 hex digits. | `hash.sha256_hex(hash.sha256("abc"))` |
 | `sha1_hex` | Gives a SHA-1 digest as 40 hex digits. | `hash.sha1_hex(hash.sha1("abc"))` |
-| `hex_of` | Gives bytes as lowercase hex digits. | `hash.hex_of("ab", context.allocator)` |
+| `hex_of` | Gives bytes as lowercase hex digits. | `hash.hex_of("ab")` |
 
 ## http
 
@@ -155,13 +141,13 @@ Parameters:
 | `free_response` | Frees an answer that came to a client. | `http.free_response(*r)` |
 | `Client` | Keeps connections open for more requests, and has the limits: `timeout_ms`, `body_most`, `redirects`. `roots` can have own certificates for `https`. | `c: http.Client;` |
 | `close_client` | Closes the connections of a client. | `http.close_client(*c)` |
-| `Request` | The method, URL, headers and body of a request; in a server also `path`, `query` and `from`. | `q.method = "POST";` |
-| `Response` | The status, headers and body of an answer. | `r.status = 404;` |
-| `Header` | A name and a value. | `h: http.Header;` |
+| `Request` | The `method`, `url`, `headers` and `body` of a request; in a server also `path`, `query` and `from`. | `q.method = "POST";` |
+| `Response` | The `status`, `headers` and `body` of an answer; in a client also `url`, where it is from after all redirects. | `r.status = 404;` |
+| `Header` | A `name` and a `value`. | `h: http.Header;` |
 | `header` | Gives the value of the first header with a name, or `""`. | `http.header(r.headers, "Content-Type")` |
 | `set_header` | Gives a header a value, in place of all with its name. | `http.set_header(*q.headers, "Accept", "text/plain")` |
 | `add_header` | Adds one more header with a name. | `http.add_header(*r.headers, "Set-Cookie", "a=1")` |
-| `Server` | Has the handler, the pointer `data` for it, and the limits: `timeout_ms`, `body_most`, `connections`. | `s.connections = 200;` |
+| `Server` | Has the `handler`, the pointer `data` for it, and the limits: `timeout_ms`, `body_most`, `connections`. | `s.connections = 200;` |
 | `serve` | Answers requests to an address until `ask_stop` is called; gives an error. | `error := http.serve(*s, net.Address{port = 8080})` |
 | `ask_stop` | Ends `serve`. A handler can call it. | `http.ask_stop(*s)` |
 | `start_server` | Answers requests in other threads, and returns; gives an error. | `error := http.start_server(*s, a)` |
@@ -187,19 +173,17 @@ Parameter: `BUFFER_SIZE` (65,536), the bytes that a writer keeps and that a read
 | `standard_input` | Gives the handle of standard input. | `io.standard_input()` |
 | `standard_output` | Gives the handle of standard output. | `io.standard_output()` |
 | `standard_error` | Gives the handle of standard error. | `io.standard_error()` |
-| `Writer` | A buffered writer on a handle. | `wr: io.Writer;` |
+| `Writer` | A buffered writer on a handle. `failed` says that some bytes could not be written. | `wr: io.Writer;` |
 | `writer` | Makes a writer for a handle. | `io.writer(h_out)` |
 | `write` | Adds a string to a writer. | `io.write(*w, "x")` |
 | `write_byte` | Adds one byte to a writer. | `io.write_byte(*w, #char "x")` |
 | `print` | Adds formatted text to a writer. | `io.print(*w, "%", 1)` |
 | `flush` | Writes a writer's bytes out. | `io.flush(*w)` |
 | `free_writer` | Flushes a writer and frees its memory. | `io.free_writer(*w)` |
-| `write_out` | Writes a string directly to a writer's handle. | `io.write_out(*w, "x")` |
 | `Reader` | A buffered reader on a handle. | `rd: io.Reader;` |
 | `reader` | Makes a reader for a handle. | `io.reader(h_in)` |
-| `fill` | Reads one more block into a reader. | `io.fill(*r)` |
 | `read_line` | Reads the next line and whether there was one. | `io.read_line(*r)` |
-| `read` | Reads up to n bytes into memory. | `io.read(*r, buf, 8)` |
+| `read` | Reads bytes into a buffer: how many, or 0 at the end. | `io.read(*r, buffer)` |
 | `read_all` | Reads all remaining bytes as a string. | `io.read_all(*r)` |
 | `free_reader` | Frees a reader's memory. | `io.free_reader(*r)` |
 
@@ -212,7 +196,7 @@ Parameter: `MAX_DEPTH` (256), how many arrays and objects can be inside each oth
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
 | `Kind` | The kind of a JSON value: NULL, BOOL, NUMBER, STRING, ARRAY or OBJECT. | `k: json.Kind = .NULL;` |
-| `Value` | A JSON value; a zero Value is null. | `v: json.Value;` |
+| `Value` | A JSON value; a zero Value is null. Its `kind` says which of the others counts: `boolean`, `number`, `text` or `items`. An object has its names in `keys` and their values in `items`. A number has its digits in `text`. | `v: json.Value;` |
 | `parse` | Parses text into a value and a bool. | `json.parse("{\"a\":1}")` |
 | `write` | Writes a value as JSON text, with optional indent. | `json.write(v)` |
 | `free_value` | Frees the memory of a tree of values. | `json.free_value(*v)` |
@@ -234,7 +218,7 @@ A hash table from keys to values that keeps the order keys were added.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
-| `Map` | A hash table from keys of one type to values of another. | `m: map.Map(string, s64);` |
+| `Map` | A hash table from keys of one type to values of another. Its entries are in `keys` and `values`, in the same order. | `m: map.Map(string, s64);` |
 | `put` | Sets the value of a key. | `map.put(*m, "a", 1)` |
 | `get` | Gives a key's value and whether it is there. | `map.get(*m, "a")` |
 | `find` | Gives the index of a key's entry, or -1. | `map.find(*m, "a")` |
@@ -244,13 +228,10 @@ A hash table from keys to values that keeps the order keys were added.
 | `reset` | Makes a map empty, keeping its memory. | `map.reset(*m)` |
 | `free_map` | Frees a map's memory. | `map.free_map(*m)` |
 | `operator for` | Goes over the entries of a map. | `for key, value in m { print("% %\n", key, value); }` |
-| `MapLoop` | The state of such a loop. | `s := map.MapLoop(string, s64){*m, 0};` |
 
 Keys are strings, integers, enums, bools, pointers, or structs of these with an `operator ==` and no unused bytes between the members. Another key type is a compile error (E0907).
 
 The hash of a key starts from a secret number that is another one in each run. So a person who chooses the keys, such as the names in a request to a server, cannot make a map slow.
-
-The other procedures of the module, `key_...` and `index_...`, are for `std/map` and `std/set` alone.
 
 ## math
 
@@ -260,7 +241,7 @@ Integer helpers, bit operations, and float functions.
 
 `multiply_add` is one instruction on arm64, and with `--cpu x86-64-v3` or in a procedure with `#cpu "x86-64-v3"`. In other programs it takes about 20 ns.
 
-Constants: `PI`, `E`, `INF`, `NAN`, `SIGN_BIT`, `ABS_MASK`, `EXP_MASK`, `FRAC_MASK`.
+Constants: `PI`, `E`, `INF`, `NAN`.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
@@ -274,7 +255,6 @@ Constants: `PI`, `E`, `INF`, `NAN`, `SIGN_BIT`, `ABS_MASK`, `EXP_MASK`, `FRAC_MA
 | `trailing_zeros` | Counts the 0 bits below the lowest 1 bit. | `math.trailing_zeros(8)` |
 | `multiply_high` | Gives the upper 64 of the 128 bits of a product. | `math.multiply_high(1 << 63, 6)` |
 | `is_power_of_two` | Says whether a u64 is a power of two. | `math.is_power_of_two(8)` |
-| `F64Bits` | A union of an f64 and its u64 bits. | `fb: math.F64Bits;` |
 | `to_bits` | Gives the bits of an f64. | `math.to_bits(1.5)` |
 | `from_bits` | Gives the f64 with the given bits. | `math.from_bits(0x3FF0000000000000)` |
 | `is_nan` | Says whether an f64 is NaN. | `math.is_nan(math.NAN)` |
@@ -328,7 +308,7 @@ while true {
 | `close` | Closes a socket. | `net.close(s)` |
 | `local_address` | Gives the address of this end. | `net.local_address(l).port` |
 | `peer_address` | Gives the address of the other end. | `net.peer_address(s)` |
-| `Socket` | One end of a connection, a listener, or a socket for packets, with its time limit. | `s.timeout_ms = 5000;` |
+| `Socket` | One end of a connection, a listener, or a socket for packets. It has a time limit, `timeout_ms`, and says whether it is `open`. `handle` is the number that the system gave it. | `s.timeout_ms = 5000;` |
 | `NO_WAIT` | A time limit that is always over: a call that has to wait gives `TIMED_OUT` at once. | `s.time_end = net.NO_WAIT;` |
 | `open_poller` | Opens a poller, which waits for many sockets at once; gives an error too. | `p, error := net.open_poller()` |
 | `watch` | Asks for one event when a socket has something to receive, or with `write` room to send. | `error := net.watch(*p, s, 7)` |
@@ -337,7 +317,7 @@ while true {
 | `close_poller` | Closes a poller, but not the sockets that it watches. | `net.close_poller(*p)` |
 | `Error` | Why a call failed; the same on every system. | `if error == .REFUSED { }` |
 | `error_text` | Gives an error as text for people. | `net.error_text(error)` |
-| `Address` | An IPv4 or IPv6 address with a port. | `a: net.Address;` |
+| `Address` | An IPv4 or IPv6 address with a `port`. `v6` says which it is, and `bytes` has the first 4 or all 16 bytes. | `a: net.Address;` |
 | `parse_ip` | Reads an address with no port in its text; gives the address and a bool. | `net.parse_ip("2001:db8::7", 80)` |
 | `parse_address` | Reads an address and its port; gives the address and a bool. | `net.parse_address("192.0.2.7:80")` |
 | `ip_text` | Writes an address with no port. | `net.ip_text(a)` |
@@ -348,8 +328,6 @@ while true {
 
 Operating system calls for files, directories, paths, arguments, environment, processes and exit.
 
-Constants: `CHUNK` (Windows only), `PIPE_BUFFER` (not on WASI).
-
 On WASI a program reaches files only through the folders that the host opened for it. A relative path starts at the folder `.`. An absolute path starts at the folder with the longest name that fits. In a browser there are no folders.
 
 | Procedure or type | What it does | Example |
@@ -358,7 +336,6 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `catch_stop` | Makes a request to stop (Ctrl+C, SIGTERM, a closed terminal) not end the program; gives false on WASI. A second request ends it. | `os.catch_stop()` |
 | `stop_requested` | Says whether a request to stop came since `catch_stop`. | `os.stop_requested()` |
 | `args` | Gives the words of the command line. | `os.args()` |
-| `arg_word` | Reads one word from a command line. | `os.arg_word("a b", 0, *wb)` |
 | `command_line` | Joins words into a command line. | `os.command_line(w)` |
 | `get_env` | Gives an environment variable's value and a bool. | `os.get_env("PATH")` |
 | `set_env` | Sets an environment variable. | `os.set_env("JOY_README", "1")` |
@@ -370,20 +347,19 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `create_file` | Creates or empties a file for writing. | `os.create_file("a.txt")` |
 | `open_append` | Opens or makes a file for writing at its end. | `os.open_append("a.txt")` |
 | `open_read_write` | Opens or makes a file for reading and writing; its bytes stay. | `os.open_read_write("a.txt")` |
-| `read_handle` | Reads some bytes from a handle: how many, 0 at the end, -1 for an error. | `os.read_handle(oh1, p, 10)` |
+| `read_handle` | Reads bytes from a handle into a buffer: how many, 0 at the end, -1 for an error. | `os.read_handle(oh1, buffer)` |
 | `SeekFrom` | Where `seek` counts from: `START`, `CURRENT` or `END`. | `from: os.SeekFrom = .END;` |
 | `seek` | Moves the place in a file for the next read or write; gives the place and a bool. | `os.seek(oh1, 0)` |
 | `flush_to_disk` | Waits until the bytes written to a file are on the disk. | `os.flush_to_disk(oh2)` |
 | `copy_handle` | Writes what is left in one file to another. | `os.copy_handle(oh1, oh2)` |
 | `close_file` | Closes a file handle. | `os.close_file(oh1)` |
-| `FileInfo` | A file's size, change time, and whether it is a folder or read-only (never on WASI). | `fi: os.FileInfo;` |
+| `FileInfo` | A file's `size`, the time of its last change `modified_ns`, and whether it `is_directory` or `read_only` (never on WASI). | `fi: os.FileInfo;` |
 | `file_info` | Gives a file's FileInfo and a bool. | `os.file_info("a.txt")` |
 | `make_writable` | Clears a file's read-only mark; always false on WASI. | `os.make_writable("a.txt")` |
 | `make_read_only` | Sets a file's read-only mark; always false on WASI. | `os.make_read_only("a.txt")` |
 | `exists` | Says whether a path exists. | `os.exists("a.txt")` |
 | `is_directory` | Says whether a path is a directory. | `os.is_directory("a.txt")` |
-| `attributes` | Gives a path's Windows attributes; on Linux, the same bits for a folder, a link and a read-only file; on WASI, for a folder and a link. | `os.attributes("a.txt")` |
-| `delete_file` | Deletes a file. | `os.delete_file("a.txt")` |
+| `remove_file` | Removes a file. | `os.remove_file("a.txt")` |
 | `rename` | Gives a file or folder a new path on the same disk, and replaces a file there. | `os.rename("a.txt", "b.txt")` |
 | `copy_file` | Copies a file, and replaces a file at the new path. | `os.copy_file("a.txt", "b.txt")` |
 | `make_directory` | Makes a directory. | `os.make_directory("d")` |
@@ -396,16 +372,12 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `needs_rebuild` | Says whether a file is missing, or older than one of the files that it is made from. | `os.needs_rebuild("a.txt", words)` |
 | `current_directory` | Gives the current directory; always empty on WASI. | `os.current_directory()` |
 | `is_separator` | Says whether a byte is a path separator: `\` or `/` on Windows, `/` on Linux and WASI. | `os.is_separator(#char "\\")` |
-| `drive_length` | Gives the length of a drive prefix, 2 or 0; 0 on Linux and WASI. | `os.drive_length("C:\\a")` |
-| `name_start` | Gives where the last name of a path starts. | `os.name_start("C:\\a\\b")` |
 | `base_name` | Gives the last name of a path. | `os.base_name("C:\\a\\b.txt")` |
 | `dir_name` | Gives a path without its last name. | `os.dir_name("C:\\a\\b.txt")` |
 | `extension` | Gives a path's extension with its dot. | `os.extension("a.txt")` |
 | `join` | Joins two path parts. | `os.join("a", "b")` |
-| `same_drive` | Compares two drives without regard to case. | `os.same_drive("C:", "c:")` |
-| `lower` | Gives an ASCII letter in lowercase. | `os.lower(#char "A")` |
-| `ProcessResult` | A process's exit code, timeout flag, output, errors, times and peak memory. | `pr: os.ProcessResult;` |
-| `Command` | One process for `run_processes`: words, input, directory, timeout, show. | `cmd: os.Command;` |
+| `ProcessResult` | What a process did: `started`, `exit_code`, `timed_out`, `output`, `errors`, `wall_ns`, `cpu_ns` and `peak_memory`. | `pr: os.ProcessResult;` |
+| `Command` | One process for `run_processes`: `words`, `input`, `directory`, `timeout_ms` and `show`. | `cmd: os.Command;` |
 | `run_process` | Runs a program and gives its result and a bool. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. With `show = true` it writes the command and lets the program use the terminal. | `os.run_process(words2)` |
 | `run_processes` | Runs several programs and gives their results in order: some at a time, or as many as there are processors. On WASI none starts. | `os.run_processes(cmds, 4)` |
 | `to_wide` | Converts UTF-8 to zero-terminated UTF-16. | `os.to_wide("a")` |
@@ -439,7 +411,7 @@ A set of items that keeps the order they were added.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
-| `Set` | A set of items of one type. | `s: set.Set(string);` |
+| `Set` | A set of items of one type. They are in `items`. | `s: set.Set(string);` |
 | `add` | Adds an item and says whether it was new. | `set.add(*s, "x")` |
 | `has` | Says whether an item is in the set. | `set.has(*s, "x")` |
 | `find` | Gives an item's index, or -1. | `set.find(*s, "x")` |
@@ -448,7 +420,6 @@ A set of items that keeps the order they were added.
 | `reset` | Makes a set empty, keeping its memory. | `set.reset(*s)` |
 | `free_set` | Frees a set's memory. | `set.free_set(*s)` |
 | `operator for` | Goes over the items of a set. | `for x in s { print("%\n", x); }` |
-| `SetLoop` | The state of such a loop. | `l := set.SetLoop(string){*s, 0};` |
 
 The items can be of the same types as the keys of a map.
 
@@ -521,7 +492,6 @@ The member `x` of the items is the slice `all.x`, with one value for each item. 
 | `reset` | Makes a list empty, keeping its memory. | `soa.reset(*all)` |
 | `free_list` | Frees a list's memory. | `soa.free_list(*all)` |
 | `operator for` | Goes over the items; each is a copy. | `for p in all { print("%\n", p.x); }` |
-| `ListLoop` | The state of such a loop. | `l := soa.ListLoop(Particle, ParticleColumns){*all, 0};` |
 | `each` | Gives a text once for each member of a struct, with its name for each `@`. It is there for `#insert`. | `soa.each(type_info(Particle), "sum += p.@;\n")` |
 | `LINE` | The bytes of a line of the cache, 64. Each slice starts at such a line. | `cast(s64) all.x.data % soa.LINE` |
 
@@ -529,21 +499,12 @@ The member `x` of the items is the slice `all.x`, with one value for each item. 
 
 A stable sort for slices and arrays, and binary search.
 
-Constant: `RUN`.
-
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
 | `sort` | Sorts in the default order. | `sort.sort(arr)` |
 | `sort` (with less) | Sorts in the order of a less procedure. | `sort.sort(arr, greater)` |
-| `before` (default) | Says whether a goes before b by value or bytes. | `sort.before(1, 2)` |
-| `before` (string) | Says whether a string goes before b by bytes. | `sort.before("a", "b")` |
-| `ordered` | Compares by less or by before. | `sort.ordered(1, 2, greater, false)` |
-| `sort_core` | The merge sort behind sort. | `sort.sort_core(arr, greater, false)` |
-| `insertion_sort` | Sorts a short slice by insertion. | `sort.insertion_sort(arr, greater, false)` |
-| `merge` | Merges two sorted parts of a slice. | `sort.merge(*arr[0], *to[0], 0, 1, 2, greater, false)` |
 | `search` | Binary search in the default order; gives index and bool. | `sort.search(arr, 2)` |
 | `search` (with less) | Binary search in the order of less. | `sort.search(arr, 2, greater)` |
-| `search_core` | The binary search behind search. | `sort.search_core(arr, 2, greater, false)` |
 
 ## str
 
@@ -571,11 +532,8 @@ Constants: `RUNE_ERROR`, `RUNE_MAX`.
 | `replace` | Gives a string with every place of one text changed to another. | `str.replace("a-b", "-", "+")` |
 | `to_upper` | Gives a string with its ASCII letters as capital letters. | `str.to_upper("abc")` |
 | `to_lower` | Gives a string with its ASCII letters as small letters. | `str.to_lower("ABC")` |
-| `put` | Writes a string's bytes to memory and gives how many. | `str.put(p, "ab")` |
 | `copy` | Copies a string into new memory. | `str.copy("a")` |
-| `copy_bytes` | Copies bytes to another place. Where the two overlap, the new place must be the lower one. | `str.copy_bytes(p, s.data, s.count)` |
-| `allocate` | Allocates zeroed memory with an allocator. | `str.allocate(context.allocator, 8)` |
-| `Builder` | A string made in parts. | `b: str.Builder;` |
+| `Builder` | A string made in parts. What it has so far is in `bytes`. | `b: str.Builder;` |
 | `append` | Adds a string to a builder. | `str.append(*b, "x")` |
 | `append_byte` | Adds a byte to a builder. | `str.append_byte(*b, #char "x")` |
 | `append_rune` | Adds a rune as UTF-8 to a builder. | `str.append_rune(*b, 0x41)` |
@@ -587,8 +545,6 @@ Constants: `RUNE_ERROR`, `RUNE_MAX`.
 | `to_f64` | Parses decimal text as an f64 and a bool. | `str.to_f64("1.5")` |
 | `from_f64` | Writes an f64 as Python's repr writes it. | `str.from_f64(1.5)` |
 | `append_f64` | Adds an f64 to a builder as from_f64 writes it. | `str.append_f64(*b, 1.5)` |
-| `digit_char` | Gives a digit character for 0 to 35. | `str.digit_char(10)` |
-| `digit_value` | Gives a character's digit value, or 99. | `str.digit_value(#char "a")` |
 | `to_u64` | Parses unsigned text in a base and a bool. | `str.to_u64("10")` |
 | `to_int` | Parses signed text in a base and a bool. | `str.to_int("-10")` |
 | `from_int` | Writes an s64 in a base as a string. | `str.from_int(42)` |
@@ -637,13 +593,12 @@ A monotonic clock, the wall clock, and UTC dates.
 | `monotonic_ns` | Gives nanoseconds on a clock that never goes back. | `time.monotonic_ns()` |
 | `now_ns` | Gives nanoseconds since the Unix epoch by the wall clock. | `time.now_ns()` |
 | `sleep_ms` | Waits a number of milliseconds. | `time.sleep_ms(1)` |
-| `Date` | A date and time, and its offset from UTC in seconds. | `d: time.Date;` |
+| `Date` | A date and time: `year`, `month`, `day`, `hour`, `minute`, `second`, `nanosecond`, and `offset`, the seconds that it is ahead of UTC. | `d: time.Date;` |
 | `date_utc` | Gives the UTC date of nanoseconds since the epoch. | `time.date_utc(0)` |
 | `date_local` | Gives the date in the time zone of the user; UTC on WASI. | `time.date_local(0)` |
 | `date_ns` | Gives the nanoseconds since the epoch of a date and a bool. | `time.date_ns(d)` |
 | `date_text` | Writes a date as RFC 3339 text. | `time.date_text(d)` |
 | `parse_date` | Reads a date from RFC 3339 text; gives the date and a bool. | `time.parse_date("2026-12-22T09:30:00Z")` |
-| `floor_div` | Divides rounding down, with a positive divisor. | `time.floor_div(-7, 2)` |
 
 ## tls
 
