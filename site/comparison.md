@@ -120,7 +120,7 @@ All four share a few threads between all connections.
 - **C, Rust and Blood** make faster programs. Over the ten programs above Joy needs 1.04 times the time of C. It loses most with `words`, 1.20 times, and `map`, 1.16 times. C3, D, Odin, BL and Zig have an optimizing build too, which is not measured here.
 - **Blood** has a web server with fewer slow answers. With 512 connections 99 of 100 come within 1.2 ms, and within 1.6 ms from Joy.
 - **Go and Zig** build programs for many more systems. Joy has [four](home.md).
-- **Go, D and Zig** have years of releases, large libraries and many users. Joy has no release yet.
+- **Go, D and Zig** have years of releases, large libraries and many users. Joy has its first release.
 
 ## Not in the tables
 

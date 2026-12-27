@@ -4,23 +4,13 @@ This page takes you from an empty folder to a tested Joy program. `language/spec
 
 ## Install
 
-There is no download yet: you build Joy from its source. You need Git and Python 3. On Windows, use Git Bash for these commands.
+[Install](install.md) shows how to get Joy on Windows, Linux and macOS. This has to work in a new terminal:
 
 ```text
-git clone https://github.com/Areshkew/joy
-cd joy
-bash .github/setup.sh
+joy version
 ```
 
-This makes the compiler, `build/joyc/joyc.exe` on Windows and `build/joyc/joyc` on Linux. The command is called `joy` on this page, so give the compiler that name and put its folder on the `PATH` of your terminal:
-
-```text
-cp build/joyc/joyc.exe build/joyc/joy.exe          Windows
-cp build/joyc/joyc build/joyc/joy                  Linux
-export PATH="$PWD/build/joyc:$PATH"
-```
-
-Keep `joy` inside the `joy` folder. It looks for its library, `lib/`, from its own folder upwards.
+In PowerShell write `joy.exe`: Windows has another `joy`.
 
 ## The first program
 

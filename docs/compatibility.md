@@ -1,6 +1,6 @@
 # Compatibility
 
-There is no release yet, so everything can still change. This page says what will hold from version 0.1 on.
+This page says what holds from version 0.1.0 on.
 
 A program that builds with one version of Joy also builds with every later version, and does the same. This is true for a program that follows the [rules of the language](language/spec.md) and uses the names of the [library page](../lib/std/README.md).
 
