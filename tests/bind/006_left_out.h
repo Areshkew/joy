@@ -1,7 +1,7 @@
 // What Joy cannot have is left out and listed; the rest stays.
 // clang: no
 #include <stdio.h>
-#include <missing.h>
+
 static inline int doubled(int a) { if (a) { return a * 2; } return 0; }
 extern int variable;
 extern const char *const table[];
