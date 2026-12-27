@@ -24,7 +24,6 @@ Fix bugs before new features.
 
 - Fix the open issues, starting with crashes of the compiler and wrong results.
 - Run the tests on every system on each change, not only on Windows.
-- Write `docs/architecture.md`: the steps of the compiler, from the files to the program, and which file does each step. Many comments in `src/joyc` name design pages that are not in the repository, such as `docs/plan/architecture.md`. Restore them or change those comments.
 
 ## Stage 2: small parts of the language
 

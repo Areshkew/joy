@@ -107,6 +107,7 @@ Joy's aim is a fast, open-source language with what Jai offers, and more. The [r
 | [Error messages](errors/) | One page per compile error, with a wrong and a fixed example |
 | [VS Code](../editors/vscode/README.md) | The extension for VS Code |
 | [Roadmap](roadmap.md) | What comes next, and in which order |
+| [Compiler source](../src/README.md) | The folders of `src/`, and how Joy builds itself from assembly |
 | [Licences](licences.md) | Files and tools from other projects, with their licences |
 
 `tests/joy2/` and `tests/ports/` have several hundred more small programs.
