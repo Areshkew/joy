@@ -1,0 +1,296 @@
+// Tests with real C libraries: SQLite, Lua, zlib and others. Each is compiled from its source text
+// as a static library, once for each C compiler that is here, "joy bind" reads its headers, and the
+// program <name>.joy of this folder must write <name>.out: as a debug build, as a release build, and
+// with "joy run" when it is for this system.
+//
+//   - sources.txt has the archives with their SHA-256. One that is not there yet is downloaded to
+//     joy-tools/libraries, next to the project folder;
+//   - <name>.c is a C file of ours that goes into the library, for the ones that need it.
+//
+// Usage: joy run tests/libraries/run_libraries.joy [--joyc build/joyc/joyc.exe] [--target linux-x64 or linux-arm64]
+//        [name ...]
+// It is not in tests/run_all.joy, because it needs the network. Work files go to
+// tests/work/libraries/, libraries-linux/ or libraries-arm64/.
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+hash :: #import "std/hash";
+
+LLVM :: "C:\\Program Files\\LLVM\\bin";
+
+// A C library: its files, and the options for the C compiler and "joy bind".
+Library :: struct {
+    name: string;
+    folder: string;         // of its source text
+    headers: [..]string;    // from folder
+    files: [..]string;      // from folder; "<name>.c" with a "+" before it is a file of tests/libraries
+    includes: [..]string;   // the folders for -I, from folder
+    options: [..]string;
+    system_headers: bool;   // its headers include those of the system
+}
+
+// A C compiler with options, and the program that makes a library.
+Compiler :: struct {
+    name: string;
+    words: [..]string;      // before the files
+    output: string;         // the option for the name of the object file, before it
+    archiver: [..]string;   // before the name of the library, which goes after the last word
+}
+
+system: kit.System;
+joyc: string;
+here: string;
+work: string;
+store: string;      // the folder with the source text of all libraries
+passed: s64;
+failed: s64;
+
+// Reports what went wrong with name.
+bad :: (name: string, what: string) {
+    failed += 1;
+    shown := what;
+    if shown.count > 2500 { shown = shown[0..<2500]; }
+    print("FAIL %: %\n", name, shown);
+}
+
+// A library of the list, with its headers and C files, in folder part of its source text.
+library :: (list: *[..]Library, name: string, part: string, headers: string, files: string, options: string = "") {
+    l: Library;
+    l.name = name;
+    l.folder = kit.path(store, name);
+    array_add(*l.includes, part);
+    for h in str.split(headers, " ") { array_add(*l.headers, os.join(part, fmt.sprint("%.h", h))); }
+    for f in str.split(files, " ") {
+        if str.starts_with(f, "+") { array_add(*l.files, f); } else { array_add(*l.files, os.join(part, fmt.sprint("%.c", f))); }
+    }
+    for o in str.split(options, " ") {
+        if o.count > 0 { array_add(*l.options, o); }
+    }
+    array_add(list, l);
+}
+
+libraries :: () -> [..]Library {
+    list: [..]Library;
+    library(*list, "sqlite", ".", "sqlite3", "sqlite3", "-DSQLITE_OMIT_LOAD_EXTENSION");
+    library(*list, "lua", "src", "lua lauxlib lualib", "lapi lcode lctype ldebug ldo ldump lfunc lgc llex lmem lobject lopcodes lparser lstate lstring ltable ltm lundump lvm lzio lauxlib lbaselib lcorolib ldblib liolib lmathlib loadlib loslib lstrlib ltablib lutf8lib linit");
+    library(*list, "zlib", ".", "zlib", "adler32 compress crc32 deflate gzclose gzlib gzread gzwrite infback inffast inflate inftrees trees uncompr zutil");
+    library(*list, "stb", ".", "stb_image stb_image_write", "+stb.c");
+    library(*list, "cjson", ".", "cJSON", "cJSON");
+    library(*list, "lz4", "lib", "lz4", "lz4 lz4hc xxhash lz4frame");
+    library(*list, "pcre2", "src", "pcre2", "pcre2_auto_possess pcre2_chartables pcre2_chkdint pcre2_compile pcre2_config pcre2_context pcre2_convert pcre2_dfa_match pcre2_error pcre2_extuni pcre2_find_bracket pcre2_jit_compile pcre2_maketables pcre2_match pcre2_match_data pcre2_newline pcre2_ord2utf pcre2_pattern_info pcre2_script_run pcre2_serialize pcre2_string_utils pcre2_study pcre2_substitute pcre2_substring pcre2_tables pcre2_ucd pcre2_valid_utf pcre2_xclass", "-DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC -DHAVE_CONFIG_H -DSUPPORT_UNICODE -DSUPPORT_JIT");
+    library(*list, "miniaudio", ".", "miniaudio", "+miniaudio.c");
+    list[list.count - 1].system_headers = true;
+    if system == .WINDOWS {     // elsewhere its files need the headers of X11
+        library(*list, "raylib", "src", "raylib", "rcore rshapes rtextures rtext rmodels utils raudio rglfw", "-DPLATFORM_DESKTOP -DGRAPHICS_API_OPENGL_33");
+        array_add(*list[list.count - 1].includes, os.join("src", os.join("external", os.join("glfw", "include"))));
+    }
+    common := "fs-poll idna inet random strscpy strtok thread-common threadpool timer uv-common uv-data-getter-setters version";
+    if system == .WINDOWS {
+        library(*list, "libuv", "src", "../include/uv", kit.join(kit.words(common, "win/async win/core win/detect-wakeup win/dl win/error win/fs win/fs-event win/getaddrinfo win/getnameinfo win/handle win/loop-watcher win/pipe win/thread win/poll win/process win/process-stdio win/signal win/snprintf win/stream win/tcp win/tty win/udp win/util win/winapi win/winsock"), " "), "-DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0602 -D_CRT_DECLARE_NONSTDC_NAMES=0");
+    } else {
+        library(*list, "libuv", "src", "../include/uv", kit.join(kit.words(common, "unix/async unix/core unix/dl unix/fs unix/getaddrinfo unix/getnameinfo unix/loop-watcher unix/loop unix/pipe unix/poll unix/process unix/random-devurandom unix/signal unix/stream unix/tcp unix/thread unix/tty unix/udp unix/proctitle unix/linux unix/procfs-exepath unix/random-getrandom unix/random-sysctl-linux"), " "), "-D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE");
+    }
+    array_add(*list[list.count - 1].includes, "include");
+    list[list.count - 1].system_headers = true;
+    return list;
+}
+
+// Gives the files of PCRE2 that a program "configure" makes elsewhere the right names.
+configure :: (folder: string) {
+    kit.copy_file(kit.path(folder, "config.h.generic"), kit.path(folder, "config.h"));
+    kit.copy_file(kit.path(folder, "pcre2.h.generic"), kit.path(folder, "pcre2.h"));
+    kit.copy_file(kit.path(folder, "pcre2_chartables.c.dist"), kit.path(folder, "pcre2_chartables.c"));
+}
+
+// Downloads and unpacks the source text of the library, unless it is there.
+get :: (l: Library) -> bool {
+    if os.exists(l.folder) { return true; }
+    for line in kit.lines(kit.read(kit.path(here, "sources.txt"))) {
+        w: [..]string;
+        for x in str.split(line, " ") {
+            if x.count > 0 { array_add(*w, x); }
+        }
+        if w.count != 3 || !str.equal(w[1], l.name) { continue; }
+        kit.make_dirs(kit.path(store, "downloads"));
+        file := kit.path(store, "downloads", fmt.sprint("%.tar.gz", l.name));
+        if !step(l.name, kit.words("curl", "-sfL", "--retry", "3", "-o", file, w[2]), "") { return false; }
+        sum := hash.sha256_hex(hash.sha256(kit.read(file)));
+        if !str.equal(sum, w[0]) {
+            bad(l.name, fmt.sprint("% has the SHA-256 %, not %", w[2], sum, w[0]));
+            return false;
+        }
+        kit.make_dirs(l.folder);
+        if !step(l.name, kit.words("tar", "-xzf", kit.path("..", "downloads", fmt.sprint("%.tar.gz", l.name)), "--strip-components=1"), l.folder) { return false; }
+        if str.equal(l.name, "pcre2") { configure(kit.path(l.folder, "src")); }
+        return true;
+    }
+    bad(l.name, "it is not in sources.txt");
+    return false;
+}
+
+compilers :: () -> [..]Compiler {
+    list: [..]Compiler;
+    c: Compiler;
+    c.output = "-o";
+    if system != .WINDOWS {
+        c.name = "gcc";
+        c.words = kit.c_compiler(system);
+        for w in kit.words("-w", "-O2", "-c") { array_add(*c.words, w); }
+        c.archiver = kit.words("ar", "rcs");
+        if system == .LINUX {
+            c.archiver = kit.binutil("ar");
+            array_add(*c.archiver, "rcs");
+        }
+        array_add(*list, c);
+        return list;
+    }
+    env := kit.msvc_env();
+    kit.apply_env(env);
+    c.name = "clang";
+    c.words = kit.words(kit.path(LLVM, "clang.exe"), "--target=x86_64-pc-windows-msvc", "-w", "-O2", "-c");
+    c.archiver = kit.words(kit.path(LLVM, "llvm-lib.exe"), "/nologo", "/out:");
+    array_add(*list, c);
+    c.name = "cl";
+    c.output = "/Fo:";
+    c.words = kit.words(kit.tool(env, "cl"), "/nologo", "/w", "/O2", "/c");
+    c.archiver = kit.words(kit.tool(env, "lib"), "/nologo", "/out:");
+    array_add(*list, c);
+    return list;
+}
+
+// A path as the C compiler takes it.
+c_path :: (p: string) -> string {
+    if system == .LINUX { return kit.linux_path(p); }
+    return p;
+}
+
+// Runs words in directory. False, after a report, if they fail.
+step :: (name: string, words: []string, directory: string) -> bool {
+    r := kit.run(words, directory);
+    return good(name, words, r);
+}
+
+// Whether the run r of words went well. It reports one that did not.
+good :: (name: string, words: []string, r: os.ProcessResult) -> bool {
+    if r.exit_code == 0 { return true; }
+    bad(name, fmt.sprint("% gives exit code %\n% %", os.command_line(words), r.exit_code, r.output, r.errors));
+    return false;
+}
+
+// Adds words to the list, and the options of the library after them.
+add_words :: (list: *[..]string, words: []string, l: Library) {
+    for w in words { array_add(list, w); }
+    for o in l.options { array_add(list, o); }
+}
+
+// The commands that compile the files of the library in directory.
+compile :: (c: Compiler, l: Library, directory: string) -> [..]os.Command {
+    list: [..]os.Command;
+    for f, i in l.files {
+        w: [..]string;
+        add_words(*w, c.words, l);
+        for x in l.includes { array_add(*w, fmt.sprint("-I%", c_path(kit.path(l.folder, x)))); }
+        if str.starts_with(f, "+") { array_add(*w, c_path(kit.path(here, f[1..<f.count]))); } else { array_add(*w, c_path(kit.path(l.folder, f))); }
+        object := fmt.sprint("%.o", i);
+        if str.equal(c.output, "-o") {
+            array_add(*w, "-o");
+            array_add(*w, object);
+        } else {
+            array_add(*w, kit.join(kit.words(c.output, object), ""));
+        }
+        array_add(*list, os.Command{w, "", directory, 0, false});
+    }
+    return list;
+}
+
+// Makes the library of the object files in directory, and the module of its headers.
+make_module :: (c: Compiler, l: Library, directory: string) -> bool {
+    file := fmt.sprint("%/%.a", l.name, l.name);
+    kit.make_dirs(kit.path(directory, l.name));
+    w: [..]string;
+    for x in c.archiver { array_add(*w, x); }
+    last := w[w.count - 1];
+    if str.starts_with(last, "/out:") { w[w.count - 1] = kit.join(kit.words(last, file), ""); } else { array_add(*w, file); }
+    for i in 0..<l.files.count { array_add(*w, fmt.sprint("%.o", i)); }
+    if !step(fmt.sprint("%, %", l.name, c.name), w, directory) { return false; }
+    b: [..]string;
+    add_words(*b, kit.words(joyc, "bind", "--target", kit.target_name(system), "--lib", fmt.sprint("%.a", l.name), "-o", os.join(l.name, fmt.sprint("%.joy", l.name))), l);
+    for x in l.includes {
+        array_add(*b, "-I");
+        array_add(*b, kit.path(l.folder, x));
+    }
+    if l.system_headers && system != kit.host() {
+        for f in kit.words("include/x86_64-linux-gnu", "include") {
+            array_add(*b, "-I");
+            if kit.linux_arm { array_add(*b, kit.join(kit.words("//wsl.localhost/", kit.WSL_NAME, kit.ARM_ROOT, "/include"), "")); } else { array_add(*b, fmt.sprint("//wsl.localhost/%/usr/%", kit.WSL_NAME, f)); }
+        }
+    }
+    for h in l.headers { array_add(*b, kit.path(l.folder, h)); }
+    kit.copy_file(kit.path(here, fmt.sprint("%.joy", l.name)), kit.path(directory, "main.joy"));
+    return step(fmt.sprint("%, joy bind", l.name), b, directory);
+}
+
+// The run r must have written the text of the library's .out file.
+check_output :: (name: string, l: Library, r: os.ProcessResult) {
+    want, there := os.read_file(kit.path(here, fmt.sprint("%.out", l.name)));
+    if there && r.exit_code == 0 && str.equal(kit.unix_lines(r.output), kit.unix_lines(want)) {
+        passed += 1;
+    } else {
+        bad(name, fmt.sprint("exit code %, and the output is in %.txt\n%", r.exit_code, kit.path(work, l.name), r.errors));
+        kit.write(kit.path(work, fmt.sprint("%.txt", l.name)), r.output);
+    }
+}
+
+// Builds the program in directory and runs it, in all the ways.
+check :: (c: Compiler, l: Library, directory: string) {
+    name := fmt.sprint("%, %", l.name, c.name);
+    if !make_module(c, l, directory) { return; }
+    for option in kit.words("", "--no-debug") {
+        exe := kit.exe_name(fmt.sprint("main%", option));
+        if system == .WINDOWS { exe = fmt.sprint("main%.exe", option); }
+        w := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe);
+        if option.count > 0 { array_add(*w, option); }
+        array_add(*w, "main.joy");
+        full := fmt.sprint("% %", name, option);
+        if !step(full, w, directory) { continue; }
+        check_output(full, l, kit.run(kit.program(kit.path(directory, exe), system), directory, "", 60000));
+    }
+    if system == kit.host() { check_output(fmt.sprint("%, joy run", name), l, kit.run(kit.words(joyc, "run", "main.joy"), directory, "", 120000)); }
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    joyc = kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
+    system = kit.target_option(*o);
+    names := kit.rest(*o);
+    here = kit.path(kit.root(), "tests", "libraries");
+    store = kit.path(os.dir_name(kit.root()), "joy-tools", "libraries");
+    work = kit.path(kit.root(), "tests", "work", fmt.sprint("libraries%", kit.target_suffix(system)));
+    chosen: [..]Library;
+    for l in libraries() {
+        wanted := names.count == 0;
+        for n in names {
+            if str.equal(n, l.name) { wanted = true; }
+        }
+        if wanted && get(l) { array_add(*chosen, l); }
+    }
+    for c in compilers() {
+        commands: [..]os.Command;
+        for l in chosen {
+            directory := kit.path(work, c.name, l.name);
+            kit.make_dirs(directory);
+            for x in compile(c, l, directory) { array_add(*commands, x); }
+        }
+        fine := true;
+        for r, i in os.run_processes(commands, kit.cpu_count()) {
+            if !good(commands[i].directory, commands[i].words, r) { fine = false; }
+        }
+        if !fine { continue; }
+        for l in chosen { check(c, l, kit.path(work, c.name, l.name)); }
+    }
+    print("run_libraries: % passed, % failed\n", passed, failed);
+    if failed > 0 { return 1; }
+    return 0;
+}

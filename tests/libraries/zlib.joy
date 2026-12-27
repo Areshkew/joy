@@ -1,0 +1,79 @@
+// zlib in a Joy program: a stream in small parts, with the program's own allocator, and data that
+// std/compress packs and unpacks too.
+
+c :: #import "zlib";
+compress :: #import "std/compress";
+str :: #import "std/str";
+
+Memory :: struct { blocks: s64; bytes: s64; }
+
+get :: (data: *u8, items: u32, size: u32) -> *u8 #c_abi {
+    m := cast(*Memory) data;
+    m.blocks += 1;
+    m.bytes += cast(s64) items * cast(s64) size;
+    return alloc(cast(s64) items * cast(s64) size);
+}
+
+give :: (data: *u8, p: *u8) #c_abi {
+    (cast(*Memory) data).blocks -= 1;
+    free(p);
+}
+
+// data packed by zlib, 100 bytes in and 64 out at a time.
+pack :: (data: string, level: s32, m: *Memory) -> string {
+    s: c.z_stream;
+    s.zalloc = get;
+    s.zfree = give;
+    s.opaque = cast(*u8) m;
+    assert(c.deflateInit_(*s, level, c.ZLIB_VERSION.data, size_of(c.z_stream)) == c.Z_OK, "deflateInit");
+    out: str.Builder;
+    part: [64]u8;
+    at := 0;
+    while true {
+        n := data.count - at;
+        flush := cast(s32) c.Z_FINISH;
+        if n > 100 { n = 100; flush = c.Z_NO_FLUSH; }
+        s.next_in = *data.data[at];
+        s.avail_in = cast(u32) n;
+        at += n;
+        while true {
+            s.next_out = *part[0];
+            s.avail_out = 64;
+            code := c.deflate(*s, flush);
+            assert(code != c.Z_STREAM_ERROR, "deflate");
+            str.append(*out, string{*part[0], 64 - cast(s64) s.avail_out});
+            if s.avail_out != 0 { break; }
+        }
+        if flush == c.Z_FINISH { break; }
+    }
+    assert(s.total_in == cast(c.uLong) data.count, "all of it went in");
+    assert(c.deflateEnd(*s) == c.Z_OK, "deflateEnd");
+    return str.to_string(*out);
+}
+
+main :: () -> s64 {
+    b: str.Builder;
+    for i in 0..<5000 {
+        str.append(*b, "line ");
+        str.append_int(*b, i * i % 977);
+        str.append(*b, " of the text\n");
+    }
+    text := str.to_string(*b);
+    print("version %, % bytes, crc32 %, adler32 %\n", c.ZLIB_VERSION, text.count, c.crc32(0, text.data, cast(u32) text.count), c.adler32(1, text.data, cast(u32) text.count));
+    m: Memory;
+    for level in 0..9 {
+        packed := pack(text, cast(s32) level, *m);
+        back, wrong := compress.unpack(packed, .ZLIB);
+        print("level %: % bytes, std/compress reads it: %\n", level, packed.count, wrong == .NONE && str.equal(back, text));
+    }
+    print("% blocks left, and there were some: %\n", m.blocks, m.bytes > 0);
+    ours := compress.pack(text, .ZLIB);
+    size := cast(c.uLong) text.count;
+    back := alloc(text.count);
+    code := c.uncompress(back, *size, ours.data, cast(c.uLong) ours.count);
+    print("zlib reads std/compress: % %\n", code, str.equal(string{back, cast(s64) size}, text));
+    ours.data[ours.count / 2] = ours.data[ours.count / 2] ^ 255;
+    code = c.uncompress(back, *size, ours.data, cast(c.uLong) ours.count);
+    print("damaged: % %\n", code, str.from_c(c.zError(code)));
+    return 0;
+}

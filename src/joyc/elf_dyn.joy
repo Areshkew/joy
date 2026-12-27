@@ -3,8 +3,9 @@
 //
 // At the end of .rodata, each a section: .dynsym, a symbol per import, then
 // one per #export procedure of a .so; .rela.dyn, a relocation per import
-// and one per address in .rodata and .data; .hash, .dynstr, and
-// .interp in an executable, the path of the dynamic linker. At the end of
+// and one per address in .rodata and .data; .hash; .gnu.version_r and
+// .gnu.version when a procedure needs a version; .dynstr, and .interp in an
+// executable, the path of the dynamic linker. At the end of
 // .data: the slot of each import, which .data has, then .dynamic.
 //
 // The dynamic linker fills in every slot before the program starts, so a
@@ -16,12 +17,14 @@
 ELF_DYNSYM :: 0;                // the numbers of the tables, in elf_tab
 ELF_RELA :: 1;
 ELF_HASH :: 2;
-ELF_DYNSTR :: 3;
-ELF_INTERP :: 4;
-ELF_DYNAMIC :: 6;
+ELF_NEED :: 3;
+ELF_VERSION :: 4;
+ELF_DYNSTR :: 5;
+ELF_INTERP :: 6;
+ELF_DYNAMIC :: 8;
 ELF_DYNSYM_SECTION :: 3;        // the number of its section, after .text and .rodata; those of the others follow
 
-elf_tab: [8]s64;                // where each table starts in .rodata, and .dynamic in .data; the end is the next one's start
+elf_tab: [10]s64;               // where each table starts in .rodata, and .dynamic in .data; the end is the next one's start
 elf_dyn_nrelocs: s64;           // the relocations before those in the tables
 elf_dyn_strs: Arena;            // .dynstr
 
@@ -55,6 +58,7 @@ elf_dyn_tables :: (path: *u8, start: s64) {
     for i in 0..<3 * n { obj_int(SECT_RDATA, 0, 8); }
     elf_dyn_table(ELF_HASH);
     elf_dyn_hash();
+    elf_dyn_versions();
     elf_dyn_dynamic(path, init);
     elf_dyn_table(ELF_DYNSTR);
     obj_bytes(SECT_RDATA, []u8{elf_dyn_strs.base, elf_dyn_strs.used});
@@ -131,19 +135,137 @@ elf_dyn_hash :: () {
     for i in 0..<2 * n { obj_int(SECT_RDATA, 0, 4); }
     for i in 1..<n {
         name := cast(s64) (cast(*u32) *obj_rdata.base[elf_tab[ELF_DYNSYM] + 24 * i]).*;
-        h: u64 = 0;
-        k := name;
-        while elf_dyn_strs.base[k] != 0 {
-            h = (h << 4) + cast(u64) elf_dyn_strs.base[k];
-            top := h & 0xF0000000;
-            h = (h ^ (top >> 24)) & ~top;
-            k += 1;
-        }
-        bucket := cast(*u32) *obj_rdata.base[buckets + 4 * (cast(s64) h % n)];
+        bucket := cast(*u32) *obj_rdata.base[buckets + 4 * (elf_dyn_hash_of(name) % n)];
         (cast(*u32) *obj_rdata.base[buckets + 4 * (n + i)]).* = bucket.*;
         bucket.* = cast(u32) i;
     }
 }
+
+// The hash of the name at pos of .dynstr.
+elf_dyn_hash_of :: (pos: s64) -> s64 {
+    h := 0;
+    k := pos;
+    while elf_dyn_strs.base[k] != 0 {
+        h = (h << 4) + cast(s64) elf_dyn_strs.base[k];
+        top := h & 0xF0000000;
+        h = (h ^ (top >> 24)) & ~top;
+        k += 1;
+    }
+    return h;
+}
+
+// --- Versions ---
+//
+// glibc keeps the old version of a procedure that it changed, for old programs.
+// The dynamic linker gives that one to a program that names no version. So these
+// name the first version that does what the headers of today say: each word
+// is a version, or a procedure of the version before it. The other names have one
+// version, or an old one that does the same.
+elf_versions_x64: *u8 = "GLIBC_2.3 realpath GLIBC_2.3.2 pthread_cond_broadcast pthread_cond_destroy pthread_cond_init pthread_cond_signal pthread_cond_timedwait pthread_cond_wait GLIBC_2.3.3 nftw nftw64 timer_create timer_delete timer_getoverrun timer_gettime timer_settime GLIBC_2.3.4 pthread_attr_getaffinity_np pthread_attr_setaffinity_np pthread_getaffinity_np pthread_setaffinity_np regexec sched_getaffinity sched_setaffinity GLIBC_2.4 lio_listio lio_listio64 GLIBC_2.15 posix_spawn posix_spawnp ";
+elf_versions_libc: *u8 = "GLIBC_2.22 fmemopen GLIBC_2.24 quick_exit GLIBC_2.27 glob glob64 ";
+elf_versions_libm: *u8 = "GLIBC_2.31 totalorder totalorderf totalorderl totalorderf32 totalorderf64 totalorderf128 totalorderf32x totalorderf64x totalordermag totalordermagf totalordermagl totalordermagf32 totalordermagf64 totalordermagf128 totalordermagf32x totalordermagf64x ";
+
+elf_need: [16]string;           // the versions that the imports need, those of libc.so.6 first
+elf_need_count: s64;
+
+// The version before name in list, or "".
+elf_dyn_find_version :: (list: *u8, name: string) -> string {
+    version := "";
+    start := 0;
+    k := 0;
+    while list[k] != 0 {
+        if list[k] == #char " " {
+            word := []u8{*list[start], k - start};
+            if word.count > 6 && same_text(word[0..<6], "GLIBC_") { version = word; }
+            else if same_text(word, name) { return version; }
+            start = k + 1;
+        }
+        k += 1;
+    }
+    return "";
+}
+
+// The version of import i in the library libc.so.6 or, with maths, libm.so.6; or "".
+elf_dyn_version :: (i: s64, maths: bool) -> string {
+    p := *(cast(*ObjImport) obj_import_arena.base)[i];
+    lib := (cast(*ObjLib) obj_lib_arena.base)[p.lib].name;
+    if maths {
+        if !same_text(lib, "libm.so.6") { return ""; }
+        return elf_dyn_find_version(elf_versions_libm, p.name);
+    }
+    // Today's libc.so.6 has the procedures of the other two.
+    if !same_text(lib, "libc.so.6") && !same_text(lib, "libpthread.so.0") && !same_text(lib, "librt.so.1") { return ""; }
+    if target_arch == TARGET_X64 {
+        version := elf_dyn_find_version(elf_versions_x64, p.name);
+        if version.count > 0 { return version; }
+    }
+    return elf_dyn_find_version(elf_versions_libc, p.name);
+}
+
+// Adds version to elf_need unless it is there after the first ones. Its number there.
+elf_dyn_need :: (version: string, first: s64) -> s64 {
+    for k in first..<elf_need_count {
+        if same_text(elf_need[k], version) { return k; }
+    }
+    elf_need[elf_need_count] = version;
+    elf_need_count += 1;
+    return elf_need_count - 1;
+}
+
+// .gnu.version_r, the versions that the imports need of each library, and
+// .gnu.version, for each symbol the number of its version: 2 for the first, and 1 for
+// none. Both are empty when no import needs one.
+elf_dyn_versions :: () {
+    elf_need_count = 0;
+    for i in 0..<obj_import_count {
+        version := elf_dyn_version(i, false);
+        if version.count > 0 { elf_dyn_need(version, 0); }
+    }
+    nlibc := elf_need_count;
+    for i in 0..<obj_import_count {
+        version := elf_dyn_version(i, true);
+        if version.count > 0 { elf_dyn_need(version, nlibc); }
+    }
+    elf_dyn_table(ELF_NEED);
+    if nlibc > 0 { elf_dyn_needs("libc.so.6", 0, nlibc, elf_need_count > nlibc); }
+    if elf_need_count > nlibc { elf_dyn_needs("libm.so.6", nlibc, elf_need_count, false); }
+    elf_dyn_table(ELF_VERSION);
+    if elf_need_count == 0 { return; }
+    obj_int(SECT_RDATA, 0, 2);
+    for i in 1..<(elf_tab[ELF_RELA] - elf_tab[ELF_DYNSYM]) / 24 {
+        number := 1;
+        if i <= obj_import_count {
+            version := elf_dyn_version(i - 1, false);
+            if version.count > 0 { number = 2 + elf_dyn_need(version, 0); }
+            version = elf_dyn_version(i - 1, true);
+            if version.count > 0 { number = 2 + elf_dyn_need(version, nlibc); }
+        }
+        obj_int(SECT_RDATA, number, 2);
+    }
+}
+
+// The entry of .gnu.version_r for library lib: the versions from first up to end.
+// more says whether another entry follows.
+elf_dyn_needs :: (lib: string, first: s64, end: s64, more: bool) {
+    n := end - first;
+    next := 0;
+    if more { next = 16 + 16 * n; }
+    obj_int(SECT_RDATA, 1 + (n << 16), 4);
+    obj_int(SECT_RDATA, elf_dyn_name(lib), 4);
+    obj_int(SECT_RDATA, 16, 4);             // to its first version
+    obj_int(SECT_RDATA, next, 4);
+    for k in first..<end {
+        name := elf_dyn_name(elf_need[k]);
+        next = 16;
+        if k == end - 1 { next = 0; }
+        obj_int(SECT_RDATA, elf_dyn_hash_of(name), 4);
+        obj_int(SECT_RDATA, (2 + k) << 16, 4);
+        obj_int(SECT_RDATA, name, 4);
+        obj_int(SECT_RDATA, next, 4);
+    }
+}
+
+// --- .dynamic ---
 
 // .dynamic, for the file path; init is the label of the address of what a
 // .so runs when it is loaded.
@@ -166,6 +288,11 @@ elf_dyn_dynamic :: (path: *u8, init: s64) {
         elf_dyn_entry(0x6FFFFFFB, 0x8000000);       // DT_FLAGS_1: DF_1_PIE
     }
     elf_dyn_address(4, obj_label_at(SECT_RDATA, elf_tab[ELF_HASH]));
+    if elf_need_count > 0 {
+        elf_dyn_address(0x6FFFFFF0, obj_label_at(SECT_RDATA, elf_tab[ELF_VERSION]));     // DT_VERSYM
+        elf_dyn_address(0x6FFFFFFE, obj_label_at(SECT_RDATA, elf_tab[ELF_NEED]));        // DT_VERNEED
+        elf_dyn_entry(0x6FFFFFFF, elf_dyn_need_libs());                                   // DT_VERNEEDNUM
+    }
     elf_dyn_str_label = obj_label_at(SECT_RDATA, 0);
     elf_dyn_address(5, elf_dyn_str_label);
     elf_dyn_address(6, obj_label_at(SECT_RDATA, elf_tab[ELF_DYNSYM]));
@@ -182,6 +309,12 @@ elf_dyn_dynamic :: (path: *u8, init: s64) {
     elf_dyn_entry(30, flags);                       // DT_FLAGS
     elf_dyn_entry(0, 0);
     elf_tab[ELF_DYNAMIC + 1] = obj_data.used;
+}
+
+// How many libraries .gnu.version_r has.
+elf_dyn_need_libs :: () -> s64 {
+    if (cast(*u32) *obj_rdata.base[elf_tab[ELF_NEED] + 12]).* > 0 { return 2; }
+    return 1;
 }
 
 // An entry of .dynamic: its tag and value.
@@ -253,14 +386,26 @@ elf_dyn_segment :: (kind: s64, flags: s64, sect: s64, k: s64) {
     elf_segment(kind, flags, elf_file[sect] + elf_tab[k], elf_at[sect] + elf_tab[k], size, size);
 }
 
+// The number of the section .dynstr.
+elf_dyn_str_section :: () -> s64 {
+    if elf_need_count > 0 { return ELF_DYNSYM_SECTION + 5; }
+    return ELF_DYNSYM_SECTION + 3;
+}
+
 // The section headers of the tables in .rodata.
 elf_dyn_sections :: () {
     elf_dyn_section(".dynsym", SECT_RDATA, ELF_DYNSYM);
-    elf_section_table(11, ELF_DYNSYM_SECTION + ELF_DYNSTR, 1, 24, 8);
+    elf_section_table(11, elf_dyn_str_section(), 1, 24, 8);
     elf_dyn_section(".rela.dyn", SECT_RDATA, ELF_RELA);
     elf_section_table(4, ELF_DYNSYM_SECTION, 0, 24, 8);
     elf_dyn_section(".hash", SECT_RDATA, ELF_HASH);
     elf_section_table(5, ELF_DYNSYM_SECTION, 0, 4, 8);
+    if elf_need_count > 0 {
+        elf_dyn_section(".gnu.version_r", SECT_RDATA, ELF_NEED);
+        elf_section_table(0x6FFFFFFE, elf_dyn_str_section(), elf_dyn_need_libs(), 0, 4);
+        elf_dyn_section(".gnu.version", SECT_RDATA, ELF_VERSION);
+        elf_section_table(0x6FFFFFFF, ELF_DYNSYM_SECTION, 0, 2, 2);
+    }
     elf_dyn_section(".dynstr", SECT_RDATA, ELF_DYNSTR);
     elf_section_table(3, 0, 0, 0, 1);
     if out_kind == OUT_EXE {

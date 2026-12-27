@@ -533,6 +533,8 @@ Constants: `RUNE_ERROR`, `RUNE_MAX`.
 | `to_upper` | Gives a string with its ASCII letters as capital letters. | `str.to_upper("abc")` |
 | `to_lower` | Gives a string with its ASCII letters as small letters. | `str.to_lower("ABC")` |
 | `copy` | Copies a string into new memory. | `str.copy("a")` |
+| `from_c` | Gives the text at a pointer from C, up to its 0, with no copy. | `str.from_c(p)` |
+| `to_c` | Copies a string into new memory, with a 0 after it for C. | `str.to_c("a")` |
 | `Builder` | A string made in parts. What it has so far is in `bytes`. | `b: str.Builder;` |
 | `append` | Adds a string to a builder. | `str.append(*b, "x")` |
 | `append_byte` | Adds a byte to a builder. | `str.append_byte(*b, #char "x")` |

@@ -56,7 +56,21 @@ When something is wrong with the library, `joyc` says it with an error from E100
 
 Some C types have another size on another system, such as `long`. So make one file for each system that you build for, and name them `<name>_windows.joy`, `<name>_linux.joy` and `<name>_macos.joy`: a build takes only the one for its target.
 
-`joy bind` knows the types of the C library's own headers, such as `stdint.h` and `stdio.h`. For other headers of a system, name their folders with `-I`. The headers of the Windows SDK also need `-D _MSC_VER=1940 -D _MSC_EXTENSIONS` and the `include` folder of Visual Studio.
+A library may have several headers. Give them all, and they become one module:
+
+```text
+> joy bind lua.h lauxlib.h lualib.h --lib lua.lib -o lua/lua.joy
+```
+
+`joy bind` knows the types of the C library's own headers, such as `stdint.h` and `stdio.h`. When a header needs others of the system, it reads those of this machine:
+
+| System | Where it looks |
+|---|---|
+| Windows | The folders of `INCLUDE`, which the command prompt of Visual Studio sets |
+| Linux | `/usr/local/include` and `/usr/include` |
+| macOS | The SDK of Xcode or of its command line tools |
+
+For another target than this machine, name the folders of its headers with `-I`. The headers of the Windows SDK then also need `-D _MSC_VER=1940 -D _MSC_EXTENSIONS`.
 
 ## What C becomes
 
@@ -72,10 +86,13 @@ Some C types have another size on another system, such as `long`. So make one fi
 | A struct with `_Alignas`, `__declspec(align(n))` or `aligned` | A struct with `#align n`, for use through a pointer |
 | `enum` | A name for its integer type, and a constant for each value |
 | `#define` with a constant value | A constant |
+| `#define` with another name of a procedure or type | The same procedure or type under that name |
 | `...` at the end of the parameters | `args: ..Any` |
 | A name that is a word of Joy, such as `in` | The name with `_` after it |
 
 - A text constant is a Joy string. To give one to a C procedure, write its `data`: `SDL_SetHint(sdl.SDL_HINT_APP_NAME.data, "My game")`. A text written in the call needs no `.data`.
+- `str.from_c(p)` of `std/str` gives the string at a `char *`, and `str.to_c(s)` a copy of a string with the zero byte that C needs at the end.
+- The locals of one procedure may use 4,096 bytes. Make a bigger struct with `new`: `device := new(ma.ma_device);`.
 - The header's own files are the header and what it includes from its folder. From other files, the output has only the types that are used.
 
 ## What is left out

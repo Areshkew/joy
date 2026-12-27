@@ -1,0 +1,113 @@
+// SQLite in a Joy program: SQL with callbacks, a procedure of the program that SQL calls,
+// prepared statements, and a database for each of several threads.
+
+c :: #import "sqlite";
+str :: #import "std/str";
+thread :: #import "std/thread";
+
+// Called for each row of a result.
+show_row :: (data: *u8, count: s32, values: **u8, names: **u8) -> s32 #c_abi {
+    rows := cast(*s64) data;
+    rows.* += 1;
+    for i in 0..<cast(s64) count { print("%=% ", str.from_c(names[i]), str.from_c(values[i])); }
+    print("\n");
+    return 0;
+}
+
+// The SQL function triple(x).
+triple :: (x: *c.sqlite3_context, count: s32, values: **c.sqlite3_value) #c_abi {
+    c.sqlite3_result_int64(x, 3 * c.sqlite3_value_int64(values[0]));
+}
+
+// An aggregate, longest(text): the length of the longest text.
+longest_step :: (x: *c.sqlite3_context, count: s32, values: **c.sqlite3_value) #c_abi {
+    n := cast(*s64) c.sqlite3_aggregate_context(x, 8);
+    size := cast(s64) c.sqlite3_value_bytes(values[0]);
+    if size > n.* { n.* = size; }
+}
+
+longest_end :: (x: *c.sqlite3_context) #c_abi {
+    n := cast(*s64) c.sqlite3_aggregate_context(x, 8);
+    c.sqlite3_result_int64(x, n.*);
+}
+
+// Runs SQL text and prints the rows and an error.
+run :: (db: *c.sqlite3, sql: string) {
+    rows := 0;
+    message: *u8;
+    code := c.sqlite3_exec(db, sql.data, show_row, cast(*u8) *rows, *message);
+    if code != c.SQLITE_OK { print("error %: %\n", code, str.from_c(message)); }
+    c.sqlite3_free(message);
+    if rows > 0 { print("% rows\n", rows); }
+}
+
+open :: () -> *c.sqlite3 {
+    db: *c.sqlite3;
+    assert(c.sqlite3_open(":memory:", *db) == c.SQLITE_OK, "the database opens");
+    return db;
+}
+
+// The first column of the only row of a query.
+number :: (db: *c.sqlite3, sql: string) -> s64 {
+    statement: *c.sqlite3_stmt;
+    assert(c.sqlite3_prepare_v2(db, sql.data, cast(s32) sql.count, *statement, null) == c.SQLITE_OK, "the SQL is right");
+    defer c.sqlite3_finalize(statement);
+    if c.sqlite3_step(statement) != c.SQLITE_ROW { return -1; }
+    return c.sqlite3_column_int64(statement, 0);
+}
+
+// Fills a table with n rows and gives the sum of what an index finds.
+fill :: (db: *c.sqlite3, n: s64) -> s64 {
+    run(db, "create table t(k integer primary key, name text, x real); create index i on t(name); begin");
+    statement: *c.sqlite3_stmt;
+    sql := "insert into t values(?, ?, ?)";
+    assert(c.sqlite3_prepare_v2(db, sql.data, cast(s32) sql.count, *statement, null) == c.SQLITE_OK, "insert is right");
+    for i in 0..<n {
+        name: [16]u8;
+        c.sqlite3_snprintf(16, *name[0], "n%05d", cast(s32) (i * 7919 % n));
+        c.sqlite3_bind_int64(statement, 1, i);
+        c.sqlite3_bind_text(statement, 2, *name[0], -1, null);
+        c.sqlite3_bind_double(statement, 3, cast(f64) i / 4.0);
+        assert(c.sqlite3_step(statement) == c.SQLITE_DONE, "a row goes in");
+        c.sqlite3_reset(statement);
+    }
+    c.sqlite3_finalize(statement);
+    run(db, "commit");
+    return number(db, "select sum(k) from t where name >= 'n00100' and name < 'n00200'");
+}
+
+Job :: struct { size: s64; sum: s64; }
+work :: (j: *Job) {
+    db := open();
+    j.sum = fill(db, j.size);
+    c.sqlite3_close(db);
+}
+
+main :: () -> s64 {
+    print("version %\n", str.from_c(c.sqlite3_libversion()));
+    db := open();
+    defer c.sqlite3_close(db);
+    run(db, "create table fruit(name text, price real); insert into fruit values('apple', 1.25), ('cherry', 9.5), ('fig', null)");
+    run(db, "select name, price from fruit where price is not null order by price desc");
+    run(db, "select nothing from fruit");
+    utf8 := cast(s32) c.SQLITE_UTF8;
+    c.sqlite3_create_function(db, "triple", 1, utf8, null, triple, null, null);
+    c.sqlite3_create_function(db, "longest", 1, utf8, null, null, longest_step, longest_end);
+    run(db, "select triple(14) as t, longest(name) as n, group_concat(upper(name), '-') as all_names from fruit");
+    text := c.sqlite3_mprintf("%q has %d of %s, %.3f, %lld", "it's".data, 7, "them".data, 2.5, 1 << 40);
+    print("%\n", str.from_c(text));
+    c.sqlite3_free(text);
+    print("sum %\n", fill(db, 20000));
+    run(db, "pragma integrity_check");
+    jobs: [4]Job;
+    threads: [4]*thread.Thread;
+    for *j, i in jobs {
+        j.size = 1000 * (i + 1);
+        t, ok := thread.start(work, j);
+        assert(ok, "a thread starts");
+        threads[i] = t;
+    }
+    for t in threads { thread.join(t); }
+    for j in jobs { print("% rows in a thread: %\n", j.size, j.sum); }
+    return 0;
+}

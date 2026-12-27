@@ -46,6 +46,19 @@ LOG("x");
 #define GNU_REST(first, rest...) first(rest)
 int GNU_REST(rest_of, int a, int b);
 
+// A macro that is another name of a procedure or type.
+#define WIDTH 8
+#define SIZED(name) JOIN2(name, WIDTH)
+int convert_8(int a, const char *text);
+#define convert SIZED(convert_)
+typedef struct Buffer { char *data; int count; } buffer_8;
+#define buffer SIZED(buffer_)
+int take(buffer *b);
+#define in_buffer buffer
+#if L'a' == 97 && u'\n' == 10
+int wide_characters(void);
+#endif
+
 #define LIST(X) X(APPLE, 1) \
     X(PEAR, 2) \
     X(PLUM, 4)

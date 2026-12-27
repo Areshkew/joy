@@ -1,0 +1,104 @@
+// miniaudio in a Joy program: a device with no sound card, which calls the program from a thread of
+// its own, and a WAV file in memory.
+
+c :: #import "miniaudio";
+str :: #import "std/str";
+atomic :: #import "std/atomic";
+time :: #import "std/time";
+math :: #import "std/math";
+
+State :: struct {
+    wave: c.ma_waveform;
+    frames: s64;        // that the device asked for
+    loudest: f32;
+}
+
+// Called on the thread of the device.
+on_data :: (device: *c.ma_device, output: *u8, input: *u8, frames: c.ma_uint32) #c_abi {
+    s := cast(*State) device.pUserData;
+    c.ma_waveform_read_pcm_frames(*s.wave, output, cast(u64) frames, null);
+    samples := cast(*f32) output;
+    for i in 0..<2 * cast(s64) frames {
+        if samples[i] > s.loudest { s.loudest = samples[i]; }
+    }
+    atomic.add(*s.frames, cast(s64) frames);
+}
+
+play :: () {
+    s: State;
+    w := c.ma_waveform_config_init(c.ma_format_f32, 2, 48000, c.ma_waveform_type_sine, 0.25, 440);
+    assert(c.ma_waveform_init(*w, *s.wave) == c.MA_SUCCESS, "the wave starts");
+    backend: c.ma_backend = c.ma_backend_null;
+    x := new(c.ma_context);
+    assert(c.ma_context_init(*backend, 1, null, x) == c.MA_SUCCESS, "the context starts");
+    config := c.ma_device_config_init(c.ma_device_type_playback);
+    config.playback.format = c.ma_format_f32;
+    config.playback.channels = 2;
+    config.sampleRate = 48000;
+    config.dataCallback = on_data;
+    config.pUserData = cast(*u8) *s;
+    device := new(c.ma_device);
+    assert(c.ma_device_init(x, *config, device) == c.MA_SUCCESS, "the device starts");
+    print("device: %, % Hz, % channels\n", str.from_c(*device.playback.name[0]), device.sampleRate, device.playback.channels);
+    c.ma_device_start(device);
+    waited := 0;
+    while atomic.load(*s.frames) < 9600 && waited < 5000 {
+        time.sleep_ms(10);
+        waited += 10;
+    }
+    c.ma_device_uninit(device);
+    c.ma_context_uninit(x);
+    free(cast(*u8) device);
+    free(cast(*u8) x);
+    print("it asked for 0.2 s: %, loudest %\n", s.frames >= 9600, math.round(cast(f64) s.loudest * 100) / 100);
+}
+
+// A file in memory, for the encoder.
+File :: struct {
+    bytes: [..]u8;
+    place: s64;
+}
+
+on_write :: (encoder: *c.ma_encoder, data: *u8, size: u64, written: *u64) -> c.ma_result #c_abi {
+    f := cast(*File) encoder.pUserData;
+    for b in []u8{data, cast(s64) size} {
+        if f.place < f.bytes.count { f.bytes[f.place] = b; } else { array_add(*f.bytes, b); }
+        f.place += 1;
+    }
+    written.* = size;
+    return c.MA_SUCCESS;
+}
+
+on_seek :: (encoder: *c.ma_encoder, offset: c.ma_int64, origin: c.ma_seek_origin) -> c.ma_result #c_abi {
+    f := cast(*File) encoder.pUserData;
+    if origin == c.ma_seek_origin_start { f.place = offset; }
+    if origin == c.ma_seek_origin_current { f.place += offset; }
+    if origin == c.ma_seek_origin_end { f.place = f.bytes.count + offset; }
+    return c.MA_SUCCESS;
+}
+
+main :: () -> s64 {
+    print("version %\n", str.from_c(c.ma_version_string()));
+    play();
+    f: File;
+    encoder: c.ma_encoder;
+    config := c.ma_encoder_config_init(c.ma_encoding_format_wav, c.ma_format_s16, 1, 8000);
+    assert(c.ma_encoder_init(on_write, on_seek, cast(*u8) *f, *config, *encoder) == c.MA_SUCCESS, "the encoder starts");
+    samples: [..]s16;
+    for i in 0..<1000 { array_add(*samples, cast(s16) (i * 30 - 15000)); }
+    c.ma_encoder_write_pcm_frames(*encoder, cast(*u8) samples.data, 1000, null);
+    c.ma_encoder_uninit(*encoder);
+    print("WAV: % bytes, %\n", f.bytes.count, string{f.bytes.data, 4});
+    decoder: c.ma_decoder;
+    wanted := c.ma_decoder_config_init(c.ma_format_s16, 1, 8000);
+    assert(c.ma_decoder_init_memory(f.bytes.data, cast(u64) f.bytes.count, *wanted, *decoder) == c.MA_SUCCESS, "the decoder starts");
+    back: [1100]s16;
+    n: c.ma_uint64;
+    c.ma_decoder_read_pcm_frames(*decoder, cast(*u8) *back[0], 1100, *n);
+    same := 0;
+    for i in 0..<1000 { if back[i] == samples[i] { same += 1; } }
+    print("back: % frames, % the same\n", n, same);
+    print("no file: %\n", str.from_c(c.ma_result_description(c.ma_decoder_init_memory("text".data, 4, *wanted, *decoder))));
+    c.ma_decoder_uninit(*decoder);
+    return 0;
+}

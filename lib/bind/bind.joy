@@ -1,13 +1,14 @@
 // bind: makes Joy declarations from a C header (docs/c-headers.md). joy.exe
 // runs it in its interpreter for this command:
 //
-//     joy bind <header.h> [-o <file.joy>] [--lib <name>] [-I <folder>]
+//     joy bind <header.h> ... [-o <file.joy>] [--lib <name>] [-I <folder>]
 //             [-D <name>[=<value>]] [--target <target>]
 //
-// The steps: c_pre and c_direct run the preprocessor of C over the header
-// and what it includes, c_parse reads the declarations, and write puts
+// The steps: c_pre and c_direct run the preprocessor of C over the headers
+// and what they include, c_parse reads the declarations, and write puts
 // them in the output. bind needs no C compiler: c_known has the parts of
-// the C library's headers that other headers use.
+// the C library's headers that other headers use. When that is not enough, the
+// headers of this system are read.
 
 os :: #import "std/os";
 str :: #import "std/str";
@@ -21,7 +22,7 @@ MARK :: "// Made by joy bind from ";
 
 main :: () -> s64 {
     words := os.args();
-    header := "";
+    headers: [..]string;
     output := "";
     library := "";
     target := "";
@@ -46,13 +47,12 @@ main :: () -> s64 {
             else if str.equal(w, "-D") { add_define(*defines, value); }
             else { return usage(); }
         } else {
-            if header.count > 0 { return usage(); }
-            header = w;
+            array_add(*headers, w);
         }
         i += 1;
     }
-    if header.count == 0 || !set_target(target, *defines) { return usage(); }
-    stem := os.base_name(header);
+    if headers.count == 0 || !set_target(target, *defines) { return usage(); }
+    stem := os.base_name(headers[0]);
     if str.find_last(stem, ".") > 0 { stem = stem[0..<str.find_last(stem, ".")]; }
     if output.count == 0 { output = fmt.sprint("%.joy", stem); }
     if library.count == 0 { library = stem; }
@@ -64,16 +64,25 @@ main :: () -> s64 {
 
     lex_init();
     types_init();
-    if !preprocess(header, str.to_string(*defines)) {
-        fmt.eprint("joy bind: error: cannot read %\n", header);
-        return EXIT_USAGE;
+    for h in headers {
+        if open_file(h) < 0 {
+            fmt.eprint("joy bind: error: cannot read %\n", h);
+            return EXIT_USAGE;
+        }
+    }
+    preprocess(str.to_string(*defines));
+    if missing.count > 0 && add_system_folders() {
+        if str.equal(target_name, "windows-x64") { str.append(*defines, "#ifndef _MSC_VER\n#define _MSC_VER 1940\n#define _MSC_EXTENSIONS 1\n#endif\n"); }
+        start_again();
+        for h in headers { open_file(h); }
+        preprocess(str.to_string(*defines));
     }
     if stop_text.count > 0 {
         fmt.eprint("%\n", stop_text);
         return EXIT_HEADER;
     }
     parse_all();
-    text := write_all(os.base_name(header), library);
+    text := write_all(names_of(headers), library);
     if !os.write_file(output, text) {
         fmt.eprint("joy bind: error: cannot write %\n", output);
         return EXIT_USAGE;
@@ -82,8 +91,15 @@ main :: () -> s64 {
     return 0;
 }
 
+// The names of the headers, with no folder and ", " between them.
+names_of :: (headers: []string) -> string {
+    list: [..]string;
+    for h in headers { array_add(*list, os.base_name(h)); }
+    return str.join(list, ", ");
+}
+
 usage :: () -> s64 {
-    fmt.eprint("usage: joy bind <header.h> [-o <file.joy>] [--lib <name>] [-I <folder>] [-D <name>[=<value>]] [--target <target>]\n");
+    fmt.eprint("usage: joy bind <header.h> ... [-o <file.joy>] [--lib <name>] [-I <folder>] [-D <name>[=<value>]] [--target <target>]\n");
     return EXIT_USAGE;
 }
 
@@ -99,16 +115,46 @@ add_define :: (b: *str.Builder, text: string) {
 
 target_name: string;
 
+// The target for programs of this machine.
+own_target :: () -> string {
+    #if TARGET_OS == .LINUX && TARGET_ARCH == .X64 { return "linux-x64"; }
+    #if TARGET_OS == .LINUX && TARGET_ARCH == .ARM64 { return "linux-arm64"; }
+    #if TARGET_OS == .MACOS { return "macos-arm64"; }
+    return "windows-x64";
+}
+
+// Adds the folders of this system's C headers after those of -I. False when there are
+// none, or when the target is another system.
+add_system_folders :: () -> bool {
+    if !str.equal(target_name, own_target()) { return false; }
+    before := folders.count;
+    list: [..]string;
+    #if TARGET_OS == .WINDOWS {
+        // The command prompt of Visual Studio sets it.
+        value, _ := os.get_env("INCLUDE");
+        for f in str.split(value, ";") { array_add(*list, f); }
+    }
+    #if TARGET_OS == .LINUX {
+        array_add(*list, "/usr/local/include");
+        #if TARGET_ARCH == .X64 { array_add(*list, "/usr/include/x86_64-linux-gnu"); }
+        #if TARGET_ARCH == .ARM64 { array_add(*list, "/usr/include/aarch64-linux-gnu"); }
+        array_add(*list, "/usr/include");
+    }
+    #if TARGET_OS == .MACOS {
+        array_add(*list, "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include");
+        array_add(*list, "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include");
+    }
+    for f in list {
+        if f.count > 0 && os.is_directory(f) { array_add(*folders, f); }
+    }
+    return folders.count > before;
+}
+
 // Sets the sizes of the target's types and adds the macros that its C
 // compilers define. False for a target that has no C libraries.
 set_target :: (name: string, b: *str.Builder) -> bool {
     target_name = name;
-    if name.count == 0 {
-        target_name = "windows-x64";
-        #if TARGET_OS == .LINUX && TARGET_ARCH == .X64 { target_name = "linux-x64"; }
-        #if TARGET_OS == .LINUX && TARGET_ARCH == .ARM64 { target_name = "linux-arm64"; }
-        #if TARGET_OS == .MACOS { target_name = "macos-arm64"; }
-    }
+    if name.count == 0 { target_name = own_target(); }
     str.append(b, "#define __STDC__ 1\n#define __STDC_VERSION__ 201112L\n#define __STDC_HOSTED__ 1\n#define __CHAR_BIT__ 8\n");
     str.append(b, "#define __ORDER_LITTLE_ENDIAN__ 1234\n#define __ORDER_BIG_ENDIAN__ 4321\n#define __BYTE_ORDER__ 1234\n#define __SIZEOF_POINTER__ 8\n");
     if str.equal(target_name, "windows-x64") {

@@ -1,0 +1,146 @@
+// libuv in a Joy program: timers, work on its threads, a message from a thread of the program, and
+// an echo server with its client.
+
+c :: #import "libuv";
+str :: #import "std/str";
+thread :: #import "std/thread";
+time :: #import "std/time";
+
+// C names the structs of addresses with a tag, and the header of Windows gives them other names.
+#if TARGET_OS == .WINDOWS {
+    Address :: c.SOCKADDR_IN;
+    AnyAddress :: c.SOCKADDR;
+} else {
+    Address :: c.sockaddr_in;
+    AnyAddress :: c.sockaddr;
+}
+
+loop: *c.uv_loop_t;
+
+good :: (code: s32, what: string) {
+    if code < 0 { print("%: %\n", what, str.from_c(c.uv_strerror(code))); }
+}
+
+on_timer :: (t: *c.uv_timer_t) #c_abi {
+    left := cast(*s64) t.data;
+    print("timer, % left\n", left.*);
+    left.* -= 1;
+    if left.* < 0 { c.uv_close(cast(*c.uv_handle_t) t, null); }
+}
+
+Job :: struct {
+    request: c.uv_work_t;
+    n: s64;
+    sum: s64;
+}
+
+// On a thread of libuv.
+work :: (r: *c.uv_work_t) #c_abi {
+    j := cast(*Job) r;
+    for i in 1..j.n { j.sum += i; }
+}
+
+done: s64;
+
+work_done :: (r: *c.uv_work_t, status: s32) #c_abi {
+    done += (cast(*Job) r).sum;
+}
+
+messages: s64;
+
+on_message :: (a: *c.uv_async_t) #c_abi {
+    messages += 1;
+    c.uv_close(cast(*c.uv_handle_t) a, null);
+}
+
+send_later :: (a: *c.uv_async_t) {
+    time.sleep_ms(5);
+    c.uv_async_send(a);
+}
+
+// The echo server and its client.
+
+server: c.uv_tcp_t;
+peer: c.uv_tcp_t;           // the server's side of the connection
+client: c.uv_tcp_t;
+connection: c.uv_connect_t;
+received: str.Builder;
+
+get_room :: (h: *c.uv_handle_t, wanted: u64, b: *c.uv_buf_t) #c_abi {
+    b.* = c.uv_buf_init(alloc(cast(s64) wanted), cast(u32) wanted);
+}
+
+written :: (r: *c.uv_write_t, status: s32) #c_abi {
+    free(r.data);
+    free(cast(*u8) r);
+}
+
+// Sends size bytes at data, which it frees at the end.
+send :: (to: *c.uv_tcp_t, data: *u8, size: s64) {
+    r := new(c.uv_write_t);
+    r.data = data;
+    b := c.uv_buf_init(data, cast(u32) size);
+    good(c.uv_write(r, cast(*c.uv_stream_t) to, *b, 1, written), "write");
+}
+
+on_peer_data :: (s: *c.uv_stream_t, n: s64, b: *c.uv_buf_t) #c_abi {
+    if n > 0 { send(*peer, b.base, n); return; }
+    free(b.base);
+    c.uv_close(cast(*c.uv_handle_t) s, null);
+    c.uv_close(cast(*c.uv_handle_t) *server, null);
+}
+
+on_client_data :: (s: *c.uv_stream_t, n: s64, b: *c.uv_buf_t) #c_abi {
+    if n > 0 { str.append(*received, string{b.base, n}); }
+    free(b.base);
+    if received.bytes.count == 11 || n < 0 { c.uv_close(cast(*c.uv_handle_t) s, null); }
+}
+
+on_connection :: (s: *c.uv_stream_t, status: s32) #c_abi {
+    good(c.uv_tcp_init(loop, *peer), "init");
+    good(c.uv_accept(s, cast(*c.uv_stream_t) *peer), "accept");
+    good(c.uv_read_start(cast(*c.uv_stream_t) *peer, get_room, on_peer_data), "read");
+}
+
+on_connected :: (r: *c.uv_connect_t, status: s32) #c_abi {
+    good(status, "connect");
+    good(c.uv_read_start(cast(*c.uv_stream_t) *client, get_room, on_client_data), "read");
+    text := str.copy("hello libuv");
+    send(*client, text.data, text.count);
+}
+
+serve :: () {
+    a: Address;
+    good(c.uv_ip4_addr("127.0.0.1", 0, *a), "address");
+    good(c.uv_tcp_init(loop, *server), "init");
+    good(c.uv_tcp_bind(*server, cast(*AnyAddress) *a, 0), "bind");
+    good(c.uv_listen(cast(*c.uv_stream_t) *server, 5, on_connection), "listen");
+    size := cast(s32) size_of(Address);
+    good(c.uv_tcp_getsockname(*server, cast(*AnyAddress) *a, *size), "name");
+    good(c.uv_tcp_init(loop, *client), "init");
+    good(c.uv_tcp_connect(*connection, *client, cast(*AnyAddress) *a, on_connected), "connect");
+}
+
+main :: () -> s64 {
+    print("version %\n", str.from_c(c.uv_version_string()));
+    loop = c.uv_default_loop();
+    t: c.uv_timer_t;
+    left := 2;
+    t.data = cast(*u8) *left;
+    c.uv_timer_init(loop, *t);
+    c.uv_timer_start(*t, on_timer, 5, 5);
+    jobs: [10]Job;
+    for i in 0..<10 {
+        jobs[i].n = i * 1000;
+        good(c.uv_queue_work(loop, *jobs[i].request, work, work_done), "work");
+    }
+    a: c.uv_async_t;
+    c.uv_async_init(loop, *a, on_message);
+    sender, _ := thread.start(send_later, *a);
+    serve();
+    print("run: %\n", c.uv_run(loop, c.UV_RUN_DEFAULT));
+    thread.join(sender);
+    print("jobs % messages % echo %\n", done, messages, str.to_string(*received));
+    print("close: %\n", c.uv_loop_close(loop));
+    return 0;
+}
