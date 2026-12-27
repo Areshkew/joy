@@ -151,7 +151,7 @@ Utilities for hashing with FNV-1a, CRC-32, Adler-32, SHA-256, SHA-512 and SHA-1.
 
 ## http
 
-The web, as a client and as a server, with HTTP/1.1. The body of a request or an answer is in memory at once. A client can also use `https`, with the certificates that the system trusts (see `tls`). A server speaks only `http`: put one that knows TLS, such as nginx or Caddy, in front of it. WASI has no network, so there only the procedures for URLs, forms and headers are of use.
+The web, as a client and as a server, with HTTP/1.1. The body of a request or an answer is in memory at once. A client can also use `https`, with the certificates that the system trusts (see `tls`), and a server after a call of `use_https`. WASI has no network, so there only the procedures for URLs, forms and headers are of use.
 
 ```
 r, error := http.get("http://example.com/");
@@ -176,6 +176,13 @@ main :: () -> s64 {
 }
 ```
 
+For `https` the server needs a certificate and its key, two files that for example Let's Encrypt makes. A certificate is good for some weeks. When there is a new one, call `use_https` again: the server does not have to stop for it.
+
+```
+error := http.use_https(*s, certificates, key);
+if error == .NONE { error = http.serve(*s, net.Address{port = 443}); }
+```
+
 Parameters:
 
 - `HEAD_MOST` (65,536): the bytes of the first line and the headers of a message. More is an error; a server answers it with 431.
@@ -198,6 +205,7 @@ Parameters:
 | `add_header` | Adds one more header with a name. | `http.add_header(*r.headers, "Set-Cookie", "a=1")` |
 | `Server` | Has the `handler`, the pointer `data` for it, and the limits: `timeout_ms`, `body_most`, `connections`. | `s.connections = 200;` |
 | `serve` | Answers requests to an address until `ask_stop` is called; gives an error. | `error := http.serve(*s, net.Address{port = 8080})` |
+| `use_https` | Makes a server speak `https` in place of `http`, with a certificate and its key as PEM text; gives an error. Call it before `serve`, and again for a new certificate. | `error := http.use_https(*s, certificates, key)` |
 | `ask_stop` | Ends `serve`. A handler can call it. | `http.ask_stop(*s)` |
 | `start_server` | Answers requests in other threads, and returns; gives an error. | `error := http.start_server(*s, a)` |
 | `stop_server` | Ends a server that `start_server` started, after the requests it works on. | `http.stop_server(*s)` |
@@ -653,7 +661,7 @@ A monotonic clock, the wall clock, and UTC dates.
 
 ## tls
 
-Connections that nobody on the way can read or change, with TLS 1.2 or 1.3, as a client. `http` and `websocket` use this module for `https` and `wss`. The server must have a certificate for its name from somebody that the system trusts.
+Connections that nobody on the way can read or change, with TLS 1.2 or 1.3. `http` and `websocket` use this module for `https` and `wss`. The server must have a certificate for its name from somebody that the system trusts.
 
 ```
 c, error := tls.connect("example.com", 443, 5000);
@@ -664,18 +672,42 @@ if error == .NONE {
 }
 ```
 
-The system does the work: SChannel on Windows, Network.framework on macOS, and OpenSSL 3 on Linux. On Linux, a program with a client of `tls`, `http` or `websocket` uses the C library. It looks for `libssl.so.3` at the first connect, and gives the error `NOT_SUPPORTED` when it is not there. On WASI every connect gives this error, and on macOS with `joy run`: build the program there. A certificate that was revoked before its end is not found out.
+A server loads its certificate and key once, and makes a TLS connection of each one that comes:
+
+```
+identity, error := tls.load_identity(certificates, key);
+socket, from, problem := net.accept(listener);
+c, failed := tls.accept(identity, socket, 5000);
+if failed == .NONE {
+    tls.send(c, "Hello!");
+    tls.finish(c, 1000);
+    tls.close(c);
+}
+```
+
+`accept` waits for the client, so call it in the thread that has the connection, not in the one that takes them all.
+
+The system does the work: SChannel on Windows, OpenSSL 3 on Linux, and on macOS Network.framework for a client and LibreSSL for a server. TLS 1.3 needs Windows 11 or Windows Server 2022. A server has one certificate for all names, and does not ask clients for theirs.
+
+- On Linux, a program with a client of `tls`, `http` or `websocket`, or with a server that has TLS, uses the C library. It looks for `libssl.so.3` at the first use, and gives the error `NOT_SUPPORTED` when it is not there.
+- On WASI every call gives this error, and on macOS a client with `joy run`: build the program there.
+- On Windows the system keeps the key of a server in a file of the user until `free_identity`. When a program ends without it, the next `load_identity` of the same user deletes the file. The certificates between the own one and the root go to the store "Intermediate Certification Authorities" of the user, and stay there.
+- A client does not find out that a certificate was revoked before its end.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
 | `connect` | Connects to a server by its name, with a time limit in milliseconds; gives a connection and an error. The last argument can have own certificates to trust, as PEM text, in place of those of the system. | `c, error := tls.connect("localhost", 8443, 5000, roots)` |
-| `receive` | Receives bytes; gives how many and an error. 0 and no error is the end. An end that the server did not announce is `RESET`. | `n, error := tls.receive(c, buffer)` |
+| `load_identity` | Reads what a server shows its clients, as PEM text: its certificate, then those between it and the root, and the key, which has no password. Gives an identity and an error. | `i, error := tls.load_identity(certificates, key)` |
+| `free_identity` | Frees an identity. Connections that have it can go on. | `tls.free_identity(i)` |
+| `accept` | Makes a TLS connection of one that `net.accept` gave, with a time limit in milliseconds; gives a connection and an error. The socket belongs to it then, and is closed after an error. | `c, error := tls.accept(i, socket, 5000)` |
+| `receive` | Receives bytes; gives how many and an error. 0 and no error is the end. An end that the other end did not announce is `RESET`. | `n, error := tls.receive(c, buffer)` |
 | `send` | Sends all of a string. | `error := tls.send(c, "hello")` |
 | `wait` | Waits until there is something to receive, at most some milliseconds; gives a bool. | `if tls.wait(c, 100) { }` |
-| `finish` | Tells the server that nothing more is sent, and waits until it has all bytes, at most some milliseconds; gives an error. | `error := tls.finish(c, 1000)` |
-| `close` | Closes a connection and frees it. The server can miss the last bytes without a `finish` before. | `tls.close(c)` |
+| `finish` | Tells the other end that nothing more is sent, and waits until it has all bytes, at most some milliseconds; gives an error. | `error := tls.finish(c, 1000)` |
+| `close` | Closes a connection and frees it. The other end can miss the last bytes without a `finish` before. | `tls.close(c)` |
 | `Connection` | A connection. `socket` has its time limits, as in `net`. | `c.socket.timeout_ms = 5000;` |
-| `Error` | Why a call failed: the errors of `net`, and `UNTRUSTED`, `EXPIRED`, `WRONG_NAME` and `BAD_TLS`. | `if error == .EXPIRED { }` |
+| `Error` | Why a call failed: the errors of `net`, and `UNTRUSTED`, `EXPIRED`, `WRONG_NAME`, `BAD_TLS` and `BAD_CERTIFICATE`. | `if error == .EXPIRED { }` |
+| `Identity` | The certificates and the key of a server. | `i: *tls.Identity;` |
 | `error_text` | Gives an error as text for people. | `tls.error_text(error)` |
 
 ## websocket

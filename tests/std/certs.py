@@ -1,5 +1,6 @@
 """Certificates for the tests of std/tls, made new for each run: with keys on the
-curve P-256, signed with ECDSA and SHA-256 (RFC 5280, RFC 5480, RFC 5915). Python has
+curve P-256, or of RSA for a server, signed with ECDSA and SHA-256 (RFC 5280, RFC 5480, RFC 5915,
+RFC 8017). Python has
 nothing for this, and a file with certificates would not stay valid. The keys come from
 a random number generator that is not for secrets, so they are for tests only."""
 
@@ -99,16 +100,38 @@ SERVER = "1.3.6.1.5.5.7.3.1"
 CLIENT = "1.3.6.1.5.5.7.3.2"
 
 
+def prime():
+    """A prime number of 1024 bits, the first two set."""
+    r = random.SystemRandom()
+    small = [n for n in range(3, 2000, 2) if all(n % k for k in range(3, int(n**0.5) + 1, 2))]
+    while True:
+        n = r.getrandbits(1024) | 3 << 1022 | 1
+        if n % 65537 != 1 and all(n % k for k in small) and all(
+                pow(a, n >> 1, n) in (1, n - 1) for a in (2, 3, 5, 7, 11, 13, 17, 19)):
+            return n
+
+
 class Certificate:
     """A key and its certificate, signed by issuer, or by itself for None. names are the
-    names and addresses of a server; days says from and to when it is valid, from now."""
+    names and addresses of a server; days says from and to when it is valid, from now. The key
+    is there as key, and as key8 in the form PKCS #8."""
 
-    def __init__(self, subject, issuer=None, names=(), ca=False, days=(-1, 90), usage=SERVER):
+    def __init__(self, subject, issuer=None, names=(), ca=False, days=(-1, 90), usage=SERVER, rsa=False):
         r = random.SystemRandom()
         self.subject = subject
         self.secret = r.randrange(1, N)
         x, y = times(self.secret, G)
         self.point = b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+        kind, public = CURVE, self.point
+        secret = seq(integer(1), der(4, self.secret.to_bytes(32, "big")),
+                     der(0xA0, oid("1.2.840.10045.3.1.7")), der(0xA1, bits(self.point)))
+        if rsa:
+            p, q = prime(), prime()
+            d = pow(65537, -1, (p - 1) * (q - 1))
+            kind, public = seq(oid("1.2.840.113549.1.1.1"), der(5)), seq(integer(p * q), integer(65537))
+            secret = seq(*map(integer, (0, p * q, 65537, d, p, q, d % (p - 1), d % (q - 1), pow(q, -1, p))))
+        self.key = pem("RSA PRIVATE KEY" if rsa else "EC PRIVATE KEY", secret)
+        self.key8 = pem("PRIVATE KEY", seq(integer(0), kind, der(4, secret)))
         self.id = hashlib.sha1(self.point).digest()
         by = issuer or self
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -122,12 +145,9 @@ class Certificate:
             extensions.append(extension("2.5.29.17", False, seq(*(self.san(n) for n in names))))
         body = seq(der(0xA0, integer(2)), integer(r.randrange(1 << 64, 1 << 120)), ECDSA, name(by.subject),
                    seq(*(moment(now + datetime.timedelta(days=d)) for d in days)), name(subject),
-                   seq(CURVE, bits(self.point)), der(0xA3, seq(*extensions)))
+                   seq(kind, bits(public)), der(0xA3, seq(*extensions)))
         self.der = seq(body, ECDSA, bits(by.sign(body)))
         self.pem = pem("CERTIFICATE", self.der)
-        self.key = pem("EC PRIVATE KEY", seq(
-            integer(1), der(4, self.secret.to_bytes(32, "big")), der(0xA0, oid("1.2.840.10045.3.1.7")),
-            der(0xA1, bits(self.point))))
 
     @staticmethod
     def san(text):

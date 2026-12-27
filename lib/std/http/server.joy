@@ -22,7 +22,8 @@ Server :: struct {
     keeper: *thread.Thread;
     workers: [..]*Worker;           // of the keeper alone
     enough: s64;                    // so many threads that no handler holds up
-    m: thread.Mutex;                // for the next three
+    m: thread.Mutex;                // for the next four
+    secure: SecureServer;           // of use_https
     peers: []*Peer;                 // the first peer_count are there
     unused: *Peer;                  // the first one without a connection
     full: bool;                     // the listener waits until a connection ends
@@ -94,6 +95,8 @@ Worker :: struct {
     spare: bool;            // it ends when there is no work for a while
     out: Bytes;
     buffer: *u8;            // of STREAM_FIRST bytes, for the next connection, or null
+    room: *u8;              // of std/tls, in the same way
+    sealed: Bytes;          // a part of an answer after it was encrypted
     date_end: s64;          // until when date_text is right, in the time of time.monotonic_ns
     date_text: [29]u8;
 }
@@ -124,6 +127,7 @@ WAITS :: 2;         // the poller has it
 
 // What comes next in a connection.
 PeerStep :: enum u8 {
+    SHAKE;      // the handshake of https
     HEAD;       // a request
     BODY;       // the rest of its body
     SEND;       // the rest of the answer goes
@@ -186,6 +190,9 @@ end_server :: (s: *Server) {
         release(cast(*u8) p);
     }
     release(cast(*u8) s.peers.data);
+    if s.secure.identity != null { s.secure.free(s.secure.identity); }
+    none: SecureServer;
+    s.secure = none;
     array_free(*s.workers);
     net.close_poller(*s.poller);
     net.close(s.listener);
@@ -236,7 +243,9 @@ free_worker :: (w: *Worker) {
 
 free_buffers :: (w: *Worker) {
     bytes_free(*w.out);
+    bytes_free(*w.sealed);
     release(w.buffer);
+    release(w.room);
 }
 
 // Ends the connections that have taken too long, and when others wait for a place also those
@@ -255,7 +264,7 @@ end_old_peers :: (w: *Worker, now: s64) {
         if !atomic.compare_swap(*p.state, state, state - WAITS) { continue; }
         // A request that no thread has seen yet: its event comes again.
         if idle && has_come(p.stream.own) && wait_peer(w, p, false) { continue; }
-        if idle || p.step == .SEND || p.step == .LINGER {
+        if idle || p.step == .SHAKE || p.step == .SEND || p.step == .LINGER {
             close_peer(s, p);
         } else {
             work_on(w, p, refuse(w, p, 408));
@@ -318,8 +327,17 @@ take_connections :: (w: *Worker) {
         p.step = .HEAD;
         p.begun = false;
         set_limit(s, p, time.monotonic_ns());
-        work_on(w, p, .READ);
+        if start_secure(s, p) { work_on(w, p, .READ); } else { close_peer(s, p); }
     }
+}
+
+// Makes p a connection with TLS, if that is what the server has. False when that fails.
+start_secure :: (s: *Server, p: *Peer) -> bool {
+    thread.lock(*s.m);
+    defer thread.unlock(*s.m);
+    if s.secure.identity == null { return true; }
+    p.step = .SHAKE;
+    return s.secure.start(s.secure.identity, *p.stream);
 }
 
 // A peer for one more connection, or null when there are too many.
@@ -367,10 +385,14 @@ close_peer :: (s: *Server, p: *Peer) {
 // to wait, or ends.
 work_on :: (w: *Worker, p: *Peer, first: Turn) {
     turn := first;
+    c := p.stream.secure.connection;
+    if c != null { w.room = w.server.secure.lend(c, w.room); }
     while turn == .GO_ON {
         if p.stream.buffer == null { lend_buffer(w, *p.stream); }
-        if p.step == .SEND {
-            turn = send_rest(p);
+        if p.step == .SHAKE {
+            turn = shake_hands(w.server, p);
+        } else if p.step == .SEND {
+            turn = send_rest(w.server, p);
         } else if p.step == .LINGER {
             turn = drop_rest(p);
         } else {
@@ -385,7 +407,8 @@ work_on :: (w: *Worker, p: *Peer, first: Turn) {
 // thread can have p before this one is done here.
 wait_peer :: (w: *Worker, p: *Peer, write: bool) -> bool {
     s := *p.stream;
-    if s.start == s.end && (p.step == .HEAD || p.step == .LINGER) { take_buffer(w, s); }
+    if s.start == s.end && p.step != .BODY && p.step != .SEND { take_buffer(w, s); }
+    if s.secure.connection != null && w.room == null { w.room = w.server.secure.take(s.secure.connection); }
     atomic.store(*p.idle, p.step == .HEAD && !p.begun, .RELAXED);
     number := (p.state / 4 + 1) & 0xFFFFFFFF;
     wait := number * 4;
@@ -418,6 +441,16 @@ take_buffer :: (w: *Worker, s: *Stream) {
     s.start = 0;
     s.end = 0;
     s.seen = -1;
+}
+
+// Goes on with the handshake of a connection with TLS.
+shake_hands :: (s: *Server, p: *Peer) -> Turn {
+    error := s.secure.shake(p.stream.secure.connection);
+    if error == .TIMED_OUT { return .READ; }
+    if error != .NONE { return .CLOSE; }
+    p.step = .HEAD;
+    set_limit(s, p, time.monotonic_ns());
+    return .GO_ON;
 }
 
 // Reads what has come of a request, and answers it when it is whole.
@@ -602,11 +635,12 @@ send_answer :: (w: *Worker, p: *Peer, r: *Response, only_head: bool, old: bool) 
         bytes_add(b, body);
         body = "";
     }
-    return send_out(p, string{b.data, b.count}, body);
+    if p.stream.secure.connection != null { return send_secure(w, p, string{b.data, b.count}, body); }
+    return send_out(w.server, p, string{b.data, b.count}, body);
 }
 
 // Sends head and then body. What does not go now is kept in p.
-send_out :: (p: *Peer, head: string, body: string) -> Turn {
+send_out :: (server: *Server, p: *Peer, head: string, body: string) -> Turn {
     s := *p.stream.own;
     n, error := net.send_now(s.*, head);
     first := head[n..<head.count];
@@ -626,7 +660,7 @@ send_out :: (p: *Peer, head: string, body: string) -> Turn {
         second = second[most..<second.count];
     }
     if error != .NONE { return .CLOSE; }
-    if first.count + second.count == 0 { return all_sent(p); }
+    if first.count + second.count == 0 { return all_sent(server, p); }
     p.step = .SEND;
     p.out.count = 0;
     p.out_start = 0;
@@ -635,24 +669,88 @@ send_out :: (p: *Peer, head: string, body: string) -> Turn {
     return .WRITE;
 }
 
+// Encrypts head and body, and sends them as send_out does.
+send_secure :: (w: *Worker, p: *Peer, head: string, body: string) -> Turn {
+    c := p.stream.secure.connection;
+    if w.sealed.data == null {
+        w.sealed.allocator = runtime_context.allocator;
+        bytes_room(*w.sealed, SEALED_ROOM);
+    }
+    p.out.count = 0;
+    p.out_start = 0;
+    left := head;
+    after := body;
+    while left.count > 0 {
+        n := w.server.secure.encrypt(c, left, *w.sealed);
+        if n == 0 || !send_sealed(p, string{w.sealed.data, w.sealed.count}) {
+            c.said_end = true;
+            return .CLOSE;
+        }
+        left = left[n..<left.count];
+        if left.count == 0 {
+            left = after;
+            after = "";
+        }
+    }
+    if p.out.count == 0 { return all_sent(w.server, p); }
+    // Nothing else can go before the rest, also not the end that TLS has.
+    c.said_end = true;
+    p.step = .SEND;
+    return .WRITE;
+}
+
+// Sends bytes after what p still has to send, and keeps in p what does not go now.
+send_sealed :: (p: *Peer, bytes: string) -> bool {
+    s := *p.stream.own;
+    waiting := string{*p.out.data[p.out_start], p.out.count - p.out_start};
+    n: s64;
+    error: net.Error;
+    if waiting.count > KEEP_MOST {
+        s.time_end = p.time_end;
+        error = net.send(s.*, waiting);
+        s.time_end = net.NO_WAIT;
+        n = waiting.count;
+    } else if waiting.count > 0 {
+        n, error = net.send_now(s.*, waiting);
+    }
+    if error != .NONE { return false; }
+    p.out_start += n;
+    n = 0;
+    if p.out_start == p.out.count {
+        p.out.count = 0;
+        p.out_start = 0;
+        n, error = net.send_now(s.*, bytes);
+    }
+    bytes_add(*p.out, bytes[n..<bytes.count]);
+    return error == .NONE;
+}
+
 // Sends more of an answer that did not go at once.
-send_rest :: (p: *Peer) -> Turn {
+send_rest :: (s: *Server, p: *Peer) -> Turn {
     n, error := net.send_now(p.stream.own, string{*p.out.data[p.out_start], p.out.count - p.out_start});
     if error != .NONE { return .CLOSE; }
     p.out_start += n;
     if p.out_start < p.out.count { return .WRITE; }
     bytes_free(*p.out);
-    return all_sent(p);
+    p.out.count = 0;
+    if p.stream.secure.connection != null { p.stream.secure.connection.said_end = false; }
+    return all_sent(s, p);
 }
 
 // After an answer: the next request, or the end. With a close right away the system could
 // throw away the last bytes that were sent, so the other end closes first.
-all_sent :: (p: *Peer) -> Turn {
+all_sent :: (s: *Server, p: *Peer) -> Turn {
     p.begun = false;
     p.step = .HEAD;
-    if p.more && p.stream.start < p.stream.end { return .GO_ON; }
+    c := p.stream.secure.connection;
+    // Bytes that came with TLS can wait there.
+    if p.more && (p.stream.start < p.stream.end || c != null) { return .GO_ON; }
     if p.more { return .READ; }
-    if net.end_send(p.stream.own) != .NONE { return .CLOSE; }
+    if c != null {
+        if s.secure.end_send(c) != .NONE { return .CLOSE; }
+    } else if net.end_send(p.stream.own) != .NONE {
+        return .CLOSE;
+    }
     p.step = .LINGER;
     atomic.store(*p.time_end, net.end_of(LINGER_MS), .RELAXED);
     return .GO_ON;

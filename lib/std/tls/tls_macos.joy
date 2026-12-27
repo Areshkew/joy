@@ -1,13 +1,50 @@
-// TLS with Network.framework, which has its own connections, not those of std/net. The
-// program loads it at the first connect. It does its work in threads of its own, and tells
-// what came of it by calling blocks (procedures with data, of C on macOS); the calls here
-// wait for that.
+// TLS on macOS. A client uses Network.framework, which has its own connections, not those of
+// std/net. The program loads it at the first connect. It does its work in threads of its own,
+// and tells what came of it by calling blocks (procedures with data, of C on macOS); the calls
+// here wait for that. A server uses the LibreSSL that macOS has (openssl.joy), as
+// Network.framework cannot take a socket of std/net.
 
 atomic :: #import "std/atomic";
 macos :: #import "std/macos";
 
+system :: #library "System";
+
+RTLD_NOW :: 2;
+
+dlopen :: (path: *u8, flags: s32) -> *u8 #foreign system;
+dlsym :: (library: *u8, name: *u8) -> *u8 #foreign system;
+
 SystemConnection :: struct {
-    link: *Link;
+    link: *Link;            // of a client
+    ssl: SslConnection;     // of a server
+}
+
+SystemIdentity :: struct {
+    x: *u8;                 // an SSL_CTX
+}
+
+system_identity :: (i: *Identity, certificates: []string, key: Pem) -> Error {
+    if !open_ssl() { return .NOT_SUPPORTED; }
+    i.system.x = ssl_identity(certificates, key);
+    if i.system.x == null { return .BAD_CERTIFICATE; }
+    return .NONE;
+}
+
+system_free_identity :: (i: *Identity) {
+    if i.system.x != null { ssl_lib.SSL_CTX_free(i.system.x); }
+}
+
+system_start :: (c: *Connection) -> Error { return ssl_start(*c.system.ssl, c.identity.system.x); }
+
+system_shake :: (c: *Connection) -> Error { return ssl_shake(c, *c.system.ssl, ssl_lib.SSL_accept); }
+
+system_lend :: (c: *Connection, room: *u8) -> *u8 { return ssl_lend(*c.system.ssl, room); }
+
+system_take :: (c: *Connection) -> *u8 { return ssl_take(*c.system.ssl); }
+
+system_encrypt :: (c: *Connection, data: string, place: string) -> s64, s64, Error {
+    n, used, error := ssl_encrypt(*c.system.ssl, data, place);
+    return n, used, error;
 }
 
 system_connect :: (c: *Connection, name: string, port: u16, timeout_ms: s64, roots: []string) -> Error {
@@ -34,6 +71,10 @@ system_connect :: (c: *Connection, name: string, port: u16, timeout_ms: s64, roo
 }
 
 system_receive :: (c: *Connection, buffer: []u8) -> s64, Error {
+    if c.identity != null {
+        got, problem := ssl_receive(c, *c.system.ssl, buffer);
+        return got, problem;
+    }
     l := c.system.link;
     end := end_of_call(c);
     thread.lock(*l.m);
@@ -54,6 +95,7 @@ system_receive :: (c: *Connection, buffer: []u8) -> s64, Error {
 }
 
 system_wait :: (c: *Connection, ms: s64) -> bool {
+    if c.identity != null { return ssl_wait(c, *c.system.ssl, ms); }
     l := c.system.link;
     end := net.end_of(ms);
     thread.lock(*l.m);
@@ -65,6 +107,7 @@ system_wait :: (c: *Connection, ms: s64) -> bool {
 }
 
 system_send :: (c: *Connection, data: string) -> Error {
+    if c.identity != null { return ssl_send(c, *c.system.ssl, data); }
     end := end_of_call(c);
     at := 0;
     while at < data.count {
@@ -77,6 +120,7 @@ system_send :: (c: *Connection, data: string) -> Error {
 }
 
 system_end_send :: (c: *Connection) -> Error {
+    if c.identity != null { return ssl_end_send(c, *c.system.ssl); }
     l := c.system.link;
     if l == null { return .OTHER; }
     return send_piece(l, "", true, end_of_call(c));
@@ -85,6 +129,7 @@ system_end_send :: (c: *Connection) -> Error {
 // Nothing that comes is given after the end of this side, also not the end of the server.
 // The message for the end goes out only when the connection is cancelled.
 system_finish :: (c: *Connection) -> Error {
+    if c.identity != null { return receive_rest(c); }
     l := c.system.link;
     end := end_of_call(c);
     thread.lock(*l.m);
@@ -105,6 +150,10 @@ system_finish :: (c: *Connection) -> Error {
 }
 
 system_close :: (c: *Connection) {
+    if c.identity != null {
+        ssl_close(c, *c.system.ssl);
+        return;
+    }
     l := c.system.link;
     if l == null { return; }
     if l.connection == null {
@@ -228,14 +277,9 @@ NAMES :: "nw_endpoint_create_host nw_parameters_create_secure_tcp nw_connection_
 
 ADDRESS_BITS :: 47;         // that a program has on macOS
 
-RTLD_NOW :: 2;
 RTLD_DEFAULT :: -2;
 TLS_1_2 :: 0x303;
 UTF8 :: 0x08000100;
-
-system :: #library "System";
-dlopen :: (path: *u8, flags: s32) -> *u8 #foreign system;
-dlsym :: (library: *u8, name: *u8) -> *u8 #foreign system;
 
 lib: Library;               // written once, by the first connect
 library_state: s32;         // 1 when it is there

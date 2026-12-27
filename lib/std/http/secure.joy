@@ -1,0 +1,55 @@
+// https for a server: what its connections do with std/tls. The server reaches all of this
+// through values that only use_https sets, so a server without it has no TLS in it.
+
+// Makes s answer https in place of http. certificates and key are text (PEM), as
+// tls.load_identity takes them. Call it before serve or start_server. It can be called again
+// while the server runs: connections that come later have the new certificate then.
+use_https :: (s: *Server, certificates: string, key: string) -> Error {
+    identity, error := tls.load_identity(certificates, key);
+    if error != .NONE { return tls_error(error); }
+    thread.lock(*s.m);
+    old := s.secure;
+    s.secure = SecureServer{identity, secure_start, secure_shake, secure_encrypt, tls.lend_room, tls.take_room, secure_end_send, tls.free_identity};
+    thread.unlock(*s.m);
+    if old.identity != null { tls.free_identity(old.identity); }
+    return .NONE;
+}
+
+SecureServer :: struct {
+    identity: *tls.Identity;        // or null, and nothing else is set then
+    start: (*tls.Identity, *Stream) -> bool;
+    shake: (*tls.Connection) -> Error;
+    encrypt: (*tls.Connection, string, *Bytes) -> s64;
+    lend: (*tls.Connection, *u8) -> *u8;
+    take: (*tls.Connection) -> *u8;
+    end_send: (*tls.Connection) -> Error;
+    free: (*tls.Identity);
+}
+
+SEALED_ROOM :: 4 * tls.PIECE_ROOM;      // bytes of an answer that are encrypted at a time
+
+#private
+
+// Makes a TLS connection of the socket of s, before the handshake.
+secure_start :: (i: *tls.Identity, s: *Stream) -> bool {
+    c, error := tls.start_accept(i, s.own);
+    if error != .NONE {
+        s.own.open = false;         // it is closed
+        return false;
+    }
+    s.secure = Secure{c, secure_receive, tls.send, tls.wait, tls.finish, tls.close};
+    s.socket = *c.socket;
+    return true;
+}
+
+secure_shake :: (c: *tls.Connection) -> Error { return tls_error(tls.accept_more(c)); }
+
+secure_end_send :: (c: *tls.Connection) -> Error { return tls_error(tls.end_send(c)); }
+
+// Puts the first bytes of data in out, encrypted, in place of what was there: how many, or 0
+// when that fails.
+secure_encrypt :: (c: *tls.Connection, data: string, out: *Bytes) -> s64 {
+    n, used, error := tls.encrypt(c, data, string{out.data, out.room});
+    out.count = used;
+    return n;
+}

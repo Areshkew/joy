@@ -1,0 +1,201 @@
+// The program of run_std's test_peer for a server with std/tls, with host.py at the other end.
+//
+//     host { <certificates> <key> }
+//
+// Reads each pair of files, and prints a line for it: the error, and the port where a server
+// listens then. The first byte that a client sends there says what comes:
+//     e    all that follows is sent back, until the client ends
+//     b    MANY bytes go in both directions at the same time
+//     f    MANY bytes go to the client, and finish
+//     c    "bye", and the end at once
+// A line says what came of each connection. A last server is one of std/http, with https and the
+// first pair; "/renew" gives it the second one, and "/stop" ends the program.
+
+atomic :: #import "std/atomic";
+http :: #import "std/http";
+net :: #import "std/net";
+os :: #import "std/os";
+str :: #import "std/str";
+thread :: #import "std/thread";
+time :: #import "std/time";
+tls :: #import "std/tls";
+websocket :: #import "std/websocket";
+
+MANY :: 3000000;
+ROOM :: 70000;
+
+byte_at :: (k: s64) -> u8 { return cast(u8) (k * 7 % 251); }
+
+Place :: struct {
+    listener: net.Socket;
+    identity: *tls.Identity;
+}
+
+server: http.Server;
+over: bool;
+words: []string;
+
+// Receives until the end, or n bytes: how many are right, and the error.
+receive_bytes :: (c: *tls.Connection, n: s64) -> s64, tls.Error {
+    buffer := []u8{alloc(ROOM), ROOM};
+    defer free(buffer.data);
+    at := 0;
+    while at < n {
+        got, error := tls.receive(c, buffer);
+        if error != .NONE || got == 0 { return at, error; }
+        for k in 0..<got {
+            if buffer[k] != byte_at(at + k) { return at + k, .OTHER; }
+        }
+        at += got;
+    }
+    return at, .NONE;
+}
+
+send_many :: (c: *tls.Connection) {
+    data := []u8{alloc(MANY), MANY};
+    for k in 0..<MANY { data[k] = byte_at(k); }
+    tls.send(c, data);
+    free(data.data);
+}
+
+echo :: (c: *tls.Connection) {
+    buffer := []u8{alloc(ROOM), ROOM};
+    defer free(buffer.data);
+    n := 0;
+    while true {
+        got, error := tls.receive(c, buffer);
+        if error == .NONE && got > 0 {
+            n += got;
+            error = tls.send(c, buffer[0..<got]);
+        }
+        if error != .NONE || got == 0 {
+            print(" % %", n, error);
+            return;
+        }
+    }
+}
+
+talk :: (c: *tls.Connection) {
+    first: [1]u8;
+    n, error := tls.receive(c, first);
+    if n == 0 {
+        print(" %", error);
+        return;
+    }
+    if first[0] == #char "e" { echo(c); }
+    if first[0] == #char "c" { tls.send(c, "bye"); }
+    if first[0] == #char "f" {
+        send_many(c);
+        print(" %", tls.finish(c, 10000));
+    }
+    if first[0] == #char "b" {
+        t, ok := thread.start(send_many, c);
+        n, error = receive_bytes(c, MANY);
+        thread.join(t);
+        print(" % % %", ok, n, error);
+    }
+}
+
+// Takes one connection after the other.
+listen :: (p: *Place) {
+    while !atomic.load(*over) {
+        socket, from, problem := net.accept(p.listener);
+        if problem == .TIMED_OUT { continue; }
+        if problem != .NONE { return; }
+        c, error := tls.accept(p.identity, socket, 1000);
+        print("%", error);
+        if error == .NONE {
+            c.socket.timeout_ms = 10000;
+            talk(c);
+            tls.close(c);
+        }
+        print("\n");
+    }
+}
+
+answer :: (q: *http.Request, r: *http.Response, data: *u8) {
+    size := 0;
+    if str.equal(q.path, "/large") { size = MANY; }
+    if str.equal(q.path, "/medium") { size = 200000; }
+    if size > 0 {
+        p := temp_alloc(size);
+        for k in 0..<size { p[k] = byte_at(k); }
+        r.body = string{p, size};
+        return;
+    }
+    if str.equal(q.path, "/talk") {
+        s, ok := websocket.accept(q, r);
+        if !ok { return; }
+        text, error := websocket.receive(s);
+        while error == .NONE {
+            websocket.send(s, text);
+            text, error = websocket.receive(s);
+        }
+        websocket.close(s);
+        return;
+    }
+    if str.equal(q.path, "/renew") { r.body = http.error_text(use(2)); }
+    if str.equal(q.path, "/bad") { r.body = http.error_text(http.use_https(*server, "no", "no")); }
+    if str.equal(q.path, "/stop") { http.ask_stop(*server); }
+    if r.body.count == 0 { r.body = q.body; }
+    if r.body.count == 0 { r.body = q.path; }
+}
+
+// Gives the server of std/http the certificate number k.
+use :: (k: s64) -> http.Error {
+    certificates, ok := os.read_file(words[2 * k - 1]);
+    key, key_ok := os.read_file(words[2 * k]);
+    error := http.use_https(*server, certificates, key);
+    if ok { free(certificates.data); }
+    if key_ok { free(key.data); }
+    return error;
+}
+
+main :: () -> s64 {
+    words = os.args();
+    places: [..]*Place;
+    threads: [..]*thread.Thread;
+    local := net.Address{};
+    local.bytes[0] = 127;
+    local.bytes[3] = 1;
+    for k in 1..words.count / 2 {
+        certificates, ok := os.read_file(words[2 * k - 1]);
+        key, key_ok := os.read_file(words[2 * k]);
+        identity, error := tls.load_identity(certificates, key);
+        free(certificates.data);
+        free(key.data);
+        port := 0;
+        if error == .NONE {
+            p := new(Place);
+            problem: net.Error;
+            p.identity = identity;
+            p.listener, problem = net.listen(local, 100);
+            p.listener.timeout_ms = 100;
+            port = cast(s64) net.local_address(p.listener).port;
+            t, started := thread.start(listen, p);
+            array_add(*places, p);
+            array_add(*threads, t);
+        }
+        print("% %\n", error, port);
+    }
+    server.handler = answer;
+    server.timeout_ms = 2000;
+    server.connections = 300;
+    problem := use(1);
+    if problem == .NONE { problem = http.start_server(*server, local); }
+    print("% %\n", problem, server.address.port);
+    if problem != .NONE { return 1; }
+    thread.join(server.keeper);
+    atomic.store(*over, true);
+    for t in threads { thread.join(t); }
+    for p in places {
+        net.close(p.listener);
+        tls.free_identity(p.identity);
+        free(cast(*u8) p);
+    }
+    array_free(*threads);
+    array_free(*places);
+    for w in words { free(w.data); }
+    free(cast(*u8) words.data);
+    return 0;
+}

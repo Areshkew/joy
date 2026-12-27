@@ -1,11 +1,20 @@
 // TLS with SChannel (secur32.dll), over a socket of std/net. The certificate of the server
 // is checked here, with crypt32.dll, and not by SChannel: that way certificates of the
 // caller work too, and the errors are clear.
+//
+// SChannel does the handshake of a server in another process, which finds the key of the
+// certificate only by a name, and not in the memory of this one. So load_identity keeps the key
+// with the other keys of the user, encrypted by Windows, until the identity is freed. The key of
+// a program that was ended before that stays there until the next load_identity. The certificates
+// between that of the server and a trusted one go to the store of Windows for such ones, as
+// SChannel sends only those that are there. They stay there, and nobody trusts them for that.
 
 atomic :: #import "std/atomic";
+random :: #import "std/random";
 
 secur32 :: #library "secur32";
 crypt32 :: #library "crypt32";
+ncrypt :: #library "ncrypt";
 kernel32 :: #library "kernel32";
 
 SystemConnection :: struct {
@@ -18,18 +27,29 @@ SystemConnection :: struct {
     is_1_3: bool;           // TLS 1.3, and not 1.2
 
     // What came: [start, end) of raw is not decrypted yet, and plain is not given yet.
-    raw: *u8;
+    raw: *u8;               // of ROOM_BYTES, or null
     start: s64;
     end: s64;
     plain: string;
+    shaken: bool;
     shaking: bool;          // a message for the handshake is not all there
-    ended: bool;            // the server said that nothing more comes
+    hungry: bool;           // the handshake cannot go on before more has come
+    ended: bool;            // the other end said that nothing more comes
     failed: Error;
 
     m: thread.Mutex;        // for context_
-    sending: thread.Mutex;  // for out and the order of what is sent; before m
-    out: *u8;
+    sending: thread.Mutex;  // for the rest of raw, from RAW_ROOM on, and the order of what is sent; before m
 }
+
+SystemIdentity :: struct {
+    credential: Handle;
+    has_credential: bool;
+    store: *u8;             // with all its certificates
+    certificate: *CertificateContext;
+    key: u64;               // of NCrypt, or 0
+}
+
+PIECE_ROOM :: 16640;        // more than a piece of 16,384 bytes takes with what is around it
 
 system_connect :: (c: *Connection, name: string, port: u16, timeout_ms: s64, roots: []string) -> Error {
     s := *c.system;
@@ -40,22 +60,87 @@ system_connect :: (c: *Connection, name: string, port: u16, timeout_ms: s64, roo
     c.socket, error = net.connect(name, port, timeout_ms);
     if error != .NONE { return net_error(error); }
     c.socket.time_end = time_end;
-    a := runtime_context.allocator;
-    s.raw = str.allocate(a, RAW_ROOM);
     problem := shake(c, true);
     if problem == .NONE { problem = check_certificate(c, name, roots); }
-    if problem != .NONE { return problem; }
-    sizes: StreamSizes;
-    if QueryContextAttributesW(*s.context_, SECPKG_ATTR_STREAM_SIZES, cast(*u8) *sizes) != 0 { return .OTHER; }
-    s.header = cast(s64) sizes.header;
-    s.trailer = cast(s64) sizes.trailer;
-    s.most = cast(s64) sizes.most;
-    info: [7]u32;           // the first is the version
-    if QueryContextAttributesW(*s.context_, SECPKG_ATTR_CONNECTION_INFO, cast(*u8) *info[0]) != 0 { return .OTHER; }
-    s.is_1_3 = info[0] == TLS_1_3;
-    s.out = str.allocate(a, OUT_PIECES * (s.header + s.most + s.trailer));
+    if problem == .NONE { problem = read_sizes(s); }
     c.socket.time_end = 0;
+    return problem;
+}
+
+system_identity :: (i: *Identity, certificates: []string, key: Pem) -> Error {
+    x := *i.system;
+    x.store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, null);
+    for one, k in certificates {
+        out: *u8;
+        if k == 0 { out = cast(*u8) *x.certificate; }
+        if CertAddEncodedCertificateToStore(x.store, X509_ASN_ENCODING, one.data, cast(u32) one.count, CERT_STORE_ADD_ALWAYS, out) == 0 { return .BAD_CERTIFICATE; }
+    }
+    if certificates.count > 1 {
+        between := CertOpenSystemStoreW(0, wide("CA"));
+        for one in certificates[1..<certificates.count] { CertAddEncodedCertificateToStore(between, X509_ASN_ENCODING, one.data, cast(u32) one.count, CERT_STORE_ADD_NEW, null); }
+        if between != null { CertCloseStore(between, 0); }
+    }
+    bytes, ok := pkcs8(key);
+    if !ok || !keep_key(x, bytes) { return .BAD_CERTIFICATE; }
+    expiry: u64;
+    new: Credentials;
+    new.version = 5;
+    new.flags = SERVER_FLAGS;
+    new.certificate_count = 1;
+    new.certificates = cast(*u8) *x.certificate;
+    parameters: Parameters;
+    parameters.disabled = SERVER_SSL_2_TO_TLS_1_1;
+    new.parameter_count = 1;
+    new.parameters = cast(*u8) *parameters;
+    package := package_name();
+    code := AcquireCredentialsHandleW(null, *package.text[0], SECPKG_CRED_INBOUND, null, cast(*u8) *new, null, null, *x.credential, *expiry);
+    if code != 0 {
+        old: OldCredentials;
+        old.version = 4;
+        old.flags = SERVER_FLAGS;
+        old.protocols = SERVER_TLS_1_2;
+        old.certificate_count = 1;
+        old.certificates = cast(*u8) *x.certificate;
+        code = AcquireCredentialsHandleW(null, *package.text[0], SECPKG_CRED_INBOUND, null, cast(*u8) *old, null, null, *x.credential, *expiry);
+    }
+    if code != 0 { return .NOT_SUPPORTED; }
+    x.has_credential = true;
     return .NONE;
+}
+
+system_free_identity :: (i: *Identity) {
+    x := *i.system;
+    if x.has_credential { FreeCredentialsHandle(*x.credential); }
+    if x.certificate != null { CertFreeCertificateContext(x.certificate); }
+    if x.store != null { CertCloseStore(x.store, 0); }
+    if x.key != 0 { NCryptDeleteKey(x.key, NCRYPT_SILENT_FLAG); }
+}
+
+system_start :: (c: *Connection) -> Error {
+    c.system.hungry = true;
+    return .NONE;
+}
+
+system_shake :: (c: *Connection) -> Error {
+    error := shake(c, true);
+    if error != .NONE { return error; }
+    return read_sizes(*c.system);
+}
+
+system_lend :: (c: *Connection, room: *u8) -> *u8 {
+    if c.system.raw != null { return room; }
+    c.system.raw = room;
+    return null;
+}
+
+system_take :: (c: *Connection) -> *u8 {
+    s := *c.system;
+    if s.start != s.end || s.plain.count > 0 { return null; }
+    room := s.raw;
+    s.raw = null;
+    s.start = 0;
+    s.end = 0;
+    return room;
 }
 
 system_receive :: (c: *Connection, buffer: []u8) -> s64, Error {
@@ -76,30 +161,40 @@ system_send :: (c: *Connection, data: string) -> Error {
     s := *c.system;
     thread.lock(*s.sending);
     defer thread.unlock(*s.sending);
+    need_room(s);
+    out := string{*s.raw[RAW_ROOM], ROOM_BYTES - RAW_ROOM};
     at := 0;
     while at < data.count {
-        used := 0;
-        for piece in 0..<OUT_PIECES {
-            n := math.min(data.count - at, s.most);
-            if n == 0 { break; }
-            p := *s.out[used];
-            copy_bytes(*p[s.header], *data.data[at], n);
-            list: [4]Buffer;
-            list[0] = Buffer{cast(u32) s.header, HEADER, p};
-            list[1] = Buffer{cast(u32) n, DATA, *p[s.header]};
-            list[2] = Buffer{cast(u32) s.trailer, TRAILER, *p[s.header + n]};
-            buffers := BufferList{0, 4, *list[0]};
-            thread.lock(*s.m);
-            code := EncryptMessage(*s.context_, 0, *buffers, 0);
-            thread.unlock(*s.m);
-            if code != 0 { return .RESET; }
-            used += cast(s64) list[0].count + cast(s64) list[1].count + cast(s64) list[2].count;
-            at += n;
-        }
-        error := net.send(c.socket, string{s.out, used});
+        n, used, problem := system_encrypt(c, data[at..<data.count], out);
+        if problem != .NONE { return problem; }
+        error := net.send(c.socket, out[0..<used]);
         if error != .NONE { return net_error(error); }
+        at += n;
     }
     return .NONE;
+}
+
+system_encrypt :: (c: *Connection, data: string, place: string) -> s64, s64, Error {
+    s := *c.system;
+    at := 0;
+    used := 0;
+    while at < data.count && place.count - used >= PIECE_ROOM {
+        n := math.min(data.count - at, s.most);
+        p := *place.data[used];
+        copy_bytes(*p[s.header], *data.data[at], n);
+        list: [4]Buffer;
+        list[0] = Buffer{cast(u32) s.header, HEADER, p};
+        list[1] = Buffer{cast(u32) n, DATA, *p[s.header]};
+        list[2] = Buffer{cast(u32) s.trailer, TRAILER, *p[s.header + n]};
+        buffers := BufferList{0, 4, *list[0]};
+        thread.lock(*s.m);
+        code := EncryptMessage(*s.context_, 0, *buffers, 0);
+        thread.unlock(*s.m);
+        if code != 0 { return 0, 0, .RESET; }
+        used += cast(s64) list[0].count + cast(s64) list[1].count + cast(s64) list[2].count;
+        at += n;
+    }
+    return at, used, .NONE;
 }
 
 system_wait :: (c: *Connection, ms: s64) -> bool {
@@ -120,7 +215,7 @@ system_wait :: (c: *Connection, ms: s64) -> bool {
 
 system_end_send :: (c: *Connection) -> Error {
     s := *c.system;
-    if s.out == null { return .OTHER; }        // it was never open
+    if !s.shaken { return .OTHER; }
     thread.lock(*s.sending);
     defer thread.unlock(*s.sending);
     what: u32 = SCHANNEL_SHUTDOWN;
@@ -132,10 +227,14 @@ system_end_send :: (c: *Connection) -> Error {
     expiry: u64;
     thread.lock(*s.m);
     ApplyControlToken(*s.context_, *order_list);
-    InitializeSecurityContextW(*credentials, *s.context_, *s.name[0], SHAKE_FLAGS, 0, 0, null, 0, null, *out_list, *attributes, *expiry);
+    if c.identity != null {
+        AcceptSecurityContext(*c.identity.system.credential, *s.context_, null, ACCEPT_FLAGS, 0, null, *out_list, *attributes, *expiry);
+    } else {
+        InitializeSecurityContextW(*credentials, *s.context_, *s.name[0], SHAKE_FLAGS, 0, 0, null, 0, null, *out_list, *attributes, *expiry);
+    }
     thread.unlock(*s.m);
     if out.data == null { return .OTHER; }
-    error := net.send(c.socket, string{out.data, cast(s64) out.count});
+    error := net.send(for_answer(c), string{out.data, cast(s64) out.count});
     FreeContextBuffer(out.data);
     if error == .NONE { error = net.end_send(c.socket); }
     return net_error(error);
@@ -149,13 +248,12 @@ system_close :: (c: *Connection) {
     net.close(c.socket);
     a := runtime_context.allocator;
     if s.raw != null { a.proc(.FREE, 0, 0, s.raw, a.data); }
-    if s.out != null { a.proc(.FREE, 0, 0, s.out, a.data); }
 }
 
 #private
 
 RAW_ROOM :: 73728;          // four pieces, each of at most 16,384 bytes and 2,048 around it
-OUT_PIECES :: 4;
+ROOM_BYTES :: RAW_ROOM + 4 * PIECE_ROOM;
 
 Handle :: struct {
     low: u64;
@@ -188,6 +286,7 @@ SEC_I_INCOMPLETE_CREDENTIALS :: 0x90320;
 SEC_I_RENEGOTIATE :: 0x90321;
 SEC_E_INCOMPLETE_MESSAGE :: 0x80090318;
 
+SECPKG_CRED_INBOUND :: 1;
 SECPKG_CRED_OUTBOUND :: 2;
 SECPKG_ATTR_STREAM_SIZES :: 4;
 SECPKG_ATTR_REMOTE_CERT_CONTEXT :: 0x53;
@@ -197,6 +296,13 @@ SCHANNEL_SHUTDOWN :: 1;
 // REPLAY_DETECT, SEQUENCE_DETECT, CONFIDENTIALITY, USE_SUPPLIED_CREDS, ALLOCATE_MEMORY,
 // EXTENDED_ERROR, STREAM and MANUAL_CRED_VALIDATION.
 SHAKE_FLAGS :: 0x4 | 0x8 | 0x10 | 0x80 | 0x100 | 0x4000 | 0x8000 | 0x80000;
+
+// The same for a server: REPLAY_DETECT, SEQUENCE_DETECT, CONFIDENTIALITY, ALLOCATE_MEMORY,
+// EXTENDED_ERROR and STREAM.
+ACCEPT_FLAGS :: 0x4 | 0x8 | 0x10 | 0x100 | 0x8000 | 0x10000;
+
+// SCH_CRED_NO_SYSTEM_MAPPER and SCH_USE_STRONG_CRYPTO.
+SERVER_FLAGS :: 0x2 | 0x400000;
 
 // SCH_CRED_MANUAL_CRED_VALIDATION, NO_DEFAULT_CREDS and SCH_USE_STRONG_CRYPTO.
 CREDENTIAL_FLAGS :: 0x8 | 0x10 | 0x400000;
@@ -227,6 +333,9 @@ Parameters :: struct {      // TLS_PARAMETERS
 SSL_2_TO_TLS_1_1 :: 0x8 | 0x20 | 0x80 | 0x200;      // as a client
 TLS_1_2 :: 0x800;
 TLS_1_3 :: 0x2000;
+SERVER_SSL_2_TO_TLS_1_1 :: 0x4 | 0x10 | 0x40 | 0x100;
+SERVER_TLS_1_2 :: 0x400;
+SERVER_TLS_1_3 :: 0x1000;
 
 OldCredentials :: struct {  // SCHANNEL_CRED, which has no TLS 1.3
     version: u32;
@@ -255,6 +364,8 @@ StreamSizes :: struct {
 
 AcquireCredentialsHandleW :: (principal: *u16, package: *u16, use: u32, logon: *u8, data: *u8, get_key: *u8, argument: *u8, credential: *Handle, expiry: *u64) -> s32 #foreign secur32;
 InitializeSecurityContextW :: (credential: *Handle, old: *Handle, name: *u16, flags: u32, reserved: u32, representation: u32, input: *BufferList, reserved2: u32, new: *Handle, output: *BufferList, attributes: *u32, expiry: *u64) -> s32 #foreign secur32;
+AcceptSecurityContext :: (credential: *Handle, old: *Handle, input: *BufferList, flags: u32, representation: u32, new: *Handle, output: *BufferList, attributes: *u32, expiry: *u64) -> s32 #foreign secur32;
+FreeCredentialsHandle :: (credential: *Handle) -> s32 #foreign secur32;
 DeleteSecurityContext :: (c: *Handle) -> s32 #foreign secur32;
 FreeContextBuffer :: (p: *u8) -> s32 #foreign secur32;
 ApplyControlToken :: (c: *Handle, input: *BufferList) -> s32 #foreign secur32;
@@ -268,13 +379,20 @@ credentials: Handle;
 credentials_state: s32;         // 1 when it is there
 credentials_lock: thread.Mutex;
 
+PackageName :: struct { text: [64]u16; }
+
+package_name :: () -> PackageName {
+    p: PackageName;
+    for c, k in "Microsoft Unified Security Protocol Provider" { p.text[k] = cast(u16) c; }
+    return p;
+}
+
 open_credentials :: () -> bool {
     if atomic.load(*credentials_state) == 1 { return true; }
     thread.lock(*credentials_lock);
     defer thread.unlock(*credentials_lock);
     if atomic.load(*credentials_state) == 1 { return true; }
-    package: [64]u16;
-    for c, k in "Microsoft Unified Security Protocol Provider" { package[k] = cast(u16) c; }
+    package := package_name();
     expiry: u64;
     new: Credentials;
     new.version = 5;
@@ -283,26 +401,67 @@ open_credentials :: () -> bool {
     parameters.disabled = SSL_2_TO_TLS_1_1;
     new.parameter_count = 1;
     new.parameters = cast(*u8) *parameters;
-    code := AcquireCredentialsHandleW(null, *package[0], SECPKG_CRED_OUTBOUND, null, cast(*u8) *new, null, null, *credentials, *expiry);
+    code := AcquireCredentialsHandleW(null, *package.text[0], SECPKG_CRED_OUTBOUND, null, cast(*u8) *new, null, null, *credentials, *expiry);
     if code != 0 {
         old: OldCredentials;
         old.version = 4;
         old.flags = CREDENTIAL_FLAGS;
         old.protocols = TLS_1_2;
-        code = AcquireCredentialsHandleW(null, *package[0], SECPKG_CRED_OUTBOUND, null, cast(*u8) *old, null, null, *credentials, *expiry);
+        code = AcquireCredentialsHandleW(null, *package.text[0], SECPKG_CRED_OUTBOUND, null, cast(*u8) *old, null, null, *credentials, *expiry);
     }
     if code != 0 { return false; }
     atomic.store(*credentials_state, 1);
     return true;
 }
 
-// Does the handshake, or with first false what the server asks for after it (keys for a
+// What the handshake decided, which is needed to send.
+read_sizes :: (s: *SystemConnection) -> Error {
+    sizes: StreamSizes;
+    if QueryContextAttributesW(*s.context_, SECPKG_ATTR_STREAM_SIZES, cast(*u8) *sizes) != 0 { return .OTHER; }
+    s.header = cast(s64) sizes.header;
+    s.trailer = cast(s64) sizes.trailer;
+    s.most = cast(s64) sizes.most;
+    if s.header + s.most + s.trailer > PIECE_ROOM { return .OTHER; }
+    info: [7]u32;           // the first is the version
+    if QueryContextAttributesW(*s.context_, SECPKG_ATTR_CONNECTION_INFO, cast(*u8) *info[0]) != 0 { return .OTHER; }
+    s.is_1_3 = info[0] == TLS_1_3 || info[0] == SERVER_TLS_1_3;
+    s.shaken = true;
+    return .NONE;
+}
+
+// One step of the handshake, with s.m locked: the code of SChannel for given.
+next_step :: (c: *Connection, given: *BufferList, out: *BufferList) -> s64 {
+    s := *c.system;
+    old := *s.context_;
+    new := *s.context_;
+    if s.context_open { new = null; } else { old = null; }
+    attributes: u32;
+    expiry: u64;
+    code: s64;
+    if c.identity != null {
+        code = cast(s64) AcceptSecurityContext(*c.identity.system.credential, old, given, ACCEPT_FLAGS, 0, new, out, *attributes, *expiry);
+    } else if s.context_open {
+        code = cast(s64) InitializeSecurityContextW(*credentials, old, *s.name[0], SHAKE_FLAGS, 0, 0, given, 0, null, out, *attributes, *expiry);
+    } else {
+        code = cast(s64) InitializeSecurityContextW(*credentials, null, *s.name[0], SHAKE_FLAGS, 0, 0, null, 0, new, out, *attributes, *expiry);
+    }
+    if code >= 0 { s.context_open = true; }
+    return code & 0xFFFFFFFF;
+}
+
+// Does the handshake, or with first false what the other end asks for after it (keys for a
 // next connection, or new keys for this one). In that case it can end without being
-// done, with shaking set, when not all bytes are there.
+// done, with shaking set, when not all bytes are there. With first it goes on where it was
+// when more had no bytes in time.
 shake :: (c: *Connection, first: bool) -> Error {
     s := *c.system;
     s.shaking = true;
     while true {
+        if s.hungry && !first { return .NONE; }
+        if s.hungry {
+            problem := more(c);
+            if problem != .NONE { return problem; }
+        }
         given: [2]Buffer;
         given[0] = Buffer{cast(u32) (s.end - s.start), TOKEN, *s.raw[s.start]};
         given[1].kind = EMPTY;
@@ -311,30 +470,19 @@ shake :: (c: *Connection, first: bool) -> Error {
         out[1].kind = ALERT;
         given_list := BufferList{0, 2, *given[0]};
         out_list := BufferList{0, 2, *out[0]};
-        attributes: u32;
-        expiry: u64;
-        code: s64;
         thread.lock(*s.sending);
         thread.lock(*s.m);
-        if s.context_open {
-            code = cast(s64) InitializeSecurityContextW(*credentials, *s.context_, *s.name[0], SHAKE_FLAGS, 0, 0, *given_list, 0, null, *out_list, *attributes, *expiry);
-        } else {
-            code = cast(s64) InitializeSecurityContextW(*credentials, null, *s.name[0], SHAKE_FLAGS, 0, 0, null, 0, *s.context_, *out_list, *attributes, *expiry);
-            s.context_open = code >= 0;
-        }
+        code := next_step(c, *given_list, *out_list);
         thread.unlock(*s.m);
-        code = code & 0xFFFFFFFF;
         error := Error.NONE;
         for k in 0..<2 {
             if out[k].data == null { continue; }
-            if out[k].count > 0 && k == 0 { error = net_error(net.send(c.socket, string{out[k].data, cast(s64) out[k].count})); }
+            if out[k].count > 0 && k == 0 { error = net_error(net.send(for_answer(c), string{out[k].data, cast(s64) out[k].count})); }
             FreeContextBuffer(out[k].data);
         }
         thread.unlock(*s.sending);
         if code == SEC_E_INCOMPLETE_MESSAGE {
-            if !first { return .NONE; }
-            error = more(c);
-            if error != .NONE { return error; }
+            s.hungry = true;
             continue;
         }
         // The server asks for a certificate of ours: the same call again says that there is none.
@@ -346,18 +494,19 @@ shake :: (c: *Connection, first: bool) -> Error {
             s.shaking = false;
             return .NONE;
         }
-        if s.start == s.end {
-            if !first { return .NONE; }
-            error = more(c);
-            if error != .NONE { return error; }
-        }
+        s.hungry = s.start == s.end;
     }
     return .OTHER;
+}
+
+need_room :: (s: *SystemConnection) {
+    if s.raw == null { s.raw = str.allocate(runtime_context.allocator, ROOM_BYTES); }
 }
 
 // Receives more bytes of the connection.
 more :: (c: *Connection) -> Error {
     s := *c.system;
+    need_room(s);
     if s.start > 0 {
         for k in 0..<s.end - s.start { s.raw[k] = s.raw[s.start + k]; }
         s.end -= s.start;
@@ -368,6 +517,7 @@ more :: (c: *Connection) -> Error {
     if error != .NONE { return net_error(error); }
     if n == 0 { return .RESET; }
     s.end += n;
+    s.hungry = false;
     return .NONE;
 }
 
@@ -417,6 +567,184 @@ copy_bytes :: (to: *u8, from: *u8, n: s64) {
         to[k] = from[k];
         k += 1;
     }
+}
+
+// --- The key of a server ---
+
+NCryptBuffer :: struct {
+    count: u32;
+    kind: u32;
+    data: *u8;
+}
+
+NCryptList :: struct {
+    version: u32;
+    count: u32;
+    buffers: *NCryptBuffer;
+}
+
+KeyPlace :: struct {        // CRYPT_KEY_PROV_INFO
+    container: *u16;
+    provider: *u16;
+    provider_kind: u32;
+    flags: u32;
+    parameter_count: u32;
+    parameters: *u8;
+    key_kind: u32;
+}
+
+KeyName :: struct {         // NCryptKeyName
+    name: *u16;
+    algorithm: *u16;
+    kind: u32;
+    flags: u32;
+}
+
+NCRYPTBUFFER_PKCS_KEY_NAME :: 45;
+NCRYPT_SILENT_FLAG :: 0x40;
+CERT_KEY_PROV_INFO_PROP_ID :: 2;
+// CRYPT_ACQUIRE_COMPARE_KEY_FLAG, SILENT_FLAG and ONLY_NCRYPT_KEY_FLAG.
+FIND_KEY_FLAGS :: 0x4 | 0x40 | 0x40000;
+SYNCHRONIZE :: 0x100000;
+KEY_NAME :: "joy-tls-";     // the number of the process, "-" and letters follow
+
+NCryptOpenStorageProvider :: (provider: *u64, name: *u16, flags: u32) -> s32 #foreign ncrypt;
+NCryptImportKey :: (provider: u64, with: u64, form: *u16, list: *NCryptList, key: *u64, data: *u8, count: u32, flags: u32) -> s32 #foreign ncrypt;
+NCryptEnumKeys :: (provider: u64, scope: *u16, key: **KeyName, state: **u8, flags: u32) -> s32 #foreign ncrypt;
+NCryptOpenKey :: (provider: u64, key: *u64, name: *u16, kind: u32, flags: u32) -> s32 #foreign ncrypt;
+NCryptFreeBuffer :: (p: *u8) -> s32 #foreign ncrypt;
+NCryptDeleteKey :: (key: u64, flags: u32) -> s32 #foreign ncrypt;
+NCryptFreeObject :: (object: u64) -> s32 #foreign ncrypt;
+CertSetCertificateContextProperty :: (certificate: *CertificateContext, property: u32, flags: u32, data: *u8) -> s32 #foreign crypt32;
+CryptAcquireCertificatePrivateKey :: (certificate: *CertificateContext, flags: u32, para: *u8, key: *u64, kind: *u32, to_free: *s32) -> s32 #foreign crypt32;
+
+GetCurrentProcessId :: () -> u32 #foreign kernel32;
+OpenProcess :: (rights: u32, inherit: s32, id: u32) -> s64 #foreign kernel32;
+WaitForSingleObject :: (handle: s64, ms: u32) -> u32 #foreign kernel32;
+CloseHandle :: (handle: s64) -> s32 #foreign kernel32;
+
+// Text t for Windows, from the temporary allocator.
+wide :: (t: string) -> *u16 {
+    p := cast(*u16) temp_alloc(2 * (t.count + 1));
+    for c, k in t { p[k] = cast(u16) c; }
+    p[t.count] = 0;
+    return p;
+}
+
+// Keeps the key with a name of its own, and tells the certificate of x where it is. False when
+// it cannot be read, or belongs to another certificate.
+keep_key :: (x: *SystemIdentity, bytes: string) -> bool {
+    provider_name := wide("Microsoft Software Key Storage Provider");
+    number: [16]u8;
+    random.secure_bytes(number);
+    text: str.Builder;
+    text.bytes.allocator = context.temp_allocator;
+    str.append(*text, KEY_NAME);
+    str.append_u64(*text, cast(u64) GetCurrentProcessId());
+    str.append(*text, "-");
+    for b in number { str.append_byte(*text, #char "a" + (b & 15)); str.append_byte(*text, #char "a" + (b >> 4)); }
+    name := str.to_string(*text);
+    provider: u64;
+    if NCryptOpenStorageProvider(*provider, provider_name, 0) != 0 { return false; }
+    drop_old_keys(provider);
+    one := NCryptBuffer{cast(u32) (2 * (name.count + 1)), NCRYPTBUFFER_PKCS_KEY_NAME, cast(*u8) wide(name)};
+    list := NCryptList{0, 1, *one};
+    code := NCryptImportKey(provider, 0, wide("PKCS8_PRIVATEKEY"), *list, *x.key, bytes.data, cast(u32) bytes.count, NCRYPT_SILENT_FLAG);
+    NCryptFreeObject(provider);
+    if code != 0 {
+        x.key = 0;
+        return false;
+    }
+    place: KeyPlace;
+    place.container = wide(name);
+    place.provider = provider_name;
+    if CertSetCertificateContextProperty(x.certificate, CERT_KEY_PROV_INFO_PROP_ID, 0, cast(*u8) *place) == 0 { return false; }
+    found: u64;
+    kind: u32;
+    to_free: s32;
+    if CryptAcquireCertificatePrivateKey(x.certificate, FIND_KEY_FLAGS, null, *found, *kind, *to_free) == 0 { return false; }
+    if to_free != 0 { NCryptFreeObject(found); }
+    return true;
+}
+
+// Deletes the keys of programs that were ended before they could do it.
+drop_old_keys :: (provider: u64) {
+    state: *u8;
+    k: *KeyName;
+    while NCryptEnumKeys(provider, null, *k, *state, NCRYPT_SILENT_FLAG) == 0 {
+        at := 0;
+        while at < KEY_NAME.count && k.name[at] == cast(u16) KEY_NAME[at] { at += 1; }
+        if at == KEY_NAME.count {
+            id: u32;
+            while k.name[at] >= 48 && k.name[at] <= 57 && id < 100000000 {
+                id = 10 * id + cast(u32) k.name[at] - 48;
+                at += 1;
+            }
+            process := OpenProcess(SYNCHRONIZE, 0, id);
+            runs := process != 0 && WaitForSingleObject(process, 0) != 0;
+            if process != 0 { CloseHandle(process); }
+            key: u64;
+            if !runs && NCryptOpenKey(provider, *key, k.name, k.kind, NCRYPT_SILENT_FLAG) == 0 { NCryptDeleteKey(key, NCRYPT_SILENT_FLAG); }
+        }
+        NCryptFreeBuffer(cast(*u8) k);
+    }
+    if state != null { NCryptFreeBuffer(state); }
+}
+
+// The bytes of key in the form PKCS #8. False when they are damaged.
+pkcs8 :: (key: Pem) -> string, bool {
+    if key.kind == .ANY { return key.bytes, true; }
+    version := "\x02\x01\x00";
+    if key.kind == .RSA {
+        // rsaEncryption, with no parameters.
+        return der(0x30, version, "\x30\x0D\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x01\x01\x05\x00", der(4, key.bytes)), true;
+    }
+    // SEQUENCE { 1, the key, [0] { the name of the curve }, [1] { the public key } }
+    tag, all, rest := der_next(key.bytes);
+    left := all;
+    while left.count > 0 {
+        value: string;
+        tag, value, rest = der_next(left);
+        // id-ecPublicKey, and the curve.
+        if tag == 0xA0 { return der(0x30, version, der(0x30, "\x06\x07\x2A\x86\x48\xCE\x3D\x02\x01", value), der(4, key.bytes)), true; }
+        left = rest;
+    }
+    return "", false;
+}
+
+// The first value in bytes: its tag, what is in it, and what follows. With damaged bytes
+// nothing follows.
+der_next :: (bytes: string) -> u8, string, string {
+    if bytes.count < 2 { return 0, "", ""; }
+    n := cast(s64) bytes[1];
+    at := 2;
+    if n > 128 {
+        more_bytes := n - 128;
+        if more_bytes > 3 || at + more_bytes > bytes.count { return 0, "", ""; }
+        n = 0;
+        for b in bytes[at..<at + more_bytes] { n = n << 8 | cast(s64) b; }
+        at += more_bytes;
+    }
+    if at + n > bytes.count { return 0, "", ""; }
+    return bytes[0], bytes[at..<at + n], bytes[at + n..<bytes.count];
+}
+
+// A value of a tag with these parts in it, from the temporary allocator.
+der :: (tag: u8, parts: ..string) -> string {
+    n := 0;
+    for p in parts { n += p.count; }
+    b: str.Builder;
+    b.bytes.allocator = context.temp_allocator;
+    str.append_byte(*b, tag);
+    if n < 128 {
+        str.append_byte(*b, cast(u8) n);
+    } else {
+        str.append_byte(*b, 0x82);
+        str.append_byte(*b, cast(u8) (n >> 8));
+        str.append_byte(*b, cast(u8) (n & 255));
+    }
+    for p in parts { str.append(*b, p); }
+    return str.to_string(*b);
 }
 
 // --- The certificate ---
@@ -524,6 +852,7 @@ ServerPolicy :: struct {    // HTTPSPolicyCallbackData
 
 CERT_STORE_PROV_MEMORY :: 2;
 X509_ASN_ENCODING :: 1;
+CERT_STORE_ADD_NEW :: 1;
 CERT_STORE_ADD_ALWAYS :: 4;
 CERT_CHAIN_POLICY_SSL :: 4;
 CERT_STRONG_SIGN_OID_INFO_CHOICE :: 2;
@@ -536,6 +865,7 @@ URL_TIMEOUT_MS :: 5000;     // to get a certificate that the server left out
 
 CertOpenStore :: (provider: s64, encoding: u32, crypt: s64, flags: u32, para: *u8) -> *u8 #foreign crypt32;
 CertAddEncodedCertificateToStore :: (store: *u8, encoding: u32, data: *u8, count: u32, how: u32, out: *u8) -> s32 #foreign crypt32;
+CertOpenSystemStoreW :: (crypt: s64, name: *u16) -> *u8 #foreign crypt32;
 CertCloseStore :: (store: *u8, flags: u32) -> s32 #foreign crypt32;
 CertCreateCertificateChainEngine :: (config: *EngineConfig, engine: **u8) -> s32 #foreign crypt32;
 CertFreeCertificateChainEngine :: (engine: *u8) #foreign crypt32;

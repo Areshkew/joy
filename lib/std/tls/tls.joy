@@ -1,5 +1,5 @@
-// std/tls: connections that nobody on the way can read or change (TLS 1.2 and 1.3). The
-// server must show a certificate for its name that this system trusts.
+// std/tls: connections that nobody on the way can read or change (TLS 1.2 and 1.3). A client
+// connects to a server, which must show a certificate for its name that this system trusts:
 //
 //     c, error := tls.connect("example.com", 443, 5000);
 //     if error == .NONE {
@@ -9,9 +9,14 @@
 //         tls.close(c);
 //     }
 //
-// The system does the work: SChannel on Windows, Network.framework on macOS, and OpenSSL
-// on Linux. A Linux program that can call connect needs the C library, and looks for
-// OpenSSL (libssl.so.3) at the first connect.
+// A server has the certificate, with its key, and takes a connection of std/net:
+//
+//     identity, error := tls.load_identity(certificates, key);
+//     c, error := tls.accept(identity, socket, 5000);
+//
+// The system does the work: SChannel on Windows, Network.framework and LibreSSL on macOS, and
+// OpenSSL on Linux. A Linux program that can call connect or accept needs the C library, and
+// looks for OpenSSL (libssl.so.3) when it does so for the first time.
 
 base64 :: #import "std/base64";
 math :: #import "std/math";
@@ -37,7 +42,8 @@ Error :: enum u8 {
     UNTRUSTED;          // the certificate of the server is from nobody that is trusted
     EXPIRED;            // it is not valid any more, or not yet
     WRONG_NAME;         // it is for another name
-    BAD_TLS;            // the server does not speak TLS, or not in a way that is safe
+    BAD_TLS;            // the other end does not speak TLS, or not in a way that is safe
+    BAD_CERTIFICATE;    // that of load_identity, or its key, is damaged, or they are no pair
 }
 
 // What e says, for people.
@@ -46,7 +52,8 @@ error_text :: (e: Error) -> string {
     if e == .UNTRUSTED { return "certificate from nobody that is trusted"; }
     if e == .EXPIRED { return "certificate not valid at this time"; }
     if e == .WRONG_NAME { return "certificate for another name"; }
-    if e == .BAD_TLS { return "no safe TLS with this server"; }
+    if e == .BAD_TLS { return "no safe TLS with the other end"; }
+    if e == .BAD_CERTIFICATE { return "certificate and key that are damaged or no pair"; }
     return net.error_text(cast(net.Error) cast(s64) e);
 }
 
@@ -54,7 +61,14 @@ error_text :: (e: Error) -> string {
 Connection :: struct {
     socket: net.Socket;     // timeout_ms and time_end count for all calls (on macOS it is not open)
     said_end: bool;
+    identity: *Identity;    // of a server, or null
     system: SystemConnection;
+}
+
+// The certificate of a server, with its key.
+Identity :: struct {
+    uses: s64;              // the connections that have it, and one more until free_identity
+    system: SystemIdentity;
 }
 
 // Connects to the server name, or to an IP address, in at most timeout_ms milliseconds;
@@ -65,10 +79,7 @@ connect :: (name: string, port: u16, timeout_ms: s64 = 0, roots: string = "") ->
     list: [..]string;
     list.allocator = context.temp_allocator;
     if roots.count > 0 && !read_pem(roots, *list) { return null, .UNTRUSTED; }
-    a := runtime_context.allocator;
-    c := cast(*Connection) str.allocate(a, size_of(Connection));
-    fresh: Connection;
-    c.* = fresh;
+    c := new_connection();
     error := system_connect(c, name, port, timeout_ms, list);
     if error != .NONE {
         close(c);
@@ -77,8 +88,53 @@ connect :: (name: string, port: u16, timeout_ms: s64 = 0, roots: string = "") ->
     return c, .NONE;
 }
 
-// Waits for bytes from the server, and puts what is there in buffer: gives how many bytes
-// it is. 0 with no error means that the server said that no more comes; a connection
+// Reads the certificate of a server and its key, which are text (PEM). After the certificate of
+// the server come those between it and one that clients trust, if there are any. The key has
+// no password. free_identity frees it.
+load_identity :: (certificates: string, key: string) -> *Identity, Error {
+    list: [..]string;
+    list.allocator = context.temp_allocator;
+    secret, ok := read_key(key);
+    if !ok || !read_pem(certificates, *list) { return null, .BAD_CERTIFICATE; }
+    a := runtime_context.allocator;
+    i := cast(*Identity) str.allocate(a, size_of(Identity));
+    fresh: Identity;
+    i.* = fresh;
+    i.uses = 1;
+    error := system_identity(i, list, secret);
+    if error != .NONE {
+        free_identity(i);
+        return null, error;
+    }
+    return i, .NONE;
+}
+
+// Frees i when the last connection that has it is closed. No new one can have it.
+free_identity :: (i: *Identity) {
+    if atomic.add(*i.uses, -1) > 1 { return; }
+    system_free_identity(i);
+    a := runtime_context.allocator;
+    a.proc(.FREE, 0, 0, cast(*u8) i, a.data);
+}
+
+// Makes a connection of socket, which net.accept gave, in at most timeout_ms milliseconds; 0 is
+// for as long as the client needs. The socket belongs to the connection then, and is closed
+// when there is an error.
+accept :: (i: *Identity, socket: net.Socket, timeout_ms: s64 = 0) -> *Connection, Error {
+    c, error := start_accept(i, socket);
+    if error != .NONE { return null, error; }
+    c.socket.time_end = net.end_of(timeout_ms);
+    error = accept_more(c);
+    c.socket.time_end = 0;
+    if error != .NONE {
+        close(c);
+        return null, error;
+    }
+    return c, .NONE;
+}
+
+// Waits for bytes from the other end, and puts what is there in buffer: gives how many bytes
+// it is. 0 with no error means that the other end said that no more comes; a connection
 // that ends without that is RESET, as somebody on the way could have cut it.
 receive :: (c: *Connection, buffer: []u8) -> s64, Error {
     if buffer.count == 0 { return 0, .NONE; }
@@ -86,7 +142,7 @@ receive :: (c: *Connection, buffer: []u8) -> s64, Error {
     return n, error;
 }
 
-// Sends all of data to the server.
+// Sends all of data to the other end.
 send :: (c: *Connection, data: string) -> Error {
     if data.count == 0 { return .NONE; }
     return system_send(c, data);
@@ -96,8 +152,8 @@ send :: (c: *Connection, data: string) -> Error {
 // be an error or the end. False when nothing came.
 wait :: (c: *Connection, ms: s64) -> bool { return system_wait(c, ms); }
 
-// Tells the server that nothing more is sent, and waits until the server says the same: it
-// has all that was sent then. On macOS it waits until the computer of the server has it.
+// Tells the other end that nothing more is sent, and waits until it says the same: it
+// has all that was sent then. On macOS a client waits until the computer of the server has it.
 // That takes at most ms milliseconds; 0 is for no limit. What still comes is thrown away,
 // and c is of no use after this but for close.
 finish :: (c: *Connection, ms: s64) -> Error {
@@ -107,19 +163,67 @@ finish :: (c: *Connection, ms: s64) -> Error {
     return system_finish(c);
 }
 
-// Frees the connection, and tells the server before that nothing more is sent, if it does
-// not know yet. No other thread may use c any more. The server can miss what was sent just
+// Frees the connection, and tells the other end before that nothing more is sent, if it does
+// not know yet. No other thread may use c any more. It can miss what was sent just
 // before this: finish waits for that.
 close :: (c: *Connection) {
     c.socket.time_end = net.end_of(CLOSE_MS);
     end_send(c);
     system_close(c);
+    if c.identity != null { free_identity(c.identity); }
     a := runtime_context.allocator;
     a.proc(.FREE, 0, 0, cast(*u8) c, a.data);
 }
 
 NAME_MOST :: 253;
-CLOSE_MS :: 1000;           // how long close waits for a server that takes no bytes
+CLOSE_MS :: 1000;           // how long close waits for another end that takes no bytes
+ANSWER_MS :: 5000;          // and a connection that has net.NO_WAIT, when TLS itself has to send
+
+new_connection :: () -> *Connection {
+    c := cast(*Connection) str.allocate(runtime_context.allocator, size_of(Connection));
+    fresh: Connection;
+    c.* = fresh;
+    return c;
+}
+
+// --- For a server that does not wait (std/http) ---
+
+// The first part of accept, which sends and receives nothing.
+start_accept :: (i: *Identity, socket: net.Socket) -> *Connection, Error {
+    c := new_connection();
+    c.socket = socket;
+    c.identity = i;
+    atomic.add(*i.uses, 1);
+    error := system_start(c);
+    if error != .NONE {
+        close(c);
+        return null, error;
+    }
+    return c, .NONE;
+}
+
+// The second part: goes on with the handshake. TIMED_OUT says that more bytes must come first,
+// when c.socket has net.NO_WAIT.
+accept_more :: (c: *Connection) -> Error { return system_shake(c); }
+
+// Encrypts the first bytes of data into place, which has PIECE_ROOM bytes or more: gives how
+// many of data, how many are in place now, and an error. Send them all before anything else.
+encrypt :: (c: *Connection, data: string, place: string) -> s64, s64, Error {
+    n, used, error := system_encrypt(c, data, place);
+    return n, used, error;
+}
+
+// Takes the memory of c that is of use only while bytes come and go, or null when there are
+// some in it. The next connection can have it with lend_room, which gives what is not needed.
+take_room :: (c: *Connection) -> *u8 { return system_take(c); }
+lend_room :: (c: *Connection, room: *u8) -> *u8 { return system_lend(c, room); }
+
+// The socket of c, for bytes that TLS itself has to send.
+for_answer :: (c: *Connection) -> net.Socket {
+    s := c.socket;
+    if s.time_end == net.NO_WAIT { s.time_end = net.end_of(ANSWER_MS); }
+    return s;
+}
 
 end_send :: (c: *Connection) -> Error {
     if c.said_end { return .NONE; }
@@ -127,7 +231,7 @@ end_send :: (c: *Connection) -> Error {
     return system_end_send(c);
 }
 
-// Throws away what comes until the server ends.
+// Throws away what comes until the other end ends.
 receive_rest :: (c: *Connection) -> Error {
     buffer: [2048]u8;
     while true {
@@ -163,16 +267,47 @@ find_all :: (find: (*u8, *u8) -> *u8 #c_abi, library: *u8, names: string, places
     return n;
 }
 
+// The key of a server, and the form that its bytes have.
+Pem :: struct {
+    kind: PemKind;
+    bytes: string;
+}
+
+PemKind :: enum u8 { ANY; RSA; EC; }    // PKCS #8, and the older PKCS #1 and SEC 1
+
+read_key :: (text: string) -> Pem, bool {
+    list: [..]string;
+    list.allocator = context.temp_allocator;
+    key: Pem;
+    ok := read_pem(text, *list, "PRIVATE KEY");
+    if list.count == 0 {
+        key.kind = .RSA;
+        ok = read_pem(text, *list, "RSA PRIVATE KEY");
+    }
+    if list.count == 0 {
+        key.kind = .EC;
+        ok = read_pem(text, *list, "EC PRIVATE KEY");
+    }
+    if ok { key.bytes = list[0]; }
+    return key, ok;
+}
+
 // Puts the bytes of each certificate in text in list, from the temporary allocator. False
-// when there is none, or one that is no base64.
-read_pem :: (text: string, list: *[..]string) -> bool {
-    start := "-----BEGIN CERTIFICATE-----";
+// when there is none, or one that is no base64. what can be the name of another thing.
+read_pem :: (text: string, list: *[..]string, what: string = "CERTIFICATE") -> bool {
+    start := "-----BEGIN ";
+    line := "-----";
     at := 0;
     while true {
         begin := str.find_from(text, start, at);
         if begin < 0 { return list.count > 0; }
         begin += start.count;
-        end := str.find_from(text, "-----END CERTIFICATE-----", begin);
+        at = begin;
+        if !str.starts_with(text[begin..<text.count], what) { continue; }
+        begin += what.count;
+        if !str.starts_with(text[begin..<text.count], line) { continue; }
+        begin += line.count;
+        end := str.find_from(text, "-----END ", begin);
         if end < 0 { return false; }
         lines: str.Builder;
         lines.bytes.allocator = context.temp_allocator;
