@@ -217,7 +217,7 @@ async function project() {
     main.change('list[0].\n', 'list[0].kind = .\n');
     check('values after a dot', await names(main, 'kind = .|\n'), 'CIRCLE SQUARE');
     main.change('list[0].kind = .\n', 'to\n');
-    check('names at a place', (await names(main, '    to|\n')).split(' ').filter(n => /^t/.test(n)).join(' '), 'temp_alloc text total true type_info type_of');
+    check('names at a place', (await names(main, '    to|\n')).split(' ').filter(n => /^t/.test(n)).join(' '), 'temp_alloc text thread time tls total true type_info type_of');
     main.change('to\n', 'str.from\n');
     check('names of a module', await names(main, 'str.from|'), 'append_f64 find find_byte find_from find_last free_builder from_c from_f64 from_int from_u64 to_f64');
     main.change('    str.from\n', '');
@@ -315,6 +315,56 @@ async function calls() {
     d.close();
 }
 
+// The names of kind (0: all) in the list for text, put into d: the first ones, as VS Code sorts them.
+async function first_names(d, text, count) {
+    d.change('/* here */', text + '/* here */');
+    const list = await providers.completion.provideCompletionItems(d, d.at(text + '|/* here */'), token);
+    d.change(text + '/* here */', '/* here */');
+    return list.sort((a, b) => a.sortText < b.sortText ? -1 : 1).slice(0, count).map(i => i.label).join(' ');
+}
+
+// What else changes when name is taken from the list at a.
+async function taken(d, a, name) {
+    const list = await providers.completion.provideCompletionItems(d, d.at(a), token);
+    const item = list.find(i => i.label === name);
+    if (!item) { return 'not in the list'; }
+    return (item.additionalTextEdits || []).map(e => place_text(d.uri, e.range) + ' ' + JSON.stringify(e.newText)).join('; ');
+}
+
+async function literals_and_imports() {
+    const d = new Document('lone/plain.joy');
+    check('members of a literal', await first_names(d, 'o := Options{', 4), 'minutes port wait o');
+    check('members of a literal at a letter', await first_names(d, 'o := Options{port = 1, mi', 1), 'minutes');
+    check('a member before =', await first_names(d, 'o := Options{port = 1}; show(.{', 3), 'minutes port wait');
+    check('a literal in a literal', await first_names(d, 'o := Options{wait = .{', 2), 'minutes o');
+    check('a literal with a type before', await first_names(d, 'o: Options = .{port = 1, w', 1), 'wait');
+    check('a block is no literal', await first_names(d, 'if port == 1 { p', 1), 'port');
+
+    const line = 'str :: #import \\"std/str\\";\\n';
+    d.change('/* here */', 'st');
+    check('a module that nobody imports', await taken(d, 'st|\n', 'str'), 'plain.joy:3:1-1 "' + line + '\\n"');
+    check('a word that needs no import', await taken(d, 'st|\n', 'struct'), '');
+    d.change('    st\n', '    str.from\n');
+    check('a name of such a module', await taken(d, 'str.from|', 'from_int'), 'plain.joy:3:1-1 "' + line + '\\n"');
+    d.change('Options ::', 'fmt :: #import "std/fmt";\ntime :: #import "std/time";\n\nOptions ::');
+    check('an import between others', await taken(d, 'str.from|', 'from_int'), 'plain.joy:4:1-1 "' + line + '"');
+    d.change('time :: #import "std/time";\n', '');
+    check('an import after others', await taken(d, 'str.from|', 'from_int'), 'plain.joy:4:1-1 "' + line + '"');
+    d.change('fmt :: #import "std/fmt";\n', 'str :: #import "std/str";\n');
+    check('a module that is imported', await taken(d, 'str.from|', 'from_int'), '');
+    d.change('str.from\n', 'str.zz\n');
+    check('a name that no module has', (await names(d, 'str.zz|')), '');
+    d.change('str.zz\n', 'nix.\n');
+    check('a module that is not there', (await names(d, 'nix.|\n')), '');
+    d.change('// A program', '// jso A program');
+    check('a comment', (await names(d, 'jso|')), '');
+    d.close();
+    const other = new Document('lone/other.joy');
+    check('a text with CR LF and no header', await taken(other, 'p|rint', 'pkg'), 'not in the list');
+    check('its import', await taken(other, '{ |print', 'json'), 'other.joy:1:1-1 "json :: #import \\"std/json\\";\\r\\n\\r\\n"');
+    other.close();
+}
+
 // The server itself, without the extension: what a wrong or a late message gives.
 function protocol() {
     const p = child_process.spawn(joy, ['lsp']);
@@ -348,6 +398,7 @@ async function main() {
     await project();
     await other_programs();
     await calls();
+    await literals_and_imports();
     extension.deactivate();
     await protocol();
 

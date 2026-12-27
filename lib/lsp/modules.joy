@@ -1,0 +1,124 @@
+// The modules of the library that a program does not import yet: their names are offered too, and
+// the import comes with them.
+
+INTERNAL :: "linux macos wasi windows";     // only for the library itself
+
+// The folder of std, found once as joy does: from its own folder upwards. "" when there is none.
+std_folder: string;
+std_looked: bool;
+
+// The names of the modules of std.
+module_names :: () -> []string {
+    if !std_looked {
+        std_looked = true;
+        at := os.dir_name(joy_path);
+        while at.count > 0 && !os.exists(os.join(at, "lib/std")) {
+            up := os.dir_name(at);
+            if up.count >= at.count { up = ""; }
+            at = up;
+        }
+        if at.count > 0 { with_context { allocator = heap; } { std_folder = os.join(at, "lib/std"); } }
+    }
+    list: [..]string;
+    if std_folder.count == 0 { return list; }
+    names, _ := os.list_directory(std_folder);
+    sort.sort(names);
+    for name in names {
+        internal := false;
+        for other in str.split(INTERNAL, " ") { if str.equal(name, other) { internal = true; } }
+        if !internal && !str.contains(name, ".") { array_add(*list, name); }
+    }
+    return list;
+}
+
+// A change of a text: new_text at offset.
+Import :: struct {
+    offset: s64;
+    new_text: string;
+}
+
+// The import of module name in text: among the others, which are in the order of their names, or
+// before the first declaration.
+new_import :: (text: string, name: string) -> Import {
+    end := "\n";
+    if str.contains(text, "\r\n") { end = "\r\n"; }
+    line := glue(name, " :: #import \"std/", name, "\";");
+    last := -1;
+    offset := 0;
+    header := true;     // only a comment at the top so far
+    first := 0;         // after the empty line that ends it
+    while offset < text.count {
+        next := offset + 1;
+        while next < text.count && text[next - 1] != #char "\n" { next += 1; }
+        one := text[offset..<next];
+        other := imported_name(one);
+        if other.count > 0 {
+            if str.compare(other, name) > 0 { return Import{offset, glue(line, end)}; }
+            last = next;
+        }
+        if header && str.trim(one).count == 0 { first = next; }
+        if !str.starts_with(one, "//") { header = false; }
+        offset = next;
+    }
+    if last < 0 { return Import{first, glue(line, end, end)}; }
+    if text[last - 1] != #char "\n" { return Import{last, glue(end, line)}; }
+    return Import{last, glue(line, end)};
+}
+
+// The name before " :: #import" at the start of line, or "".
+imported_name :: (line: string) -> string {
+    n := 0;
+    while n < line.count && in_name(line[n]) { n += 1; }
+    if !str.starts_with(line[n..<line.count], " :: #import \"") { return ""; }
+    return line[0..<n];
+}
+
+// The change as the protocol has it, in a list.
+import_edits :: (text: string, x: Import) -> json.Value {
+    place := place_of(text, x.offset);
+    change := json.new_object();
+    json.set(*change, "range", new_range(place, place));
+    json.set(*change, "newText", json.from_string(x.new_text));
+    list := json.new_array();
+    json.add(*list, change);
+    return list;
+}
+
+// Adds to list the modules that have the letter first at their start, or all when it is 0, and
+// that values, the names that are there, does not have.
+add_modules :: (list: *json.Value, values: []json.Value, text: string, first: u8) {
+    for name in module_names() {
+        if first != 0 && name[0] != (first | 32) { continue; }
+        there := false;
+        for v in values { if str.equal(json.get(v, "name").text, name) { there = true; } }
+        if there { continue; }
+        x := new_import(text, name);
+        item := json.new_object();
+        json.set(*item, "label", json.from_string(name));
+        json.set(*item, "kind", json.from_int(completion_kind("module")));
+        json.set(*item, "detail", json.from_string(str.trim(x.new_text)));
+        json.set(*item, "sortText", json.from_string(glue("4", name)));
+        json.set(*item, "additionalTextEdits", import_edits(text, x));
+        json.add(list, item);
+    }
+}
+
+// The names after the '.' at offset dot of d, when a module of std that nobody imports is before
+// it, and that import.
+names_of_module :: (d: *Document, dot: s64, offset: s64) -> []json.Value, Import {
+    none: []json.Value;
+    nothing: Import;
+    start := word_start(d.text, dot);
+    if start > 0 && d.text[start - 1] == #char "." { return none, nothing; }
+    name := d.text[start..<dot];
+    for module in module_names() {
+        if !str.equal(module, name) { continue; }
+        if ask(d, "name", place_of(d.text, start)).count > 0 { return none, nothing; }
+        x := new_import(d.text, name);
+        text := glue(d.text[0..<x.offset], x.new_text, d.text[x.offset..<d.text.count]);
+        at := offset;
+        if x.offset <= offset { at += x.new_text.count; }
+        return names_at(d, text, at), x;
+    }
+    return none, nothing;
+}

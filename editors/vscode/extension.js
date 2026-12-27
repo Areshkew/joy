@@ -177,6 +177,7 @@ function show(params) {
 // --- Answers ---
 
 function range_of(r) { return new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character); }
+function edit_of(e) { return new vscode.TextEdit(range_of(e.range), e.newText); }
 function location_of(l) { return new vscode.Location(vscode.Uri.parse(l.uri), range_of(l.range)); }
 
 // Asks the server about document d; the answer, or null when there is none.
@@ -214,6 +215,7 @@ async function completion(d, position, token) {
         const item = new vscode.CompletionItem(i.label, i.kind - 1);    // VS Code counts from 0
         item.detail = i.detail;
         item.sortText = i.sortText;
+        if (i.additionalTextEdits) { item.additionalTextEdits = i.additionalTextEdits.map(edit_of); }
         return item;
     });
 }
@@ -245,7 +247,7 @@ async function symbols(d, token) {
 
 async function format(d, options, token) {
     const list = await ask('textDocument/formatting', d, { options }, token);
-    return list && list.map(e => new vscode.TextEdit(range_of(e.range), e.newText));
+    return list && list.map(edit_of);
 }
 
 module.exports = { activate, deactivate };

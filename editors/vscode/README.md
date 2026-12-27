@@ -7,7 +7,7 @@ Colors for Joy (`.joy` files), and the help of the language server `joy lsp`: er
 - Marks errors while you type, also in files that you have not saved. The code of an error, such as `E0401`, is a link to its page.
 - Go to definition (F12), also into the standard library, and all references (Shift+F12).
 - Hover shows the declaration of a name and the comment above it.
-- Completion after a `.` and while you type a name: members, enum values, names of a module, locals.
+- Completion after a `.` and while you type a name: members, also in `Type{...}`, enum values, names of a module, locals. A module of the standard library that the program does not import yet is offered too, and its `#import` is added.
 - The parameters of a call while you write it, after `(` and `,`, with the one that comes next marked.
 - An outline of the file, and Format Document (Shift+Alt+F), which does what `joy fmt` does.
 - Colors comments (also nested `/* */`), strings and their escapes (a bad escape is marked), `#string` texts, numbers, keywords, directives such as `#import` and `#run`, notes such as `@test`, built-in types, `$T`, and the names of declared procedures and types. The colors come from your color theme.
