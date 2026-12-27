@@ -14,7 +14,7 @@ generator writes
   abi.joy    the Joy side: j_f<n> #export and j_call<n>(f) #export, the
              same as the C ones; main, which calls c_f<n>, c_call<n>(j_f<n>),
              j_call<n>(c_f<n>) and each c_v<n>; j_report
-  abi_run.joy  the same without the cases with vectors, for joy run, which
+  abi_run.joy  the same without the cases with vectors, for joyc run, which
              passes no vector to C
   driver.c   a C program that calls j_f<n>, j_call<n>(c_f<n>) and
              c_call<n>(j_f<n>), then both reports

@@ -73,7 +73,7 @@ Most projects are smaller. The same test with 35,600 lines takes Joy 0.05 s from
 
 ## How fast the programs run
 
-Ten small programs with the same algorithm in each language, on Linux on 27 December 2026. All five make an optimized program, Joy with `joy build --optimize`.
+Ten small programs with the same algorithm in each language, on Linux on 27 December 2026. All five make an optimized program, Joy with `joyc build --optimize`.
 
 | Program | Joy | C | Rust | Go | Blood |
 |---|---:|---:|---:|---:|---:|
@@ -89,7 +89,7 @@ Ten small programs with the same algorithm in each language, on Linux on 27 Dece
 | `trees`: makes and frees many small blocks of memory | **208 ms** | 229 ms | 238 ms | 268 ms | 215 ms |
 | All ten, C = 1 | **1.04** | 1.00 | 0.94 | 1.24 | 1.00 |
 
-The three programs below show Joy next to C on Windows, on 26 December 2026. Joy's debug build and tcc do not optimize. `joy build --optimize` and clang with `-O2` do. The times include the start of the program, about 4 ms.
+The three programs below show Joy next to C on Windows, on 26 December 2026. Joy's debug build and tcc do not optimize. `joyc build --optimize` and clang with `-O2` do. The times include the start of the program, about 4 ms.
 
 | Program | Joy, debug | tcc | Joy `--optimize` | clang `-O2` |
 |---|---:|---:|---:|---:|
@@ -141,7 +141,7 @@ All four share a few threads between all connections.
 | Compiler | Version | Command |
 |---|---|---|
 | tcc | 0.9.27 | `tcc -g big100k.c -o big100k.exe` |
-| Joy | commit `db54955` | `joy build -o big100k.exe big100k.joy` |
+| Joy | commit `db54955` | `joyc build -o big100k.exe big100k.joy` |
 | Vox | 0.2.0, from 2022 | `vox big100k.vx --no-dce --no-inline --of big100k.exe` |
 | Onyx | 2611 beta | `onyx build --debug -o big100k.wasm big100k.onyx` |
 | D | DMD 2.114.0 | `dmd -g big100k.d -ofbig100k.exe` |
@@ -162,7 +162,7 @@ The test with a million lines ran on the same PC, with Linux in WSL 2:
 
 | Compiler | Version | Command |
 |---|---|---|
-| Joy | commit `db54955` | `joy build -o app app.joy` |
+| Joy | commit `db54955` | `joyc build -o app app.joy` |
 | Go | 1.27.5 | `go build "-gcflags=all=-N -l" -o app ./cmd/app` |
 | Blood | 0.0.22, with clang 23.1.8 | `blood build --dev app.main -o app.out` |
 | Rust | 1.100.1 | `cargo build --bin app` |
@@ -170,7 +170,7 @@ The test with a million lines ran on the same PC, with Linux in WSL 2:
 The ten programs and the web servers ran on the same Linux, with the same versions of Go, Blood and Rust, clang 23.1.8 for C, and Joy at commit `1fcb2ab`:
 
 - **The processor level**: everything is made for each x86-64 processor, so with nothing newer than SSE2. The library that Blood adds to a program is made for newer ones (x86-64-v3), and there is no other.
-- **The commands**: `joy build --optimize`, `clang -O2`, `rustc -C opt-level=3`, `go build` and `blood build --release`. The web server of Blood also has `--lto=thin`.
+- **The commands**: `joyc build --optimize`, `clang -O2`, `rustc -C opt-level=3`, `go build` and `blood build --release`. The web server of Blood also has `--lto=thin`.
 - **The checks**: Joy, Rust, Go and Blood stop at an index out of range, and C does not. Blood also checks for overflow in this build.
 - **The ten programs**: 11 rounds in a different order. The numbers are the middle values, with the start of the program in them. The programs of one row must print the same.
 - **The web servers**: 5 rounds in a different order, each with 2 seconds for each column. The client is [wrk](https://github.com/wg/wrk) 4.1.0, which keeps its connections open. The server has 4 cores of the processor, and wrk the other 4. The servers of Joy and Blood write the JSON piece by piece, and those of Go and Rust write it from a struct with their library.

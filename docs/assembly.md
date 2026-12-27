@@ -56,7 +56,7 @@ main :: () -> s64 {
 }
 ```
 
-The body at the end is always there. It runs on other processors, in `joy run` and at compile time, and a test can compare the assembly with it.
+The body at the end is always there. It runs on other processors, in `joyc run` and at compile time, and a test can compare the assembly with it.
 
 ## The rules
 

@@ -45,7 +45,7 @@ GO_CACHE = WORK / "go-cache"    # a copy of it, made new for each build
 BLOOD_WARM = WORK / "blood-warm"      # the same for Blood
 BLOOD_CACHE = WORK / "blood-cache"
 
-JOYC = JOY / "build" / "release" / "joy" / "joy.exe"
+JOYC = JOY / "build" / "release" / "joy" / "joyc.exe"
 TCC = TOOLS / "tcc" / "tcc" / "tcc.exe"
 VOX = TOOLS / "vox" / "vox.exe"
 ONYX = TOOLS / "onyx" / "dist" / "onyx.exe"

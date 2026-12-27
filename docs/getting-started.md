@@ -7,10 +7,8 @@ This page takes you from an empty folder to a tested Joy program. `language/spec
 [Install](install.md) shows how to get Joy on Windows, Linux and macOS. This has to work in a new terminal:
 
 ```text
-joy version
+joyc version
 ```
-
-In PowerShell write `joy.exe`: Windows has another `joy`.
 
 ## The first program
 
@@ -25,9 +23,9 @@ main :: () -> s64 {
 
 | Command | What it does |
 |---|---|
-| `joy run hello.joy` | Runs the program at once and writes no file. |
-| `joy build hello.joy` | Writes `hello.exe`, or `hello` on Linux. |
-| `joy check hello.joy` | Only looks for errors. In a folder with a `build.joy` it needs no file name. |
+| `joyc run hello.joy` | Runs the program at once and writes no file. |
+| `joyc build hello.joy` | Writes `hello.exe`, or `hello` on Linux. |
+| `joyc check hello.joy` | Only looks for errors. In a folder with a `build.joy` it needs no file name. |
 
 The program starts at `main`. The number it returns is the exit code, and 0 means that all went well.
 
@@ -321,9 +319,9 @@ leak: 1 blocks, 8 bytes not freed
   leak.joy:2: main
 ```
 
-It also stops when memory is freed twice. To find a use of memory that is already freed, build with `joy build --guard`: that program stops at the first such place, and at the first use outside of a block. It is slower and needs more memory. `joy run` looks for none of this.
+It also stops when memory is freed twice. To find a use of memory that is already freed, build with `joyc build --guard`: that program stops at the first such place, and at the first use outside of a block. It is slower and needs more memory. `joyc run` looks for none of this.
 
-`joy build --no-debug` makes a smaller and faster program without this report, for other people to use. When it fails it still says where. With `--no-trace` it does not. `joy build --optimize` does the same as `--no-debug` and works longer on making the program fast; [Fast programs](fast-programs.md) has more on that.
+`joyc build --no-debug` makes a smaller and faster program without this report, for other people to use. When it fails it still says where. With `--no-trace` it does not. `joyc build --optimize` does the same as `--no-debug` and works longer on making the program fast; [Fast programs](fast-programs.md) has more on that.
 
 What a procedure of the library makes for you is yours to free: `free(text.data)` for a string, `free(cast(*u8) words.data)` for another slice. Where that is too much work, let it use temporary memory:
 
@@ -385,9 +383,9 @@ On Windows this prints:
 6765 on Windows
 ```
 
-Compile-time code cannot write files, start programs, use the network or call C. So other people's code cannot change your files while you build it. `#run` can read a file with `os.read_file`, if it is in the folder of your source file or below. When a build needs more, write a program for that step and run it first with `joy run`.
+Compile-time code cannot write files, start programs, use the network or call C. So other people's code cannot change your files while you build it. `#run` can read a file with `os.read_file`, if it is in the folder of your source file or below. When a build needs more, write a program for that step and run it first with `joyc run`.
 
-For a program that you trust, `joy build --allow-c` lets `#run` call the C procedures that your own files declare, for example those of a library that packs pictures. A [package](packages.md) needs a right for that too.
+For a program that you trust, `joyc build --allow-c` lets `#run` call the C procedures that your own files declare, for example those of a library that packs pictures. A [package](packages.md) needs a right for that too.
 
 ## One procedure for many types
 
@@ -505,7 +503,7 @@ main :: () -> s64 {
 Give it some text:
 
 ```text
-echo "one two three" | joy run words.joy
+echo "one two three" | joyc run words.joy
 3 words
 ```
 
@@ -542,7 +540,7 @@ main :: () -> s64 {
 999000
 ```
 
-Without the lock the sum is wrong now and then. `joy build --race` finds that. It makes a slower program that stops at the first such place and names both lines:
+Without the lock the sum is wrong now and then. `joyc build --race` finds that. It makes a slower program that stops at the first such place and names both lines:
 
 ```text
 data race: read of 8 bytes by thread 2 at
@@ -600,7 +598,7 @@ main :: () -> s64 {
 }
 ```
 
-Start it with `joy run server.joy` and open `http://localhost:8080/`. Several requests run at the same time in different threads, so values that all of them use need a lock. After `http.use_https` with a certificate and its key, the server speaks `https`.
+Start it with `joyc run server.joy` and open `http://localhost:8080/`. Several requests run at the same time in different threads, so values that all of them use need a lock. After `http.use_https` with a certificate and its key, the server speaks `https`.
 
 `std/net` has TCP, UDP and names, `std/tls` has connections that nobody on the way can read, and `std/websocket` has WebSockets. `std/crypto` has keys, signatures and texts that only who has the key can read.
 
@@ -616,7 +614,7 @@ area_of_nothing :: () @test { assert(area(0, 5) == 0, "0 by 5"); }
 ```
 
 ```text
-> joy test area.joy
+> joyc test area.joy
 PASS area_of_a_square
 PASS area_of_nothing
 2 tests, 2 passed, 0 failed
@@ -626,16 +624,16 @@ A test fails when an `assert` in it is false, when it crashes, or when it does n
 
 ## The layout of the source
 
-`joy fmt` gives source files one layout, so nobody has to do it by hand or talk about it:
+`joyc fmt` gives source files one layout, so nobody has to do it by hand or talk about it:
 
 ```text
-> joy fmt area.joy src
+> joyc fmt area.joy src
 area.joy
 ```
 
-It writes the names of the files that it changed. A folder stands for the `.joy` files in it. `joy fmt` sets the indentation and the spaces inside a line, and leaves at most one empty line between two others. Where a line ends is up to you. A comment at the end of a line keeps its column when there is room.
+It writes the names of the files that it changed. A folder stands for the `.joy` files in it. `joyc fmt` sets the indentation and the spaces inside a line, and leaves at most one empty line between two others. Where a line ends is up to you. A comment at the end of a line keeps its column when there is room.
 
-`joy fmt --check src` changes nothing and gives exit code 1 when a file has another layout, which is of use in a script. An editor can use `joy fmt --print <file>`, which writes the new text to standard output.
+`joyc fmt --check src` changes nothing and gives exit code 1 when a file has another layout, which is of use in a script. An editor can use `joyc fmt --print <file>`, which writes the new text to standard output.
 
 ## A debugger
 
@@ -659,7 +657,7 @@ main :: () -> s64 {
 On Linux, `gdb` stops at a line and prints the values there:
 
 ```text
-> joy build --debugger area.joy
+> joyc build --debugger area.joy
 > gdb -q area
 (gdb) break area.joy:5
 (gdb) run
@@ -673,7 +671,7 @@ On macOS the debugger is `lldb`, where `breakpoint set -f area.joy -l 5` and `fr
 
 ## A project with several files
 
-Put the source files in a folder, `src`, and add a `build.joy` next to it. This is Joy code too. `joy build` with no file name runs it:
+Put the source files in a folder, `src`, and add a `build.joy` next to it. This is Joy code too. `joyc build` with no file name runs it:
 
 ```joy
 build :: #import "build";
@@ -695,7 +693,7 @@ main :: () -> s64 {
 }
 ```
 
-`joy run` and `joy test` do not read `build.joy`. Name the file with `main` or with the tests: `joy run src/main.joy`. When the program has more files in the same folder, name them all, or let one file take in another:
+`joyc run` and `joyc test` do not read `build.joy`. Name the file with `main` or with the tests: `joyc run src/main.joy`. When the program has more files in the same folder, name them all, or let one file take in another:
 
 ```joy
 #load "shapes.joy";                // its names are now names of this program too
@@ -744,7 +742,7 @@ run :: (words: ..string) -> bool {
 main :: () -> s64 {
     sources, ok := os.list_tree("src");
     if os.needs_rebuild("app.exe", sources) {
-        if !run("joy", "build", "--no-debug", "-o", "app.exe", "src/main.joy") { return 1; }
+        if !run("joyc", "build", "--no-debug", "-o", "app.exe", "src/main.joy") { return 1; }
     }
     os.remove_tree("dist");
     if !os.copy_tree("assets", "dist/assets") || !os.copy_file("app.exe", "dist/app.exe") { return 1; }
@@ -753,8 +751,8 @@ main :: () -> s64 {
 ```
 
 ```text
-> joy run make.joy
-+ joy build --no-debug -o app.exe src/main.joy
+> joyc run make.joy
++ joyc build --no-debug -o app.exe src/main.joy
 ```
 
 `packages.md` shows how to use code from other repositories.
@@ -764,10 +762,10 @@ main :: () -> s64 {
 `--target` builds for another system. You need nothing more for it:
 
 ```text
-joy build --target linux-x64 hello.joy         writes hello, for Linux
-joy build --target linux-arm64 hello.joy       writes hello, for Linux on arm64
-joy build --target windows-x64 hello.joy       writes hello.exe, for Windows
-joy build --target wasm32-wasi hello.joy       writes hello.wasm, for WebAssembly
+joyc build --target linux-x64 hello.joy         writes hello, for Linux
+joyc build --target linux-arm64 hello.joy       writes hello, for Linux on arm64
+joyc build --target windows-x64 hello.joy       writes hello.exe, for Windows
+joyc build --target wasm32-wasi hello.joy       writes hello.wasm, for WebAssembly
 ```
 
 ## Next

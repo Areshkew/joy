@@ -241,7 +241,7 @@ def setup_wycheproof(mode):
     folder = os.path.join(pinned_assets(), "wycheproof")
     if mode == "wasm":
         return {"args": ["wycheproof", "40"], "copy": {"wycheproof": folder}}
-    # joy run takes too long for all of them.
+    # joyc run takes too long for all of them.
     return {"args": [path_for(folder, mode), "40" if mode == "run" else "1"]}
 
 
@@ -626,7 +626,7 @@ def lines_of(data):
 
 def setup_os(mode):
     r = random.Random(17)
-    # Under "joy run", joy splits its own command line by simpler rules
+    # Under "joyc run", joyc splits its own command line by simpler rules
     # and quotes the words again (os.args says how): no '"', and no '\'
     # at the end of a word it quotes.
     alphabet = 'a \\"\t' if mode != "run" else "a \\\t"

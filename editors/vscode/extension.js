@@ -1,4 +1,4 @@
-// The part of the extension that runs: it starts "joy lsp", the language server
+// The part of the extension that runs: it starts "joyc lsp", the language server
 // (lib/lsp), tells it what happens in the Joy files that are open, and hands its
 // answers to VS Code. It needs no npm package.
 'use strict';
@@ -7,7 +7,7 @@ const vscode = require('vscode');
 const child_process = require('child_process');
 
 const FILES = { language: 'joy', scheme: 'file' };
-const MAX_STARTS = 5;           // in three minutes; then something is wrong with joy
+const MAX_STARTS = 5;           // in three minutes; then something is wrong with joyc
 
 let server = null;              // the process, or null
 let starts = [];                // when it was started, in ms
@@ -15,7 +15,7 @@ let ready = null;               // resolves when the server has answered "initia
 let next_id = 1;
 let waiting = new Map();        // the id of each request -> { resolve, reject }
 let input = Buffer.alloc(0);    // bytes of the server that are not a whole message yet
-let errors;                     // the marks of joy in the Problems panel
+let errors;                     // the marks of joyc in the Problems panel
 let output;                     // the "Joy" list of the Output panel
 
 function activate(context) {
@@ -47,7 +47,7 @@ function activate(context) {
         languages.registerDocumentSymbolProvider(FILES, { provideDocumentSymbols: symbols }),
         languages.registerDocumentFormattingEditProvider(FILES, { provideDocumentFormattingEdits: format }));
 
-    // joy runs the #run code of a program when it checks it, so only in a folder that
+    // joyc runs the #run code of a program when it checks it, so only in a folder that
     // the user trusts.
     if (vscode.workspace.isTrusted) { start(); } else { on(vscode.workspace.onDidGrantWorkspaceTrust, start); }
 }
@@ -60,12 +60,12 @@ function start() {
     const now = Date.now();
     starts = starts.filter(t => now - t < 180000);
     if (starts.length >= MAX_STARTS) {
-        vscode.window.showErrorMessage('Joy: "joy lsp" ended ' + MAX_STARTS + ' times. The Output panel has more.');
+        vscode.window.showErrorMessage('Joy: "joyc lsp" ended ' + MAX_STARTS + ' times. The Output panel has more.');
         return;
     }
     starts.push(now);
     const settings = vscode.workspace.getConfiguration('joy');
-    const joy = settings.get('path') || 'joy';
+    const joy = settings.get('path') || 'joyc';
     const words = settings.get('allowC') ? ['lsp', '--allow-c'] : ['lsp'];
     const p = child_process.spawn(joy, words, { windowsHide: true });
     server = p;
@@ -73,14 +73,14 @@ function start() {
     p.on('error', () => {
         if (server !== p) { return; }
         forget();
-        vscode.window.showErrorMessage('Joy: cannot start "' + joy + '". Put joy on the PATH, or set "joy.path" to its place.');
+        vscode.window.showErrorMessage('Joy: cannot start "' + joy + '". Put joyc on the PATH, or set "joy.path" to its place.');
     });
     p.stdout.on('data', data => { if (server === p) { received(data); } });
     p.stderr.on('data', data => output.append(data.toString()));
     p.stdin.on('error', () => { });     // the end of the process says it
     p.on('exit', code => {
         if (server !== p) { return; }
-        output.appendLine('joy lsp ended with exit code ' + code);
+        output.appendLine('joyc lsp ended with exit code ' + code);
         forget();
         start();
     });
@@ -103,7 +103,7 @@ function stop() {
 // The server is gone, and with it the answers that did not come.
 function forget() {
     server = null;
-    for (const w of waiting.values()) { w.reject(new Error('joy lsp ended')); }
+    for (const w of waiting.values()) { w.reject(new Error('joyc lsp ended')); }
     waiting.clear();
     errors.clear();
 }
@@ -120,7 +120,7 @@ function send(message) {
 function notify(method, params) { send({ method, params }); }
 
 function request(method, params) {
-    if (server === null) { return Promise.reject(new Error('joy lsp does not run')); }
+    if (server === null) { return Promise.reject(new Error('joyc lsp does not run')); }
     const id = next_id++;
     return new Promise((resolve, reject) => {
         waiting.set(id, { resolve, reject });

@@ -13,7 +13,7 @@ part=1
 case $(uname) in Linux | Darwin) ;; *) part=4 ;; esac      # a new .exe starts slowly
 mkdir -p tests/work/nightly
 
-# run <test> [option ...]: builds the test, which is faster than "joy run" here, and runs it.
+# run <test> [option ...]: builds the test, which is faster than "joyc run" here, and runs it.
 run() {
     local start=$SECONDS name=${1##*/}
     local exe=tests/work/nightly/${name%.joy}.exe

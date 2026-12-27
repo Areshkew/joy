@@ -1,13 +1,13 @@
 # C headers
 
-`joy bind` reads a C header and writes a Joy file with its declarations, so a Joy program can call the C library that the header belongs to. It needs no C compiler.
+`joyc bind` reads a C header and writes a Joy file with its declarations, so a Joy program can call the C library that the header belongs to. It needs no C compiler.
 
 ## An example
 
 This makes `sqlite3.joy`, for the library `sqlite3.dll`:
 
 ```text
-> joy bind sqlite3.h -o sqlite3/sqlite3.joy
+> joyc bind sqlite3.h -o sqlite3/sqlite3.joy
 sqlite3/sqlite3.joy: 292 procedures, 2 variables, 45 types, 485 constants
 1 declarations and 1 macros are not in it; they are listed at its end
 ```
@@ -31,10 +31,10 @@ main :: () -> s64 {
 With `sqlite3.dll` the program needs that file next to it. A static library goes into the program itself, so there is nothing else to ship. Give its name to `--lib`:
 
 ```text
-> joy bind sqlite3.h --lib sqlite3.lib -o sqlite3/sqlite3.joy
+> joyc bind sqlite3.h --lib sqlite3.lib -o sqlite3/sqlite3.joy
 ```
 
-`joy build` then reads `sqlite3/sqlite3.lib` and puts the C code that the program uses into the program. It needs no other linker. A static library is a `.lib` or `.a` file; one object file of a C compiler (`.obj` or `.o`) is right too. This makes one from the C file of SQLite:
+`joyc build` then reads `sqlite3/sqlite3.lib` and puts the C code that the program uses into the program. It needs no other linker. A static library is a `.lib` or `.a` file; one object file of a C compiler (`.obj` or `.o`) is right too. This makes one from the C file of SQLite:
 
 | System | Command |
 |---|---|
@@ -50,7 +50,7 @@ For the target `wasm32-wasi`, `clang` makes the static library, with the headers
 
 ```text
 > clang --target=wasm32-wasip1 --sysroot=wasi-sysroot -O2 -DSQLITE_THREADSAFE=0 -c sqlite3.c -o sqlite3/sqlite3.o
-> joy bind sqlite3.h --lib sqlite3.o -o sqlite3/sqlite3.joy --target wasm32-wasi
+> joyc bind sqlite3.h --lib sqlite3.o -o sqlite3/sqlite3.joy --target wasm32-wasi
 ```
 
 No system has a C library for this target. So the program names the files with a `#library` each, and they go into the program too:
@@ -70,7 +70,7 @@ When something is wrong with the library, `joyc` says it with an error from E100
 
 | Option | What it does |
 |---|---|
-| `-o <file.joy>` | The file to write. Without it, that is the header's name with `.joy`, in the current folder. A file that `joy bind` did not make is never replaced. |
+| `-o <file.joy>` | The file to write. Without it, that is the header's name with `.joy`, in the current folder. A file that `joyc bind` did not make is never replaced. |
 | `--lib <name>` | The name of the library, as `#library` takes it: that of a DLL, or the file of a static library. Without it, that is the name of the header. |
 | `-I <folder>` | A folder with files that the header includes. It may be given more than once. |
 | `-D <name>[=<value>]` | Defines a macro, as a C compiler does with this option. |
@@ -81,10 +81,10 @@ Some C types have another size on another system, such as `long`. So make one fi
 A library may have several headers. Give them all, and they become one module:
 
 ```text
-> joy bind lua.h lauxlib.h lualib.h --lib lua.lib -o lua/lua.joy
+> joyc bind lua.h lauxlib.h lualib.h --lib lua.lib -o lua/lua.joy
 ```
 
-`joy bind` knows the types of the C library's own headers, such as `stdint.h` and `stdio.h`. When a header needs others of the system, it reads those of this machine:
+`joyc bind` knows the types of the C library's own headers, such as `stdint.h` and `stdio.h`. When a header needs others of the system, it reads those of this machine:
 
 | System | Where it looks |
 |---|---|

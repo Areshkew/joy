@@ -22,10 +22,10 @@ main :: () -> s64 {
 Save it as `hello.joy`. These commands use it:
 
 ```text
-joy run hello.joy                             run it with no build
-joy build hello.joy                           write hello, or hello.exe on Windows
-joy build --target linux-x64 hello.joy        build it for another system
-joy help                                      show every command
+joyc run hello.joy                             run it with no build
+joyc build hello.joy                           write hello, or hello.exe on Windows
+joyc build --target linux-x64 hello.joy        build it for another system
+joyc help                                      show every command
 ```
 
 The other targets are `windows-x64`, `linux-arm64`, `macos-arm64` and `wasm32-wasi`.

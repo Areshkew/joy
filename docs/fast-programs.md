@@ -1,9 +1,9 @@
 # Fast programs
 
-`joy build --optimize` makes the fastest program that the compiler can. This page says what it does by itself, and what you can do when that is not enough.
+`joyc build --optimize` makes the fastest program that the compiler can. This page says what it does by itself, and what you can do when that is not enough.
 
 ```text
-joy build --optimize sums.joy
+joyc build --optimize sums.joy
 ```
 
 The program does the same as the debug build, but it does not look for memory that is not freed or freed twice. It also does not check that a sum or a product fits its type. An index out of range still stops it.
@@ -43,7 +43,7 @@ total :: (list: []s32) -> s32 {
 }
 ```
 
-`joy build --optimize --time` writes how many loops the program has, with those of the library, and how many got vectors. A loop stays as it is when one of these is in it:
+`joyc build --optimize --time` writes how many loops the program has, with those of the library, and how many got vectors. A loop stays as it is when one of these is in it:
 
 - a call that is still a call, or an `if`
 - elements of different sizes, or a conversion to another size
@@ -126,12 +126,12 @@ main :: () -> s64 {
 
 - The body reads the variables around it, but it cannot assign them. Let each pass write its own element of an array, and put these together after the loop. The result is then the same with any number of threads, also for floats.
 - To count something in all passes, use `atomic.add(*count, 1)` of `std/atomic`.
-- Two passes that write the same memory are a mistake that the compiler does not see. `joy build --race` makes a program that finds it.
+- Two passes that write the same memory are a mistake that the compiler does not see. `joyc build --race` makes a program that finds it.
 - The threads need about 5 microseconds to begin and end a loop. Make the outer loop parallel, not the inner one, and leave a loop alone that takes less than 20 microseconds.
 
 On a processor with 8 cores and 16 threads, a picture of the Mandelbrot set takes a thirteenth of the time of one thread, and the product of two matrices a seventh. A loop that does little with much memory gains less, because all cores share the way to it: adding two lists of 4 million numbers takes half to a fifth of the time.
 
-`joy run` and a program for WebAssembly do the passes in order, on one thread.
+`joyc run` and a program for WebAssembly do the passes in order, on one thread.
 
 ## Memory
 
@@ -179,7 +179,7 @@ With a million items of 64 bytes, such a loop over two members takes a ninth of 
 
 A program for x64 runs on every x64 processor, and so uses no instruction that some do not have. There are two ways to use the newer ones, which work on 32 bytes at a time:
 
-- `joy build --optimize --cpu x86-64-v3` makes the whole program for processors with AVX2. Intel has made them since 2013 and AMD since 2015, but some cheap ones are without. There the program stops at once with a message.
+- `joyc build --optimize --cpu x86-64-v3` makes the whole program for processors with AVX2. Intel has made them since 2013 and AMD since 2015, but some cheap ones are without. There the program stops at once with a message.
 - `#cpu "x86-64-v3"` before a body does it for one procedure. The program asks the processor which one to call:
 
 ```joy run

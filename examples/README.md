@@ -107,7 +107,7 @@ On the website you can run some of them with your own input: [Reading input](inp
 
 ## Speed
 
-- [Fast builds of a program](optimize.joy): `joy build --optimize`.
+- [Fast builds of a program](optimize.joy): `joyc build --optimize`.
 - [Vectors](vectors.joy): one instruction for several numbers.
 - [Memory that does not overlap](fast_loops.joy): `#no_alias`.
 - [Newer processors](processor_levels.joy): `#cpu` and `std/cpu`.
@@ -116,14 +116,14 @@ On the website you can run some of them with your own input: [Reading input](inp
 ## C and other languages
 
 - [Call a C library](c_library.joy): `#foreign`, and C that calls Joy.
-- [Read a C header](c_header): `joy bind`.
-- [Make a library](shared_library): `#export` and `joy build --dll`.
-- [Programs for other systems](other_systems): `joy build --target`.
+- [Read a C header](c_header): `joyc bind`.
+- [Make a library](shared_library): `#export` and `joyc build --dll`.
+- [Programs for other systems](other_systems): `joyc build --target`.
 
 ## Tools
 
-- [Tests](testing.joy): `@test` and `joy test`.
-- [One layout for all](messy.txt): `joy fmt`.
+- [Tests](testing.joy): `@test` and `joyc test`.
+- [One layout for all](messy.txt): `joyc fmt`.
 - [Projects](project): `build.joy`.
 - [Rules of a project](project_rules): `check_program`.
 

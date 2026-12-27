@@ -63,7 +63,7 @@ What the processor that runs the program has beyond what every one has. Ask befo
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
-| `has` | Says whether the processor has a feature and the system lets programs use it. Always false in `joy run`, at compile time and in WebAssembly. | `if cpu.has(.AVX2) { }` |
+| `has` | Says whether the processor has a feature and the system lets programs use it. Always false in `joyc run`, at compile time and in WebAssembly. | `if cpu.has(.AVX2) { }` |
 | `Feature` | The features of x64, such as `AVX2`, `SHA` and `X86_64_V3` (all that `#cpu "x86-64-v3"` needs), and those of arm64, such as `ARM_AES` and `ARM_CRC32`. | `cpu.Feature.FMA` |
 | `prefetch` | Tells the processor that an element will be read soon. Any index is allowed. It changes only the speed. | `cpu.prefetch(list, at[k + 16])` |
 
@@ -634,7 +634,7 @@ Constants: `RUNE_ERROR`, `RUNE_MAX`.
 
 Work that runs at the same time as the rest of the program. WASI has no threads.
 
-Parameter: `THREAD_STACK` (8 MB), the bytes of the stack of each thread, in whole pages. `joy run` has its own size.
+Parameter: `THREAD_STACK` (8 MB), the bytes of the stack of each thread, in whole pages. `joyc run` has its own size.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
@@ -705,7 +705,7 @@ if failed == .NONE {
 The system does the work: SChannel on Windows, OpenSSL 3 on Linux, and on macOS Network.framework for a client and LibreSSL for a server. TLS 1.3 needs Windows 11 or Windows Server 2022. The LibreSSL of macOS refuses a client that names more than 32 signature algorithms, as programs with OpenSSL 4.1 do. Browsers and the programs of macOS name fewer. A server has one certificate for all names, and does not ask clients for theirs.
 
 - On Linux, a program with a client of `tls`, `http` or `websocket`, or with a server that has TLS, uses the C library. It looks for `libssl.so.3` at the first use, and gives the error `NOT_SUPPORTED` when it is not there.
-- On WASI every call gives this error, and on macOS a client with `joy run`: build the program there.
+- On WASI every call gives this error, and on macOS a client with `joyc run`: build the program there.
 - On Windows the system keeps the key of a server in a file of the user until `free_identity`. When a program ends without it, the next `load_identity` of the same user deletes the file. The certificates between the own one and the root go to the store "Intermediate Certification Authorities" of the user, and stay there.
 - A client does not find out that a certificate was revoked before its end.
 

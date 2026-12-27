@@ -1,7 +1,7 @@
 // Runs editors/vscode/extension.js in Node, with a small stand-in for VS Code, against
-// the real "joy lsp" (tests/editor/check_editor.joy starts it):
+// the real "joyc lsp" (tests/editor/check_editor.joy starts it):
 //
-//     node editor_test.cjs <extension.js> <joy> <folder>
+//     node editor_test.cjs <extension.js> <joyc> <folder>
 //
 // folder is a copy of tests/editor/project. A line "FAIL ..." and exit code 1 say
 // what is wrong.
@@ -402,11 +402,11 @@ async function main() {
     extension.deactivate();
     await protocol();
 
-    // A joy that is not there: a message, and no answer that never comes.
-    joy_setting = path.join(folder, 'no-such-joy');
+    // A joyc that is not there: a message, and no answer that never comes.
+    joy_setting = path.join(folder, 'no-such-joyc');
     listeners.configuration({ affectsConfiguration: () => true });
     const one = new Document('lone/one.joy');
-    check('no joy', await definition(one, 'twi|ce'), 'null');
+    check('no joyc', await definition(one, 'twi|ce'), 'null');
     check('its message', messages.length, 1);
 
     console.log((failed ? 'FAIL ' : '') + (passed + failed) + ' checks, ' + failed + ' failed');
