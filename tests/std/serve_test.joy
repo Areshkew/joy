@@ -29,6 +29,10 @@ answer :: (q: *http.Request, r: *http.Response, data: *u8) {
         r.body = string{p, size};
         return;
     }
+    if str.equal(q.path, "/host") {
+        r.body = http.header(q.headers, "Host");
+        return;
+    }
     if str.equal(q.path, "/gate") {
         atomic.add(*inside, 1);
         while !atomic.load(*gate) { time.sleep_ms(1); }
@@ -217,6 +221,40 @@ open_gate :: (ms: *s64) {
     atomic.store(*gate, true);
 }
 
+// A request that is no good: the answer has this status, and then the connection ends.
+refused :: (request: string, status: string) {
+    c := open(*server);
+    say(c, request);
+    room: [1000]u8;
+    count := 0;
+    while true {
+        n, error := net.receive(c, string{*room[count], 1000 - count});
+        assert(error == .NONE, request);
+        if n == 0 { break; }
+        count += n;
+    }
+    assert(count > 12 && str.equal(room[9..<12], status), request);
+    net.close(c);
+}
+
+test_requests :: () {
+    refused("GET /a HTTP/1.1\rb\r\nHost: a\r\n\r\n", "400");
+    refused("GET /a\rb HTTP/1.1\r\nHost: a\r\n\r\n", "400");
+    refused("GET http://me@b/host HTTP/1.1\r\nHost: a\r\n\r\n", "400");
+    refused("GET http:///host HTTP/1.1\r\nHost: a\r\n\r\n", "400");
+    refused("\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\nGET /a HTTP/1.1\r\nHost: a\r\n\r\n", "400");
+    c := open(*server);
+    say(c, "\r\nGET http://b:81/host HTTP/1.1\r\nHost: a\r\n\r\n");
+    assert(!expect(c, "b:81", "the host of the URL"), "it stays open");
+    say(c, "GET /host HTTP/1.1\r\nHost: a\r\nConnection: x\r\nConnection: y, close\r\n\r\n");
+    assert(expect(c, "a", "two headers with one name"), "the second one says close");
+    // What comes after that is of no use, and does not keep the connection open.
+    lots: [2000]u8;
+    end := net.end_of(20000);
+    while net.send(c, lots) == .NONE { assert(net.ms_left(end) > 0, "a client that does not end"); }
+    net.close(c);
+}
+
 // The server stops: what it works on is answered, and the rest is closed.
 test_stop :: () {
     c := open(*server);
@@ -251,6 +289,7 @@ main :: () -> s64 {
     test_slow();
     test_gate();
     test_full(a);
+    test_requests();
     test_stop();
     reset_temp();
     return 0;

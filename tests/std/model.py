@@ -386,6 +386,10 @@ def model_str(out, s=None):
         if k % 4 == 2:
             u = u >> (12 + r.below(52))
         out.append("%d %s" % (u, repr(from_bits(u))))
+    for e in range(-345, 311):
+        for k in range(3):
+            s = "%de%d" % (1 if k == 0 else r.next() >> r.below(60), e)
+            out.append("%s %d %s" % (s, bits(float(s)), repr(float(s))))
 
 
 def print_dict(out, d):

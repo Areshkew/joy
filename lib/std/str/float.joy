@@ -1,6 +1,12 @@
-// Decimal text to f64, rounded to the nearest (D38). The same exact steps
-// as joyc's float literals (src/joyc/const.joy): the number is a fraction
-// of two big integers, divided to 57 bits and rounded once.
+// Decimal text to f64, rounded to the nearest (D38), and back.
+//
+// Both ways multiply with a power of ten of 128 bits that is a little too small
+// (power_of_ten). The result is right when it is the same with the most that can be
+// missing. For the few others there is an exact way, which is slow: the number is a
+// fraction of two big integers, divided to 57 bits and rounded once, as joyc does it for
+// its float literals (src/joyc/const.joy).
+
+own :: #library "instruction";      // instructions of the processor, no file
 
 // The f64 nearest to the decimal number s, ties to even, and true; or 0
 // and false when s is not such a number. s is an optional '+' or '-',
@@ -15,28 +21,23 @@ to_f64 :: (s: string) -> f64, bool {
         neg = s[i] == #char "-";
         i += 1;
     }
-    f: FloatFraction = ---;
-    big_set(*f.num, 0);
-    kept := 0;          // significant digits in f.num
-    seen := 0;          // digits of any kind
-    exp := 0;
-    sticky := false;    // a digit that is not 0 was left out
+    start := i;
+    mant: u64 = 0;      // the first MANT_DIGITS significant digits
+    kept := 0;          // how many of them there are
+    more := false;      // a digit after them is not 0
+    exp := 0;           // mant * 10^exp is the number, but for more
     after_dot := false;
     while i < s.count {
         c := s[i];
         if c == #char "." && !after_dot {
             after_dot = true;
         } else if c >= #char "0" && c <= #char "9" {
-            seen += 1;
-            d := cast(u64) (c - #char "0");
-            if f.num.n == 0 && d == 0 {
-                if after_dot { exp -= 1; }
-            } else if kept < FLOAT_DIGITS {
-                big_mul_add(*f.num, 10, d);
-                kept += 1;
+            if kept < MANT_DIGITS {
+                mant = mant * 10 + cast(u64) (c - #char "0");
+                if mant != 0 { kept += 1; }
                 if after_dot { exp -= 1; }
             } else {
-                if d != 0 { sticky = true; }
+                if c != #char "0" { more = true; }
                 if !after_dot { exp += 1; }
             }
         } else {
@@ -44,48 +45,23 @@ to_f64 :: (s: string) -> f64, bool {
         }
         i += 1;
     }
-    if seen == 0 { return 0.0, false; }
-    if i < s.count {
-        if s[i] != #char "e" && s[i] != #char "E" { return 0.0, false; }
-        i += 1;
-        minus := false;
-        if i < s.count && (s[i] == #char "+" || s[i] == #char "-") {
-            minus = s[i] == #char "-";
-            i += 1;
-        }
-        if i == s.count { return 0.0, false; }
-        e := 0;
-        while i < s.count {
-            c := s[i];
-            if c < #char "0" || c > #char "9" { return 0.0, false; }
-            if e < 1000000000000 { e = e * 10 + cast(s64) (c - #char "0"); }
-            i += 1;
-        }
-        if minus { e = 0 - e; }
-        exp += e;
-    }
-    // Digits left out after the first FLOAT_DIGITS: one more digit 1
-    // stands for them. A halfway point between two f64 has at most 767
-    // significant digits, so this rounds as all the digits would.
-    if sticky {
-        big_mul_add(*f.num, 10, 1);
-        kept += 1;
-        exp -= 1;
-    }
+    digits := s[start..<i];
+    if digits.count == 0 || (digits.count == 1 && after_dot) { return 0.0, false; }
+    e, ok := exponent_of(s[i..<s.count]);
+    if !ok { return 0.0, false; }
+    exp += e;
     sign: u64 = 0;
     if neg { sign = 0x8000000000000000; }
-    if f.num.n == 0 || exp + kept < -345 { return f64_of_bits(sign), true; }
-    if exp + kept > 320 { return f64_of_bits(sign | 0x7FF0000000000000), true; }
-    big_set(*f.den, 1);
-    while exp > 0 {
-        big_mul_add(*f.num, 10, 0);
-        exp -= 1;
+    if mant == 0 || exp + kept < -345 { return f64_of_bits(sign), true; }
+    if exp + kept > 320 { return f64_of_bits(sign | INFINITE), true; }
+    bits, sure := near_bits(mant, exp);
+    if more && sure {
+        next: u64;
+        next, sure = near_bits(mant + 1, exp);
+        sure = sure && next == bits;
     }
-    while exp < 0 {
-        big_mul_add(*f.den, 10, 0);
-        exp += 1;
-    }
-    return f64_of_bits(sign | fb_bits(*f)), true;
+    if !sure { bits = exact_bits(digits, e); }
+    return f64_of_bits(sign | bits), true;
 }
 
 // x as Python's repr writes it, in new memory from allocator: the fewest
@@ -118,9 +94,260 @@ append_f64 :: (b: *Builder, x: f64) {
         append(b, "0.0");
         return;
     }
-    // The exact digits: |x| = mant * 2^e2 = N / 10^point.
+    // The f64 below x is only half as far away as the one above it.
+    closer := mant == 0 && exponent > 1;
     if exponent == 0 { exponent = 1; } else { mant = mant | 0x10000000000000; }
-    e2 := exponent - 1075;
+    n, exp, sure := short_number(mant, exponent - 1075, closer);
+    if !sure {
+        append_exact(b, u, mant, exponent - 1075);
+        return;
+    }
+    back: [20]u8;       // the digits of n, from its end
+    count := 0;
+    while n > 0 {
+        back[count] = cast(u8) (n % 10);
+        n /= 10;
+        count += 1;
+    }
+    digits: [20]u8;
+    for k in 0..<count { digits[k] = back[count - 1 - k]; }
+    k := count;
+    while k > 1 && digits[k - 1] == 0 { k -= 1; }
+    repr_digits(b, *digits, k, count + exp);
+}
+
+#private
+
+MANT_DIGITS :: 19;                  // 10 to this fits in a u64
+FLOAT_DIGITS :: 800;                // significant digits that the exact way keeps
+INFINITE :: 0x7FF0000000000000;     // the bits of an infinity
+
+F64OfBits :: union { f: f64; u: u64; }
+
+// The f64 whose bits are u.
+f64_of_bits :: (u: u64) -> f64 {
+    b: F64OfBits;
+    b.u = u;
+    return b.f;
+}
+
+// The bits of x.
+f64_bits :: (x: f64) -> u64 {
+    b: F64OfBits;
+    b.f = x;
+    return b.u;
+}
+
+// The number that s stands for as an exponent: "" for 0, or "e", a sign or none, and
+// digits. At most about 10^12. False when it is something else.
+exponent_of :: (s: string) -> s64, bool {
+    if s.count == 0 { return 0, true; }
+    if s[0] != #char "e" && s[0] != #char "E" { return 0, false; }
+    i := 1;
+    minus := false;
+    if i < s.count && (s[i] == #char "+" || s[i] == #char "-") {
+        minus = s[i] == #char "-";
+        i += 1;
+    }
+    if i == s.count { return 0, false; }
+    e := 0;
+    while i < s.count {
+        c := s[i];
+        if c < #char "0" || c > #char "9" { return 0, false; }
+        if e < 1000000000000 { e = e * 10 + cast(s64) (c - #char "0"); }
+        i += 1;
+    }
+    if minus { e = 0 - e; }
+    return e, true;
+}
+
+// --- The fast way ---
+
+zeros_above :: (x: u64) -> s64 #foreign own "leading_zeros";
+high_product :: (a: u64, b: u64) -> u64 #foreign own "multiply_high";
+
+// (high * 2^64 + low) * m: the high, the middle and the low 64 bits.
+long_product :: (high: u64, low: u64, m: u64) -> u64, u64, u64 {
+    top := high_product(high, m);
+    middle := high_product(low, m);
+    last: u64;
+    #wrap {
+        last = low * m;
+        middle += high * m;
+        if middle < high * m { top += 1; }
+    }
+    return top, middle, last;
+}
+
+// 10^q for q from -351 to 350, as p * 2^e: the halves of p, whose first bit is 1, and e.
+// The exact p is less than 3 larger.
+power_of_ten :: (q: s64) -> u64, u64, s64 {
+    rest := (q + 351) % 27;
+    high, low := power_of_step(q - rest);
+    e := ((q - rest) * 1741647 >> 19) - 127;    // 1741647 / 2^19 is the logarithm of 10 to base 2
+    if rest == 0 { return high, low, e; }
+    five: u64 = 5;
+    for k in 1..<rest { five *= 5; }
+    a, b, c := long_product(high, low, five);
+    n := zeros_above(a);
+    up := cast(u64) n;
+    return a << up | b >> (64 - up), b << up | c >> (64 - up), e + rest + 64 - n;
+}
+
+// The halves of p for each 27th power, rounded down. tests/std/str_test.joy compares the
+// f64 that come from all powers with those of the exact way.
+power_of_step :: (q: s64) -> u64, u64 {
+    switch q {
+    case -351: return 0x8049A4AC0C5811AE, 0x205B896D777D6278;
+    case -324: return 0xCF42894A5DCE35EA, 0x52064CAC828675B9;
+    case -297: return 0xA76C582338ED2621, 0xAF2AF2B80AF6F24E;
+    case -270: return 0x873E4F75E2224E68, 0x5A7744A6E804A291;
+    case -243: return 0xDA7F5BF590966848, 0xAF39A475506A899E;
+    case -216: return 0xB080392CC4349DEC, 0xBD8D794D96AACFB3;
+    case -189: return 0x8E938662882AF53E, 0x547EB47B7282EE9C;
+    case -162: return 0xE65829B3046B0AFA, 0x0CB4A5A3112A5112;
+    case -135: return 0xBA121A4650E4DDEB, 0x92F34D62616CE413;
+    case -108: return 0x964E858C91BA2655, 0x3A6A07F8D510F86F;
+    case -81: return 0xF2D56790AB41C2A2, 0xFAE27299423FB9C3;
+    case -54: return 0xC428D05AA4751E4C, 0xAA97E14C3C26B886;
+    case -27: return 0x9E74D1B791E07E48, 0x775EA264CF55347D;
+    case 0: return 0x8000000000000000, 0x0000000000000000;
+    case 27: return 0xCECB8F27F4200F3A, 0x0000000000000000;
+    case 54: return 0xA70C3C40A64E6C51, 0x999090B65F67D924;
+    case 81: return 0x86F0AC99B4E8DAFD, 0x69A028BB3DED71A3;
+    case 108: return 0xDA01EE641A708DE9, 0xE80E6F4820CC9495;
+    case 135: return 0xB01AE745B101E9E4, 0x5EC05DCFF72E7F8F;
+    case 162: return 0x8E41ADE9FBEBC27D, 0x14588F13BE847307;
+    case 189: return 0xE5D3EF282A242E81, 0x8F1668C8A86DA5FA;
+    case 216: return 0xB9A74A0637CE2EE1, 0x6D953E2BD7173692;
+    case 243: return 0x95F83D0A1FB69CD9, 0x4ABDAF101564F98E;
+    case 270: return 0xF24A01A73CF2DCCF, 0xBC633B39673C8CEC;
+    case 297: return 0xC3B8358109E84F07, 0x0A862F80EC4700C8;
+    case 324: return 0x9E19DB92B4E31BA9, 0x6C07A2C26A8346D1;
+    }
+    return 0, 0;
+}
+
+// m * 10^q, for m that is not 0, as z * 2^e: the halves of z, which has 127 or 128 bits,
+// and e. The exact z is less than 4 larger.
+times_ten :: (m: u64, q: s64) -> u64, u64, s64 {
+    high, low, e := power_of_ten(q);
+    n := zeros_above(m);
+    a, b, c := long_product(high, low, m << cast(u64) n);
+    return a, b, e - n + 64;
+}
+
+// The bits of the f64 nearest to m * 10^q, without the sign, and whether that is sure.
+near_bits :: (m: u64, q: s64) -> u64, bool {
+    if q < -342 || q > 308 { return 0, false; }
+    high, low, e := times_ten(m, q);
+    bits := round_bits(high, low, e);
+    #wrap {
+        low += 4;
+        if low < 4 { high += 1; }
+    }
+    return bits, high != 0 && bits == round_bits(high, low, e);
+}
+
+// The bits of the f64 nearest to (high * 2^64 + low) * 2^e, where high has 63 or 64 bits.
+round_bits :: (high: u64, low: u64, e: s64) -> u64 {
+    top := 127 + e - zeros_above(high);     // the exponent of the first bit
+    drop := top - e - 116;                  // so many bits of high are more than an f64 has
+    if top < -1022 { drop -= 1022 + top; }
+    if drop > 64 { return 0; }
+    q: u64 = 0;
+    rest := high;
+    if drop < 64 {
+        q = high >> cast(u64) drop;
+        rest = high << cast(u64) (64 - drop);
+    }
+    half: u64 = 0x8000000000000000;
+    if rest > half || (rest == half && (low != 0 || (q & 1) == 1)) { q += 1; }
+    if top > 1023 { return INFINITE; }
+    if top < -1022 { return q; }
+    return (cast(u64) (top + 1022) << 52) + q;      // the first bit of q adds 1 to the exponent
+}
+
+// n and exp, where n * 10^exp is what from_f64 writes for mant * 2^e2: n can have more
+// zeros at its end. And whether that is sure.
+short_number :: (mant: u64, e2: s64, closer: bool) -> u64, s64, bool {
+    if e2 < 0 && e2 > -53 && mant << cast(u64) (64 + e2) == 0 { return mant >> cast(u64) (0 - e2), 0, true; }
+    // 10^exp is the largest that is not above 2^e2, the distance to the next f64. So in
+    // units of 10^exp each number that is nearer to x than to the next f64 is less than 5
+    // away. One of them can end in 0, and is the shortest then; if not, the one nearest to
+    // x is. What follows is in 2^-60 of that unit, and may be 2 too small.
+    exp := e2 * 1262611 >> 22;                  // 1262611 / 2^22 is the logarithm of 2 to base 10
+    high, low, e := times_ten(mant, 0 - exp);
+    drop := cast(u64) (0 - e - e2 - 64);
+    whole := high >> drop;
+    part := (high << (64 - drop) | low >> drop) >> 4;
+    next, unused, f := power_of_ten(0 - exp);
+    above := next >> cast(u64) (0 - f - e2 - 123);  // half the distance to the next f64
+    below := above;
+    if closer { below /= 2; }
+
+    ten: u64 = 0xA000000000000000;
+    down := (whole % 10 << 60) + part;              // the way to the number that ends in 0
+    if down + UNSURE < below { return whole - whole % 10, exp, true; }
+    if ten - down + UNSURE < above { return whole - whole % 10 + 10, exp, true; }
+    if down <= below + UNSURE || ten - down <= above + UNSURE { return 0, 0, false; }
+    half: u64 = 0x800000000000000;
+    if part > half + UNSURE { return whole + 1, exp, true; }
+    return whole, exp, part + UNSURE < half && part + UNSURE < below;
+}
+
+UNSURE :: 8;        // two numbers of short_number that are this near can be equal
+
+// --- The exact way ---
+
+// The bits of the f64 nearest to digits * 10^e, without the sign. digits are digits, not
+// all 0, and can have a ".".
+exact_bits :: (digits: string, e: s64) -> u64 {
+    f: FloatFraction = ---;
+    big_set(*f.num, 0);
+    kept := 0;          // significant digits in f.num
+    exp := e;
+    sticky := false;    // a digit that is not 0 was left out
+    after_dot := false;
+    for c in digits {
+        if c == #char "." {
+            after_dot = true;
+            continue;
+        }
+        d := cast(u64) (c - #char "0");
+        if f.num.n == 0 && d == 0 {
+            if after_dot { exp -= 1; }
+        } else if kept < FLOAT_DIGITS {
+            big_mul_add(*f.num, 10, d);
+            kept += 1;
+            if after_dot { exp -= 1; }
+        } else {
+            if d != 0 { sticky = true; }
+            if !after_dot { exp += 1; }
+        }
+    }
+    // Digits left out after the first FLOAT_DIGITS: one more digit 1
+    // stands for them. A halfway point between two f64 has at most 767
+    // significant digits, so this rounds as all the digits would.
+    if sticky {
+        big_mul_add(*f.num, 10, 1);
+        exp -= 1;
+    }
+    big_set(*f.den, 1);
+    while exp > 0 {
+        big_mul_add(*f.num, 10, 0);
+        exp -= 1;
+    }
+    while exp < 0 {
+        big_mul_add(*f.den, 10, 0);
+        exp += 1;
+    }
+    return fb_bits(*f);
+}
+
+// Adds mant * 2^e2 to b, which has the bits u, as from_f64 writes it.
+append_exact :: (b: *Builder, u: u64, mant: u64, e2: s64) {
+    // The exact digits: |x| = mant * 2^e2 = N / 10^point.
     point := 0;
     num: FloatBig = ---;
     big_set(*num, mant);
@@ -148,26 +375,6 @@ append_f64 :: (b: *Builder, x: f64) {
         }
     }
     assert(false, "str.from_f64: no digits read back");
-}
-
-#private
-
-FLOAT_DIGITS :: 800;    // significant digits kept
-
-F64OfBits :: union { f: f64; u: u64; }
-
-// The f64 whose bits are u.
-f64_of_bits :: (u: u64) -> f64 {
-    b: F64OfBits;
-    b.u = u;
-    return b.f;
-}
-
-// The bits of x.
-f64_bits :: (x: f64) -> u64 {
-    b: F64OfBits;
-    b.f = x;
-    return b.u;
 }
 
 // Writes the decimal digits of b, which is not 0, to all, the first one

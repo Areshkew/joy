@@ -13,6 +13,7 @@ Stream :: struct {
     end: s64;
     seen: s64;          // of a head that has not come whole: the bytes before this were looked at,
     line: s64;          // and the last line of them starts here; seen is -1 at other times
+    empty: s64;         // the empty lines before it
     stops: *bool;       // of a server: true when it has to end
     ended: bool;        // the other end said that nothing more comes
     taken: bool;        // no more HTTP comes here: std/websocket has it
@@ -107,14 +108,30 @@ stream_linger :: (s: *Stream) {
     }
     s.own.time_end = net.end_of(LINGER_MS);
     if net.end_send(s.own) != .NONE { return; }
-    while true {
+    while net.ms_left(s.own.time_end) > 0 {
         n, error := net.receive(s.own, string{s.buffer, s.room});
         if error != .NONE || n == 0 { return; }
     }
 }
 
-// Receives into place. 0 is the end.
+// Receives into place. 0 is the end. In a server, a wait that has no time_end, as
+// those of std/websocket, ends when the server does.
 stream_receive :: (s: *Stream, place: string) -> s64, Error {
+    if s.stops == null || s.socket.time_end != 0 {
+        n, error := receive_some(s, place);
+        return n, error;
+    }
+    end := net.end_of(s.socket.timeout_ms);
+    defer s.socket.time_end = 0;
+    while !atomic.load(s.stops) {
+        s.socket.time_end = net.end_of(STOP_MS);
+        n, error := receive_some(s, place);
+        if error != .TIMED_OUT || net.ms_left(end) == 0 { return n, error; }
+    }
+    return 0, .RESET;
+}
+
+receive_some :: (s: *Stream, place: string) -> s64, Error {
     if s.secure.connection != null {
         problem: Error;
         k := s.secure.receive(s.secure.connection, place, *problem);
