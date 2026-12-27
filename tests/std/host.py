@@ -36,8 +36,16 @@ def write(name, text):
     return path
 
 
-def client(root, version=None):
+def trusting(root):
     x = ssl.create_default_context(cadata=root.pem)
+    # The LibreSSL of macOS refuses a client that names more than 32 of these. OpenSSL 4.1 does.
+    if sys.platform == "darwin" and hasattr(x, "set_client_sigalgs"):
+        x.set_client_sigalgs("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256")
+    return x
+
+
+def client(root, version=None):
+    x = trusting(root)
     if version:
         x.minimum_version = x.maximum_version = version
     return x
@@ -186,7 +194,7 @@ def broken(port, x, root, line):
     check("a client that is slow", line(), "TIMED_OUT")
     c.close()
     try:
-        connect(port, ssl.create_default_context(cadata=Certificate("other", ca=True).pem)).close()
+        connect(port, trusting(Certificate("other", ca=True))).close()
         problems.append("a client trusts the server without a reason")
     except ssl.SSLCertVerificationError:
         pass

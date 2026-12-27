@@ -687,7 +687,7 @@ if failed == .NONE {
 
 `accept` waits for the client, so call it in the thread that has the connection, not in the one that takes them all.
 
-The system does the work: SChannel on Windows, OpenSSL 3 on Linux, and on macOS Network.framework for a client and LibreSSL for a server. TLS 1.3 needs Windows 11 or Windows Server 2022. A server has one certificate for all names, and does not ask clients for theirs.
+The system does the work: SChannel on Windows, OpenSSL 3 on Linux, and on macOS Network.framework for a client and LibreSSL for a server. TLS 1.3 needs Windows 11 or Windows Server 2022. The LibreSSL of macOS refuses a client that names more than 32 signature algorithms, as programs with OpenSSL 4.1 do. Browsers and the programs of macOS name fewer. A server has one certificate for all names, and does not ask clients for theirs.
 
 - On Linux, a program with a client of `tls`, `http` or `websocket`, or with a server that has TLS, uses the C library. It looks for `libssl.so.3` at the first use, and gives the error `NOT_SUPPORTED` when it is not there.
 - On WASI every call gives this error, and on macOS a client with `joy run`: build the program there.
