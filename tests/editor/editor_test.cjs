@@ -22,6 +22,7 @@ let passed = 0;
 class Position { constructor(line, character) { this.line = line; this.character = character; } }
 class Range {
     constructor(a, b, c, d) { this.start = new Position(a, b); this.end = new Position(c, d); }
+    toJSON() { return [this.start, this.end]; }     // as VS Code
 }
 class Location { constructor(uri, range) { this.uri = uri; this.range = range; } }
 class Diagnostic { constructor(range, message, severity) { Object.assign(this, { range, message, severity }); } }
@@ -242,6 +243,17 @@ async function other_programs() {
     second.change('p.b', 'p.c');
     await marks_become('an error in a module', second, 'second.joy:1:42-43 E0512 struct \'Pair\' has no member \'c\'');
     second.close();
+    // A program, a file of it, and the test of that file, which loads it too.
+    const view = new Document('tested/view.joy');
+    const test = new Document('tested/size_test.joy');
+    test.change('twice(str', 'twice(to + str');
+    await marks_become('an error in a test', test, 'size_test.joy:4:39-41 E0401 unknown name \'to\'');
+    check('no marks in the program beside a test', marks(view), '');
+    test.close();
+    const size = new Document('tested/size.joy');
+    check('the program comes before the test', await references(size, 'twi|ce', false), 'view.joy:5:28-33');
+    size.close();
+    view.close();
     const linux = new Document('module/system_linux.joy');
     const windows = new Document('module/system_windows.joy');
     linux.change('4096', 'page');

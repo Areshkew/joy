@@ -32,9 +32,10 @@ When `joy` checks a program, it runs the compile-time code of that program (`#ru
 
 1. The nearest folder above it with a `build.joy`, when that program has the file.
 2. The file alone, when it has a `main`.
-3. The program of a file that has a `#load` of it, in the same folder or the one above.
+3. The program of a file that has a `#load` of it, in the same folder or the one above. A file with a `main` comes first.
 4. The program of another open file that imports it.
-5. All files of its folder together, as a module.
+5. The file alone, when it has a `#load` of a file beside it, as a test has.
+6. All files of its folder together, as a module.
 
 ## Other editors
 

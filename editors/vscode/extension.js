@@ -159,7 +159,8 @@ function opened(d) {
 
 function changed(e) {
     if (e.contentChanges.length === 0) { return; }
-    const contentChanges = e.contentChanges.map(c => ({ range: c.range, text: c.text }));
+    // JSON of a range of VS Code is a list; the protocol wants its two names.
+    const contentChanges = e.contentChanges.map(c => ({ range: { start: c.range.start, end: c.range.end }, text: c.text }));
     tell(e.document, 'textDocument/didChange', { textDocument: name_of(e.document), contentChanges });
 }
 
