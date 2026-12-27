@@ -94,6 +94,12 @@ int nested(void);
 #if HAS_WIDTH() && HAS_EMPTY
 int defined_right(void);
 #endif
+#if defined(__has_feature) && __has_feature(modules)
+#error not reached
+#endif
+#if __has_include("004_macros.h") && __has_include(<stddef.h>) && !__has_include(<not/there.h>)
+int has_file(void);
+#endif
 #define SELF SELF
 #define HAS_SELF (SELF + 1)
 #define EMPTY
