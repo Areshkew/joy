@@ -87,6 +87,13 @@ int signs_right(void);
 int nested(void);
 # endif
 #endif
+// "defined" that comes from a macro, as in pthread.h of macOS.
+#define HAS_WIDTH() (defined(WIDTH) && WIDTH == 8 && !defined(NOPE))
+#define HAS_EMPTY defined EMPTY_ONE
+#define EMPTY_ONE
+#if HAS_WIDTH() && HAS_EMPTY
+int defined_right(void);
+#endif
 #define SELF SELF
 #define HAS_SELF (SELF + 1)
 #define EMPTY
