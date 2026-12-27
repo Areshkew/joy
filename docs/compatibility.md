@@ -9,7 +9,7 @@ A program that builds with one version of Joy also builds with every later versi
 - **The language.** What the rules allow stays allowed and means the same.
 - **The library.** A procedure keeps its name, its results, and its parameters with their names, order and default values. A type keeps its members. A new version can add parameters after the last one, when they have default values. It can also add members after the last one. A new member that is zero means what held before.
 - **Error codes.** `E0401` always means the same mistake.
-- **Projects.** A later version reads the `build.joy`, `joy.pkg` and `joy.lock` of an earlier one. The commands and options that `joy help` shows stay.
+- **Projects.** A later version reads the `build.joy`, `joy.pkg` and `joy.lock` of an earlier one. The commands of `joy help` and the options of `joy help <command>` stay.
 - **C.** Procedures with `#c_abi`, and the structs that they use, fit the C compiler of the system.
 
 ## What can change
