@@ -1,0 +1,189 @@
+// Makes the downloads of Joy: a .zip for Windows and a .tar.gz for each other system, with
+// a folder joy that has
+//
+//     joy, joy.exe     the compiler, from joy build --optimize
+//     lib/             its library
+//     LICENSE, LICENCES.md
+//
+// and SHA256SUMS, with the SHA-256 of each. The dates in the archives are 1980-01-01 and
+// the files are in the order of their names, so the same sources give the same bytes on
+// every system. try.joy tests such a package.
+//
+// It packs about 700 files, so it is quicker as a built program:
+//
+//     joy build --optimize -o build/pack.exe tests/release/pack.joy
+//     build/pack.exe [--joyc build/joyc/joyc.exe] [--out build/packages]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+hash :: #import "std/hash";
+compress :: #import "std/compress";
+
+TARGETS :: "windows-x64 linux-x64 linux-arm64 macos-arm64";
+
+// A file of a package.
+File :: struct {
+    name: string;
+    data: string;
+    program: bool;      // it can be run
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    root := kit.root();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(root, "build", "joyc", kit.exe_name("joyc"))));
+    out := kit.absolute(kit.option(*o, "--out", kit.path(root, "build", "packages")));
+    kit.rest(*o);
+    kit.remove_tree(out);
+    kit.make_dirs(out);
+    r := kit.run(kit.words(joyc, "version"));
+    if !str.starts_with(r.output, "joy v") { return fail("no version from", joyc); }
+    version := str.trim(r.output["joy v".count..<r.output.count]);
+
+    sums: str.Builder;
+    for target in str.split(TARGETS, " ") {
+        windows := str.starts_with(target, "windows");
+        name := "joy";
+        if windows { name = "joy.exe"; }
+        program := kit.path(out, fmt.sprint("%-%", target, name));
+        made := kit.run(kit.words(joyc, "build", "--optimize", "--target", target, "-o", program), root);
+        if made.exit_code != 0 { return fail("joy build:", made.errors); }
+        files := package_files(root, name, kit.read(program));
+        os.remove_file(program);
+        archive := fmt.sprint("joy-%-%.tar.gz", version, target);
+        data: string;
+        if windows {
+            archive = fmt.sprint("joy-%-%.zip", version, target);
+            data = zip(files);
+        } else {
+            data = compress.pack(tar(files), .GZIP, 9);
+        }
+        kit.write(kit.path(out, archive), data);
+        sum := hash.sha256_hex(hash.sha256(data));
+        str.append(*sums, fmt.sprint("%  %\n", sum, archive));
+        size := 0;
+        for f in files { size += f.data.count; }
+        print("%: % bytes, % bytes in % files\n", archive, kit.grouped(data.count), kit.grouped(size), files.count);
+    }
+    kit.write(kit.path(out, "SHA256SUMS"), str.to_string(*sums));
+    return 0;
+}
+
+fail :: (what: string, why: string) -> s64 {
+    print("pack: % %\n", what, why);
+    return 1;
+}
+
+// The files of a package, with program as the file name.
+package_files :: (root: string, name: string, program: string) -> [..]File {
+    files: [..]File;
+    array_add(*files, File{fmt.sprint("joy/%", name), program, true});
+    array_add(*files, File{"joy/LICENSE", kit.read(kit.path(root, "LICENSE")), false});
+    array_add(*files, File{"joy/LICENCES.md", kit.read(kit.path(root, "docs", "licences.md")), false});
+    for path in kit.files_under(kit.path(root, "lib")) {
+        inside := kit.replace(path[root.count + 1..<path.count], "\\", "/");
+        array_add(*files, File{fmt.sprint("joy/%", inside), kit.read(path), false});
+    }
+    return files;
+}
+
+// --- .tar: a header of 512 bytes, then the file, filled up to 512 ---
+
+BLOCK :: 512;
+YEAR_1980 :: 315532800;     // seconds since 1970; tar warns about 1970
+
+tar :: (files: []File) -> string {
+    b: str.Builder;
+    for f in files {
+        head := string{alloc(BLOCK), BLOCK};
+        for i in 0..<BLOCK { head[i] = 0; }
+        assert(f.name.count < 100, "a name for tar has at most 99 bytes");
+        put(head, 0, f.name);
+        mode := 0x1A4;          // rw-r--r--
+        if f.program { mode = 0x1ED; }      // rwxr-xr-x
+        put(head, 100, octal(mode, 7));
+        put(head, 108, octal(0, 7));        // user
+        put(head, 116, octal(0, 7));        // group
+        put(head, 124, octal(f.data.count, 11));
+        put(head, 136, octal(YEAR_1980, 11));
+        put(head, 148, "        ");         // the sum counts itself as spaces
+        put(head, 156, "0");                // a file
+        put(head, 257, "ustar");
+        put(head, 263, "00");
+        sum := 0;
+        for c in head { sum += cast(s64) c; }
+        put(head, 148, octal(sum, 6));
+        head[154] = 0;
+        str.append(*b, head);
+        str.append(*b, f.data);
+        zeros(*b, -f.data.count & (BLOCK - 1));
+    }
+    zeros(*b, 2 * BLOCK);
+    return str.to_string(*b);
+}
+
+put :: (head: string, at: s64, text: string) {
+    for c, i in text { head[at + i] = c; }
+}
+
+octal :: (n: s64, digits: s64) -> string {
+    return fmt.pad_left(str.from_int(n, 8), digits, #char "0");
+}
+
+zeros :: (b: *str.Builder, count: s64) {
+    for i in 0..<count { str.append_byte(b, 0); }
+}
+
+// --- .zip ---
+
+DOS_1980 :: 0x21;       // the date 1980-01-01
+
+zip :: (files: []File) -> string {
+    b: str.Builder;
+    directory: str.Builder;
+    for f in files {
+        offset := b.bytes.count;
+        small := compress.pack(f.data, .DEFLATE, 9);
+        // What the head of the file and its line in the directory both have.
+        both: str.Builder;
+        number(*both, 20, 2);           // needs version 2.0
+        number(*both, 0, 2);
+        number(*both, 8, 2);            // DEFLATE
+        number(*both, 0, 2);            // time
+        number(*both, DOS_1980, 2);
+        number(*both, cast(s64) hash.crc32(f.data), 4);
+        number(*both, small.count, 4);
+        number(*both, f.data.count, 4);
+        number(*both, f.name.count, 2);
+        number(*both, 0, 2);
+        same := str.to_string(*both);
+        number(*b, 0x04034B50, 4);
+        str.append(*b, same);
+        str.append(*b, f.name);
+        str.append(*b, small);
+        number(*directory, 0x02014B50, 4);
+        number(*directory, 20, 2);      // made by version 2.0
+        str.append(*directory, same);
+        zeros(*directory, 10);          // no comment, disk 0, no attributes
+        number(*directory, offset, 4);
+        str.append(*directory, f.name);
+    }
+    start := b.bytes.count;
+    str.append(*b, str.to_string(*directory));
+    size := b.bytes.count - start;
+    number(*b, 0x06054B50, 4);
+    zeros(*b, 4);
+    number(*b, files.count, 2);
+    number(*b, files.count, 2);
+    number(*b, size, 4);
+    number(*b, start, 4);
+    number(*b, 0, 2);
+    return str.to_string(*b);
+}
+
+// Adds n in bytes bytes, the low one first.
+number :: (b: *str.Builder, n: s64, bytes: s64) {
+    for k in 0..<bytes { str.append_byte(b, cast(u8) (n >> (8 * k) & 0xFF)); }
+}
