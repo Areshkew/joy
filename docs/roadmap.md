@@ -44,6 +44,7 @@ Each of these is small, and makes Jai code easier to bring to Joy.
 
 This is the largest gap to Jai, and the most important one.
 
+- First, the state of one build in a struct: the compiler now keeps it in about 600 globals of `src/joyc`. Jai's workspaces run several builds in one compiler, and each needs state of its own.
 - Macros: a procedure whose body goes in place of the call and can use the names of the caller, as Jai's `#expand`.
 - Code as data: a `Code` type, `#code`, and `#insert` of code, not only of text.
 - A build program that gets a message for each declaration and each checked procedure, and can add code while the program compiles (Jai's compiler message loop and workspaces).
