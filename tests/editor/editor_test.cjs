@@ -32,6 +32,9 @@ class CompletionItem { constructor(label, kind) { this.label = label; this.kind 
 class DocumentSymbol {
     constructor(name, detail, kind, range, selectionRange) { Object.assign(this, { name, kind, range, selectionRange }); }
 }
+class ParameterInformation { constructor(label) { this.label = label; } }
+class SignatureInformation { constructor(label, documentation) { Object.assign(this, { label, documentation }); } }
+class SignatureHelp { }
 class TextEdit { constructor(range, newText) { this.range = range; this.newText = newText; } }
 class Uri {
     // As VS Code: the ":" of a drive is "%3A" and its letter small.
@@ -52,6 +55,7 @@ let allow_c = false;
 
 const vscode = {
     Position, Range, Location, Diagnostic, Hover, MarkdownString, CompletionItem, DocumentSymbol, TextEdit, Uri,
+    ParameterInformation, SignatureInformation, SignatureHelp,
     DiagnosticSeverity: { Error: 0 },
     languages: {
         createDiagnosticCollection: () => ({
@@ -63,6 +67,7 @@ const vscode = {
         registerHoverProvider: provider('hover'),
         registerReferenceProvider: provider('references'),
         registerCompletionItemProvider: provider('completion'),
+        registerSignatureHelpProvider: provider('signature'),
         registerDocumentSymbolProvider: provider('symbols'),
         registerDocumentFormattingEditProvider: provider('format'),
     },
@@ -150,6 +155,17 @@ async function references(d, a, includeDeclaration) {
 async function names(d, a) {
     const list = await providers.completion.provideCompletionItems(d, d.at(a), token);
     return list.map(i => i.label).sort().join(' ');
+}
+
+// The help for the call that text, put into d, ends in: the parameter that comes next is in <>.
+async function call(d, text) {
+    d.change('/* here */', text + '/* here */');
+    const h = await providers.signature.provideSignatureHelp(d, d.at(text + '|/* here */'), token);
+    d.change(text + '/* here */', '/* here */');
+    if (h === null) { return 'null'; }
+    const s = h.signatures[h.activeSignature];
+    const p = s.parameters[h.activeParameter];
+    return p ? s.label.slice(0, p.label[0]) + '<' + s.label.slice(...p.label) + '>' + s.label.slice(p.label[1]) : s.label;
 }
 
 // The marks of document d.
@@ -273,6 +289,32 @@ async function other_programs() {
     with_c.close();
 }
 
+async function calls() {
+    const d = new Document('lone/calls.joy');
+    const add = 'add :: (a: s64, <b: s64 = 2>, scale: s64 = 1) -> s64';
+    check('the first parameter', await call(d, 'add('), 'add :: (<a: s64>, b: s64 = 2, scale: s64 = 1) -> s64');
+    check('the second parameter', await call(d, 'x := 1 + add(1, '), add);
+    check('commas that are not between arguments', await call(d, 'add(add(1, 2, 3) + ",(".count /* , */ + max(1, 2), '), add);
+    check('a value in brackets', await call(d, 'add(1, (2 + '), add);
+    check('a list in a call', await call(d, 'add(1, list[4, '), add);
+    check('a word that is no procedure', await call(d, 'add(1, cast('), add);
+    check('an argument by name', await call(d, 'add(1, scale = '), 'add :: (a: s64, b: s64 = 2, <scale: s64 = 1>) -> s64');
+    check('a comparison', await call(d, 'add(1, a == '), add);
+    check('too many arguments', await call(d, 'add(1, 2, 3, '), 'add :: (a: s64, b: s64 = 2, scale: s64 = 1) -> s64');
+    check('after the call', await call(d, 'add(1, 2)'), 'null');
+    check('after a call with no end', await call(d, 'add(1, 2; x := '), 'null');
+    check('a condition', await call(d, 'if ('), 'null');
+    check('a declaration of more lines', await call(d, 'pick(a, "b", '), 'pick :: (first: []s64, text: string = "é,(b", <use: (s64, string) -> s64>) -> s64');
+    check('any number of arguments', await call(d, 'print("%, %", 1, 2, '), 'print :: (format: string, <args: ..Any>)');
+    check('a procedure of a module', await call(d, 'map.get('), 'get :: (<m: *Map($K, $V)>, key: K) -> V, bool');
+    check('a type', await call(d, 'p: Pair(s64, '), 'Pair :: struct (A: Type, <B: Type>)');
+    check('a value that is a procedure', await call(d, 'h.run(null, '), 'run: (*u8, <s64>) -> s64');
+    d.change('/* here */', 'add(/* here */');
+    const h = await providers.signature.provideSignatureHelp(d, d.at('add(|/* here */'), token);
+    check('the comment', h.signatures[0].documentation.value, 'Adds \\*two\\* numbers.\n');
+    d.close();
+}
+
 // The server itself, without the extension: what a wrong or a late message gives.
 function protocol() {
     const p = child_process.spawn(joy, ['lsp']);
@@ -305,6 +347,7 @@ async function main() {
     extension.activate(context);
     await project();
     await other_programs();
+    await calls();
     extension.deactivate();
     await protocol();
 

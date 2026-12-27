@@ -8,6 +8,7 @@ Colors for Joy (`.joy` files), and the help of the language server `joy lsp`: er
 - Go to definition (F12), also into the standard library, and all references (Shift+F12).
 - Hover shows the declaration of a name and the comment above it.
 - Completion after a `.` and while you type a name: members, enum values, names of a module, locals.
+- The parameters of a call while you write it, after `(` and `,`, with the one that comes next marked.
 - An outline of the file, and Format Document (Shift+Alt+F), which does what `joy fmt` does.
 - Colors comments (also nested `/* */`), strings and their escapes (a bad escape is marked), `#string` texts, numbers, keywords, directives such as `#import` and `#run`, notes such as `@test`, built-in types, `$T`, and the names of declared procedures and types. The colors come from your color theme.
 - Comments with Ctrl+/, matching brackets, auto-closing of brackets and quotes, indentation after `{`.

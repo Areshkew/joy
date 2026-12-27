@@ -43,6 +43,7 @@ function activate(context) {
         languages.registerHoverProvider(FILES, { provideHover: hover }),
         languages.registerReferenceProvider(FILES, { provideReferences: references }),
         languages.registerCompletionItemProvider(FILES, { provideCompletionItems: completion }, '.'),
+        languages.registerSignatureHelpProvider(FILES, { provideSignatureHelp: signature }, '(', ','),
         languages.registerDocumentSymbolProvider(FILES, { provideDocumentSymbols: symbols }),
         languages.registerDocumentFormattingEditProvider(FILES, { provideDocumentFormattingEdits: format }));
 
@@ -215,6 +216,20 @@ async function completion(d, position, token) {
         item.sortText = i.sortText;
         return item;
     });
+}
+
+async function signature(d, position, token) {
+    const h = await ask('textDocument/signatureHelp', d, { position }, token);
+    if (h === null) { return null; }
+    const help = new vscode.SignatureHelp();
+    help.signatures = h.signatures.map(s => {
+        const one = new vscode.SignatureInformation(s.label, new vscode.MarkdownString(s.documentation.value));
+        one.parameters = s.parameters.map(p => new vscode.ParameterInformation(p.label));
+        return one;
+    });
+    help.activeSignature = h.activeSignature;
+    help.activeParameter = h.activeParameter;
+    return help;
 }
 
 function symbol_of(s) {

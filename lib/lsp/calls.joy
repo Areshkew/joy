@@ -1,0 +1,183 @@
+// The parameters of the call that a place is in, while it is written.
+
+// A '(', '[' or '{' that is not closed yet.
+Open :: struct {
+    at: s64;            // its offset
+    argument: s64;      // where the argument that is written now starts
+    before: s64;        // how many arguments come before it
+}
+
+// The help for the call at place: the declaration of what is called, where each
+// parameter is in it, and which one is written now.
+signature :: (d: *Document, place: json.Value) -> json.Value {
+    nothing: json.Value;
+    offset := offset_of(d.text, place);
+    open := open_at(d.text, offset);
+    k := open.count - 1;
+    while k >= 0 {
+        o := open[k];
+        k -= 1;
+        name := o.at;
+        while name > 0 && in_name(d.text[name - 1]) { name -= 1; }
+        // Not a call: a list, a literal, or a part of a value. One around it can be.
+        if d.text[o.at] != #char "(" || name == o.at { continue; }
+        for v in ask(d, "name", place_of(d.text, name)) {
+            help, good := call_help(v, o.before, d.text[o.argument..<offset]);
+            if good { return help; }
+        }
+    }
+    return nothing;
+}
+
+// The help for a call of v, an answer of joy, with before arguments and then the text argument;
+// or false when v has no parameters.
+call_help :: (v: json.Value, before: s64, argument: string) -> json.Value, bool {
+    r := json.new_object();
+    label := one_line(json.get(v, "text").text);
+    i := str.find_byte(label, #char "(");
+    body := str.find_byte(label, #char "{");
+    if i < 0 || (body >= 0 && body < i) { return r, false; }
+    named := argument_name(argument);
+    active := before;
+    many := false;      // the last one is for all that come
+    list := json.new_array();
+    depth := 0;
+    start := i + 1;
+    while i < label.count {
+        c := label[i];
+        if c == #char "(" || c == #char "[" { depth += 1; }
+        if c == #char ")" || c == #char "]" { depth -= 1; }
+        if (depth == 1 && c == #char ",") || depth == 0 {
+            one := str.trim(label[start..<i]);
+            if one.count > 0 {
+                if named.count > 0 && str.starts_with(one, glue(named, ":")) { active = list.items.count; }
+                many = str.contains(one, ": ..");
+                from := i - str.trim_left(label[start..<i]).count;
+                json.add(*list, label_range(label, from, from + one.count));
+            }
+            start = i + 1;
+        }
+        if depth == 0 { break; }
+        i = after(label, i);
+    }
+    if many && active >= list.items.count { active = list.items.count - 1; }
+    // Of a type only its head.
+    if str.equal(json.get(v, "kind").text, "type") && i < label.count { label = label[0..<i + 1]; }
+    b: str.Builder;
+    append_comment(*b, json.get(v, "doc").text);
+    text := json.new_object();
+    json.set(*text, "kind", json.from_string("markdown"));
+    json.set(*text, "value", json.from_string(str.to_string(*b)));
+    head := json.new_object();
+    json.set(*head, "label", json.from_string(label));
+    json.set(*head, "documentation", text);
+    json.set(*head, "parameters", list);
+    all := json.new_array();
+    json.add(*all, head);
+    json.set(*r, "signatures", all);
+    json.set(*r, "activeSignature", json.from_int(0));
+    json.set(*r, "activeParameter", json.from_int(active));
+    return r, true;
+}
+
+// The parameter of label from start up to stop_at, as the editor counts.
+label_range :: (label: string, start: s64, stop_at: s64) -> json.Value {
+    from := 0;
+    for c in label[0..<start] { from += units(c); }
+    to := from;
+    for c in label[start..<stop_at] { to += units(c); }
+    pair := json.new_array();
+    json.add(*pair, json.from_int(from));
+    json.add(*pair, json.from_int(to));
+    r := json.new_object();
+    json.set(*r, "label", pair);
+    return r;
+}
+
+// The name in an argument that starts with "name =", or "".
+argument_name :: (argument: string) -> string {
+    text := str.trim_left(argument);
+    n := 0;
+    while n < text.count && in_name(text[n]) { n += 1; }
+    rest := str.trim_left(text[n..<text.count]);
+    if rest.count == 0 || rest[0] != #char "=" || str.starts_with(rest, "==") { return ""; }
+    return text[0..<n];
+}
+
+// What is open at offset in text, from the start of the declaration that offset is in. The inner
+// one is the last.
+open_at :: (text: string, offset: s64) -> []Open {
+    open: [..]Open;
+    i := offset;
+    while i > 0 && (text[i - 1] != #char "\n" || i == text.count || !in_name(text[i])) { i -= 1; }
+    while i < offset {
+        c := text[i];
+        next := after(text, i);
+        if c == #char "(" || c == #char "[" || c == #char "{" {
+            array_add(*open, Open{i, next, 0});
+        } else if c == #char "," && open.count > 0 {
+            open[open.count - 1].before += 1;
+            open[open.count - 1].argument = next;
+        } else if c == #char ")" || c == #char "]" {
+            if open.count > 0 && text[open[open.count - 1].at] != #char "{" { open.count -= 1; }
+        } else if c == #char ";" || c == #char "}" {
+            // The end of a statement closes what somebody has not finished.
+            while open.count > 0 && text[open[open.count - 1].at] != #char "{" { open.count -= 1; }
+            if c == #char "}" && open.count > 0 { open.count -= 1; }
+        }
+        i = next;
+    }
+    return open;
+}
+
+// The offset after what starts at i in text: a string, a comment or one byte.
+after :: (text: string, i: s64) -> s64 {
+    rest := text[i..<text.count];
+    k := 1;
+    if rest[0] == #char "\"" {
+        while k < rest.count && rest[k] != #char "\"" && rest[k] != #char "\n" {
+            if rest[k] == #char "\\" { k += 1; }
+            k += 1;
+        }
+        k += 1;
+    } else if str.starts_with(rest, "//") {
+        while k < rest.count && rest[k] != #char "\n" { k += 1; }
+    } else if str.starts_with(rest, "/*") {
+        depth := 1;
+        k = 2;
+        while k < rest.count && depth > 0 {
+            two := rest[k..<rest.count];
+            step := 1;
+            if str.starts_with(two, "/*") {
+                depth += 1;
+                step = 2;
+            } else if str.starts_with(two, "*/") {
+                depth -= 1;
+                step = 2;
+            }
+            k += step;
+        }
+    }
+    if i + k > text.count { return text.count; }
+    return i + k;
+}
+
+// Declaration text in one line, without its comments.
+one_line :: (text: string) -> string {
+    b: str.Builder;
+    i := 0;
+    space := false;
+    while i < text.count {
+        next := after(text, i);
+        c := text[i];
+        if c == #char " " || c == #char "\n" || c == #char "\r" || c == #char "\t" || (c == #char "/" && next > i + 1) {
+            space = true;
+        } else {
+            if space { str.append_byte(*b, #char " "); }
+            space = false;
+            str.append(*b, text[i..<next]);
+        }
+        i = next;
+    }
+    return str.to_string(*b);
+}
