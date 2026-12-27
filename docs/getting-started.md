@@ -1,6 +1,6 @@
 # Getting started
 
-This page takes you from an empty folder to a tested Joy program. `language/spec.md` has the exact rules of everything shown here.
+This page takes you from an empty folder to a tested Joy program. `language/spec.md` has the exact rules of everything shown here, and the [examples](../examples/README.md) show each feature in a program of its own.
 
 ## Install
 

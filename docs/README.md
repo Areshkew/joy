@@ -44,6 +44,7 @@ The other targets are `windows-x64`, `linux-arm64`, `macos-arm64` and `wasm32-wa
 | Path | What it holds |
 |---|---|
 | [getting-started.md](getting-started.md) | From installing Joy to a tested program, with a short tour of the language |
+| [../examples/README.md](../examples/README.md) | Every feature in a small program, with its output |
 | [language/spec.md](language/spec.md) | The rules of the language, as numbered clauses, each with the tests that check it |
 | [../lib/std/README.md](../lib/std/README.md) | The standard library: every module and procedure, with examples |
 | [packages.md](packages.md) | How to use packages |
@@ -55,7 +56,7 @@ The other targets are `windows-x64`, `linux-arm64`, `macos-arm64` and `wasm32-wa
 | [../editors/vscode/README.md](../editors/vscode/README.md) | The VS Code extension |
 | [licences.md](licences.md) | Files and tools from other projects, with their licences |
 
-`tests/joy2/` and `tests/ports/` have several hundred small programs to read as examples.
+`tests/joy2/` and `tests/ports/` have several hundred more small programs.
 
 ## Tests
 

@@ -39,8 +39,9 @@ def write(name, text):
 def trusting(root):
     x = ssl.create_default_context(cadata=root.pem)
     # The LibreSSL of macOS refuses a client that names more than 32 of these. OpenSSL 4.1 does.
-    if sys.platform == "darwin" and hasattr(x, "set_client_sigalgs"):
-        x.set_client_sigalgs("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256")
+    # The name is that of OpenSSL: what a server may sign with.
+    if sys.platform == "darwin" and hasattr(x, "set_server_sigalgs"):
+        x.set_server_sigalgs("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256")
     return x
 
 

@@ -4,7 +4,7 @@
 
 Joy is a systems language in the style of Jai. It compiles straight to machine code, runs your own code at compile time, and gives you full control of memory. The compiler is written in Joy and builds itself from a small assembly program.
 
-Joy needs nothing else to build a program: no linker, no C compiler and no SDK. New here? Read [Getting started](../docs/getting-started.md).
+Joy needs nothing else to build a program: no linker, no C compiler and no SDK. New here? Read [Getting started](../docs/getting-started.md), or look at the [examples](../examples/README.md): every feature in a small program, with its output.
 
 ## A first look
 
@@ -64,6 +64,8 @@ There is no release yet, and the language may still change. From the first relea
 
 ## News
 
+- **27 December 2026**: the [examples](../examples/README.md) show every feature of Joy in a small program, with what goes in and what comes out. Some of them run in the page with your own input.
+- **27 December 2026**: a program for WebAssembly can use [C libraries](../docs/c-headers.md) such as SQLite, and the web server of the [library](../lib/std/README.md) speaks `https`.
 - **26 December 2026**: `std/soa` has lists that keep each member of a struct in [an array of its own](../docs/fast-programs.md), for loops that need only a few of the members.
 - **26 December 2026**: `joy lsp` helps [your editor](../editors/vscode/README.md): errors while you type, go to definition, completion, and more. `joy fmt` lays out source files.
 - **26 December 2026**: the web server of the [library](../lib/std/README.md) shares a few threads between all connections, and `std/net` can wait for thousands of sockets at once. The server answers 640,000 requests in a second on 4 cores, before 390,000.
