@@ -393,7 +393,7 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `exit` | Ends the program with an exit code; Linux keeps its low 8 bits, and a WASI host may refuse codes from 126 up. | `os.exit(0)` |
 | `catch_stop` | Makes a request to stop (Ctrl+C, SIGTERM, a closed terminal) not end the program; gives false on WASI. A second request ends it. | `os.catch_stop()` |
 | `stop_requested` | Says whether a request to stop came since `catch_stop`. | `os.stop_requested()` |
-| `args` | Gives the words of the command line. | `os.args()` |
+| `args` | Gives the words of the command line, the program's name first; do not free them. | `os.args()` |
 | `command_line` | Joins words into a command line. | `os.command_line(w)` |
 | `get_env` | Gives an environment variable's value and a bool. | `os.get_env("PATH")` |
 | `set_env` | Sets an environment variable. | `os.set_env("JOY_README", "1")` |
