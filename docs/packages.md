@@ -12,6 +12,7 @@ People write this file. Each line is one of these:
 name <name>
 version <version>                       a package's own version
 license <license>
+joy <version>                           the oldest version of Joy that can build this
 require <name> <version> <url>          a package: its Git URL, or a local folder, and a tag v1.2.3
 retract <version> <reason ...>          a bad version of this package; the newest version's list counts
 needs <action> <what>                   a right that this package's compile-time code needs
@@ -22,6 +23,8 @@ advisories <url>                        a list of versions with known problems
 accept <id> <reason ...>                go on with a problem of such a list
 audit stop                              a known problem stops the build; without this line, the build warns
 ```
+
+With `joy v0.2.0` in a `joy.pkg`, an older Joy stops and says which version it needs. `joy version` prints the one that you have.
 
 A name is 1 to 64 letters, digits, `_` and `-`. It cannot be the name of a module of the library.
 
