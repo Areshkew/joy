@@ -161,8 +161,8 @@ def good(port):
     cases = [
         ("simple", H + b"\r\n", [summary("GET", "/", "/", "", b"", [a])]),
         ("a query", b"GET /x/%20y?a=1&b=?2 HTTP/1.1\r\nHost: a\r\n\r\n", [summary("GET", "/x/%20y?a=1&b=?2", "/x/%20y", "a=1&b=?2", b"", [a])]),
-        ("a whole URL", b"GET http://b:80/x?y HTTP/1.1\r\nHost: a\r\n\r\n", [summary("GET", "http://b:80/x?y", "/x", "y", b"", [a])]),
-        ("a URL with no path", b"GET HTTP://b?y HTTP/1.1\r\nHost: a\r\n\r\n", [summary("GET", "HTTP://b?y", "/", "y", b"", [a])]),
+        ("a whole URL", b"GET http://b:80/x?y HTTP/1.1\r\nHost: a\r\n\r\n", [summary("GET", "http://b:80/x?y", "/x", "y", b"", [("Host", "b:80")])]),
+        ("a URL with no path", b"GET HTTP://b?y HTTP/1.1\r\nHost: a\r\n\r\n", [summary("GET", "HTTP://b?y", "/", "y", b"", [("Host", "b")])]),
         ("OPTIONS *", b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n", [summary("OPTIONS", "*", "*", "", b"", [a])]),
         ("a method of its own", b"M-SEARCH / HTTP/1.1\r\nHost: a\r\n\r\n", [summary("M-SEARCH", "/", "/", "", b"", [a])]),
         ("an empty line before", b"\r\n\r\n" + H + b"\r\n", [summary("GET", "/", "/", "", b"", [a])]),

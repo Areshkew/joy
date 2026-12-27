@@ -219,7 +219,7 @@ async function project() {
     main.change('list[0].kind = .\n', 'to\n');
     check('names at a place', (await names(main, '    to|\n')).split(' ').filter(n => /^t/.test(n)).join(' '), 'temp_alloc text thread time tls total true type_info type_of');
     main.change('to\n', 'str.from\n');
-    check('names of a module', await names(main, 'str.from|'), 'append_f64 find find_byte find_from find_last free_builder from_c from_f64 from_int from_u64 to_f64');
+    check('names of a module', await names(main, 'str.from|'), 'append_f64 append_fixed find find_byte find_from find_last free_builder from_c from_f64 from_int from_u64 to_f64');
     main.change('    str.from\n', '');
     await marks_become('no error', main, '');
 
