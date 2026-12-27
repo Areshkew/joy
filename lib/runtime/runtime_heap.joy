@@ -9,15 +9,15 @@
 // with the next one in place of its size; when the list is empty, the
 // block comes from the end of the newest 1 MB chunk. A larger block is
 // pages of its own (class -1), which its FREE gives back to the system.
+//
+// Those lists have a lock. So each thread keeps free blocks of up to 1 KB for
+// itself (context.heap_cache), and takes and gives many at once. A procedure that
+// C code calls does not know its thread: it has no such blocks, and uses the lock.
 
 #if TARGET_OS != .WINDOWS {
-    RtHeapBlock :: struct {
-        size: s64;
-        class: s64;
-    }
-
     RT_HEAP_LARGE :: 0x20000;       // 128 KB, class 24
     RT_HEAP_CHUNK :: 0x100000;      // 1 MB
+    RT_HEAP_KEPT :: 1008;           // the largest size in class 10, the last one that a thread keeps
     rt_heap_lists: [25]*RtHeapBlock;
     rt_heap_next: *u8;              // the free end of the newest chunk
     rt_heap_left: s64;              // its bytes
@@ -27,27 +27,28 @@
     runtime_heap_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_memory: *u8, data: *u8) -> *u8 {
         if mode == .FREE_ALL || mode == .FREE && old_memory == null { return null; }
         if #is_compile_time { return rt_run_heap(cast(s64) mode, size, old_memory); }
-        rt_lock(*rt_heap_lock);
-        defer rt_unlock(*rt_heap_lock);
         if mode == .ALLOCATE || old_memory == null { return rt_heap_get(size); }
-        b := cast(*RtHeapBlock) *old_memory[-16];
-        if mode == .RESIZE {
-            if size >= 0 && b.class >= 0 && size + 16 <= rt_heap_room(b.class) {
-                // It has the room. Bytes it had before may be behind its end.
-                if size > b.size { rt_zero(*old_memory[b.size], size - b.size); }
-                b.size = size;
-                return old_memory;
-            }
-            p := rt_heap_get(size);
-            if p == null { return null; }
-            keep := b.size;
-            if size < keep { keep = size; }
-            rt_copy(p, old_memory, keep);
-            rt_heap_put(b);
-            return p;
-        }
-        rt_heap_put(b);
+        if mode == .RESIZE { return rt_heap_resize(old_memory, size); }
+        rt_heap_put(cast(*RtHeapBlock) *old_memory[-16]);
         return null;
+    }
+
+    // The block of the bytes at old, now with size bytes, or null.
+    rt_heap_resize :: (old: *u8, size: s64) -> *u8 {
+        b := cast(*RtHeapBlock) *old[-16];
+        if size >= 0 && b.class >= 0 && size + 16 <= rt_heap_room(b.class) {
+            // It has the room. Bytes it had before may be behind its end.
+            if size > b.size { rt_zero(*old[b.size], size - b.size); }
+            b.size = size;
+            return old;
+        }
+        p := runtime_heap_proc(.ALLOCATE, size, 0, null, null);
+        if p == null { return null; }
+        keep := b.size;
+        if size < keep { keep = size; }
+        rt_copy(p, old, keep);
+        runtime_heap_proc(.FREE, 0, 0, old, null);
+        return p;
     }
 
     // The bytes of a block of class k, with its header.
@@ -58,7 +59,34 @@
     }
 
     // A new block of size bytes of zeroed memory, or null.
-    rt_heap_get :: (size: s64) -> *u8 {
+    rt_heap_get :: (size: s64) -> *u8 #inline {
+        c := context.heap_cache;
+        if c == null || size < 0 || size > RT_HEAP_KEPT { return rt_heap_get_shared(size); }
+        // The class for each number of 16 bytes, as a letter.
+        letters := "aabcddeeffffgggghhhhhhhhiiiiiiiijjjjjjjjjjjjjjjjkkkkkkkkkkkkkkkk";
+        k := cast(s64) letters.data[(size + 15) / 16] - 97;
+        l := *(cast(*RtHeapList) c)[k];
+        b := l.first;
+        if b == null {
+            b = rt_heap_take(l, k);
+            if b == null { return null; }
+        }
+        l.first = cast(*RtHeapBlock) b.size;
+        l.count -= 1;
+        b.size = size;
+        p := *(cast(*u8) b)[16];
+        i := 0;
+        while i < size {
+            w := cast(*u64) *p[i];
+            w[0] = 0;
+            w[1] = 0;
+            i += 16;
+        }
+        return p;
+    }
+
+    // The same, with a block that no thread keeps.
+    rt_heap_get_shared :: (size: s64) -> *u8 {
         if size < 0 || size > 0x7FFFFFFFFFFF { return null; }
         if size + 16 > RT_HEAP_LARGE {
             large := cast(*RtHeapBlock) rt_pages_get(size + 16);
@@ -69,37 +97,108 @@
         }
         k := 0;
         while rt_heap_room(k) < size + 16 { k += 1; }
+        rt_lock(*rt_heap_lock);
         list := *(cast(**RtHeapBlock) *rt_heap_lists)[k];
         b := list.*;
-        if b != null {
-            list.* = cast(*RtHeapBlock) b.size;
-            rt_zero(*(cast(*u8) b)[16], size);
-        } else {
-            room := rt_heap_room(k);
-            if room > rt_heap_left {
-                chunk := rt_pages_get(RT_HEAP_CHUNK);
-                if chunk == null { return null; }
-                rt_heap_next = chunk;
-                rt_heap_left = RT_HEAP_CHUNK;
-            }
-            b = cast(*RtHeapBlock) rt_heap_next;
-            rt_heap_next = *rt_heap_next[room];
-            rt_heap_left -= room;
-        }
+        old := b != null;
+        if old { list.* = cast(*RtHeapBlock) b.size; } else { b = rt_heap_new(k); }
+        rt_unlock(*rt_heap_lock);
+        if b == null { return null; }
+        if old { rt_zero(*(cast(*u8) b)[16], size); }
         b.size = size;
-        b.class = k;
         return *(cast(*u8) b)[16];
     }
 
+    // With the lock: a block of class k that was never used, or null.
+    rt_heap_new :: (k: s64) -> *RtHeapBlock {
+        room := rt_heap_room(k);
+        if room > rt_heap_left {
+            chunk := rt_pages_get(RT_HEAP_CHUNK);
+            if chunk == null { return null; }
+            rt_heap_next = chunk;
+            rt_heap_left = RT_HEAP_CHUNK;
+        }
+        b := cast(*RtHeapBlock) rt_heap_next;
+        rt_heap_next = *rt_heap_next[room];
+        rt_heap_left -= room;
+        b.class = k;
+        return b;
+    }
+
     // Takes block b back.
-    rt_heap_put :: (b: *RtHeapBlock) {
-        if b.class < 0 {
+    rt_heap_put :: (b: *RtHeapBlock) #inline {
+        k := b.class;
+        if k < 0 {
             rt_pages_free(cast(*u8) b, b.size + 16);
             return;
         }
-        list := *(cast(**RtHeapBlock) *rt_heap_lists)[b.class];
-        b.size = cast(s64) list.*;
-        list.* = b;
+        c := context.heap_cache;
+        if c == null || k > 10 {
+            rt_heap_give(k, b, b);
+            return;
+        }
+        l := *(cast(*RtHeapList) c)[k];
+        if l.count >= rt_heap_many(k) { rt_heap_fill(l, k); }
+        if l.first == null { l.last = b; }
+        b.size = cast(s64) l.first;
+        l.first = b;
+        l.count += 1;
+    }
+
+    // Makes the full list l of a thread empty.
+    rt_heap_fill :: (l: *RtHeapList, k: s64) {
+        if l.full != null { rt_heap_give(k, l.full, l.full_last); }
+        l.full = l.first;
+        l.full_last = l.last;
+        l.first = null;
+        l.count = 0;
+    }
+
+    // How many blocks of class k are in a full list of a thread: 8 to 12 KB.
+    rt_heap_many :: (k: s64) -> s64 { return 256 >> (k / 2); }
+
+    // Puts the blocks from first to last, which are a list, into that of class k.
+    rt_heap_give :: (k: s64, first: *RtHeapBlock, last: *RtHeapBlock) {
+        list := *(cast(**RtHeapBlock) *rt_heap_lists)[k];
+        rt_lock(*rt_heap_lock);
+        last.size = cast(s64) list.*;
+        list.* = first;
+        rt_unlock(*rt_heap_lock);
+    }
+
+    // Fills the empty list l of a thread with blocks of class k. Gives its first one, or null.
+    rt_heap_take :: (l: *RtHeapList, k: s64) -> *RtHeapBlock {
+        many := rt_heap_many(k);
+        if l.full != null {
+            l.first = l.full;
+            l.last = l.full_last;
+            l.count = many;
+            l.full = null;
+            return l.first;
+        }
+        rt_lock(*rt_heap_lock);
+        list := *(cast(**RtHeapBlock) *rt_heap_lists)[k];
+        l.count = 0;
+        while l.count < many {
+            b := list.*;
+            if b != null { list.* = cast(*RtHeapBlock) b.size; } else { b = rt_heap_new(k); }
+            if b == null { break; }
+            if l.count == 0 { l.first = b; } else { l.last.size = cast(s64) b; }
+            l.last = b;
+            l.count += 1;
+        }
+        rt_unlock(*rt_heap_lock);
+        if l.count > 0 { l.last.size = 0; }
+        return l.first;
+    }
+
+    // At the end of a thread: others can have the free blocks c that it kept.
+    runtime_heap_end :: (c: *RuntimeHeapCache) {
+        for k in 0..<11 {
+            l := *(cast(*RtHeapList) c)[k];
+            if l.first != null { rt_heap_give(k, l.first, l.last); }
+            if l.full != null { rt_heap_give(k, l.full, l.full_last); }
+        }
     }
 
     // Sets the n bytes at p to 0.

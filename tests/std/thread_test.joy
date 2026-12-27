@@ -176,6 +176,73 @@ test_memory :: () @test {
     assert(mine.* == 77, "the temporary memory of main");
 }
 
+// Blocks that wait for any thread to take them, as addresses, or 0.
+SLOTS :: 256;
+slots: [SLOTS]s64;
+
+c_alloc :: (size: s64) -> *u8 #c_abi { return alloc(size); }
+c_free :: (p: *u8) #c_abi { free(p); }
+
+// Is block p of size bytes as fill_block made it?
+is_block :: (p: *u8) -> bool {
+    size := (cast(*s64) p).*;
+    for i in 8..<size {
+        if p[i] != cast(u8) (size & 255) { return false; }
+    }
+    return true;
+}
+
+fill_block :: (p: *u8, size: s64) {
+    (cast(*s64) p).* = size;
+    for i in 8..<size { p[i] = cast(u8) (size & 255); }
+}
+
+// Makes blocks of all sizes, and gives back those that other threads made. The heap of a
+// procedure with #c_abi is the same one.
+pass_blocks :: (j: *Job) {
+    j.temp_ok = true;
+    for i in 0..<j.count {
+        v := cast(s64) (mix(j.seed + cast(u64) i) >> 1);
+        size := 8 + v % 120;
+        if i % 8 == 0 { size = 8 + v / 1000 % 3000; }
+        if i % 512 == 0 { size = 8 + v / 1000 % 300000; }
+        p: *u8;
+        if i % 5 == 0 { p = c_alloc(size); } else { p = alloc(size); }
+        for k in 0..<size { if p[k] != 0 { j.temp_ok = false; } }
+        fill_block(p, size);
+        if i % 7 == 0 {
+            more := size + v / 7 % 500;
+            p = resize(p, size, more);
+            for k in size..<more { if p[k] != 0 { j.temp_ok = false; } }
+            if !is_block(p) { j.temp_ok = false; }
+            fill_block(p, more);
+        }
+        old := cast(*u8) atomic.swap(*slots[v / 100000 % SLOTS], cast(s64) p);
+        if old == null { continue; }
+        if !is_block(old) { j.temp_ok = false; }
+        if i % 3 == 0 { c_free(old); } else { free(old); }
+    }
+}
+
+test_shared_blocks :: () @test {
+    for round in 0..<4 {
+        jobs: [THREADS]Job;
+        for *j, k in jobs { j.* = Job{cast(u64) (round * 100 + k) * 100000, 6000, 0, 0, false}; }
+        run_jobs(jobs[0..<THREADS - 1], pass_blocks);
+        pass_blocks(*jobs[THREADS - 1]);
+        for j in jobs { assert(j.temp_ok, "a block that another thread has too"); }
+    }
+    // The threads of a parallel loop have the context of the loop, but not its free blocks.
+    jobs: [THREADS]Job;
+    for *j, k in jobs { j.* = Job{cast(u64) k * 100000, 6000, 0, 0, false}; }
+    #parallel for k in 0..<THREADS { pass_blocks(*jobs[k]); }
+    for j in jobs { assert(j.temp_ok, "a block that another thread of a loop has too"); }
+    for *s in slots {
+        free(cast(*u8) s.*);
+        s.* = 0;
+    }
+}
+
 nested :: (j: *Job) {
     inner := Job{j.seed, j.count, 0, 0, false};
     t, ok := thread.start(add_up, *inner);
@@ -445,6 +512,7 @@ main :: () -> s64 {
     test_index();
     test_context();
     test_memory();
+    test_shared_blocks();
     test_deep();
     test_finished();
     test_mutex();

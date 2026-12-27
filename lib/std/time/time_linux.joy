@@ -1,5 +1,6 @@
 // The clocks of Linux.
 
+atomic :: #import "std/atomic";
 linux :: #import "std/linux";
 os :: #import "std/os";
 
@@ -13,9 +14,74 @@ now_ns :: () -> s64 { return clock_ns(linux.CLOCK_REALTIME); }
 
 clock_ns :: (clock: s32) -> s64 {
     t: linux.Timespec;
-    linux.clock_gettime(clock, *t);
+    place: *u8 = null;
+    if !#is_compile_time {
+        place = atomic.load(*clock_place, .RELAXED);
+        if place == null {
+            place = find_clock();
+            atomic.store(*clock_place, place, .RELAXED);
+        }
+    }
+    if cast(s64) place > NO_PLACE {
+        call: (s32, *linux.Timespec) -> s32 #c_abi;
+        (cast(**u8) *call).* = place;
+        call(clock, *t);
+    } else {
+        linux.clock_gettime(clock, *t);
+    }
     return t.seconds * 1000000000 + t.ns;
 }
+
+// The kernel puts a small library in the memory of each program, the vDSO (vdso(7)). Its
+// procedure for the clock is about ten times faster than the system call.
+clock_place: *u8;       // that procedure, or NO_PLACE, or null before the first look
+NO_PLACE :: 1;
+
+// Looks for the procedure.
+find_clock :: () -> *u8 {
+    none := cast(*u8) NO_PLACE;
+    // What the kernel tells a program at its start: pairs of a kind and a value.
+    pairs: [64]u64;
+    fd := cast(s32) linux.openat(linux.AT_FDCWD, "/proc/self/auxv".data, linux.O_RDONLY | linux.O_CLOEXEC, 0);
+    if fd < 0 { return none; }
+    linux.read(fd, cast(*u8) *pairs[0], size_of([64]u64));
+    linux.close(fd);
+    k := 0;
+    while k < 62 && pairs[k] != 0 && pairs[k] != AT_SYSINFO_EHDR { k += 2; }
+    if pairs[k] != AT_SYSINFO_EHDR { return none; }
+
+    // An ELF file: its parts, then the table of its dynamic part.
+    file := cast(*u8) cast(s64) pairs[k + 1];
+    part := *file[(cast(*s64) *file[32]).*];
+    shift := file;
+    table: *u64 = null;
+    for i in 0..<cast(s64) (cast(*u16) *file[56]).* {
+        kind := (cast(*u32) part).*;
+        words := cast(*s64) part;
+        if kind == 1 { shift = *file[words[1] - words[2]]; }
+        if kind == 2 { table = cast(*u64) *file[words[1]]; }
+        part = *part[56];
+    }
+    if table == null { return none; }
+    texts: *u8 = null;
+    symbols: *u8 = null;
+    while table[0] != 0 {
+        if table[0] == 5 { texts = *shift[table[1]]; }
+        if table[0] == 6 { symbols = *shift[table[1]]; }
+        table = *table[2];
+    }
+    // The texts come after the symbols.
+    while symbols != null && cast(s64) symbols < cast(s64) texts {
+        name := str.from_c(*texts[(cast(*u32) symbols).*]);
+        value := (cast(*u64) *symbols[8]).*;
+        if value != 0 && str.equal(name, CLOCK_NAME) { return *shift[value]; }
+        symbols = *symbols[24];
+    }
+    return none;
+}
+
+AT_SYSINFO_EHDR :: 33;
+#if TARGET_ARCH == .ARM64 { CLOCK_NAME :: "__kernel_clock_gettime"; } else { CLOCK_NAME :: "__vdso_clock_gettime"; }
 
 // Waits ms milliseconds, or a little more.
 sleep_ms :: (ms: s64) {

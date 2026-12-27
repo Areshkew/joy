@@ -256,6 +256,7 @@ Parameter: `MAX_DEPTH` (256), how many arrays and objects can be inside each oth
 | `Value` | A JSON value; a zero Value is null. Its `kind` says which of the others counts: `boolean`, `number`, `text` or `items`. An object has its names in `keys` and their values in `items`. A number has its digits in `text`. | `v: json.Value;` |
 | `parse` | Parses text into a value and a bool. | `json.parse("{\"a\":1}")` |
 | `write` | Writes a value as JSON text, with optional indent. | `json.write(v)` |
+| `append_string` | Adds text to a builder as a JSON string, for programs that write JSON themselves. | `json.append_string(*b, "x")` |
 | `free_value` | Frees the memory of a tree of values. | `json.free_value(*v)` |
 | `get` | Gives an object member's value, or null. | `json.get(v, "a")` |
 | `has` | Says whether an object has a member. | `json.has(v, "a")` |
