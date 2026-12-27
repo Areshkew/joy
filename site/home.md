@@ -64,6 +64,7 @@ There is no release yet, and the language may still change. From the first relea
 
 ## News
 
+- **27 December 2026**: on Linux and macOS each thread keeps small free blocks of memory for itself, so `alloc` and `free` are faster. Ten test programs need [1.04 times the time of C](comparison.md), before 1.09.
 - **27 December 2026**: the [examples](../examples/README.md) show every feature of Joy in a small program, with what goes in and what comes out. Some of them run in the page with your own input.
 - **27 December 2026**: a program for WebAssembly can use [C libraries](../docs/c-headers.md) such as SQLite, and the web server of the [library](../lib/std/README.md) speaks `https`.
 - **26 December 2026**: `std/soa` has lists that keep each member of a struct in [an array of its own](../docs/fast-programs.md), for loops that need only a few of the members.

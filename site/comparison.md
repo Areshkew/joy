@@ -73,23 +73,23 @@ Most projects are smaller. The same test with 35,600 lines takes Joy 0.05 s from
 
 ## How fast the programs run
 
-Ten small programs with the same algorithm in each language, on Linux on 26 December 2026. All five make an optimized program, Joy with `joy build --optimize`.
+Ten small programs with the same algorithm in each language, on Linux on 27 December 2026. All five make an optimized program, Joy with `joy build --optimize`.
 
 | Program | Joy | C | Rust | Go | Blood |
 |---|---:|---:|---:|---:|---:|
-| `nbody`: moves planets | **172 ms** | 159 ms | 131 ms | 194 ms | 161 ms |
-| `spectral`: multiplies vectors by a large matrix | **99 ms** | 97 ms | 98 ms | 99 ms | 108 ms |
-| `mandelbrot`: draws a fractal | **49 ms** | 52 ms | 49 ms | 50 ms | 49 ms |
-| `matrix`: multiplies two matrices | **110 ms** | 126 ms | 120 ms | 404 ms | 122 ms |
-| `fannkuch`: turns parts of a small array around | **158 ms** | 158 ms | 110 ms | 156 ms | 105 ms |
-| `sort`: sorts 3 million numbers | **203 ms** | 175 ms | 181 ms | 188 ms | 183 ms |
-| `map`: fills and reads a hash map | **166 ms** | 142 ms | 152 ms | 183 ms | 171 ms |
-| `sha256`: computes a checksum | **506 ms** | 435 ms | 416 ms | 502 ms | 440 ms |
-| `words`: counts the words of a text | **326 ms** | 273 ms | 273 ms | 304 ms | 303 ms |
-| `trees`: makes and frees many small blocks of memory | **304 ms** | 226 ms | 230 ms | 277 ms | 214 ms |
-| All ten, C = 1 | **1.09** | 1.00 | 0.94 | 1.24 | 0.99 |
+| `nbody`: moves planets | **173 ms** | 156 ms | 132 ms | 194 ms | 160 ms |
+| `spectral`: multiplies vectors by a large matrix | **98 ms** | 97 ms | 97 ms | 98 ms | 107 ms |
+| `mandelbrot`: draws a fractal | **49 ms** | 51 ms | 47 ms | 50 ms | 49 ms |
+| `matrix`: multiplies two matrices | **106 ms** | 122 ms | 116 ms | 402 ms | 119 ms |
+| `fannkuch`: turns parts of a small array around | **152 ms** | 154 ms | 107 ms | 156 ms | 103 ms |
+| `sort`: sorts 3 million numbers | **195 ms** | 171 ms | 178 ms | 186 ms | 182 ms |
+| `map`: fills and reads a hash map | **166 ms** | 143 ms | 153 ms | 183 ms | 179 ms |
+| `sha256`: computes a checksum | **482 ms** | 426 ms | 411 ms | 494 ms | 448 ms |
+| `words`: counts the words of a text | **337 ms** | 281 ms | 275 ms | 307 ms | 313 ms |
+| `trees`: makes and frees many small blocks of memory | **208 ms** | 229 ms | 238 ms | 268 ms | 215 ms |
+| All ten, C = 1 | **1.04** | 1.00 | 0.94 | 1.24 | 1.00 |
 
-The three programs below show Joy next to C on Windows, on the same day. Joy's debug build and tcc do not optimize. `joy build --optimize` and clang with `-O2` do. The times include the start of the program, about 4 ms.
+The three programs below show Joy next to C on Windows, on 26 December 2026. Joy's debug build and tcc do not optimize. `joy build --optimize` and clang with `-O2` do. The times include the start of the program, about 4 ms.
 
 | Program | Joy, debug | tcc | Joy `--optimize` | clang `-O2` |
 |---|---:|---:|---:|---:|
@@ -101,14 +101,14 @@ A debug build of Joy looks for memory that is not freed, freed twice or used aft
 
 ## A web server
 
-Each server answers a text of 13 bytes, or two parts of the address as JSON. The numbers are the requests that it answers in one second, on Linux on 26 December 2026.
+Each server answers a text of 13 bytes, or two parts of the address as JSON. The numbers are the requests that it answers in one second, on Linux on 27 December 2026.
 
 | Server | Text, 64 connections | JSON, 64 connections | Text, 512 connections | 99 of 100 answers within, 512 connections | Memory |
 |---|---:|---:|---:|---:|---:|
-| **Joy**, `std/http` | **641,112** | **470,787** | **652,227** | **1.3 ms** | **1 MB** |
-| Blood, `http` | 574,078 | 619,593 | 648,912 | 1.2 ms | 4 MB |
-| Rust, hyper | 291,506 | 287,296 | 558,545 | 2.3 ms | 10 MB |
-| Go, `net/http` | 163,483 | 151,543 | 179,106 | 19.6 ms | 30 MB |
+| **Joy**, `std/http` | **633,973** | **618,698** | **694,575** | **1.6 ms** | **1 MB** |
+| Blood, `http` | 557,759 | 572,841 | 631,226 | 1.2 ms | 4 MB |
+| Rust, hyper | 297,088 | 293,802 | 556,461 | 2.2 ms | 10 MB |
+| Go, `net/http` | 163,837 | 147,336 | 174,701 | 20.6 ms | 30 MB |
 
 All four share a few threads between all connections.
 
@@ -117,8 +117,8 @@ All four share a few threads between all connections.
 - **tcc** builds the large program with one thread as fast as Joy with 16, and uses a fifth of the memory. With one thread Joy needs more than twice its time.
 - **Blood** checks a million lines faster than Joy after a small change. **Go** and **Rust** use less memory to build them.
 - **tcc** and **Vox** make a smaller hello world. Without debug data Joy's is 13.5 KB, still larger than both.
-- **C, Rust and Blood** make faster programs. Over the ten programs above Joy needs 1.09 times the time of C. It loses most with `trees`, 1.35 times, and `words`, 1.19 times. C3, D, Odin, BL and Zig have an optimizing build too, which is not measured here.
-- **Blood** has a web server that answers a third more requests with JSON than that of Joy. With the text of 13 bytes and 512 connections the two are equally fast.
+- **C, Rust and Blood** make faster programs. Over the ten programs above Joy needs 1.04 times the time of C. It loses most with `words`, 1.20 times, and `map`, 1.16 times. C3, D, Odin, BL and Zig have an optimizing build too, which is not measured here.
+- **Blood** has a web server with fewer slow answers. With 512 connections 99 of 100 come within 1.2 ms, and within 1.6 ms from Joy.
 - **Go and Zig** build programs for many more systems. Joy has [four](home.md).
 - **Go, D and Zig** have years of releases, large libraries and many users. Joy has no release yet.
 
@@ -167,13 +167,13 @@ The test with a million lines ran on the same PC, with Linux in WSL 2:
 | Blood | 0.0.22, with clang 23.1.8 | `blood build --dev app.main -o app.out` |
 | Rust | 1.100.1 | `cargo build --bin app` |
 
-The ten programs and the web servers ran on the same Linux, with the same versions of Go, Blood and Rust, clang 23.1.8 for C, and Joy at commit `db54955`:
+The ten programs and the web servers ran on the same Linux, with the same versions of Go, Blood and Rust, clang 23.1.8 for C, and Joy at commit `1fcb2ab`:
 
 - **The processor level**: everything is made for each x86-64 processor, so with nothing newer than SSE2. The library that Blood adds to a program is made for newer ones (x86-64-v3), and there is no other.
 - **The commands**: `joy build --optimize`, `clang -O2`, `rustc -C opt-level=3`, `go build` and `blood build --release`. The web server of Blood also has `--lto=thin`.
 - **The checks**: Joy, Rust, Go and Blood stop at an index out of range, and C does not. Blood also checks for overflow in this build.
 - **The ten programs**: 11 rounds in a different order. The numbers are the middle values, with the start of the program in them. The programs of one row must print the same.
-- **The web servers**: 5 rounds in a different order, each with 2 seconds for each column. The client is [wrk](https://github.com/wg/wrk) 4.1.0, which keeps its connections open. The server has 4 cores of the processor, and wrk the other 4.
+- **The web servers**: 5 rounds in a different order, each with 2 seconds for each column. The client is [wrk](https://github.com/wg/wrk) 4.1.0, which keeps its connections open. The server has 4 cores of the processor, and wrk the other 4. The servers of Joy and Blood write the JSON piece by piece, and those of Go and Rust write it from a struct with their library.
 - **The server of Blood** is [the one that Blood made](https://github.com/anomalyco/blood-benchmarks/tree/0e90979cd3e180ba52350dc0aea21c9154237f90/benches/http) for its own numbers.
 
 The scripts are in the repository: [the comparison](../tests/bench/compare.py), [the programs](../tests/bench/gen_bench.py), [more programs](../tests/bench/gen_rivals.py), [the million lines](../tests/bench/compare_large.py), [the ten programs](../tests/bench/compare_run.py), [the web servers](../tests/bench/compare_http.py) and [the three programs](../tests/bench/run_speed3.joy). So is every single measurement of [the first test](../tests/bench/compare.json), with the SHA-256 of each compiler, of [the million lines](../tests/bench/compare_large.json), of [the ten programs](../tests/bench/compare_run.json) and of [the web servers](../tests/bench/compare_http.json). A new release of Joy measures all of them again.
