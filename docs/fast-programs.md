@@ -6,7 +6,7 @@
 joy build --optimize sums.joy
 ```
 
-The program does the same as the debug build, but it does not look for memory that is not freed, freed twice or used after it is freed. It also does not check that a sum or a product fits its type. An index out of range still stops it.
+The program does the same as the debug build, but it does not look for memory that is not freed or freed twice. It also does not check that a sum or a product fits its type. An index out of range still stops it.
 
 Measure before you change something, and measure this build: a debug build is slow in other places.
 

@@ -89,8 +89,11 @@ Joy counted to 3
 - `s64` is a signed integer of 64 bits. The others are `s8`, `s16`, `s32`, and `u8` to `u64` without a sign. `f32` and `f64` are floats. [Types](types.md) has all types.
 - Joy does not mix number types by itself. Write `cast(f64) count` to convert.
 - `0..<3` counts 0, 1, 2. `0..3` also counts 3.
-- `print` writes each value in the place of a `%`.
+- `print` writes each value in the place of a `%`, and `%%` as one `%`. Give it one value for each `%`: values that are left over are not written.
+- `fmt.format_float(ratio, 2)` of `std/fmt` gives a number as text with 2 decimals.
 - A variable with no value starts as zero.
+- `count += 1` is short for `count = count + 1`. There are also `-=`, `*=` and `/=`, but no others.
+- A name has one meaning at each place. A variable cannot have the name of a parameter, of a variable around it, or of something at the top level of the file.
 
 ## Structs, enums and pointers
 
@@ -240,6 +243,8 @@ main :: () -> s64 {
 the middle is [2, 3, 4]
 ```
 
+There is no literal for an array: declare it, then give its items their values. The variables of one procedure can have 4,096 bytes together. A larger array goes outside of the procedures, as in `board: [100000]u8;`, or in a list.
+
 `array_remove(*list, i)` takes item `i` out. To remove some items in a loop, go on to the next index only when nothing was removed:
 
 ```joy
@@ -326,7 +331,37 @@ leak: 1 blocks, 8 bytes not freed
   leak.joy:2: main
 ```
 
+It also stops when memory is freed twice. To find a use of memory that is already freed, build with `joy build --guard`: that program stops at the first such place, and at the first use outside of a block. It is slower and needs more memory. `joy run` looks for none of this.
+
 `joy build --no-debug` makes a smaller and faster program without this report, for other people to use. When it fails it still says where. With `--no-trace` it does not. `joy build --optimize` does the same as `--no-debug` and works longer on making the program fast; [Fast programs](fast-programs.md) has more on that.
+
+What a procedure of the library makes for you is yours to free: `free(text.data)` for a string, `free(cast(*u8) words.data)` for another slice. Where that is too much work, let it use temporary memory:
+
+```joy
+fmt :: #import "std/fmt";
+str :: #import "std/str";
+
+main :: () -> s64 {
+    name := str.to_upper("joy");                                 // yours to free
+    defer free(name.data);
+
+    words := str.split("a b c", " ", context.temp_allocator);    // only for this call
+
+    line := "";
+    with_context { allocator = context.temp_allocator; } {       // for all calls in the block
+        line = fmt.sprint("% has % words", name, words.count);
+    }
+    print("%\n", line);
+    reset_temp();                                                // words and line are gone
+    return 0;
+}
+```
+
+```text
+JOY has 3 words
+```
+
+Temporary memory grows until `reset_temp()`. A program that runs for long calls it at the end of each round of its work.
 
 Procedures get their allocator from the `context`, a value that every call passes on. Section 20 of `language/spec.md` shows how to use another allocator for a part of the program, and how a module adds members of its own to the context.
 
@@ -390,6 +425,26 @@ main :: () -> s64 {
 
 ```text
 9 1.5 yes
+```
+
+When no argument shows the type, the procedure takes the type itself: `$T: Type`. `new(Node)` above works this way.
+
+```joy
+// Memory for count items of type T, all zero.
+make :: ($T: Type, count: s64) -> []T {
+    return []T{cast(*T) alloc(count * size_of(T)), count};
+}
+
+main :: () -> s64 {
+    numbers := make(f64, 1000);
+    defer free(cast(*u8) numbers.data);
+    print("% %\n", numbers.count, numbers[999]);
+    return 0;
+}
+```
+
+```text
+1000 0.0
 ```
 
 ## Procedures as values
@@ -648,6 +703,12 @@ main :: () -> s64 {
     print("%\n", geometry.area(3, 4));
     return 0;
 }
+```
+
+`joy run` and `joy test` do not read `build.joy`. Name the file with `main` or with the tests: `joy run src/main.joy`. When the program has more files in the same folder, name them all, or let one file take in another:
+
+```joy
+#load "shapes.joy";                // its names are now names of this program too
 ```
 
 A module can have parameters, constants that the program may change. This one is in `src/geometry/area.joy`:

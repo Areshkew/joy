@@ -30,6 +30,8 @@ main :: () -> s64 {
 }
 ```
 
+Save it as `hello.joy`. These commands use it:
+
 ```text
 build/joyc/joyc.exe run hello.joy                             run it with no build
 build/joyc/joyc.exe build hello.joy                           write hello.exe
