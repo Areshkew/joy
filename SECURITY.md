@@ -4,11 +4,11 @@
 
 Report it in private, not in a public issue:
 [open a private report](https://github.com/Areshkew/joy/security/advisories/new).
-Say which commit of `joyc` you used, on which system, and give the smallest program or input that shows the problem.
+Say what `joy version` prints, or which commit you used, on which system, and give the smallest program or input that shows the problem.
 
 ## What is supported
 
-There is no release yet. Problems are fixed on the branch `main`, and only there.
+The newest release. A problem is fixed on the branch `main`, and a new release has the correction.
 
 ## What counts as a security problem
 

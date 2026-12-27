@@ -16,12 +16,13 @@ Colors for Joy (`.joy` files), and the help of the language server `joy lsp`: er
 
 ## Install
 
-In the Joy repository:
+Download `joy-0.1.0.vsix` from the [release](https://github.com/Areshkew/joy/releases), and run this in its folder:
 
 ```text
-joy run editors/vscode/pack.joy
-code --install-extension build/editor/joy-0.1.0.vsix
+code --install-extension joy-0.1.0.vsix
 ```
+
+To make this file yourself, run `joy run editors/vscode/pack.joy` in the Joy repository.
 
 The extension runs the `joy` on your PATH. The setting `joy.path` names another one.
 
