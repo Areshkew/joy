@@ -9,14 +9,16 @@
 //
 // A small index of slots finds a key's entry, as in Python's compact
 // dict (CPython 3.6 and later). Keys are strings, integers, enums,
-// pointers or bools: a string by its bytes, any other key by the bytes of
-// its value. A string key is not copied: its bytes must stay as they are
+// pointers or bools, or structs of these with an operator == and no unused
+// bytes. A string key is not copied: its bytes must stay as they are
 // while it is in the map. The memory comes from the context's allocator
 // at the first put, or from the allocators set in the arrays before it.
 
-hash :: #import "std/hash";
+atomic :: #import "std/atomic";
+random :: #import "std/random";
+str :: #import "std/str";
 
-Map :: struct (K: Type, V: Type) {
+Map :: struct (K: Type, V: Type) where is_key(type_info(K)) {
     keys: [..]K;
     values: [..]V;
     slots: [..]u32;     // the index: 0 for a free slot, else 1 + an entry
@@ -59,15 +61,22 @@ has :: (m: *Map($K, $V), key: K) -> bool {
 // entries after it move one place down, so the order stays; this takes
 // time in proportion to the number of entries.
 remove :: (m: *Map($K, $V), key: K) -> bool {
-    entry := find(m, key);
+    entry, slot := index_find(*m.slots, m.keys, key);
     if entry < 0 { return false; }
-    for i in entry + 1..<m.keys.count {
-        m.keys[i - 1] = m.keys[i];
-        m.values[i - 1] = m.values[i];
-    }
-    m.keys.count -= 1;
-    m.values.count -= 1;
-    index_rebuild(*m.slots, m.keys);
+    index_remove(*m.slots, m.keys, entry, slot);
+    array_remove(*m.keys, entry);
+    array_remove(*m.values, entry);
+    return true;
+}
+
+// The same, but the last entry takes the place of the one that goes. This
+// takes the same time for a map of any size, and the order changes.
+remove_unordered :: (m: *Map($K, $V), key: K) -> bool {
+    entry, slot := index_find(*m.slots, m.keys, key);
+    if entry < 0 { return false; }
+    index_remove_unordered(*m.slots, m.keys, entry, slot);
+    array_remove_unordered(*m.keys, entry);
+    array_remove_unordered(*m.values, entry);
     return true;
 }
 
@@ -105,26 +114,106 @@ free_map :: (m: *Map($K, $V)) {
     array_free(*m.slots);
 }
 
-// --- The index, also used by std/set ---
+// --- The index: for std/map and std/set, not for programs ---
+//
+// The hash of a key starts from a secret, a number that the system gives and that is
+// another one in each run. So a person who chooses the keys, such as the names in a
+// request to a server, cannot know which ones would meet in the index and make it slow.
 
-// The hash of a string key: FNV-1a of its bytes.
-key_hash :: (key: string) -> u64 {
-    return hash.fnv1a64(key);
+own :: #library "instruction";      // instructions of the processor, no file
+
+multiply_high :: (a: u64, b: u64) -> u64 #foreign own;
+
+secret: u64;        // 0 before the first use
+
+// The secret of this run. At compile time it is always the same one.
+get_secret :: () -> u64 #inline {
+    if #is_compile_time { return 0x9E3779B97F4A7C15; }
+    s := atomic.load(*secret, .RELAXED);
+    if s == 0 { return make_secret(); }
+    return s;
 }
 
-// The hash of any other key: FNV-1a of the bytes of its value.
+// Makes the secret, unless another thread is faster.
+make_secret :: () -> u64 #no_inline {
+    atomic.compare_swap(*secret, 0, random.secure_u64() | 1);
+    return atomic.load(*secret);
+}
+
+// The two halves of the product of a and b in one number: each of its bits depends on
+// many bits of both.
+fold :: (a: u64, b: u64) -> u64 #inline #wrap { return multiply_high(a, b) ^ a * b; }
+
+// The hash of the n bytes at p.
+hash_bytes :: (p: *u8, n: s64) -> u64 {
+    s := get_secret();
+    t := (s >> 32 | s << 32) ^ 0xD6E8FEB86659FD93;
+    h := s ^ cast(u64) n;
+    a: u64 = 0;
+    b: u64 = 0;
+    if n >= 8 {
+        // 16 bytes at a time; the last 16 may have some of those before them again.
+        i := 0;
+        while i < n - 16 {
+            h = fold((cast(*u64) *p[i]).* ^ h, (cast(*u64) *p[i + 8]).* ^ t);
+            i += 16;
+        }
+        if n >= 16 { a = (cast(*u64) *p[n - 16]).*; } else { a = (cast(*u64) p).*; }
+        b = (cast(*u64) *p[n - 8]).*;
+    } else if n >= 4 {
+        a = cast(u64) (cast(*u32) p).*;
+        b = cast(u64) (cast(*u32) *p[n - 4]).*;
+    } else if n > 0 {
+        a = cast(u64) p[0] << 16 | cast(u64) p[n / 2] << 8 | cast(u64) p[n - 1];
+    }
+    return fold(fold(a ^ h, b ^ t), s);
+}
+
+// The hash of a string key.
+key_hash :: (key: string) -> u64 {
+    return hash_bytes(key.data, key.count);
+}
+
+// The hash of any other key.
 key_hash :: (key: $T) -> u64 {
-    return hash.fnv1a64([]u8{cast(*u8) *key, size_of(T)});
+    copy := key;
+    p := cast(*u8) *copy;
+    bits: u64 = 0;
+    #if size_of(T) == 8 {
+        bits = (cast(*u64) p).*;
+    } else #if size_of(T) == 4 {
+        bits = cast(u64) (cast(*u32) p).*;
+    } else #if size_of(T) == 2 {
+        bits = cast(u64) (cast(*u16) p).*;
+    } else #if size_of(T) == 1 {
+        bits = cast(u64) p.*;
+    } else {
+        return hash_bytes(p, size_of(T));
+    }
+    s := get_secret();
+    return fold(bits ^ s, (s >> 32 | s << 32) ^ 0xD6E8FEB86659FD93);
+}
+
+// Can values of type t be keys? Two of them that are equal must have
+// the same bytes. So a float cannot, as 0.0 and -0.0 are equal, nor a struct with unused
+// bytes between its members.
+is_key :: (t: *TypeInfo) -> bool {
+    k := t.kind;
+    if k == .SLICE { return t.elem == u8; }
+    if k == .STRUCT {
+        used := 0;
+        for f in t.fields {
+            info := type_info(f.type);
+            if info.kind == .SLICE || !is_key(info) { return false; }
+            used += info.size;
+        }
+        return used == t.size;
+    }
+    return k == .INT || k == .BOOL || k == .POINTER || k == .ENUM || k == .PROCEDURE || k == .TYPE;
 }
 
 // Are the string keys a and b the same bytes?
-key_equal :: (a: string, b: string) -> bool {
-    if a.count != b.count { return false; }
-    for i in 0..<a.count {
-        if a[i] != b[i] { return false; }
-    }
-    return true;
-}
+key_equal :: (a: string, b: string) -> bool { return str.equal(a, b); }
 
 // Are the keys a and b equal?
 key_equal :: (a: $T, b: T) -> bool {
@@ -172,4 +261,42 @@ index_rebuild :: (slots: *[..]u32, keys: []$K) {
         while slots.data[i] != 0 { i = (i + 1) & mask; }
         slots.data[i] = cast(u32) (entry + 1);
     }
+}
+
+// Takes what is in slot out of the index. An entry after it that is not in the slot
+// where its search starts moves into the free place, when it can still be found there.
+index_free :: (slots: *[..]u32, keys: []$K, slot: s64) {
+    mask := slots.count - 1;
+    free_slot := slot;
+    i := slot;
+    while true {
+        i = (i + 1) & mask;
+        s := slots.data[i];
+        if s == 0 { break; }
+        start := cast(s64) (key_hash(keys[cast(s64) s - 1]) & cast(u64) mask);
+        if (i - start) & mask >= (i - free_slot) & mask {
+            slots.data[free_slot] = s;
+            free_slot = i;
+        }
+    }
+    slots.data[free_slot] = 0;
+}
+
+// Takes entry, which is in slot, out of the index, before the entries after it in keys
+// move one place down.
+index_remove :: (slots: *[..]u32, keys: []$K, entry: s64, slot: s64) {
+    index_free(slots, keys, slot);
+    if entry == keys.count - 1 { return; }
+    n := cast(u32) (entry + 1);
+    // With no branch, which the processor could not foresee.
+    for i in 0..<slots.count { slots.data[i] -= cast(u32) (slots.data[i] > n); }
+}
+
+// The same, before the last of keys moves to the place of entry.
+index_remove_unordered :: (slots: *[..]u32, keys: []$K, entry: s64, slot: s64) {
+    index_free(slots, keys, slot);
+    last := keys.count - 1;
+    if entry == last { return; }
+    found, place := index_find(slots, keys, keys[last]);
+    slots.data[place] = cast(u32) (entry + 1);
 }

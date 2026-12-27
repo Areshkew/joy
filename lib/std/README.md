@@ -239,18 +239,18 @@ A hash table from keys to values that keeps the order keys were added.
 | `get` | Gives a key's value and whether it is there. | `map.get(*m, "a")` |
 | `find` | Gives the index of a key's entry, or -1. | `map.find(*m, "a")` |
 | `has` | Says whether a key is in the map. | `map.has(*m, "a")` |
-| `remove` | Removes a key and says whether it was there. | `map.remove(*m, "a")` |
+| `remove` | Removes a key and says whether it was there. It keeps the order, which takes time for each entry. | `map.remove(*m, "a")` |
+| `remove_unordered` | The same, but the last entry takes its place: fast in a map of any size. | `map.remove_unordered(*m, "a")` |
 | `reset` | Makes a map empty, keeping its memory. | `map.reset(*m)` |
 | `free_map` | Frees a map's memory. | `map.free_map(*m)` |
 | `operator for` | Goes over the entries of a map. | `for key, value in m { print("% %\n", key, value); }` |
 | `MapLoop` | The state of such a loop. | `s := map.MapLoop(string, s64){*m, 0};` |
-| `key_hash` (string) | Hashes a string key with FNV-1a. | `map.key_hash("x")` |
-| `key_hash` (other) | Hashes another key by its bytes with FNV-1a. | `map.key_hash(42)` |
-| `key_equal` (string) | Compares string keys by their bytes. | `map.key_equal("x", "x")` |
-| `key_equal` (other) | Compares other keys with ==. | `map.key_equal(1, 1)` |
-| `index_find` | Finds a key's entry and slot in an index. | `map.index_find(*m2.slots, m2.keys, "x")` |
-| `index_add` | Adds the last key's entry to an index. | `map.index_add(*m2.slots, m2.keys, 0)` |
-| `index_rebuild` | Rebuilds an index for its keys. | `map.index_rebuild(*m2.slots, m2.keys)` |
+
+Keys are strings, integers, enums, bools, pointers, or structs of these with an `operator ==` and no unused bytes between the members. Another key type is a compile error (E0907).
+
+The hash of a key starts from a secret number that is another one in each run. So a person who chooses the keys, such as the names in a request to a server, cannot make a map slow.
+
+The other procedures of the module, `key_...` and `index_...`, are for `std/map` and `std/set` alone.
 
 ## math
 
@@ -272,6 +272,7 @@ Constants: `PI`, `E`, `INF`, `NAN`, `SIGN_BIT`, `ABS_MASK`, `EXP_MASK`, `FRAC_MA
 | `count_ones` | Counts the 1 bits of a u64. | `math.count_ones(7)` |
 | `leading_zeros` | Counts the 0 bits above the highest 1 bit. | `math.leading_zeros(1)` |
 | `trailing_zeros` | Counts the 0 bits below the lowest 1 bit. | `math.trailing_zeros(8)` |
+| `multiply_high` | Gives the upper 64 of the 128 bits of a product. | `math.multiply_high(1 << 63, 6)` |
 | `is_power_of_two` | Says whether a u64 is a power of two. | `math.is_power_of_two(8)` |
 | `F64Bits` | A union of an f64 and its u64 bits. | `fb: math.F64Bits;` |
 | `to_bits` | Gives the bits of an f64. | `math.to_bits(1.5)` |
@@ -442,11 +443,14 @@ A set of items that keeps the order they were added.
 | `add` | Adds an item and says whether it was new. | `set.add(*s, "x")` |
 | `has` | Says whether an item is in the set. | `set.has(*s, "x")` |
 | `find` | Gives an item's index, or -1. | `set.find(*s, "x")` |
-| `remove` | Removes an item and says whether it was there. | `set.remove(*s, "x")` |
+| `remove` | Removes an item and says whether it was there. It keeps the order, which takes time for each item. | `set.remove(*s, "x")` |
+| `remove_unordered` | The same, but the last item takes its place: fast in a set of any size. | `set.remove_unordered(*s, "x")` |
 | `reset` | Makes a set empty, keeping its memory. | `set.reset(*s)` |
 | `free_set` | Frees a set's memory. | `set.free_set(*s)` |
 | `operator for` | Goes over the items of a set. | `for x in s { print("%\n", x); }` |
 | `SetLoop` | The state of such a loop. | `l := set.SetLoop(string){*s, 0};` |
+
+The items can be of the same types as the keys of a map.
 
 ## simd
 

@@ -4,6 +4,7 @@
 //   sqrt(x: f64) -> f64             the square root, rounded to nearest
 //   leading_zeros(x: u64) -> s64    the 0 bits above the highest 1 bit; 64 for 0
 //   trailing_zeros(x: u64) -> s64   the 0 bits below the lowest 1 bit; 64 for 0
+//   multiply_high(a: u64, b: u64) -> u64    the upper 64 of the 128 bits of a * b
 // std/math is made of them.
 
 // Is #foreign procedure d one of the library "instruction"?
@@ -27,12 +28,62 @@ ins_op :: (d: s64, pt: u32) -> IrOp {
         from = ty_f64;
         to = ty_f64;
     }
+    more := 0;      // the parameters after the first
+    if same_cstr(name, "multiply_high") {
+        op = .MULHU;
+        to = ty_u64;
+        more = 1;
+    }
     f := ty_table[pt].fields;
-    if op == .NOP || f == 0 || ty_fields[f].ty != from || ty_fields[f].next != 0 || ty_table[pt].ret != to {
+    good := op != .NOP && f != 0 && ty_fields[f].ty == from && ty_table[pt].ret == to;
+    while good && more > 0 {
+        f = ty_fields[f].next;
+        good = f != 0 && ty_fields[f].ty == from;
+        more -= 1;
+    }
+    if !good || ty_fields[f].next != 0 {
         write_error(pkg_cat(pkg_cat("joy: error: the library \"instruction\" has no '", name), "' with these types\n"));
         exit(EXIT_COMPILE_ERROR);
     }
     return op;
+}
+
+// The value of call e, which is instruction op with a result of type t.
+ins_call :: (e: u32, op: IrOp, t: IrTy) -> u32 {
+    p := nodes[e].b;
+    if op != .MULHU { return ir_emit(op, t, ir_expr(p), 0, 0); }
+    x: u32 = 0;
+    first := ir_args_in_order(e);
+    if first { x = ir_expr(p); }
+    y := ir_expr(nodes[p].next);
+    if !first { x = ir_expr(p); }
+    if target_arch == TARGET_WASM32 { return ins_multiply_high(x, y); }
+    return ir_emit2(op, t, x, y);
+}
+
+// MULHU of x and y for WebAssembly, which has no such instruction: from the four products
+// of their halves.
+ins_multiply_high :: (x: u32, y: u32) -> u32 {
+    half := ir_const(.I64, 32);
+    low := ir_const(.I64, 0xFFFFFFFF);
+    xl := ir_emit2(.AND, .I64, x, low);
+    xh := ir_emit2(.SHRU, .I64, x, half);
+    yl := ir_emit2(.AND, .I64, y, low);
+    yh := ir_emit2(.SHRU, .I64, y, half);
+    a := ir_emit2(.MUL, .I64, xl, yh);
+    middle := ir_emit2(.SHRU, .I64, ir_emit2(.MUL, .I64, xl, yl), half);
+    middle = ir_emit2(.ADD, .I64, middle, ir_emit2(.AND, .I64, a, low));
+    middle = ir_emit2(.ADD, .I64, middle, ir_emit2(.MUL, .I64, xh, yl));
+    high := ir_emit2(.ADD, .I64, ir_emit2(.MUL, .I64, xh, yh), ir_emit2(.SHRU, .I64, a, half));
+    return ir_emit2(.ADD, .I64, high, ir_emit2(.SHRU, .I64, middle, half));
+}
+
+// The same of a and b for the interpreter.
+ins_run_high :: (a: u64, b: u64) -> u64 {
+    low: u64 = 0xFFFFFFFF;
+    c := (a & low) * (b >> 32);
+    middle := ((a & low) * (b & low) >> 32) + (c & low) + (a >> 32) * (b & low);
+    return (a >> 32) * (b >> 32) + (c >> 32) + (middle >> 32);
 }
 
 // The result of instruction op on the bits a, for the interpreter.
