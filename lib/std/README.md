@@ -10,6 +10,14 @@ This page lists what a program can use: the names in the tables, and the members
 
 `Maybe` and `some` are in the runtime and need no import. The `windows`, `linux`, `macos` and `wasi` modules hold internal bindings and are not listed here. The names below are the same on Windows, Linux, macOS and WASI, unless the table says otherwise. A file named `*_windows.joy`, `*_linux.joy`, `*_macos.joy` or `*_wasi.joy` has the part for that system. Examples assume the variables they use exist, as shown by the call itself.
 
+A procedure that gives new memory has `allocator` as its last parameter. Without it the memory comes from `context.allocator` and is yours to free: `free(text.data)` for a string, `free(cast(*u8) list.data)` for another slice. What is inside a result is new too, such as each name of `os.list_directory` or the `output` of `os.run_process`. But the parts that `str.split` gives lie in its text.
+
+With `context.temp_allocator` the memory goes at the next `reset_temp()`. To use it for every call in a block, also for those without the parameter, such as `fmt.sprint`, write this:
+
+```
+with_context { allocator = context.temp_allocator; } { line = fmt.sprint("% of %", i, n); }
+```
+
 A few modules have parameters: constants that your program can give another value, at the import, for the whole program (`../../docs/language/spec.md`, 4.8):
 
 ```
@@ -93,7 +101,7 @@ In the examples `key` and `secret` are values of the type `Key`, and `salt` and 
 | `x25519` | Gives the secret that both sides can make, each with its secret key and the public key of the other. False for a public key that gives none. | `shared, ok := crypto.x25519(secret, public)` |
 | `ed25519_public` | Gives the public key with which everybody can check signatures. | `crypto.ed25519_public(secret)` |
 | `ed25519_sign` | Signs a text with a secret key. | `crypto.ed25519_sign(secret, "the text")` |
-| `ed25519_verify` | Says whether a signature is that of a text and a public key. | `crypto.ed25519_verify(public, "the text", signature)` |
+| `ed25519_verify` | Says whether a signature is that of a text and a public key. As RFC 8032 allows, it also takes the few public keys of low order, for which one signature can be right for many texts: use only keys that you trust. | `crypto.ed25519_verify(public, "the text", signature)` |
 | `Signature` | A signature: 64 bytes in `bytes`. | `signature: crypto.Signature;` |
 | `hmac_sha256` | Gives a code for a text that only who has the key can make. | `crypto.hmac_sha256("key", "the text")` |
 | `hmac_sha512` | The same with SHA-512. | `crypto.hmac_sha512("key", "the text")` |
@@ -111,6 +119,7 @@ Formats values as text, into a builder, a new string, or standard error.
 | `sprint` | Gives formatted text as a new string. | `fmt.sprint("%", 1)` |
 | `eprint` | Writes formatted text to standard error. | `fmt.eprint("%", 1)` |
 | `format_int` | Formats an integer in a base with a width and fill. | `fmt.format_int(255, 16, 4, #char "0")` |
+| `format_float` | Gives a float with a fixed count of decimals, with a width and fill. | `fmt.format_float(3.14159, 2)` |
 | `pad_left` | Pads text on the left to a width. | `fmt.pad_left("ab", 4)` |
 | `pad_right` | Pads text on the right to a width. | `fmt.pad_right("ab", 4, #char ".")` |
 | `append_any` | Adds a value as print writes it, by its type. | `fmt.append_any(*b, 42)` |
@@ -175,6 +184,8 @@ main :: () -> s64 {
     return 1;
 }
 ```
+
+The server sends `r.body` after the handler has returned, and does not free it. Take the memory for text that you make from `context.temp_allocator`: the server empties it after each request. The request, with all that is in it, is gone then too.
 
 For `https` the server needs a certificate and its key, two files that for example Let's Encrypt makes. A certificate is good for some weeks. When there is a new one, call `use_https` again: the server does not have to stop for it.
 
@@ -386,6 +397,8 @@ while true {
 
 Operating system calls for files, directories, paths, arguments, environment, processes and exit.
 
+A procedure that changes something gives a bool that says whether it worked. A call of `write_file`, `append_file`, `rename`, `copy_file` or `copy_tree` must use it, because without it a full disk loses data unseen.
+
 On WASI a program reaches files only through the folders that the host opened for it. A relative path starts at the folder `.`. An absolute path starts at the folder with the longest name that fits. In a browser there are no folders.
 
 | Procedure or type | What it does | Example |
@@ -398,8 +411,8 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `get_env` | Gives an environment variable's value and a bool. | `os.get_env("PATH")` |
 | `set_env` | Sets an environment variable. | `os.set_env("JOY_README", "1")` |
 | `read_file` | Reads a file's bytes and a bool. | `os.read_file("a.txt")` |
-| `write_file` | Writes a string to a file. | `os.write_file("a.txt", "x")` |
-| `append_file` | Adds a string at the end of a file, or makes the file. | `os.append_file("a.txt", "x")` |
+| `write_file` | Writes a string to a file. | `ok := os.write_file("a.txt", "x")` |
+| `append_file` | Adds a string at the end of a file, or makes the file. | `ok := os.append_file("a.txt", "x")` |
 | `write_handle` | Writes a string to a handle. | `os.write_handle(oh2, "x")` |
 | `open_file` | Opens a file for reading. | `os.open_file("a.txt")` |
 | `create_file` | Creates or empties a file for writing. | `os.create_file("a.txt")` |
@@ -418,13 +431,13 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `exists` | Says whether a path exists. | `os.exists("a.txt")` |
 | `is_directory` | Says whether a path is a directory. | `os.is_directory("a.txt")` |
 | `remove_file` | Removes a file. | `os.remove_file("a.txt")` |
-| `rename` | Gives a file or folder a new path on the same disk, and replaces a file there. | `os.rename("a.txt", "b.txt")` |
-| `copy_file` | Copies a file, and replaces a file at the new path. | `os.copy_file("a.txt", "b.txt")` |
+| `rename` | Gives a file or folder a new path on the same disk, and replaces a file there. | `ok := os.rename("a.txt", "b.txt")` |
+| `copy_file` | Copies a file, and replaces a file at the new path. | `ok := os.copy_file("a.txt", "b.txt")` |
 | `make_directory` | Makes a directory. | `os.make_directory("d")` |
 | `remove_directory` | Removes an empty directory. | `os.remove_directory("d")` |
 | `list_directory` | Lists a directory's names and a bool. | `os.list_directory("d")` |
 | `make_directories` | Makes a folder and the missing ones above it. | `os.make_directories("d/e")` |
-| `copy_tree` | Copies a folder with everything in it. | `os.copy_tree("d", "f")` |
+| `copy_tree` | Copies a folder with everything in it. | `ok := os.copy_tree("d", "f")` |
 | `remove_tree` | Deletes a file or a folder with everything in it. | `os.remove_tree("f")` |
 | `list_tree` | Lists the paths of all files in a folder and those below it, sorted, and a bool. | `os.list_tree("d")` |
 | `needs_rebuild` | Says whether a file is missing, or older than one of the files that it is made from. | `os.needs_rebuild("a.txt", words)` |
@@ -605,6 +618,7 @@ Constants: `RUNE_ERROR`, `RUNE_MAX`.
 | `to_f64` | Parses decimal text as an f64 and a bool. | `str.to_f64("1.5")` |
 | `from_f64` | Writes an f64 as Python's repr writes it. | `str.from_f64(1.5)` |
 | `append_f64` | Adds an f64 to a builder as from_f64 writes it. | `str.append_f64(*b, 1.5)` |
+| `append_fixed` | Adds an f64 with a fixed count of decimals to a builder. | `str.append_fixed(*b, 2.5, 2)` |
 | `to_u64` | Parses unsigned text in a base and a bool. | `str.to_u64("10")` |
 | `to_int` | Parses signed text in a base and a bool. | `str.to_int("-10")` |
 | `from_int` | Writes an s64 in a base as a string. | `str.from_int(42)` |
@@ -756,5 +770,21 @@ Available to every program without an import.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
+| `print` | Writes text to standard output, with a value in the place of each `%`. | `print("% of %\n", 1, 2)` |
+| `assert` | Stops the program with a message when a condition is false. | `assert(n > 0, "n is positive")` |
+| `log` | Writes a message through `context.logger`, to standard error if left as it is. | `log("started")` |
+| `new` | Gives the address of a new value of a type, all zero. | `n := new(Node)` |
+| `alloc` | Gives new memory with a size in bytes, all zero. | `p := alloc(100)` |
+| `resize` | Gives a block another size, and its new address. | `p = resize(p, 100, 200)` |
+| `free` | Gives memory back. | `free(p)` |
+| `temp_alloc` | Gives temporary memory, which `reset_temp` takes back. | `p := temp_alloc(100)` |
+| `reset_temp` | Takes back all temporary memory of this thread. | `reset_temp()` |
+| `array_add` | Adds an item at the end of a list, a `[..]T`. | `array_add(*list, 5)` |
+| `array_reserve` | Makes room for a number of items. | `array_reserve(*list, 1000)` |
+| `array_remove` | Takes an item out of a list, and keeps the order of the others. | `array_remove(*list, 0)` |
+| `array_remove_unordered` | Takes an item out and puts the last one in its place, which is faster. | `array_remove_unordered(*list, 0)` |
+| `array_reset` | Makes a list empty and keeps its memory. | `array_reset(*list)` |
+| `array_free` | Makes a list empty and frees its memory. | `array_free(*list)` |
+| `type_info` | Describes a type for a program that looks at types while it runs. | `type_info(Point)` |
 | `Maybe` | A value that may be missing, with `value` and `ok`. | `m: Maybe(s64);` |
 | `some` | Makes a Maybe that has a value. | `some(1)` |
