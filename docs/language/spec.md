@@ -80,7 +80,7 @@ const_init  = const_expr | STRING | "null" | "true" | "false" ;
 
 **3.5** A name that is not declared is a compile error, for a variable and for a procedure. Tests: `tests/joy0/103_err_unknown_name.joy`, `tests/joy0/113_err_undeclared_proc.joy`
 
-**3.6** The type names `s8` `s16` `s32` `s64` `u8` `u16` `u32` `u64` `f32` `f64` `bool` and `string` are reserved. No declaration may use them as its name. Tests: `tests/joy0/123_err_reserved_name.joy`, `tests/joy1/128_err_reserved_joy1_name.joy`
+**3.6** The type names `s8` `s16` `s32` `s64` `u8` `u16` `u32` `u64` `f32` `f64` `bool` and `string` are reserved. No declaration may use them as its name. The name of a type that a later version of Joy adds is not reserved. As with `int` (30.7), a declaration of the name hides it. Tests: `tests/joy0/123_err_reserved_name.joy`, `tests/joy1/128_err_reserved_joy1_name.joy`, `tests/joy2/lang/024_int_float.joy`
 
 **3.7** A program has exactly one `main`, declared as `main :: () -> s64`. Tests: `tests/joy0/114_err_two_mains.joy`, `tests/joy0/115_err_no_main.joy`, `tests/joy0/149_err_main_signature.joy`
 
@@ -213,11 +213,11 @@ Binding powers, lowest first. All binary operators group to the left.
 
 **9.1** An integer overflow is a result of `+`, `-`, `*`, prefix `-`, `+=`, `-=` or `*=` that does not fit the type, signed or unsigned. In a debug build and in `joy run`, the program then writes `<file>:<line>:<column>: integer overflow` to standard error and ends with exit code 124. In a `#run` it is E0805. Where this is not checked, the result wraps, in two's complement, in the width of the type. It is not checked with `--no-debug`, with `--no-check overflow` (31.10) and in the code of `#wrap` (9.7). Casts, shifts and floats are never checked for it. Tests: `tests/joyc/check_overflow.joy`, `tests/mem/027_overflow.joy`, `tests/joy2/lang/053_wrap.joy`, `tests/joy2/reject/meta_022_overflow_run.joy`, `tests/joy0/009_int_wrap.joy`, `tests/joy1/002_int_widths.joy`
 
-**9.2** `/` truncates toward zero and `%` has the sign of the left side. Unsigned types divide as unsigned. Tests: `tests/joy0/011_div_mod.joy`, `tests/joy1/002_int_widths.joy`
+**9.2** `/` truncates toward zero and `%` has the sign of the left side. Unsigned types divide as unsigned. A division or `%` by zero ends the program in every build, also where nothing uses the result (31.2, 34.2, 35.3, 36.2). Tests: `tests/joy0/011_div_mod.joy`, `tests/joy1/002_int_widths.joy`, `tests/joy2/trace/006_divide_by_zero.joy`
 
 **9.3** Signed division of the minimum value by -1 is an integer overflow (9.1); where that is not checked, it gives the minimum value. The minimum value `%` -1 is 0. Tests: `tests/joyc/check_overflow.joy`, `tests/joy0/051_min_mod.joy`
 
-**9.4** `>>` is arithmetic on signed types and logical on unsigned types. A shift count outside 0 to width-1 is undefined. Tests: `tests/joy0/010_shifts.joy`, `tests/joy1/002_int_widths.joy`
+**9.4** `>>` is arithmetic on signed types and logical on unsigned types. Only the low 6 bits of a shift count matter. With a count that is not less than the bits of the type, `<<` gives 0, and `>>` gives 0, or -1 for a negative number. Tests: `tests/joy0/010_shifts.joy`, `tests/joy1/002_int_widths.joy`, `tests/joy2/lang/083_shift_counts.joy`
 
 **9.5** Every variable starts as zero: locals, globals, struct members and array elements. Tests: `tests/joy0/038_zero_init.joy`, `tests/joy1/017_big_temps.joy`
 
@@ -225,7 +225,7 @@ Binding powers, lowest first. All binary operators group to the left.
 
 **9.7** `#wrap { ... }` is a block whose integer arithmetic wraps in every build, also in its defers. Before the body of a procedure, `#wrap` does this for the whole body: `hash :: (s: string) -> u32 #wrap { ... }`. Procedures that the code calls are not changed. Use it for code that counts on wrapping, such as a hash. Tests: `tests/joy2/lang/053_wrap.joy`, `tests/mem/027_overflow.joy`
 
-Undefined, so not tested: division or `%` by zero, an index of a pointer outside its memory, a `null` or invalid dereference, writing to string bytes, and a shift count out of range.
+Undefined, so not tested: an index of a pointer outside its memory, a `null` or invalid dereference, and writing to string bytes.
 
 ## 10. Statements and procedures
 
@@ -297,7 +297,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **12.5** Any comparison with NaN is `false`, except `!=`, which is `true`. Tests: `tests/joy1/004_float_arith.joy`
 
-**12.6** `cast` converts an integer to a float (the nearest value), a float to an integer (truncated toward zero; a value out of range is undefined), and `f32` and `f64` to each other (the nearest value). Tests: `tests/joy1/004_float_arith.joy`
+**12.6** `cast` converts an integer to a float, and `f32` and `f64` to each other: each gives the nearest value. A float becomes an integer without its fraction. One that does not fit gives the nearest number of the integer type, and NaN gives 0. So `cast(u8) 300.0` is 255 and `cast(u8) -1.0` is 0. Tests: `tests/joy1/004_float_arith.joy`, `tests/joy2/lang/084_float_to_integer.joy`
 
 **12.7** A float is never converted to an integer without a cast. Tests: `tests/joy1/109_err_float_to_int.joy`
 
@@ -778,6 +778,8 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 **37.6** A program for `wasm32-wasi` cannot start a thread: `thread.start` gives `false` as its second result. At compile time a start is denied (E0801). In both, a lock is free and a `wait` returns at once. `pool_wait` then does the jobs of a pool itself. Tests: `tests/joy2/lang/049_wasi_no_threads.joy`, `tests/joy2/sec/008_thread.joy`, `tests/joy2/sec/031_linux_thread.joy`, `tests/joy2/sec/032_macos_thread.joy`
 
 **37.7** `joy build --race` makes a debug `.exe` that finds data races. A data race is a use of memory by two threads, one of them a write, where nothing says which comes first. These say it: the start and the join of a thread, a lock, and a value of `std/atomic` that one thread changes and the other then reads. At a race the program writes `data race: `, both uses with their sizes and threads, the stack of the later one and the line of the earlier one. It exits with 125. A free of a block counts as a write of it. The program finds only races of code that it runs. It does not see the uses of memory by C code, and it can miss a race when many threads use the same memory. Memory that C code frees in one thread and gives to another can look like a race. It runs 20 to 100 times slower and uses about 100 MB more. `RACE_CHECKS` is 1 in such a build, else 0. `--race` needs the memory checks (31.8), and cannot go with `--no-debug`, `--dll`, `--obj` or `--target wasm32-wasi` (exit code 2). `joy run` does not look for races. Tests: `tests/std/run_std.joy`, `tests/cli/check_cli.joy`
+
+**37.8** A plain read or write of memory is not such an operation. `joyc` may leave out a read whose value it knows or that nothing uses, and a write that its own thread does not see. It may also change their order, as long as the thread itself cannot tell. So a loop that waits for another thread, or for a device, needs `std/atomic`. Tests: `tests/joyc/check_opt.joy`, `tests/std/run_std.joy`
 
 ## 38. Instructions of the processor
 

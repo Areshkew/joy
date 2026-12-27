@@ -1,0 +1,82 @@
+// ir_float.joy: joyc's IR builder, floats to integers (docs/language/spec.md, 12.6):
+// the integer without the fraction, the nearest one of the type for a float that is too
+// large or too small, and 0 for one that is not a number.
+//
+// FTOS and FTOU do that for 4 and 8 bytes on every CPU but x64, whose FTOS gives the
+// smallest number for each of these floats (x64 has no FTOU). The steps here are right
+// with both, so compile-time code, where FTOS is as on the other CPUs, can run them too.
+
+// Value x of a float type as integer type t.
+ir_float_to_int :: (x: u32, t: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    size := ty_table[t].size;
+    signed := ty_table[t].signed;
+    it := ir_ty_of(t);
+    if size >= 4 && target_arch != TARGET_X64 {
+        if signed { return ir_emit(.FTOS, it, x, 0, 0); }
+        return ir_emit(.FTOU, it, x, 0, 0);
+    }
+    if size == 8 && !signed { return ir_float_to_u64(x); }
+    wide := IrTy.I32;
+    if size == 8 || size == 4 && !signed { wide = .I64; }
+    v := ir_emit(.FTOS, wide, x, 0, 0);
+    lowest: u64 = 0;
+    if signed { lowest = cast(u64) 1 << cast(u64) (size * 8 - 1); }
+    fits := v;
+    out: u32 = 0;
+    if wide == it {
+        out = ir_emit2(.EQ, .I8, v, ir_const(it, lowest));
+    } else {
+        fits = ir_emit(.TRUNC, it, v, 0, 0);
+        back := IrOp.ZEXT;
+        if signed { back = .SEXT; }
+        out = ir_emit2(.NE, .I8, ir_emit(back, wide, fits, 0, 0), v);
+    }
+    result := ir_new_var(it);
+    ir_set(result, fits);
+    rare := ir_new_block();
+    done := ir_new_block();
+    ir_branch(out, rare, done);
+    ir_enter_sealed(rare);
+    // One below the smallest number is the largest one.
+    limit := ir_emit2(.SUB, it, ir_const(it, lowest), ir_float_flag(.FGT, it, x, ir_const(w.ir_ins[x].ty, 0)));
+    if signed { limit = ir_emit2(.AND, it, limit, ir_emit(.NEG, it, ir_float_flag(.FEQ, it, x, x), 0, 0)); }
+    ir_set(result, limit);
+    ir_jump(done);
+    ir_enter_sealed(done);
+    return ir_get(result);
+}
+
+// The comparison op of floats x and y as 0 or 1 of integer type it.
+ir_float_flag :: (op: IrOp, it: IrTy, x: u32, y: u32) -> u32 {
+    flag := ir_emit2(op, .I8, x, y);
+    if it == .I8 { return flag; }
+    return ir_emit(.ZEXT, it, flag, 0, 0);
+}
+
+// The same for a u64 on x64, from s64s: a float of 2^63 or more has 2^63 taken off
+// before and put back after.
+ir_float_to_u64 :: (x: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    ft := w.ir_ins[x].ty;
+    half := ir_const(ft, 0x5F000000);
+    if ft == .F64 { half = ir_const(ft, 0x43E0000000000000); }
+    result := ir_new_var(.I64);
+    large := ir_new_block();
+    small := ir_new_block();
+    done := ir_new_block();
+    ir_branch(ir_emit2(.FGE, .I8, x, half), large, small);
+    ir_enter_sealed(large);
+    v := ir_emit(.FTOS, .I64, ir_emit2(.FSUB, ft, x, half), 0, 0);
+    // All bits set where that is still too large, which gives a number below 0.
+    all := ir_emit2(.SHRS, .I64, v, ir_const(.I64, 63));
+    ir_set(result, ir_emit2(.OR, .I64, ir_emit2(.XOR, .I64, v, ir_const(.I64, cast(u64) 1 << 63)), all));
+    ir_jump(done);
+    ir_enter_sealed(small);
+    v = ir_emit(.FTOS, .I64, x, 0, 0);
+    below := ir_emit2(.SHRS, .I64, v, ir_const(.I64, 63));
+    ir_set(result, ir_emit2(.AND, .I64, v, ir_emit(.NOT, .I64, below, 0, 0)));
+    ir_jump(done);
+    ir_enter_sealed(done);
+    return ir_get(result);
+}
