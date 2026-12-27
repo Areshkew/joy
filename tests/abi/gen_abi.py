@@ -444,21 +444,28 @@ def write_joy(path, structs, cases, var_cases):
         j.append(f"Cb{c.n} :: {joy_type_list(c)} #c_abi;")
         j.append(f"c_f{c.n} :: {joy_params(c)} #foreign abi_c;")
         j.append(f"c_call{c.n} :: (f: Cb{c.n}) #foreign abi_c;")
-        j.append(f"j_f{c.n} :: {joy_params(c)} #export {{")
+        body = []
         k = 0
         for i, (t, v) in enumerate(zip(c.params, c.args)):
             base = t.s if t.kind == "sptr" else t
-            j += joy_checks(c.n, base, v, f"p{i}", "    ", k)
+            body += joy_checks(c.n, base, v, f"p{i}", "    ", k)
             k += nleaves(base, v)
         if c.ret:
-            j.append(f"    return {joy_lit(c.ret, c.result)};")
-        j.append("}")
+            body.append(f"    return {joy_lit(c.ret, c.result)};")
+        # k_f has the rules of Joy: C calls it through its C entry. Every second j_f
+        # passes on to it what it gets from C.
+        j += [f"k_f{c.n} :: {joy_params(c)} {{"] + body + ["}", f"j_f{c.n} :: {joy_params(c)} #export {{"]
+        if c.n % 2 == 1:
+            call = f"k_f{c.n}({', '.join(f'p{i}' for i in range(len(c.params)))});"
+            body = [f"    return {call}" if c.ret else f"    {call}"]
+        j += body + ["}"]
         j.append(f"j_call{c.n} :: (f: Cb{c.n}) #export {{")
         j += joy_call_and_check(c, "f", "    ")
         j.append("}")
         j.append(f"t{c.n} :: () {{")
         j += joy_call_and_check(c, f"c_f{c.n}", "    ")
         j.append(f"    c_call{c.n}(j_f{c.n});")
+        j.append(f"    c_call{c.n}(k_f{c.n});")
         j.append(f"    j_call{c.n}(c_f{c.n});")
         j.append("}")
         j.append("")
@@ -509,7 +516,7 @@ def expected_counts(cases, var_cases):
     v = sum(x.v for x in var_cases)
     rp = sum(c.p for c in cases if not c.vec)
     rr = sum(c.r for c in cases if not c.vec)
-    return {"exe": (p + 2 * r, 2 * p + r + v), "driver": (2 * p + r, p + 2 * r), "run": (rp + 2 * rr, 2 * rp + rr + v)}
+    return {"exe": (2 * p + 2 * r, 2 * p + 2 * r + v), "driver": (2 * p + r, p + 2 * r), "run": (2 * rp + 2 * rr, 2 * rp + 2 * rr + v)}
 
 
 def generate(out, count, nvar, seed):
