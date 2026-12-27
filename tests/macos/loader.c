@@ -2078,7 +2078,7 @@ static void sh_freeaddrinfo(struct a_addrinfo *a) { while (a) { struct a_addrinf
 
 // args: result, ':', arguments. i int, x hex, n 64-bit number, p address, s text, f double, v nothing, N does not return,
 // V the first variadic slot
-static uint64_t sh_stdoutp[1] = { 1 }, sh_guard[1] = { 0x1122334455667700 };
+static uint64_t sh_optind[1] = { 1 }, sh_stdoutp[1] = { 1 }, sh_guard[1] = { 0x1122334455667700 };
 static const struct shim { const char *name; void *fn; const char *args; } shims[] = {
 #define SH(n, a) { "_" #n, sh_##n, a }
 #define AS(n, f, a) { "_" #n, f, a }
@@ -2123,7 +2123,7 @@ static const struct shim { const char *name; void *fn; const char *args; } shims
   AS(sys_icache_invalidate, sh_icache, "v:pn"), { "dyld_stub_binder", sh_stub_binder, "v:" },
   AS(__stack_chk_fail, abort, "N:"), AS(_tlv_bootstrap, abort, "N:"),
   // variables
-  { "___stdoutp", sh_stdoutp, 0 }, { "___stack_chk_guard", sh_guard, 0 },
+  { "_optind", sh_optind, 0 }, { "___stdoutp", sh_stdoutp, 0 }, { "___stack_chk_guard", sh_guard, 0 },
 };
 enum { NSHIMS = sizeof shims / sizeof *shims };
 static uint32_t *stubs; // trace stubs, 8 words for each shim

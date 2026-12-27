@@ -81,7 +81,7 @@
 //     565 a vector type of another size   566 a literal of a vector with wrong values
 //     567 a wrong #cpu                    568 #asm where it cannot be
 //     569 a wrong instruction in #asm     570 a wrong register or name in #asm
-//     571 a wrong #no_alias
+//     571 a wrong #no_alias                 572 a #foreign variable of a library with none
 //   E06xx statements
 //     601 missing return                  602 expression statement
 //     603 break/continue outside a loop   604 break/continue/return in defer
@@ -1953,6 +1953,7 @@ ck_add_top_decl :: (n: u32) {
     d := ck_new_decl(kind, name, n, w.ck_module);
     node_ref[n] = d;
     if kind == .MODULE { ck_decls[d].target = nodes[n].c - 1; }
+    if kind == .GLOBAL && ck_flag(n, F_FOREIGN) { ck_new_decl(.FOREIGN, name, n, w.ck_module); }
     w.ck_cur = d;
     w.ck_silent = false;
     if !ck_not_reserved(name, ck_tok(n)) { return; }
@@ -2218,7 +2219,10 @@ ck_check_global :: (d: u32) {
         if !ck_complete(ty, ck_tok(n)) { return; }
     }
     a := nodes[n].a;
-    if a != 0 && nodes[a].kind == .UNINIT {
+    if ck_flag(n, F_FOREIGN) {
+        if !ck_signature(d + 1) { return; }
+        ty = c_abi_of(ty);
+    } else if a != 0 && nodes[a].kind == .UNINIT {
         nodes[n].a = 0;
     } else if a == 0 {
         image := ck_default_image(ty);
@@ -2241,6 +2245,40 @@ ck_check_global :: (d: u32) {
     ck_decls[d].target = cast(u32) ck_align_of(n, ty_table[ty].align);
     ck_decls[d].ty = ty;
     ck_decls[d].state = 2;
+}
+
+// Is d the address of a variable of a library? That is the declaration after
+// the variable's own: a #foreign procedure that gives the address. No machine
+// code calls it: the address of such a procedure is that of the variable.
+ck_is_variable :: (d: s64) -> bool {
+    return ck_decls[d].kind == .FOREIGN && nodes[ck_decls[d].node].kind == .D_GLOBAL;
+}
+
+// The type and the library of d, the address of a variable of a library.
+ck_variable_address :: (d: u32) {
+    ck_decls[d].ty = proc_type(0, pointer_to(ty_u8), true);
+    if !ck_foreign_library(ck_decls[d].node) { return; }
+    dll, name := ir_foreign_names(d);
+    if target_arch == TARGET_WASM32 || tg_is_syscall(cast(s64) d) || ins_is(cast(s64) d) || ir_dll_exact(dll, "joyc") {
+        ck_begin(ck_tok(nodes[ck_decls[d].node].c), 572);
+        err_text("the library '");
+        err_text(dll);
+        err_text("' has no variables");
+        if target_arch == TARGET_WASM32 { err_text(" for wasm32-wasi"); }
+        err_finish();
+    }
+}
+
+// Looks up the library of #foreign declaration n. False if it is not one.
+ck_foreign_library :: (n: u32) -> bool {
+    lib_node := nodes[n].c;
+    lib := ck_lookup(ck_nm(lib_node));
+    if lib == 0 || ck_decls[lib].kind != .LIBRARY {
+        ck_fail_name(ck_tok(lib_node), 413, "'", ck_nm(lib_node), "' is not a #library");
+        return false;
+    }
+    node_ref[lib_node] = lib;
+    return true;
 }
 
 // Parameter types, return types and the library of a foreign procedure,
@@ -2285,6 +2323,10 @@ ck_param_type :: (p: u32, foreign: bool) -> u32, bool {
 ck_signature_now :: (d: u32) {
     w := cast(*Work) context.user_data;
     n := ck_decls[d].node;
+    if ck_is_variable(cast(s64) d) {
+        ck_variable_address(d);
+        return;
+    }
     // Procedure types compare parameter types only, so they get fields
     // without names. The parameters become declarations.
     first: u32 = 0;
@@ -2318,15 +2360,7 @@ ck_signature_now :: (d: u32) {
     if !fine { return; }
     ck_decls[d].ty = proc_type(first, ret, foreign || ck_flag(n, F_C_ABI));
     if ty_table[ck_decls[d].ty].c_abi { ck_c_by_value(ck_decls[d].ty, ck_tok(n)); }
-    if ck_decls[d].kind == .FOREIGN {
-        lib_node := nodes[n].c;
-        lib := ck_lookup(ck_nm(lib_node));
-        if lib == 0 || ck_decls[lib].kind != .LIBRARY {
-            ck_fail_name(ck_tok(lib_node), 413, "'", ck_nm(lib_node), "' is not a #library");
-            return;
-        }
-        node_ref[lib_node] = lib;
-    }
+    if foreign && !ck_foreign_library(n) { return; }
     // Default values and varargs, and overloads (check_args.joy).
     if !ck_check_defaults(n, foreign) { return; }
     op := ck_operator_of(n);

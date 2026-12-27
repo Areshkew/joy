@@ -44,3 +44,9 @@ int atomics(void) { return 34; }
 
 // The one in weak.c gives way to it.
 int choice(void) { return 40000; }
+
+// Variables that main.joy uses.
+struct Place { double x, y; } place = {2.5, 4.0};
+static int negative(int n) { return -n; }
+int (*hook)(int) = negative;
+int call_hook(int n) { return hook(n); }

@@ -8,8 +8,8 @@ This makes `sqlite3.joy`, for the library `sqlite3.dll`:
 
 ```text
 > joy bind sqlite3.h -o sqlite3/sqlite3.joy
-sqlite3/sqlite3.joy: 292 procedures, 45 types, 485 constants
-3 declarations and 1 macros are not in it; they are listed at its end
+sqlite3/sqlite3.joy: 292 procedures, 2 variables, 45 types, 485 constants
+1 declarations and 1 macros are not in it; they are listed at its end
 ```
 
 The folder `sqlite3` is now a module, and its names are those of C:
@@ -79,6 +79,7 @@ For another target than this machine, name the folders of its headers with `-I`.
 | `int`, `unsigned char`, `size_t`, `double` | `s32`, `u8`, `u64`, `f64` |
 | `char *`, `void *` | `*u8` |
 | A pointer to a procedure | A procedure type with `#c_abi` |
+| A variable of the library | `name: T #foreign c_lib;`, the same variable |
 | `struct` and `union` | The same, with every member in the same place. One with no name gets a name made from its member. |
 | A struct whose members the header does not give | A struct with the member `opaque`, for use through a pointer |
 | Bit fields | Integers `bits1`, `bits2` and so on, with a comment that says which bits are which |
@@ -86,7 +87,7 @@ For another target than this machine, name the folders of its headers with `-I`.
 | A struct with `_Alignas`, `__declspec(align(n))` or `aligned` | A struct with `#align n`, for use through a pointer |
 | `enum` | A name for its integer type, and a constant for each value |
 | `#define` with a constant value | A constant |
-| `#define` with another name of a procedure or type | The same procedure or type under that name |
+| `#define` with another name of a procedure, variable or type | The same thing under that name |
 | `...` at the end of the parameters | `args: ..Any` |
 | A name that is a word of Joy, such as `in` | The name with `_` after it |
 
@@ -99,7 +100,8 @@ For another target than this machine, name the folders of its headers with `-I`.
 
 The end of the file lists what is not in it, with the reason:
 
-- variables of the library, and procedures whose code is in the header;
+- procedures whose code is in the header;
+- variables that each thread has for itself (`_Thread_local`), and arrays whose size the header does not give;
 - macros that are not constants, such as those with parameters;
 - procedures that take or give a value that Joy cannot pass as C does, such as a packed struct or a `long double` on Linux;
 - what needs a type that no file declares.
