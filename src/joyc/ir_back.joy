@@ -1,18 +1,20 @@
-// ir_back.joy: C code that calls a procedure of a program in "joy run".
+// ir_back.joy: C code that calls a procedure of a program in "joy run", or one that a
+// #run gives it (ct_c_call).
 //
-// A procedure value of the program is an address (ir_fn_first). For a #c_abi procedure
-// there is machine code at it, so C can call it as any other: IR_BACK_SIZE bytes, which put
-// the number of the declaration in a register and jump to the entry code
-// (ir_host_back_seal). That keeps the argument registers in an IrBackBlock and calls
-// ir_back_call, which runs the procedure in the interpreter.
+// A procedure value of the program is an address (ir_fn_first). There is machine code at
+// it, so C can call it as any other: IR_BACK_SIZE bytes, which put the number of the
+// declaration in a register and jump to the entry code (ir_host_back_seal). That keeps the
+// argument registers in an IrBackBlock and calls ir_back_call, which runs the procedure in
+// the interpreter.
 //
-// C may call from a thread that it made itself. So in a program with such code every call
-// of C gives the turn away (ir_thread.joy), and a call from C takes it.
+// C may call from a thread that it made itself. So every call of C gives the turn away
+// (ir_thread.joy), and a call from C takes it.
 
 IR_BACK_SIZE :: 16;         // bytes of code for each declaration
 IR_BACK_SHIFT :: 4;
 IR_BACK_HANDLER :: 248;     // where the memory of the code has the address of ir_back_call
 IR_BACK_FIRST :: 256;       // and the code for declaration 0; the entry code is at 0
+IR_BACK_PART :: 0x10000;    // the bytes made ready at a time: the largest page of a system
 
 // What the machine code keeps of a call from C, and what it gives back.
 IrBackBlock :: struct {
@@ -23,19 +25,45 @@ IrBackBlock :: struct {
 }
 
 ir_back_code: Arena;
+ir_back_done: s64;          // the bytes of it that are ready
 ir_back_names: Arena;       // u32 pairs: an instruction with the value of a #foreign procedure, the procedure
 
 // Gets ready for procedure values that C can call.
 ir_back_start :: () {
+    if ir_back_done > 0 { return; }
     arena_init(*ir_back_code);
     arena_init(*ir_back_names);
     ir_fn_first = cast(u64) cast(s64) ir_back_code.base + IR_BACK_FIRST;
     ir_fn_shift = IR_BACK_SHIFT;
+    tg_init_regs();
+    ir_threads_start();
+    ir_back_more();
 }
 
-// The value of procedure d.
+// Writes the code for the next declarations, and makes it ready to run.
+ir_back_more :: () {
+    part := *ir_back_code.base[ir_back_done];
+    place := ir_back_done;
+    ir_back_done += IR_BACK_PART;
+    arena_commit(*ir_back_code, ir_back_done);
+    if place == 0 {
+        (cast(*u64) *part[IR_BACK_HANDLER]).* = ir_back_address();
+        place = IR_BACK_FIRST;
+    }
+    while place < ir_back_done {
+        ir_back_write(place);
+        place += IR_BACK_SIZE;
+    }
+    ir_host_back_seal(part, IR_BACK_PART, part == ir_back_code.base);
+}
+
+// The value of procedure d, for the instruction that comes next.
 ir_fn_value :: (d: u32) -> u64 {
-    if ir_run_mode && ty_table[ck_decls[d].ty].c_abi { ir_back_write(d); }
+    if ck_decls[d].kind == .FOREIGN {
+        if ir_run_mode { ir_back_note(d); }
+        if ir_ct_mode && ct_is_c(d) { return ct_c_address(d); }
+    }
+    while ir_fn_shift > 0 && IR_BACK_FIRST + (cast(s64) d + 1) * IR_BACK_SIZE > ir_back_done { ir_back_more(); }
     return ir_fn_first + (cast(u64) d << ir_fn_shift);
 }
 
@@ -46,10 +74,10 @@ ir_back_note :: (d: u32) {
     p[1] = d;
 }
 
-// Writes the code at the value of procedure d: a jump to the entry code with d.
-ir_back_write :: (d: u32) {
-    place := IR_BACK_FIRST + cast(s64) d * IR_BACK_SIZE;
-    arena_commit(*ir_back_code, place + IR_BACK_SIZE);
+// Writes the code at place, for the declaration whose value that is: a jump to the entry
+// code with its number.
+ir_back_write :: (place: s64) {
+    d := cast(u32) ((place - IR_BACK_FIRST) / IR_BACK_SIZE);
     p := *ir_back_code.base[place];
     if HOST_ARCH == TARGET_ARM64 {
         w := cast(*u32) p;
@@ -88,10 +116,9 @@ ir_back_label :: (d: u32) -> s64 {
     return ln_own_code([]u8{*code[0], size});
 }
 
-// Makes the code ready to run, when the program is built and its libraries are loaded.
+// Puts the address of each C procedure where the program has its value, when it is built
+// and its libraries are loaded.
 ir_back_ready :: () {
-    if ir_back_code.committed == 0 { return; }
-    // The value of a C procedure is its address.
     notes := cast(*u32) ir_back_names.base;
     for k in 0..<ir_back_names.used / 8 {
         d := notes[2 * k + 1];
@@ -103,10 +130,6 @@ ir_back_ready :: () {
         c.a = cast(u32) (ir_gaddr[d] & 0xFFFFFFFF);
         c.b = cast(u32) (ir_gaddr[d] >> 32);
     }
-    (cast(*u64) *ir_back_code.base[IR_BACK_HANDLER]).* = ir_back_address();
-    ir_host_back_seal(ir_back_code.base, ir_back_code.committed);
-    tg_init_regs();
-    ir_threads_start();
 }
 
 // Runs procedure d, which C calls with what is in b, and puts the result there.
@@ -116,6 +139,8 @@ ir_back_call :: (d: u32, b: *IrBackBlock) {
     depth := ir_depth;
     pc := ir_fault_pc;
     if ck_decls[d].kind == .FOREIGN { ir_rt_error("C code calls a system procedure of the program through its value; joy run cannot do that"); }
+    if ir_ct_mode && ir_c_vector(ck_decls[d].ty) { ir_rt_error("C code calls a procedure with a vector by value"); }
+    if ir_fns[d].code == 0 { ir_ct_prepare(d); }
     r := ir_exec(d, ir_back_args(d, b));
     ir_back_result(ck_decls[d].ty, r, b);
     ir_top = top;
@@ -124,8 +149,8 @@ ir_back_call :: (d: u32, b: *IrBackBlock) {
     if taken { ir_turn_give(); }
 }
 
-// This thread takes the turn. A thread that C made gets a record at its first call. False
-// when it has the turn: in a signal handler.
+// This thread takes the turn. A thread that C made gets a record at its first call, before
+// the others: the last one is that of joyc. False when it has the turn: in a signal handler.
 ir_back_turn :: () -> bool {
     id := ir_host_self();
     ir_host_lock(*ir_turn_lock[0]);
@@ -134,6 +159,9 @@ ir_back_turn :: () -> bool {
     has := t != null && t == ir_turn;
     ir_host_unlock(*ir_turn_lock[0]);
     if has { return false; }
+    if !ir_run_mode && (t == null || t.next != null) {
+        ir_ct_fail(805, "this #run stopped: C code called a procedure of the program from another thread", "", "");
+    }
     if t == null {
         t = ir_thread_new(0, 0);
         t.id = id;

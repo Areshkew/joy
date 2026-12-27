@@ -360,7 +360,9 @@ On Windows this prints:
 6765 on Windows
 ```
 
-Compile-time code cannot write files, start programs, use the network or call C. So other people's code cannot change your files while you build it. When a build needs one of these, for example a C library that packs pictures, write a program for that step and run it first with `joy run`. `#run` can then read the file that it made with `os.read_file`, if the file is in the folder of your source file or below.
+Compile-time code cannot write files, start programs, use the network or call C. So other people's code cannot change your files while you build it. `#run` can read a file with `os.read_file`, if it is in the folder of your source file or below. When a build needs more, write a program for that step and run it first with `joy run`.
+
+For a program that you trust, `joy build --allow-c` lets `#run` call the C procedures that your own files declare, for example those of a library that packs pictures. A [package](packages.md) needs a right for that too.
 
 ## One procedure for many types
 
@@ -678,7 +680,7 @@ check_program :: () {
 }
 ```
 
-`build.joy` cannot start programs or write files, so you can build a project that you do not trust. When a build needs more steps, write them as a normal program. This `make.joy` builds the program if its source is newer, and puts it in a folder with its other files:
+`build.joy` cannot start programs, write files or turn on `--allow-c`, so you can build a project that you do not trust. When a build needs more steps, write them as a normal program. This `make.joy` builds the program if its source is newer, and puts it in a folder with its other files:
 
 ```joy
 os :: #import "std/os";

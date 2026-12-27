@@ -31,7 +31,7 @@ function activate(context) {
         tell(d, 'textDocument/didClose', { textDocument: name_of(d) });
     });
     on(vscode.workspace.onDidChangeConfiguration, e => {
-        if (!e.affectsConfiguration('joy.path')) { return; }
+        if (!e.affectsConfiguration('joy.path') && !e.affectsConfiguration('joy.allowC')) { return; }
         starts = [];
         stop();
         start();
@@ -63,8 +63,10 @@ function start() {
         return;
     }
     starts.push(now);
-    const joy = vscode.workspace.getConfiguration('joy').get('path') || 'joy';
-    const p = child_process.spawn(joy, ['lsp'], { windowsHide: true });
+    const settings = vscode.workspace.getConfiguration('joy');
+    const joy = settings.get('path') || 'joy';
+    const words = settings.get('allowC') ? ['lsp', '--allow-c'] : ['lsp'];
+    const p = child_process.spawn(joy, words, { windowsHide: true });
     server = p;
     input = Buffer.alloc(0);
     p.on('error', () => {

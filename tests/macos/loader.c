@@ -2051,7 +2051,7 @@ static const struct shim { const char *name; void *fn; const char *args; } shims
   AS(div, div, "n:ii"), AS(ldiv, ldiv, "n:nn"), AS(toupper, toupper, "i:i"), AS(conj, conj, "f:ff"), AS(cabs, cabs, "f:ff"), AS(conjf, conjf, "f:ff"),
   AS(sin, sin, "f:f"), AS(cos, cos, "f:f"), AS(sqrt, sqrt, "f:f"), AS(pow, pow, "f:ff"),
   AS(_setjmp, _setjmp, "i:p"), AS(_longjmp, longjmp, "N:pi"),
-  AS(qsort, qsort, "v:pnnp"), AS(bsearch, bsearch, "p:ppnnp"), SH(arc4random_buf, "v:pn"), SH(getentropy, "i:pn"),
+  AS(abs, abs, "i:i"), AS(qsort, qsort, "v:pnnp"), AS(bsearch, bsearch, "p:ppnnp"), SH(arc4random_buf, "v:pn"), SH(getentropy, "i:pn"),
   SH(socket, "i:iii"), SH(connect, "i:ipi"), SH(bind, "i:ipi"), SH(listen, "i:ii"), SH(accept, "i:ipp"), SH(sendto, "n:ipnxpi"), SH(recvfrom, "n:ipnxpp"),
   SH(getaddrinfo, "i:sspp"), SH(freeaddrinfo, "v:p"), SH(pthread_detach, "i:p"),
   SH(shutdown, "i:ii"), SH(getsockname, "i:ipp"), SH(getpeername, "i:ipp"), SH(setsockopt, "i:ixxpi"), SH(getsockopt, "i:ixxpp"),

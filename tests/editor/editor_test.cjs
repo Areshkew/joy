@@ -47,6 +47,7 @@ const event = name => action => { listeners[name] = action; return { dispose() {
 const provider = name => (files, p) => { providers[name] = p; return { dispose() { } }; };
 let marks_changed = () => { };
 let joy_setting = joy;
+let allow_c = false;
 
 const vscode = {
     Position, Range, Location, Diagnostic, Hover, MarkdownString, CompletionItem, DocumentSymbol, TextEdit, Uri,
@@ -71,7 +72,7 @@ const vscode = {
     workspace: {
         isTrusted: true,
         textDocuments: [],
-        getConfiguration: () => ({ get: () => joy_setting }),
+        getConfiguration: () => ({ get: name => name === 'path' ? joy_setting : allow_c }),
         onDidOpenTextDocument: event('open'),
         onDidChangeTextDocument: event('change'),
         onDidSaveTextDocument: event('save'),
@@ -249,6 +250,15 @@ async function other_programs() {
     await marks_become('a file for Windows', windows, 'system_windows.joy:1:33-38 E0401 unknown name \'pages\'');
     linux.close();
     windows.close();
+
+    // Code of a #run that calls C, without and with the setting.
+    const with_c = new Document('lone/with_c.joy');
+    const library = process.platform === 'win32' ? 'msvcrt' : 'c';
+    await marks_become('a #run that may not call C', with_c, 'with_c.joy:5:10-11 E0801 this #run calls \'abs\' (' + library + '): compile-time code may call C only with --allow-c, for a program that you trust');
+    allow_c = true;
+    listeners.configuration({ affectsConfiguration: name => name === 'joy.allowC' });
+    await marks_become('a #run that calls C', with_c, 'with_c.joy:5:10-11 E0805 this #run stopped: division by zero');
+    with_c.close();
 }
 
 // The server itself, without the extension: what a wrong or a late message gives.

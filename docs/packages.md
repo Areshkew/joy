@@ -26,6 +26,8 @@ audit stop                              a known problem stops the build; without
 
 With `joy v0.2.0` in a `joy.pkg`, an older Joy stops and says which version it needs. `joy version` prints the one that you have.
 
+The right `c <library>` lets the `#run` code of a package call the C library with that name, when you build with `--allow-c`. The package has the line `needs c sqlite3`, and your project `grant <package> c sqlite3`. C code can do anything on your computer, so look at the package first.
+
 A name is 1 to 64 letters, digits, `_` and `-`. It cannot be the name of a module of the library.
 
 ## joy.lock

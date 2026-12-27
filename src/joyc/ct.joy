@@ -50,6 +50,7 @@ CT_VIRTUAL_FREE :: 14;  // memory the #run took
 // 15 to 18, 32 and 33: the build module (bld.joy); 19: the notes module (ct_notes.joy).
 CT_COMMAND_LINE_W :: 38;    // GetCommandLineW: the same in UTF-16
 CT_ATOMIC :: 44;        // the library "atomic" (atomic.joy)
+CT_C :: 49;             // a C procedure, with --allow-c
 CT_DENY_WRITE :: 20;
 CT_DENY_PROCESS :: 21;
 CT_DENY_CLOCK :: 22;
@@ -72,6 +73,8 @@ CT_MEM_RELEASE :: 0x8000;
 CT_PAGE_READWRITE :: 4;
 
 ir_ct_mode: bool;       // the interpreter runs compile-time code now
+ir_ct_allow_c: bool;    // --allow-c
+ir_ct_called_c: bool;   // the #run being run called C, so it may use memory of C
 ir_ct_ready: bool;
 ir_ct_tok: s64;         // the #run being run
 ir_ct_mem: s64;         // bytes taken by the #run being run
@@ -322,6 +325,7 @@ ir_ct_init :: () {
     ir_ct_stdout = GetStdHandle(STD_OUTPUT);
     if query_on { ir_ct_stdout = GetStdHandle(STD_ERROR); }     // answers go to the output
     ir_ct_stderr = GetStdHandle(STD_ERROR);
+    if ir_ct_allow_c && ct_for_host() { ir_back_start(); }
 }
 
 // Runs #run declaration rd, whose #run is at token t. Returns the address
@@ -347,7 +351,10 @@ ir_ct_run :: (rd: u32, t: s64) -> u64 {
     ir_ct_tok = t;
     ir_steps_left = ir_ct_step_limit;
     // A #run started by another shares its memory limit.
-    if !was_ct { ir_ct_mem = 0; }
+    if !was_ct {
+        ir_ct_mem = 0;
+        ir_ct_called_c = false;
+    }
     ir_ct_set_folder(t);
     ir_run_room();
     ir_decl_room();
@@ -638,6 +645,7 @@ ir_ct_in_arena :: (a: *Arena, x: u64, e: u64, size: s64) -> bool {
 ir_ct_mem_ok :: (x: u64, n: u64, write: bool) -> bool {
     e := x + n;
     if e < x || x == 0 { return false; }
+    if ir_ct_called_c { return true; }
     if x >= ir_ct_hit_lo && e <= ir_ct_hit_hi { return true; }
     if ir_ct_in_arena(*ir_istack, x, e, ir_istack.committed) { return true; }
     if ir_ct_in_arena(*ir_ct_gl_arena, x, e, ir_ct_gl_arena.used) { return true; }
@@ -898,8 +906,9 @@ ir_ct_heap_block :: (d: u32, p: u64) -> s64 {
 }
 
 // A foreign call of compile-time code: through the host-call table.
-ir_ct_foreign :: (d: u32, v: *u64, n: s64) -> u64 {
-    if ir_ckind[d] == 0 { ir_ckind[d] = ir_ct_classify(d); }
+ir_ct_foreign :: (d: u32, v: *u64, c: *IrCode) -> u64 {
+    n := cast(s64) (c.aux & IR_CALL_COUNT);
+    if ct_is_c(d) { return ct_c_call(d, v, c); }
     k := cast(s64) ir_ckind[d];
     if k >= CT_DENY_WRITE && k <= BLD_DENY { ir_ct_deny_kind(d, k); }
     if k == CT_LINUX { return lx_call(d, v, n); }
@@ -918,6 +927,76 @@ ir_ct_foreign :: (d: u32, v: *u64, n: s64) -> u64 {
     if k == CT_HEAP_ALLOC || k == CT_HEAP_REALLOC || k == CT_HEAP_FREE { return ir_ct_heap_call(d, v, k); }
     if k == CT_VIRTUAL_ALLOC { return ir_ct_virtual_alloc(d, v); }
     return ir_ct_virtual_free(d, v);
+}
+
+// --- C calls ---
+//
+// With --allow-c, compile-time code can call the C procedures that the project declares, and
+// those that a package declares when the project gives it the right to the library. What the
+// host-call table allows is still done by its rules, and Joy's library gets no more than
+// that. C can do anything, so from its first C call a #run may use all memory.
+
+// Is d such a procedure?
+ct_is_c :: (d: u32) -> bool {
+    if ir_ckind[d] == 0 {
+        k := cast(s64) ir_ct_classify(d);
+        dll, fname := ir_foreign_names(d);
+        denied := k >= CT_DENY_WRITE && k < BLD_DENY || k == CT_LINUX && !tg_is_syscall(cast(s64) d) && lx_arity(fname, true) < 0;
+        if denied && ir_ct_allow_c && ct_for_host() && !ln_is_static(cast(s64) d) && ct_c_right(d) { k = CT_C; }
+        ir_ckind[d] = cast(u8) k;
+    }
+    return ir_ckind[d] == CT_C;
+}
+
+// Is the target the system that joyc runs on?
+ct_for_host :: () -> bool { return target_os == HOST_OS && target_arch == HOST_ARCH; }
+
+// Is d declared in a file of the project, or of a package with the right to its library?
+ct_c_right :: (d: u32) -> bool {
+    if ct_in_library(d) { return false; }
+    p, inside := pkg_of(src_files[token_file(ck_tok(ck_decls[d].node))].path);
+    dll, fname := ir_foreign_names(d);
+    return p < 0 || pkg_granted(pkg_names[p], "c", dll, pkg_shas[p]);
+}
+
+// Does Joy's library declare d?
+ct_in_library :: (d: u32) -> bool { return dbg_lib_path(src_files[token_file(ck_tok(ck_decls[d].node))].path) != null; }
+
+// Why compile-time code may not call the C procedure d.
+ct_c_reason :: (d: u32) -> *u8 {
+    dll, fname := ir_foreign_names(d);
+    if ct_in_library(d) { return ": compile-time code may not call this foreign procedure"; }
+    if ln_is_static(cast(s64) d) { return ": compile-time code cannot call a static library"; }
+    if !ct_for_host() { return ": compile-time code can call C only in a build for the system that joy runs on"; }
+    if !ir_ct_allow_c { return ": compile-time code may call C only with --allow-c, for a program that you trust"; }
+    return pkg_cat(pkg_cat(": its package needs the right 'c ", dll), "'");
+}
+
+// The address of C procedure d.
+ct_c_address :: (d: u32) -> u64 {
+    if ir_c_vector(ck_decls[d].ty) { ir_ct_deny_here(d, ": compile-time code cannot pass a vector to C by value or take one from it"); }
+    if ir_fkind[d] == 0 { ir_foreign_resolve(d); }
+    if ir_fkind[d] != 1 { ir_ct_deny_here(d, ": compile-time code may not start threads or change what the system does with it"); }
+    return ir_gaddr[d];
+}
+
+// Does call c of C procedure d with the arguments v.
+ct_c_call :: (d: u32, v: *u64, c: *IrCode) -> u64 {
+    address := ct_c_address(d);
+    ct_c_begin(address);
+    return ir_ffi(address, v, c);
+}
+
+// The #run calls C at address. False when that is not one of the procedures it may call
+// and it called none before, which could have given it the address.
+ct_c_begin :: (address: u64) -> bool {
+    if ir_ct_called_c { return true; }
+    d := 1;
+    while d < ck_decl_count && !(ir_ckind[d] == CT_C && ir_gaddr[d] == address) { d += 1; }
+    if d == ck_decl_count { return false; }
+    ir_ct_called_c = true;
+    ir_host_faults();
+    return true;
 }
 
 // The #run called d, which ends the program, with exit code code: E0805.
@@ -946,6 +1025,7 @@ ir_ct_deny_kind :: (d: u32, k: s64) {
     if k == CT_DENY_NETWORK { ir_ct_deny_here(d, ": compile-time code may not use the network"); }
     if k == CT_DENY_DLL { ir_ct_deny_here(d, ": compile-time code may call it only from kernel32.dll"); }
     if k == CT_DENY_PARAMS { ir_ct_deny_here(d, ": it is not declared with the parameters Windows gives it, so compile-time code may not call it"); }
+    if k == CT_DENY_OTHER { ir_ct_deny_here(d, ct_c_reason(d)); }
     if k == BLD_DENY { ir_ct_deny_here(d, ": the build module works only in the configure of build.joy, with \"joy build\" and no input files"); }
     ir_ct_deny_here(d, ": compile-time code may not call this foreign procedure");
 }

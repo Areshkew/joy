@@ -24,7 +24,7 @@ code --install-extension build/editor/joy-0.1.0.vsix
 
 The extension runs the `joy` on your PATH. The setting `joy.path` names another one.
 
-When `joy` checks a program, it runs the compile-time code of that program (`#run`). So in a folder that you do not trust, VS Code shows only colors.
+When `joy` checks a program, it runs the compile-time code of that program (`#run`). So in a folder that you do not trust, VS Code shows only colors. That code can call C only with the setting `joy.allowC`, or with `joy lsp --allow-c` in another editor.
 
 ## Which program a file is in
 
