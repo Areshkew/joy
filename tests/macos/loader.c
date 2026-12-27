@@ -679,10 +679,11 @@ static struct image *load(struct image *parent, const char *path, uint8_t *file,
 
 static struct image *load_library(struct image *from, const char *name, int weak) {
   char path[PATH_MAX], tried[2048] = "";
-  if (!strcmp(name, libsystem.path)) return &libsystem;
+  // The shims have the names of both.
+  if (!strcmp(name, libsystem.path) || !strcmp(name, "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")) return &libsystem;
   if (!strncmp(name, "/usr/lib/", 9) || !strncmp(name, "/System/", 8)) {
     if (weak) return 0;
-    die("%s needs %s; of the system's libraries the loader has only %s", from->path, name, libsystem.path);
+    die("%s needs %s; of the system's libraries the loader has only %s and CoreFoundation", from->path, name, libsystem.path);
   }
   int rp = !strncmp(name, "@rpath/", 7), any = 0;
   for (struct image *m = from; m; m = m->parent) {
@@ -2078,6 +2079,9 @@ static void sh_freeaddrinfo(struct a_addrinfo *a) { while (a) { struct a_addrinf
 
 // args: result, ':', arguments. i int, x hex, n 64-bit number, p address, s text, f double, v nothing, N does not return,
 // V the first variadic slot
+// Of CoreFoundation.
+static int64_t sh_CFStringGetTypeID(void) { return 7; }
+static const double sh_cf_version[1] = { 1770.0 };
 static uint64_t sh_optind[1] = { 1 }, sh_stdoutp[1] = { 1 }, sh_guard[1] = { 0x1122334455667700 };
 static const struct shim { const char *name; void *fn; const char *args; } shims[] = {
 #define SH(n, a) { "_" #n, sh_##n, a }
@@ -2123,6 +2127,7 @@ static const struct shim { const char *name; void *fn; const char *args; } shims
   AS(sys_icache_invalidate, sh_icache, "v:pn"), { "dyld_stub_binder", sh_stub_binder, "v:" },
   AS(__stack_chk_fail, abort, "N:"), AS(_tlv_bootstrap, abort, "N:"),
   // variables
+  SH(CFStringGetTypeID, "n:"), { "_kCFCoreFoundationVersionNumber", (void *)sh_cf_version, 0 },
   { "_optind", sh_optind, 0 }, { "___stdoutp", sh_stdoutp, 0 }, { "___stack_chk_guard", sh_guard, 0 },
 };
 enum { NSHIMS = sizeof shims / sizeof *shims };

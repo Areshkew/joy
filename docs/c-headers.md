@@ -42,6 +42,8 @@ With `sqlite3.dll` the program needs that file next to it. A static library goes
 | Linux | `gcc -O2 -c sqlite3.c` makes `sqlite3.o` |
 | macOS | `cc -O2 -c sqlite3.c` makes `sqlite3.o` |
 
+On macOS, `--lib AppKit.framework` names a framework of the system.
+
 When something is wrong with the library, `joyc` says it with an error from E1001 to E1005.
 
 ## Options
