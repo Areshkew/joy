@@ -135,11 +135,12 @@ ir_param_ty :: (t: u32) -> IrTy {
 }
 
 // The IR type of the result of a call of procedure type pt: none (also
-// for a pair, which the call stores), ptr for a hidden pointer, else the
-// type of the return value.
+// for a pair, which the call stores), ptr for a hidden pointer (none in
+// WebAssembly), else the type of the return value.
 ir_ret_ty :: (pt: u32) -> IrTy {
     mode := ir_ret_mode(pt);
     if mode == IR_RET_NONE || mode == IR_RET_PAIR { return .NONE; }
+    if mode == IR_RET_HIDDEN && ir_wasm_c(pt) { return .NONE; }
     if mode == IR_RET_HIDDEN { return .PTR; }
     if mode == IR_RET_REG && ir_unix_c(pt) {
         n, p0, p1 := ir_c_parts(ty_table[pt].ret);
@@ -148,13 +149,14 @@ ir_ret_ty :: (pt: u32) -> IrTy {
     return ir_param_ty(ty_table[pt].ret);
 }
 
-// --- The C rules of Linux and macOS ---
+// --- The C rules of Linux, macOS and WebAssembly ---
 
 // In a Linux program a #c_abi procedure takes and returns aggregates by
 // the System V rules (sysv64_parts): one of at most 16 bytes as one or two
 // values of 8 bytes, an integer or a float each, when registers are left
 // for all of it; any other in the stack arguments themselves. An arm64
-// program follows the rules of arm64_c.joy. In the IR:
+// program follows the rules of arm64_c.joy, and one for WebAssembly those of
+// wasm_c.joy. In the IR:
 //   - an argument in the stack arguments is an ALLOC with aux IR_AUX_STACK,
 //     whose bytes the call copies there
 //   - such a parameter is a PARAM with that aux and b its size: its value
@@ -175,20 +177,27 @@ IR_PAIR_FLOAT1 :: 4;
 IR_AUX_RESULT :: 16;
 IR_AUX_ASM :: 64;       // CALL: the assembly of the procedure itself (asm.joy); 32 is in a64_c_pair_aux
 
-// Does procedure type pt follow the C rules of Linux or macOS?
+// Does procedure type pt follow these rules?
 ir_unix_c :: (pt: u32) -> bool { return ty_table[pt].c_abi && ir_unix_target(); }
 
-// Is the target Linux or macOS, and this no compile-time code but such that calls C?
-ir_unix_target :: () -> bool { return (target_os == TARGET_LINUX || target_os == TARGET_MACOS) && (!ir_ct_mode || ir_ct_allow_c && ct_for_host()); }
+// Is the target one with them, and this no compile-time code but such that calls C?
+ir_unix_target :: () -> bool { return target_os != TARGET_WINDOWS && (!ir_ct_mode || ir_ct_allow_c && ct_for_host()); }
 
 // Those of arm64?
 ir_arm64_c :: (pt: u32) -> bool { return target_arch == TARGET_ARM64 && ir_unix_c(pt); }
+
+// Those of WebAssembly?
+ir_wasm_c :: (pt: u32) -> bool { return target_arch == TARGET_WASM32 && ir_unix_c(pt); }
 
 // The number of registers that aggregate t takes, and the types of the
 // first two; 0 for one that takes none.
 ir_c_parts :: (t: u32) -> s64, IrTy, IrTy {
     if target_arch == TARGET_ARM64 {
         n, p := a64_c_parts(t);
+        return n, p, p;
+    }
+    if target_arch == TARGET_WASM32 {
+        n, p := wasm_c_parts(t);
         return n, p, p;
     }
     n, p0, p1 := sysv64_parts(t);
@@ -219,9 +228,13 @@ ir_c_count :: (t: IrTy) {
 }
 
 // The number of values that aggregate t is passed as, and their types; 0
-// for one in the stack arguments.
+// for one in the stack arguments, or in WebAssembly for the address of a copy.
 ir_c_place :: (t: u32) -> s64, IrTy, IrTy {
     w := cast(*Work) context.user_data;
+    if target_arch == TARGET_WASM32 {
+        k, one, other := ir_c_parts(t);
+        return k, one, other;
+    }
     n, p0, p1 := sysv64_parts(t);
     ints := w.ir_c_ints;
     floats := w.ir_c_floats;
@@ -261,6 +274,10 @@ ir_c_args :: (base: s64, pt: u32, varargs: bool) {
     w := cast(*Work) context.user_data;
     if ir_arm64_c(pt) {
         a64_c_args(base, pt, varargs);
+        return;
+    }
+    if target_arch == TARGET_WASM32 {
+        wasm_c_args(base, pt, varargs);
         return;
     }
     mode := ir_ret_mode(pt);
@@ -331,6 +348,7 @@ ir_c_param :: (t: u32, index: u32) -> u32, u32 {
     }
     n, p0, p1 := ir_c_place(t);
     if n == 0 {
+        if target_arch == TARGET_WASM32 { return ir_emit_in(1, .PARAM, .PTR, index, 0, 0), index + 1; }
         p := ir_emit_in(1, .PARAM, .PTR, index, ir_c_size(t), ir_c_align(t));
         w.ir_ins[p].aux = IR_AUX_STACK;
         return p, index + 1;
@@ -2042,6 +2060,7 @@ ir_return_stmt :: (s: u32) {
         if place == 0 { place = v; }
         ir_frame_check(s, rt, place);
     }
+    if ir_ret_mode(pt) == IR_RET_HIDDEN && ir_ret_ty(pt) == .NONE && w.ir_inline_depth == 0 { v = 0; }
     ir_run_defers(w.ir_defer_base);
     ir_leave(s, v);
 }
@@ -2404,6 +2423,7 @@ ir_build_entry :: (e: u32) {
         if ir_ret_mode(pt) != IR_RET_HIDDEN { ir_store(whole, v); }
         v = ir_c_result(whole, rt);
     }
+    if mode == IR_RET_HIDDEN && ir_ret_ty(ck_decls[e].ty) == .NONE { v = 0; }
     ir_return(v);
     ir_finish();
 }

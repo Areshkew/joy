@@ -15,8 +15,8 @@
 //   3. It copies the sections reached (ln_place) and turns their relocations
 //      into those of the model (ln_relocate).
 //
-// link_coff.joy reads the object files of Windows, link_elf.joy those of Linux
-// and link_macho.joy those of macOS.
+// link_coff.joy reads the object files of Windows, link_elf.joy those of Linux,
+// link_macho.joy those of macOS and link_wasm.joy those of WebAssembly.
 
 // A library, or one object file.
 LnLib :: struct {
@@ -34,6 +34,8 @@ LnFile :: struct {
     nsects: s64;
     syms: s64;          // its first LnSym; they have the numbers of the file
     nsyms: s64;
+    types: s64;         // WebAssembly: its first type in lnw_types and its first LnwImport
+    imports: s64;
 }
 
 // A section of an object file.
@@ -50,6 +52,7 @@ LnSect :: struct {
     reached: bool;
     pos: s64;           // where it is in the model
     label: s64;
+    sig: s64;           // WebAssembly: the type of a function
 }
 
 LN_UNWIND :: 1;         // .pdata
@@ -67,6 +70,7 @@ LnSym :: struct {
     value: s64;         // its place there
     other: s64;         // for a weak one that is not in the file: the symbol to take in its place + 1
     optional: bool;     // the file can do without it: its address is then 0
+    taken: s64;         // WebAssembly: its LnwImport + 1, for a function or a global of another file
 }
 
 // A name that an object file defines or needs.
@@ -160,6 +164,7 @@ ln_init :: () {
     arena_init(*ln_missing);
     arena_init(*ln_unwind);
     arena_init(*ln_copies);
+    if target_arch == TARGET_WASM32 { lnw_init(); }
     ln_ncopies = 0;
     ln_nprocs = 0;
     ln_nlibs = 0;
@@ -179,14 +184,6 @@ ln_link :: () -> bool {
         ln_place_start();
         ln_place_room();
         return true;
-    }
-    if target_arch == TARGET_WASM32 {
-        d := (cast(*s64) ln_procs.base).*;
-        dll, name := ir_foreign_names(cast(u32) d);
-        ln_begin(ck_tok(ck_decls[d].node), 1005, dll);
-        err_text(" is a static library, which joyc cannot link for wasm32-wasi");
-        err_finish();
-        return false;
     }
     for d in 1..<ck_decl_count {
         if ck_decls[d].kind == .LIBRARY { ln_read_library(cast(u32) d); }
@@ -218,6 +215,10 @@ ln_link :: () -> bool {
         dll, name := ir_foreign_names(cast(u32) procs[i]);
         n := ln_name(cstr_slice(name));
         if ln_name_at(n).kind == LN_NONE { continue; }
+        if target_arch == TARGET_WASM32 {
+            lnw_give(procs[i], n);
+            continue;
+        }
         label, addend := ln_name_address(n);
         if label < 0 {
             ln_damaged(ln_name_at(n).file);
@@ -523,6 +524,11 @@ ln_reach_name :: (n: s64, f: s64, optional: bool) {
     nm.slot = ln_program_import(nm.text) + 1;
     if nm.slot > 0 {
         nm.kind = LN_IMPORT;
+        if target_arch == TARGET_WASM32 {
+            // A function of the host.
+            nm.kind = LN_MADE;
+            nm.label = nm.slot;
+        }
         return;
     }
     if optional {
@@ -552,7 +558,9 @@ ln_program_import :: (text: string) -> s64 {
     for d in 1..<ck_decl_count {
         if ck_decls[d].kind != .FOREIGN || node_ref[nodes[ck_decls[d].node].c] == 0 || tg_is_syscall(d) { continue; }
         dll, name := ir_foreign_names(cast(u32) d);
-        if !ln_is_file(dll) && same_text(cg_cstring(name), text) { return cg_import_of(d); }
+        if ln_is_file(dll) || !same_text(cg_cstring(name), text) { continue; }
+        if target_arch == TARGET_WASM32 { return wasm_label(d); }
+        return cg_import_of(d);
     }
     return -1;
 }
@@ -631,6 +639,10 @@ ln_place :: () {
 
 // Copies section s into the model.
 ln_place_sect :: (s: *LnSect) {
+    if target_arch == TARGET_WASM32 && s.sect == SECT_TEXT {
+        s.label = obj_label();              // lnw_relocate copies it
+        return;
+    }
     s.pos = ln_append(s.sect, s.data, s.size, s.align);
     s.label = obj_label_at(s.sect, s.pos);
 }
@@ -659,10 +671,12 @@ ln_append :: (sect: s64, data: *u8, size: s64, align: s64) -> s64 {
 
 // Turns the relocations of the sections placed into those of the model.
 ln_relocate :: () {
+    if target_arch == TARGET_WASM32 { lnw_place_start(); }
     for s in 0..<ln_nsects {
         t := ln_sect_at(s);
         if t.reached && t.label > 0 { ln_relocate_sect(s); }
     }
+    if target_arch == TARGET_WASM32 { lnw_place_stubs(); }
     ln_place_unwind();
 }
 
@@ -809,12 +823,12 @@ ln_copy :: (nm: *LnName) -> s64 {
 
 // Puts the names that object file f defines in the table.
 ln_scan :: (f: s64) {
-    if target_os == TARGET_LINUX { lne_scan(f); } else if target_os == TARGET_MACOS { lnm_scan(f); } else { lnc_scan(f); }
+    if target_arch == TARGET_WASM32 { lnw_scan(f); } else if target_os == TARGET_LINUX { lne_scan(f); } else if target_os == TARGET_MACOS { lnm_scan(f); } else { lnc_scan(f); }
 }
 
 // Makes the sections and symbols of object file f.
 ln_open :: (f: s64) {
-    if target_os == TARGET_LINUX { lne_open(f); } else if target_os == TARGET_MACOS { lnm_open(f); } else { lnc_open(f); }
+    if target_arch == TARGET_WASM32 { lnw_open(f); } else if target_os == TARGET_LINUX { lne_open(f); } else if target_os == TARGET_MACOS { lnm_open(f); } else { lnc_open(f); }
     for i in 0..<ln_file_at(f).nsyms {
         s := ln_sym_at(f, i);
         if s.sect == 0 { continue; }
@@ -834,12 +848,12 @@ ln_open :: (f: s64) {
 
 // Follows the relocations of section s.
 ln_follow :: (s: s64) {
-    if target_os == TARGET_LINUX { lne_follow(s); } else if target_os == TARGET_MACOS { lnm_follow(s); } else { lnc_follow(s); }
+    if target_arch == TARGET_WASM32 { lnw_follow(s); } else if target_os == TARGET_LINUX { lne_follow(s); } else if target_os == TARGET_MACOS { lnm_follow(s); } else { lnc_follow(s); }
 }
 
 // Turns the relocations of section s into those of the model.
 ln_relocate_sect :: (s: s64) {
-    if target_os == TARGET_LINUX { lne_relocate(s); } else if target_os == TARGET_MACOS { lnm_relocate(s); } else { lnc_relocate(s); }
+    if target_arch == TARGET_WASM32 { lnw_relocate(s); } else if target_os == TARGET_LINUX { lne_relocate(s); } else if target_os == TARGET_MACOS { lnm_relocate(s); } else { lnc_relocate(s); }
 }
 
 // Reaches what the unwind data of the procedures reached needs.

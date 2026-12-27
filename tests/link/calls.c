@@ -6,6 +6,12 @@
 __declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long (__stdcall *)(void *), void *, unsigned long, unsigned long *);
 __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
 #define JUMP longjmp
+#elif defined __wasm__
+typedef long long jmp_buf[64];
+int setjmp(jmp_buf) __attribute__((returns_twice));
+void longjmp(jmp_buf, int) __attribute__((noreturn));
+#define _setjmp setjmp
+#define JUMP longjmp
 #else
 typedef long long jmp_buf[64];
 int _setjmp(jmp_buf) __attribute__((returns_twice));
@@ -29,7 +35,7 @@ int minus(int a, int b) { return a - b; }
 // down of the program calls this again.
 int down_again(int n, int (*down)(int)) { return n == 0 ? 0 : down(n - 1) + 1; }
 
-// Threads of C: each calls f with data.
+// Threads of C: each calls f with data. WebAssembly has none.
 typedef struct { void (*f)(void *); void *data; } Work;
 #ifdef _WIN32
 static unsigned long __stdcall start(void *p) {
@@ -47,6 +53,8 @@ void run_threads(void (*f)(void *), void *data) {
 #ifdef _WIN32
     for (int i = 0; i < 4; i++) t[i] = CreateThread(0, 0, start, &w, 0, 0);
     for (int i = 0; i < 4; i++) WaitForSingleObject(t[i], 0xFFFFFFFF);
+#elif defined __wasm__
+    for (int i = 0; i < 4; i++) start(&w);
 #else
     for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, start, &w);
     for (int i = 0; i < 4; i++) pthread_join(t[i], 0);

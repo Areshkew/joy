@@ -44,6 +44,26 @@ With `sqlite3.dll` the program needs that file next to it. A static library goes
 
 On macOS, `--lib AppKit.framework` names a framework of the system.
 
+### WebAssembly
+
+For the target `wasm32-wasi`, `clang` makes the static library, with the headers of wasi-libc. The archives `wasi-sysroot` and `libclang_rt` of a [wasi-sdk release](https://github.com/WebAssembly/wasi-sdk/releases) have them, and the C library:
+
+```text
+> clang --target=wasm32-wasip1 --sysroot=wasi-sysroot -O2 -DSQLITE_THREADSAFE=0 -c sqlite3.c -o sqlite3/sqlite3.o
+> joy bind sqlite3.h --lib sqlite3.o -o sqlite3/sqlite3.joy --target wasm32-wasi
+```
+
+No system has a C library for this target. So the program names the files with a `#library` each, and they go into the program too:
+
+```text
+libc :: #library "wasi-sysroot/lib/wasm32-wasip1/libc.a";
+builtins :: #library "libclang_rt.builtins.a";
+```
+
+- C code with `setjmp` needs the options `-mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false` of `clang`, and `libsetjmp.a` in the program.
+- C code with `signal`, `clock`, `mmap` or `getpid` needs the option that its error message names, and the library `libwasi-emulated-<name>.a`.
+- What C writes with `printf` stays in a buffer until `fflush(NULL)`.
+
 When something is wrong with the library, `joyc` says it with an error from E1001 to E1005.
 
 ## Options
@@ -54,9 +74,9 @@ When something is wrong with the library, `joyc` says it with an error from E100
 | `--lib <name>` | The name of the library, as `#library` takes it: that of a DLL, or the file of a static library. Without it, that is the name of the header. |
 | `-I <folder>` | A folder with files that the header includes. It may be given more than once. |
 | `-D <name>[=<value>]` | Defines a macro, as a C compiler does with this option. |
-| `--target <target>` | `windows-x64`, `linux-x64`, `linux-arm64` or `macos-arm64`. Without it, that is this machine. |
+| `--target <target>` | `windows-x64`, `linux-x64`, `linux-arm64`, `macos-arm64` or `wasm32-wasi`. Without it, that is this machine. |
 
-Some C types have another size on another system, such as `long`. So make one file for each system that you build for, and name them `<name>_windows.joy`, `<name>_linux.joy` and `<name>_macos.joy`: a build takes only the one for its target.
+Some C types have another size on another system, such as `long`. So make one file for each system that you build for, and name them `<name>_windows.joy`, `<name>_linux.joy`, `<name>_macos.joy` and `<name>_wasi.joy`: a build takes only the one for its target.
 
 A library may have several headers. Give them all, and they become one module:
 
@@ -78,7 +98,7 @@ For another target than this machine, name the folders of its headers with `-I`.
 
 | In C | In Joy |
 |---|---|
-| `int`, `unsigned char`, `size_t`, `double` | `s32`, `u8`, `u64`, `f64` |
+| `int`, `unsigned char`, `size_t`, `double` | `s32`, `u8`, `u64`, `f64`. For `wasm32-wasi`, `size_t` is `u32`. |
 | `char *`, `void *` | `*u8` |
 | A pointer to a procedure | A procedure type with `#c_abi` |
 | A variable of the library | `name: T #foreign c_lib;`, the same variable |
@@ -90,7 +110,7 @@ For another target than this machine, name the folders of its headers with `-I`.
 | `enum` | A name for its integer type, and a constant for each value |
 | `#define` with a constant value | A constant |
 | `#define` with another name of a procedure, variable or type | The same thing under that name |
-| `...` at the end of the parameters | `args: ..Any` |
+| `...` at the end of the parameters | `args: ..Any`. A number must have the size that C reads: `%d` of `printf` takes an `s32`, so write `cast(s32) n` for an `s64`. |
 | A name that is a word of Joy, such as `in` | The name with `_` after it |
 
 - A text constant is a Joy string. To give one to a C procedure, write its `data`: `SDL_SetHint(sdl.SDL_HINT_APP_NAME.data, "My game")`. A text written in the call needs no `.data`.

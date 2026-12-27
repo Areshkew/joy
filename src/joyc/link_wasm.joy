@@ -1,0 +1,834 @@
+// link_wasm.joy: the object files of WebAssembly for link.joy (docs/specs/wasm.md, "Object files"):
+// an .o that clang makes with --target=wasm32-wasip1, also with -fPIC. Each function and each piece
+// of data is a section (LnSect) of its own. A name of the C library must be in a library too: there
+// is no system that has it.
+//
+// The numbers in the code of an object file have 5 bytes. The code goes into the model without
+// them, and wasm_write puts the shortest ones there, as for the program's own.
+//
+// What a file says about itself is checked before it is used: a damaged file is an error, not a
+// crash.
+
+// The parts of an object file, as places in it.
+LnwParts :: struct {
+    begin: [14]s64;         // the contents of each section that is not a custom one, by its id
+    end: [14]s64;
+    number: [14]s64;        // which section of the file it is
+    symbols: LnwPart;
+    segments: LnwPart;      // the names of the pieces of data
+    starts: LnwPart;        // the functions to run before main
+    relocs: [2]LnwPart;     // of the code, and of the data
+}
+
+LnwPart :: struct {
+    begin: s64;
+    end: s64;
+}
+
+LNW_TYPES :: 1;             // the ids of sections
+LNW_IMPORTS :: 2;
+LNW_FUNCS :: 3;
+LNW_CODE :: 10;
+LNW_DATA :: 11;
+LNW_TAGS :: 13;
+
+// Reads an object file from at on. bad: there was something that cannot be, or the end.
+LnwReader :: struct {
+    data: *u8;
+    at: s64;
+    end: s64;
+    bad: bool;
+}
+
+// What an object file takes from others.
+LnwImport :: struct {
+    from: string;           // the module: "env" for other object files
+    name: string;
+    kind: s64;              // LNW_FUNC and so on
+    sig: s64;               // the type of a function, or of a tag
+}
+
+// The kinds of imports. Those of symbols are LNW_SYM_*.
+LNW_FUNC :: 0;
+LNW_TABLE :: 1;
+LNW_MEMORY :: 2;
+LNW_GLOBAL :: 3;
+LNW_TAG :: 4;
+
+LNW_SYM_FUNC :: 0;
+LNW_SYM_DATA :: 1;
+LNW_SYM_GLOBAL :: 2;
+LNW_SYM_SECTION :: 3;
+LNW_SYM_TAG :: 4;
+
+LNW_WEAK :: 1;              // the flags of a symbol
+LNW_LOCAL :: 2;
+LNW_UNDEFINED :: 0x10;
+LNW_NAMED :: 0x40;          // it has a name of its own, and not that of its import
+
+// A symbol as the file has it.
+LnwSymbol :: struct {
+    kind: s64;
+    flags: s64;
+    name: string;           // empty when the import has it
+    index: s64;             // of a function or a global, or of a piece of data
+    offset: s64;            // in the piece
+}
+
+// A relocation: pos is in its section (LnSect), index is a symbol, or a type for the kind
+// LNW_R_TYPE.
+LnwReloc :: struct {
+    kind: s64;
+    pos: s64;
+    index: s64;
+    addend: s64;
+}
+
+LNW_R_CALL :: 0;            // the index of a function
+LNW_R_TABLE :: 1;           // its place in the table: in code, in data, and from the start of the table
+LNW_R_TABLE_DATA :: 2;
+LNW_R_OFFSET :: 3;          // an address: in a load or store, in other code, and in data
+LNW_R_ADDRESS :: 4;
+LNW_R_ADDRESS_DATA :: 5;
+LNW_R_TYPE :: 6;
+LNW_R_GLOBAL :: 7;
+LNW_R_TAG :: 10;
+LNW_R_ADDRESS_FROM :: 11;   // an address from the start of the memory of the module (-fPIC)
+LNW_R_TABLE_FROM :: 12;
+LNW_R_TABLE_NUMBER :: 20;
+
+// A function to run before main.
+LnwStart :: struct {
+    order: s64;
+    file: s64;
+    sym: s64;
+    done: bool;
+}
+
+// A kind of exception. All files mean the same one with a name.
+LnwTag :: struct {
+    name: string;
+    sig: s64;               // the type of what comes with it
+}
+
+// A name that the linker of a C compiler makes, and what is there.
+LnwMark :: struct {
+    name: *u8;
+    address: s64;           // or LNW_DATA_END and so on
+    label: s64;             // its label + 1, 0 when nothing uses it
+}
+
+LNW_DATA_END :: -1;
+LNW_HEAP_START :: -2;
+LNW_HEAP_END :: -3;
+LNW_MARKS :: 8;
+
+lnw_types: Arena;           // s64 array: the type in the program of each type of the files
+lnw_ntypes: s64;
+lnw_imports: Arena;         // LnwImport array
+lnw_nimports: s64;
+lnw_relocs: Arena;          // LnwReloc array
+lnw_starts: Arena;          // LnwStart array
+lnw_nstarts: s64;
+lnw_tags: Arena;            // LnwTag array
+lnw_ntags: s64;
+lnw_marks: [LNW_MARKS]LnwMark;
+lnw_stubs: Arena;           // s64 array: per type the label + 1 of lnw_stub
+lnw_same: Arena;            // s64 array: per label the label + 1 of the function that it stands for
+
+// Empties the tables, for ln_init.
+lnw_init :: () {
+    arena_init(*lnw_types);
+    arena_init(*lnw_imports);
+    arena_init(*lnw_relocs);
+    arena_init(*lnw_starts);
+    arena_init(*lnw_tags);
+    arena_init(*lnw_stubs);
+    arena_init(*lnw_same);
+    lnw_ntypes = 0;
+    lnw_nimports = 0;
+    lnw_nstarts = 0;
+    lnw_ntags = 0;
+    lnw_marks[0] = LnwMark{"__stack_low", 0, 0};
+    lnw_marks[1] = LnwMark{"__stack_high", WASM_STACK, 0};
+    lnw_marks[2] = LnwMark{"__global_base", WASM_STACK, 0};
+    lnw_marks[3] = LnwMark{"__dso_handle", WASM_STACK, 0};
+    lnw_marks[4] = LnwMark{"__wasm_first_page_end", 0x10000, 0};
+    lnw_marks[5] = LnwMark{"__data_end", LNW_DATA_END, 0};
+    lnw_marks[6] = LnwMark{"__heap_base", LNW_HEAP_START, 0};
+    lnw_marks[7] = LnwMark{"__heap_end", LNW_HEAP_END, 0};
+}
+
+// --- Reading ---
+
+// A reader of the bytes from begin to end.
+lnw_reader :: (data: *u8, begin: s64, end: s64) -> LnwReader { return LnwReader{data, begin, end, false}; }
+
+// The next byte, or 0 after the end.
+lnw_byte :: (r: *LnwReader) -> s64 {
+    if r.at >= r.end {
+        r.bad = true;
+        return 0;
+    }
+    r.at += 1;
+    return cast(s64) r.data[r.at - 1];
+}
+
+// The next number: LEB128, signed or not, of at most 35 bits.
+lnw_number :: (r: *LnwReader, signed: bool) -> s64 {
+    v := 0;
+    shift := 0;
+    while shift < 70 {
+        b := lnw_byte(r);
+        if shift < 63 { v = v | ((b & 127) << shift); }
+        shift += 7;
+        if b < 128 {
+            if signed && b & 64 != 0 && shift < 63 { v = v | (-1 << shift); }
+            return v;
+        }
+    }
+    r.bad = true;
+    return 0;
+}
+
+// The next number of things or bytes, which cannot be more than what is left.
+lnw_count :: (r: *LnwReader) -> s64 {
+    n := lnw_number(r, false);
+    if n < 0 || n > r.end - r.at { r.bad = true; }
+    if r.bad { return 0; }
+    return n;
+}
+
+// The next name.
+lnw_text :: (r: *LnwReader) -> string {
+    n := lnw_count(r);
+    r.at += n;
+    return []u8{*r.data[r.at - n], n};
+}
+
+// Finds the parts of object file f. False if it is damaged, or was not made for a linker.
+lnw_parts :: (f: *LnFile, c: *LnwParts) -> bool {
+    r := lnw_reader(f.data, 8, f.size);
+    linking := false;
+    count := 0;
+    while r.at < r.end && !r.bad {
+        id := lnw_byte(*r);
+        size := lnw_count(*r);
+        end := r.at + size;
+        if id > 0 && id < 14 {
+            c.begin[id] = r.at;
+            c.end[id] = end;
+            c.number[id] = count;
+        } else if id == 0 {
+            s := lnw_reader(f.data, r.at, end);
+            name := lnw_text(*s);
+            if same_text(name, "linking") {
+                linking = lnw_number(*s, false) == 2;
+                lnw_linking_parts(*s, c);
+            } else if ln_starts(name, "reloc.") {
+                to := lnw_number(*s, false);
+                part := LnwPart{s.at, end};
+                if c.end[LNW_CODE] != 0 && to == c.number[LNW_CODE] { c.relocs[0] = part; }
+                if c.end[LNW_DATA] != 0 && to == c.number[LNW_DATA] { c.relocs[1] = part; }
+            }
+            if s.bad { return false; }
+        }
+        r.at = end;
+        count += 1;
+    }
+    return linking && !r.bad;
+}
+
+// The parts of the custom section "linking".
+lnw_linking_parts :: (r: *LnwReader, c: *LnwParts) {
+    while r.at < r.end && !r.bad {
+        kind := lnw_byte(r);
+        size := lnw_count(r);
+        part := LnwPart{r.at, r.at + size};
+        if kind == 5 { c.segments = part; }
+        if kind == 6 { c.starts = part; }
+        if kind == 8 { c.symbols = part; }
+        r.at = part.end;
+    }
+}
+
+// The next symbol of the table.
+lnw_symbol :: (r: *LnwReader) -> LnwSymbol {
+    s: LnwSymbol;
+    s.kind = lnw_byte(r);
+    s.flags = lnw_number(r, false);
+    defined := s.flags & LNW_UNDEFINED == 0;
+    if s.kind == LNW_SYM_DATA {
+        s.name = lnw_text(r);
+        if defined {
+            s.index = lnw_number(r, false);
+            s.offset = lnw_number(r, false);
+            lnw_number(r, false);
+        }
+        return s;
+    }
+    s.index = lnw_number(r, false);
+    if s.kind != LNW_SYM_SECTION && (defined || s.flags & LNW_NAMED != 0) { s.name = lnw_text(r); }
+    return s;
+}
+
+// Puts the names that object file fi defines in the table.
+lnw_scan :: (fi: s64) {
+    f := ln_file_at(fi);
+    if f.size >= 4 && (ln_get(f.data, 4) == 0xDEC04342 || ln_get(f.data, 4) == 0x0B17C0DE) {
+        ln_file_error(fi, 1002, "is made for optimization at link time (-flto): compile it without");
+        return;
+    }
+    if f.size < 8 || ln_get(f.data, 4) != 0x6D736100 {
+        ln_file_error(fi, 1002, "is not object code for wasm32-wasi");
+        return;
+    }
+    c: LnwParts;
+    if ln_get(*f.data[4], 4) != 1 || !lnw_parts(f, *c) {
+        ln_damaged(fi);
+        return;
+    }
+    if c.symbols.end == 0 { return; }
+    r := lnw_reader(f.data, c.symbols.begin, c.symbols.end);
+    n := lnw_count(*r);
+    for i in 0..<n {
+        s := lnw_symbol(*r);
+        if r.bad { break; }
+        if s.kind == LNW_SYM_SECTION || s.kind == LNW_SYM_TAG || s.flags & (LNW_LOCAL | LNW_UNDEFINED) != 0 { continue; }
+        kind := LN_HERE;
+        if s.flags & LNW_WEAK != 0 { kind = LN_WEAK; }
+        ln_define(s.name, kind, fi, i, 0, 0);
+    }
+    if r.bad { ln_damaged(fi); }
+}
+
+// Makes the sections and symbols of object file fi.
+lnw_open :: (fi: s64) {
+    f := ln_file_at(fi);
+    c: LnwParts;
+    ok := lnw_parts(f, *c);
+    f.sects = ln_nsects + 1;
+    f.syms = ln_nsyms;
+    f.nsyms = 0;
+    ok = ok && lnw_open_types(f, *c) && lnw_open_imports(f, *c);
+    ok = ok && lnw_open_code(fi, *c) && lnw_open_data(fi, *c);
+    f.nsects = ln_nsects + 1 - f.sects;
+    ok = ok && lnw_open_symbols(fi, *c) && lnw_open_starts(fi, *c);
+    ok = ok && lnw_open_relocs(f, *c, 0) && lnw_open_relocs(f, *c, 1);
+    if !ok && error_count == 0 { ln_damaged(fi); }
+}
+
+// Adds the types of the functions of file f to those of the program.
+lnw_open_types :: (f: *LnFile, c: *LnwParts) -> bool {
+    f.types = lnw_ntypes;
+    r := lnw_reader(f.data, c.begin[LNW_TYPES], c.end[LNW_TYPES]);
+    if r.end == 0 { return true; }
+    n := lnw_count(*r);
+    for i in 0..<n {
+        start := r.at;
+        if lnw_byte(*r) != 0x60 { return false; }
+        for k in 0..<2 {
+            count := lnw_count(*r);
+            r.at += count;
+        }
+        if r.bad { return false; }
+        (cast(*s64) arena_alloc(*lnw_types, 8)).* = wasm_sig_add(*f.data[start], r.at - start);
+        lnw_ntypes += 1;
+    }
+    return true;
+}
+
+// The type of the program for type number t of file f, or -1.
+lnw_type :: (f: *LnFile, t: s64) -> s64 {
+    if t < 0 || f.types + t >= lnw_ntypes { return -1; }
+    return (cast(*s64) lnw_types.base)[f.types + t];
+}
+
+// Import number i.
+lnw_import_at :: (i: s64) -> *LnwImport { return *(cast(*LnwImport) lnw_imports.base)[i]; }
+
+// Reads what file f imports.
+lnw_open_imports :: (f: *LnFile, c: *LnwParts) -> bool {
+    f.imports = lnw_nimports;
+    r := lnw_reader(f.data, c.begin[LNW_IMPORTS], c.end[LNW_IMPORTS]);
+    if r.end == 0 { return true; }
+    n := lnw_count(*r);
+    for k in 0..<n {
+        m := cast(*LnwImport) arena_alloc(*lnw_imports, size_of(LnwImport));
+        lnw_nimports += 1;
+        m.from = lnw_text(*r);
+        m.name = lnw_text(*r);
+        m.kind = lnw_byte(*r);
+        m.sig = -1;
+        if m.kind == LNW_FUNC {
+            m.sig = lnw_type(f, lnw_number(*r, false));
+            if m.sig < 0 { return false; }
+        } else if m.kind == LNW_GLOBAL {
+            lnw_byte(*r);
+            lnw_byte(*r);
+        } else if m.kind == LNW_TABLE || m.kind == LNW_MEMORY {
+            if m.kind == LNW_TABLE { lnw_byte(*r); }
+            limits := lnw_byte(*r);
+            lnw_number(*r, false);
+            if limits & 1 != 0 { lnw_number(*r, false); }
+        } else if m.kind == LNW_TAG {
+            lnw_byte(*r);
+            m.sig = lnw_type(f, lnw_number(*r, false));
+            if m.sig < 0 { return false; }
+        } else {
+            return false;
+        }
+        if r.bad { return false; }
+    }
+    return true;
+}
+
+// Import number index of this kind of file f, or -1.
+lnw_import_of :: (f: *LnFile, kind: s64, index: s64) -> s64 {
+    left := index;
+    for i in f.imports..<lnw_nimports {
+        if lnw_import_at(i).kind != kind { continue; }
+        if left == 0 { return i; }
+        left -= 1;
+    }
+    return -1;
+}
+
+// Makes a section of each function of file fi.
+lnw_open_code :: (fi: s64, c: *LnwParts) -> bool {
+    f := ln_file_at(fi);
+    if c.end[LNW_CODE] == 0 { return true; }
+    sigs := lnw_reader(f.data, c.begin[LNW_FUNCS], c.end[LNW_FUNCS]);
+    r := lnw_reader(f.data, c.begin[LNW_CODE], c.end[LNW_CODE]);
+    n := lnw_count(*r);
+    if lnw_number(*sigs, false) != n { return false; }
+    for i in 0..<n {
+        size := lnw_count(*r);
+        s := ln_new_sect(fi);
+        s.data = *f.data[r.at];
+        s.size = size;
+        s.sect = SECT_TEXT;
+        s.sig = lnw_type(f, lnw_number(*sigs, false));
+        r.at += size;
+        if r.bad || sigs.bad || size == 0 || s.sig < 0 { return false; }
+    }
+    return true;
+}
+
+// Makes a section of each piece of data of file fi.
+lnw_open_data :: (fi: s64, c: *LnwParts) -> bool {
+    f := ln_file_at(fi);
+    if c.end[LNW_DATA] == 0 { return true; }
+    notes := lnw_reader(f.data, c.segments.begin, c.segments.end);
+    r := lnw_reader(f.data, c.begin[LNW_DATA], c.end[LNW_DATA]);
+    n := lnw_count(*r);
+    if lnw_number(*notes, false) != n { return false; }
+    for i in 0..<n {
+        // Where it is in the memory of the file alone: i32.const <number> end. Or 1: nowhere.
+        if lnw_number(*r, false) == 0 {
+            if lnw_byte(*r) != 0x41 { return false; }
+            lnw_number(*r, true);
+            lnw_byte(*r);
+        }
+        size := lnw_count(*r);
+        s := ln_new_sect(fi);
+        s.data = *f.data[r.at];
+        s.size = size;
+        r.at += size;
+        name := lnw_text(*notes);
+        power := lnw_number(*notes, false);
+        flags := lnw_number(*notes, false);
+        if r.bad || notes.bad || power > 12 { return false; }
+        s.align = 1 << power;
+        s.sect = SECT_DATA;
+        if ln_starts(name, ".rodata") { s.sect = SECT_RDATA; }
+        if ln_starts(name, ".bss") {
+            s.sect = SECT_BSS;
+            s.data = null;
+        }
+        if flags & 2 != 0 {
+            ln_file_error(fi, 1005, "is made for threads, which wasm32-wasi does not have");
+            return false;
+        }
+    }
+    return true;
+}
+
+// Reads the symbols of file fi.
+lnw_open_symbols :: (fi: s64, c: *LnwParts) -> bool {
+    f := ln_file_at(fi);
+    if c.symbols.end == 0 { return true; }
+    r := lnw_reader(f.data, c.symbols.begin, c.symbols.end);
+    n := lnw_count(*r);
+    f.nsyms = n;
+    ln_nsyms += n;
+    syms := cast(*LnSym) arena_alloc(*ln_sym_arena, n * size_of(LnSym));
+    codes := 0;                 // the sections of the file with code, which come first
+    while codes < f.nsects && ln_sect_at(f.sects - 1 + codes).sect == SECT_TEXT { codes += 1; }
+    taken := 0;                 // and the functions that it imports, whose numbers come first
+    for i in f.imports..<lnw_nimports {
+        if lnw_import_at(i).kind == LNW_FUNC { taken += 1; }
+    }
+    for i in 0..<n {
+        s := lnw_symbol(*r);
+        if r.bad { return false; }
+        if s.kind == LNW_SYM_TAG {
+            syms[i].value = lnw_tag(f, c, *s);
+            if syms[i].value < 0 { return false; }
+        } else if !lnw_open_symbol(f, *syms[i], *s, codes, taken) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The number in the program of the tag that symbol s of file f is, or -1.
+lnw_tag :: (f: *LnFile, c: *LnwParts, s: *LnwSymbol) -> s64 {
+    sig := -1;
+    m := lnw_import_of(f, LNW_TAG, s.index);
+    if m >= 0 {
+        sig = lnw_import_at(m).sig;
+        if s.name.count == 0 { s.name = lnw_import_at(m).name; }
+    } else {
+        index := s.index;
+        for i in f.imports..<lnw_nimports {
+            if lnw_import_at(i).kind == LNW_TAG { index -= 1; }
+        }
+        r := lnw_reader(f.data, c.begin[LNW_TAGS], c.end[LNW_TAGS]);
+        if index < 0 || index >= lnw_count(*r) { return -1; }
+        for i in 0..index {
+            lnw_byte(*r);
+            sig = lnw_type(f, lnw_number(*r, false));
+        }
+        if r.bad { return -1; }
+    }
+    if sig < 0 { return -1; }
+    tags := cast(*LnwTag) lnw_tags.base;
+    for i in 0..<lnw_ntags {
+        if !same_text(tags[i].name, s.name) { continue; }
+        if tags[i].sig != sig { return -1; }
+        return i;
+    }
+    (cast(*LnwTag) arena_alloc(*lnw_tags, size_of(LnwTag))).* = LnwTag{s.name, sig};
+    lnw_ntags += 1;
+    return lnw_ntags - 1;
+}
+
+// Fills in symbol t of file f from s: codes and taken are those of lnw_open_symbols.
+lnw_open_symbol :: (f: *LnFile, t: *LnSym, s: *LnwSymbol, codes: s64, taken: s64) -> bool {
+    missing := s.flags & LNW_UNDEFINED != 0;
+    t.optional = missing && s.flags & LNW_WEAK != 0;
+    if s.kind == LNW_SYM_FUNC {
+        if missing {
+            m := lnw_import_of(f, LNW_FUNC, s.index);
+            if m < 0 { return false; }
+            t.taken = m + 1;
+            im := lnw_import_at(m);
+            if s.name.count == 0 { s.name = im.name; }
+            t.name = ln_name(s.name) + 1;
+            // A function of the host, by its name there.
+            if s.flags & LNW_NAMED != 0 || !same_text(im.from, "env") {
+                nm := ln_name_at(t.name - 1);
+                nm.dll = im.from;
+                nm.dll_name = im.name;
+            }
+            return true;
+        }
+        if s.index < taken || s.index - taken >= codes { return false; }
+        t.sect = f.sects + s.index - taken;
+    } else if s.kind == LNW_SYM_DATA {
+        if !missing {
+            if s.index >= f.nsects - codes || s.flags & 0x200 != 0 { return false; }
+            t.sect = f.sects + codes + s.index;
+            t.value = s.offset;
+        }
+    } else {
+        if s.kind == LNW_SYM_GLOBAL && missing { t.taken = lnw_import_of(f, LNW_GLOBAL, s.index) + 1; }
+        return true;
+    }
+    if missing || s.flags & LNW_LOCAL == 0 { t.name = ln_name(s.name) + 1; }
+    return true;
+}
+
+// Reads the functions of file fi that run before main.
+lnw_open_starts :: (fi: s64, c: *LnwParts) -> bool {
+    f := ln_file_at(fi);
+    if c.starts.end == 0 { return true; }
+    r := lnw_reader(f.data, c.starts.begin, c.starts.end);
+    n := lnw_count(*r);
+    for i in 0..<n {
+        t := cast(*LnwStart) arena_alloc(*lnw_starts, size_of(LnwStart));
+        lnw_nstarts += 1;
+        t.order = lnw_number(*r, false);
+        t.file = fi;
+        t.sym = lnw_number(*r, false);
+        if r.bad || t.sym >= f.nsyms { return false; }
+        ln_reach_sym(fi, t.sym, false);
+    }
+    return true;
+}
+
+// Where the bytes of section s are in file f.
+lnw_place :: (f: *LnFile, s: *LnSect) -> s64 { return cast(s64) s.data - cast(s64) f.data; }
+
+// Reads the relocations of the code of file f (which 0) or of its data (1), and gives each
+// section its own.
+lnw_open_relocs :: (f: *LnFile, c: *LnwParts, which: s64) -> bool {
+    if c.relocs[which].end == 0 { return true; }
+    r := lnw_reader(f.data, c.relocs[which].begin, c.relocs[which].end);
+    from := c.begin[LNW_CODE + which];
+    si := f.sects - 1;
+    last := si + f.nsects;
+    n := lnw_count(*r);
+    for i in 0..<n {
+        x := cast(*LnwReloc) arena_alloc(*lnw_relocs, size_of(LnwReloc));
+        x.kind = lnw_byte(*r);
+        place := from + lnw_number(*r, false);
+        x.index = lnw_number(*r, false);
+        k := x.kind;
+        if (k >= LNW_R_OFFSET && k <= LNW_R_ADDRESS_DATA) || k == LNW_R_ADDRESS_FROM { x.addend = lnw_number(*r, true); }
+        else if k > LNW_R_GLOBAL && k != LNW_R_TAG && k != LNW_R_TABLE_FROM && k != LNW_R_TABLE_NUMBER {
+            ln_file_error(ln_sect_at(f.sects - 1).file, 1005, "has threads or something else that joyc cannot link for wasm32-wasi");
+            return false;
+        }
+        if r.bad { return false; }
+        while si < last && (ln_sect_at(si).data == null || place >= lnw_place(f, ln_sect_at(si)) + ln_sect_at(si).size) { si += 1; }
+        if si == last { return false; }
+        s := ln_sect_at(si);
+        x.pos = place - lnw_place(f, s);
+        size := 5;
+        if which == 1 { size = 4; }
+        if x.pos < 0 || x.pos + size > s.size { return false; }
+        if k != LNW_R_TYPE && k != LNW_R_TABLE_NUMBER && x.index >= f.nsyms { return false; }
+        if s.nrelocs == 0 { s.relocs = cast(*u8) x; }
+        s.nrelocs += 1;
+    }
+    return true;
+}
+
+// --- Into the program ---
+
+// Follows the relocations of section si.
+lnw_follow :: (si: s64) {
+    s := ln_sect_at(si);
+    list := cast(*LnwReloc) s.relocs;
+    for i in 0..<s.nrelocs {
+        k := list[i].kind;
+        if k != LNW_R_TYPE && k != LNW_R_TAG && k != LNW_R_TABLE_NUMBER { ln_reach_sym(s.file, list[i].index, false); }
+    }
+}
+
+// The label for name text of those that a linker makes, or -1.
+lnw_mark_label :: (text: string) -> s64 {
+    for k in 0..<LNW_MARKS {
+        m := *lnw_marks[k];
+        if !same_text(text, cg_cstring(m.name)) { continue; }
+        if m.label == 0 { m.label = obj_label() + 1; }
+        return m.label - 1;
+    }
+    return -1;
+}
+
+// Places these labels: the data of the program ends at end, and its memory at last.
+lnw_place_marks :: (end: s64, last: s64) {
+    if !ln_on { return; }
+    for k in 0..<LNW_MARKS {
+        m := *lnw_marks[k];
+        if m.label == 0 { continue; }
+        address := m.address;
+        if address == LNW_DATA_END { address = end; }
+        if address == LNW_HEAP_START { address = obj_align_up(end, 16); }
+        if address == LNW_HEAP_END { address = last; }
+        l := *obj_labels()[m.label - 1];
+        l.sect = SECT_RDATA;
+        l.pos = address - wasm_at[SECT_RDATA];
+    }
+}
+
+// The label of the function with name n, and its type: -1 when it is no function that the
+// program has. sig is the type for one that the host gives.
+lnw_function :: (n: s64, sig: s64) -> s64, s64 {
+    nm := ln_name_at(n);
+    if nm.kind == LN_HERE || nm.kind == LN_WEAK {
+        t := ln_sym_at(nm.file, nm.sym).sect;
+        if t == 0 || ln_sect_at(t - 1).sect != SECT_TEXT { return -1, -1; }
+        return ln_sect_at(t - 1).label, ln_sect_at(t - 1).sig;
+    }
+    if nm.kind == LN_IMPORT { return wasm_import(nm.dll, nm.dll_name, sig), sig; }
+    if nm.kind == LN_MADE { return nm.label - 1, wasm_label_sig(nm.label - 1); }
+    return -1, -1;
+}
+
+// The label of what a call of symbol sym of file fi calls. A function that has another type, or
+// that the file can do without, is lnw_stub.
+lnw_called :: (fi: s64, sym: s64) -> s64 {
+    s := ln_sym_at(fi, sym);
+    sig := -1;
+    if s.taken > 0 { sig = lnw_import_at(s.taken - 1).sig; } else if s.sect > 0 { sig = ln_sect_at(s.sect - 1).sig; }
+    if sig < 0 { return -1; }
+    if s.name == 0 { return ln_sect_at(s.sect - 1).label; }
+    label, found := lnw_function(s.name - 1, sig);
+    if label >= 0 && found == sig { return label; }
+    return lnw_stub(sig);
+}
+
+// The label of a function of type sig that stops the program. lnw_place_stubs places it.
+lnw_stub :: (sig: s64) -> s64 {
+    while lnw_stubs.used <= sig * 8 { arena_alloc(*lnw_stubs, 8); }
+    list := cast(*s64) lnw_stubs.base;
+    if list[sig] == 0 { list[sig] = obj_label() + 1; }
+    return list[sig] - 1;
+}
+
+// Places the functions of lnw_stub.
+lnw_place_stubs :: () {
+    list := cast(*s64) lnw_stubs.base;
+    for sig in 0..<lnw_stubs.used / 8 {
+        if list[sig] == 0 { continue; }
+        wasm_begin(list[sig] - 1, sig);
+        obj_byte(0);            // unreachable
+        wasm_end();
+    }
+}
+
+// Places the function that calls what the C code wants to run before main, by its order.
+lnw_place_start :: () {
+    if ln_start_label == 0 { return; }
+    wasm_begin(ln_start_label - 1, wasm_sig_end(.NONE));
+    list := cast(*LnwStart) lnw_starts.base;
+    while true {
+        first := -1;
+        for i in 0..<lnw_nstarts {
+            if list[i].done { continue; }
+            if first < 0 || list[i].order < list[first].order || (list[i].order == list[first].order && list[i].file < list[first].file) { first = i; }
+        }
+        if first < 0 { break; }
+        list[first].done = true;
+        label := lnw_called(list[first].file, list[first].sym);
+        s := ln_sym_at(list[first].file, list[first].sym).sect;
+        if label < 0 || s == 0 || ln_sect_at(s - 1).sig != wasm_sig_end(.NONE) {
+            ln_damaged(list[first].file);
+            break;
+        }
+        obj_byte(0x10);
+        obj_reloc(SECT_TEXT, obj_pos(), WASM_FUNC, label, 0);
+    }
+    wasm_end();
+}
+
+// Turns the relocations of section si into those of the model. That of a function also places it.
+lnw_relocate :: (si: s64) {
+    w := cast(*Work) context.user_data;
+    s := ln_sect_at(si);
+    if s.sect == SECT_BSS { return; }
+    list := cast(*LnwReloc) s.relocs;
+    if s.sect != SECT_TEXT {
+        for i in 0..<s.nrelocs {
+            x := *list[i];
+            if x.kind != LNW_R_TABLE_DATA && x.kind != LNW_R_ADDRESS_DATA {
+                ln_damaged(s.file);
+                return;
+            }
+            label, more := ln_sym_address(s.file, x.index);
+            if label >= 0 { obj_reloc(s.sect, s.pos + x.pos, WASM_ADDR, label, more + x.addend); }
+        }
+        return;
+    }
+    wasm_begin(s.label, s.sig);
+    wasm_func().count = -1;                 // the code has its locals
+    done := 0;
+    for i in 0..<s.nrelocs {
+        x := *list[i];
+        if x.pos < done {
+            ln_damaged(s.file);
+            return;
+        }
+        obj_append_bytes(*w.obj_code, *s.data[done], x.pos - done);
+        done = x.pos + 5;
+        if !lnw_relocate_code(s, x) { return; }
+    }
+    obj_append_bytes(*w.obj_code, *s.data[done], s.size - done);
+    wasm_func().end = obj_pos();
+}
+
+// Puts the number that relocation x of function s stands for at the end of the code, or what
+// wasm_write needs for it. False after an error.
+lnw_relocate_code :: (s: *LnSect, x: *LnwReloc) -> bool {
+    w := cast(*Work) context.user_data;
+    k := x.kind;
+    if k == LNW_R_TYPE {
+        sig := lnw_type(ln_file_at(s.file), x.index);
+        if sig >= 0 { obj_leb(*w.obj_code, cast(u64) sig); } else { ln_damaged(s.file); }
+        return sig >= 0;
+    }
+    if k == LNW_R_TABLE_NUMBER {
+        obj_byte(0);                        // there is one table
+        return true;
+    }
+    if k == LNW_R_TAG {
+        tag := ln_sym_at(s.file, x.index).value;
+        if tag < lnw_ntags { obj_leb(*w.obj_code, cast(u64) tag); } else { ln_damaged(s.file); }
+        return tag < lnw_ntags;
+    }
+    if k == LNW_R_CALL {
+        label := lnw_called(s.file, x.index);
+        if label < 0 { ln_damaged(s.file); } else { obj_reloc(SECT_TEXT, obj_pos(), WASM_FUNC, label, 0); }
+        return label >= 0;
+    }
+    if k == LNW_R_GLOBAL {
+        name := "";
+        t := ln_sym_at(s.file, x.index);
+        if t.sect == 0 && t.name == 0 && t.taken > 0 { name = lnw_import_at(t.taken - 1).name; }
+        if same_text(name, "__stack_pointer") {
+            obj_byte(0);
+            return true;
+        }
+        // global.get of a number that is known now: i32.const.
+        start := same_text(name, "__memory_base") || same_text(name, "__table_base");
+        if (!start && t.sect == 0 && t.name == 0) || obj_pos() == 0 || w.obj_code.base[obj_pos() - 1] != 0x23 {
+            ln_file_error(s.file, 1005, "has a global variable of WebAssembly, which joyc cannot link");
+            return false;
+        }
+        w.obj_code.base[obj_pos() - 1] = 0x41;
+        if start {
+            obj_byte(0);
+            return true;
+        }
+    }
+    label, more := ln_sym_address(s.file, x.index);
+    if label < 0 {
+        // A name that the file can do without: 0, in 1 byte.
+        obj_byte(0);
+        return true;
+    }
+    kind := WASM_ADDR;
+    if k == LNW_R_OFFSET { kind = WASM_OFFSET; }
+    obj_reloc(SECT_TEXT, obj_pos(), kind, label, more + x.addend);
+    return true;
+}
+
+// #foreign procedure or variable d is what name n is in the library. An error when it is not of
+// its type.
+lnw_give :: (d: s64, n: s64) {
+    dll, name := ir_foreign_names(cast(u32) d);
+    label := cg_import_labels[d] - 1;
+    if ck_is_variable(d) {
+        found, more := ln_name_address(n);
+        obj_labels()[label].sect = obj_labels()[found].sect;
+        obj_labels()[label].pos = obj_labels()[found].pos + more;
+        return;
+    }
+    want := wasm_sig_of(ck_decls[d].ty);
+    found, sig := lnw_function(n, want);
+    if found >= 0 && sig == want {
+        w := cast(*Work) context.user_data;
+        while lnw_same.used < w.obj_label_count * 8 { arena_alloc(*lnw_same, 8); }
+        (cast(*s64) lnw_same.base)[label] = found + 1;
+        return;
+    }
+    ln_begin(ck_tok(ck_decls[d].node), 1005, dll);
+    err_text(" has '");
+    err_text(name);
+    err_text("' with other parameters or another result than here");
+    err_finish();
+}

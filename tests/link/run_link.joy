@@ -7,7 +7,8 @@
 //   - calls.joy must write calls.out: its C code calls the program;
 //   - align.joy must write align.out: it compares #align with _Alignas of C;
 //   - own.joy must write own.out: its C code has thread-local variables and code that runs before
-//     main; own_use.joy and own_dll.joy do the same with the code in a shared library;
+//     main; own_use.joy and own_dll.joy do the same with the code in a shared library, and
+//     own_wasi.joy for WebAssembly, which has no threads and no shared libraries;
 //   - crash.joy must write a stack trace that goes through the C code;
 //   - all of these do the same with "joy run", when it is for this system;
 //   - use.joy must write use.out: it calls the shared library of dll.joy, which
@@ -16,9 +17,9 @@
 //   - with bytes of the library changed at random, joyc must build the program or
 //     give an error of its own (E10xx), and never crash.
 //
-// Usage: joy run tests/link/run_link.joy [--joyc build/joyc/joyc.exe] [--target linux-x64, linux-arm64 or macos-arm64]
-//        [--damaged 300] [--seed 1]
-// Work files go to tests/work/link/, link-linux/, link-arm64/ or link-macos/. It needs LLVM and
+// Usage: joy run tests/link/run_link.joy [--joyc build/joyc/joyc.exe] [--target linux-x64, linux-arm64, macos-arm64
+//        or wasm32-wasi] [--damaged 300] [--seed 1]
+// Work files go to tests/work/link/, link-linux/, link-arm64/, link-macos/ or link-wasm/. It needs LLVM and
 // the Visual Studio C++ build tools, or for Linux gcc (in WSL).
 
 kit :: #import "../kit";
@@ -63,6 +64,8 @@ compiler :: (name: string, first: []string, options: ..string) -> Compiler {
     } else if system == .LINUX {
         c.archiver = kit.binutil("ar");
         array_add(*c.archiver, "rcs");
+    } else if system == .WASI {
+        c.archiver = kit.words(kit.path(LLVM, "llvm-ar.exe"), "rcs");
     } else if kit.on_windows() {
         c.archiver = kit.words(kit.path(LLVM, "llvm-ar.exe"), "--format=darwin", "rcs");
     } else {
@@ -74,6 +77,13 @@ compiler :: (name: string, first: []string, options: ..string) -> Compiler {
 // The compilers for the system. The first makes the libraries of the errors.
 compilers :: () -> [..]Compiler {
     list: [..]Compiler;
+    if system == .WASI {
+        cc := kit.c_compiler(system);
+        array_add(*list, compiler("O2", cc, "-w", "-O2", "-c"));
+        array_add(*list, compiler("O0", cc, "-w", "-O0", "-g", "-c"));
+        array_add(*list, compiler("pic", cc, "-w", "-O3", "-fPIC", "-msimd128", "-c"));
+        return list;
+    }
     if system != .WINDOWS {
         cc := kit.c_compiler(system);
         array_add(*list, compiler("O2", cc, "-w", "-O2", "-fcommon", "-c"));
@@ -133,11 +143,15 @@ archive :: (c: Compiler, output: string, directory: string, objects: ..string) -
 make_libraries :: (c: Compiler, directory: string) -> bool {
     kit.make_dirs(directory);
     for f in kit.words("main.joy", "crash.joy", "crash.c", "dll.joy", "use.joy", "calls.joy", "calls.c", "parts.c", "other.c", "back.c", "weak.c", "unused.c", "align.c", "align.joy",
-                         "own.c", "own2.c", "own.joy", "own_dll.joy", "own_use.joy") {
+                         "own.c", "own2.c", "own.joy", "own_wasi.joy", "own_dll.joy", "own_use.joy") {
         kit.copy_file(kit.path(here, f), kit.path(directory, f));
     }
     for f in kit.words("parts", "other", "back", "crash", "weak", "unused", "calls", "align", "own", "own2") {
         if !compile(c, fmt.sprint("%.c", f), fmt.sprint("%.o", f), directory) { return false; }
+    }
+    if system == .WASI {
+        if !compile(c, kit.path(kit.root(), "tests", "wasm", "libc.c"), "libc.o", directory) { return false; }
+        if !archive(c, "parts.a", directory, "libc.o") || !archive(c, "calls.a", directory, "libc.o") { return false; }
     }
     return archive(c, "parts.a", directory, "unused.o", "parts.o", "other.o", "back.o", "crash.o") && archive(c, "more.a", directory, "weak.o")
         && archive(c, "calls.a", directory, "calls.o") && archive(c, "align.a", directory, "align.o")
@@ -169,6 +183,7 @@ check_traces :: (name: string, directory: string, words: [..]string) {
     w := words;
     r := kit.run(w, directory, "", 60000);
     if !str.contains(kit.unix_lines(r.errors), "\n  crash.joy:14: called_back\n  crash.joy:19: inner\n  crash.joy:23: main\n") { bad(name, r.errors); }
+    if system == .WASI { return; }              // where C code can read address 0
     array_add(*w, "read");
     r = kit.run(w, directory, "", 60000);
     if !str.contains(kit.unix_lines(r.errors), "\n  crash.joy:18: inner\n  crash.joy:23: main\n") { bad(name, r.errors); }
@@ -188,12 +203,17 @@ check_compiler :: (c: Compiler) {
     if !make_libraries(c, directory) { return; }
     check_program(c.name, directory, "main.joy", "main.out");
     check_program(fmt.sprint("%, --no-debug", c.name), directory, "main.joy", "main.out", "--no-debug");
-    check_program(fmt.sprint("%, --debugger", c.name), directory, "main.joy", "main.out", "--debugger");
+    if system != .WASI { check_program(fmt.sprint("%, --debugger", c.name), directory, "main.joy", "main.out", "--debugger"); }
     check_crash(c.name, directory);
     check_program(fmt.sprint("%, calls.joy", c.name), directory, "calls.joy", "calls.out");
     check_program(fmt.sprint("%, calls.joy --no-debug", c.name), directory, "calls.joy", "calls.out", "--no-debug");
     check_program(fmt.sprint("%, align.joy", c.name), directory, "align.joy", "align.out");
     check_program(fmt.sprint("%, align.joy --no-debug", c.name), directory, "align.joy", "align.out", "--no-debug");
+    if system == .WASI {
+        check_program(fmt.sprint("%, own_wasi.joy", c.name), directory, "own_wasi.joy", "own_wasi.out");
+        check_program(fmt.sprint("%, own_wasi.joy --no-debug", c.name), directory, "own_wasi.joy", "own_wasi.out", "--no-debug");
+        return;
+    }
     check_program(fmt.sprint("%, own.joy", c.name), directory, "own.joy", "own.out");
     check_program(fmt.sprint("%, own.joy --no-debug", c.name), directory, "own.joy", "own.out", "--no-debug");
     if system == kit.host() {
@@ -280,7 +300,7 @@ check_errors :: (c: Compiler) -> s64 {
         if kit.linux_arm { fixed = "-fno-pie\n-mcmodel=large"; }
         array_add(*list, Bad{"fixed", "int v[9]; int f(void) { return v[f()]; }", fixed, "f", "(bad.o) has code for a fixed address: compile it with -fPIC"});
     }
-    array_add(*list, Bad{"thread", "__thread int f = 5; int g(void) { return f; }", "", "f", "error E1005: 'bad.a' has 'f' as a thread-local variable, which only C code can use", true});
+    if system != .WASI { array_add(*list, Bad{"thread", "__thread int f = 5; int g(void) { return f; }", "", "f", "error E1005: 'bad.a' has 'f' as a thread-local variable, which only C code can use", true}); }
     for e in list { check_error(c, e); }
     // joy run knows that a name is missing when it is called.
     if system == kit.host() {

@@ -1,0 +1,70 @@
+// wasm_c.joy: the rules of C procedures on WebAssembly (docs/specs/wasm.md, "C ABI"), for the code
+// that ir_build.joy makes with ir_unix_c:
+//   - a struct that holds one number and nothing else is passed and returned as that number
+//   - any other is passed as the address of a copy; it is returned at an address that comes as the
+//     first argument, and the procedure has no result then
+//   - the arguments for C varargs are in memory one after the other, and their address comes last
+
+// The type of the one number that aggregate t holds, or .NONE.
+wasm_c_single :: (t: u32) -> IrTy {
+    one := t;
+    while is_aggregate(one) {
+        x := *ty_table[one];
+        if x.kind == .ARRAY && x.count == 1 {
+            one = x.elem;
+            continue;
+        }
+        if x.kind != .STRUCT || x.fields == 0 || ty_fields[x.fields].next != 0 { return .NONE; }
+        one = ty_fields[x.fields].ty;
+    }
+    if ty_table[one].size != ty_table[t].size { return .NONE; }
+    return ir_ty_of(one);
+}
+
+// The number of values that aggregate t is passed as, 1 or 0, and its type.
+wasm_c_parts :: (t: u32) -> s64, IrTy {
+    one := wasm_c_single(t);
+    if one == .NONE { return 0, .NONE; }
+    return 1, one;
+}
+
+// Changes the arguments on ir_stk from base up as ir_c_args does, for a call of a procedure of
+// type pt. varargs: its last parameter stands for C varargs.
+wasm_c_args :: (base: s64, pt: u32, varargs: bool) {
+    w := cast(*Work) context.user_data;
+    first := base;
+    if ir_ret_mode(pt) == IR_RET_HIDDEN { first += 1; }
+    fixed := w.ir_nstk - first;
+    if varargs {
+        fixed = -1;
+        f := ty_table[pt].fields;
+        while f != 0 {
+            fixed += 1;
+            f = ty_fields[f].next;
+        }
+    }
+    area: u32 = 0;              // the memory for C varargs
+    used := 0;
+    for i in first..<w.ir_nstk {
+        v := w.ir_stk[i];
+        x := *w.ir_ins[v];
+        if x.op == .ALLOC && x.aux == IR_AUX_C {
+            n, part := wasm_c_parts(x.c);
+            x.c = 0;
+            x.aux = 0;
+            if n == 1 { v = ir_load(part, v); } else { x.aux = IR_AUX_COPY; }
+        }
+        w.ir_stk[i] = v;
+        if i - first < fixed { continue; }
+        size := ir_size_of_ty(ir_ty_of_val(v));
+        if ir_ty_of_val(v) == .PTR || size < 4 { size = 4; }
+        if area == 0 { area = ir_emit_in(1, .ALLOC, .PTR, 0, 8, 0); }
+        used = round_up(used, size);
+        ir_store(ir_ptr_add(area, used), v);
+        used += size;
+    }
+    if !varargs { return; }
+    if area == 0 { area = ir_const(.PTR, 0); } else { w.ir_ins[area].a = cast(u32) round_up(used, 8); }
+    w.ir_nstk = first + fixed;
+    ir_stk_push(area);
+}

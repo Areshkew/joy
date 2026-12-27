@@ -1,16 +1,17 @@
 // Tests with real C libraries: SQLite, Lua, zlib and others. Each is compiled from its source text
 // as a static library, once for each C compiler that is here, "joy bind" reads its headers, and the
-// program <name>.joy of this folder must write <name>.out: as a debug build, as a release build, and
+// program <name>.joy of this folder must write <name>.out (or <name>_wasi.out): as a debug build, as a release build, and
 // with "joy run" when it is for this system.
 //
 //   - sources.txt has the archives with their SHA-256. One that is not there yet is downloaded to
 //     joy-tools/libraries, next to the project folder;
 //   - <name>.c is a C file of ours that goes into the library, for the ones that need it.
 //
-// Usage: joy run tests/libraries/run_libraries.joy [--joyc build/joyc/joyc.exe] [--target linux-x64 or linux-arm64]
-//        [name ...]
+// Usage: joy run tests/libraries/run_libraries.joy [--joyc build/joyc/joyc.exe] [--target linux-x64, linux-arm64 or
+//        wasm32-wasi] [name ...]
 // It is not in tests/run_all.joy, because it needs the network: .github/nightly.sh runs it. Work files go to
-// tests/work/libraries/, libraries-linux/ or libraries-arm64/.
+// tests/work/libraries/, libraries-linux/, libraries-arm64/ or libraries-wasm/. For WebAssembly it needs LLVM and
+// wasmtime, and it leaves out the libraries for windows, sound and the network.
 
 kit :: #import "../kit";
 str :: #import "std/str";
@@ -73,14 +74,21 @@ library :: (list: *[..]Library, name: string, part: string, headers: string, fil
 
 libraries :: () -> [..]Library {
     list: [..]Library;
-    library(*list, "sqlite", ".", "sqlite3", "sqlite3", "-DSQLITE_OMIT_LOAD_EXTENSION");
+    if system == .WASI { library(*list, "sqlite", ".", "sqlite3", "sqlite3", "-DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_THREADSAFE=0"); } else { library(*list, "sqlite", ".", "sqlite3", "sqlite3", "-DSQLITE_OMIT_LOAD_EXTENSION"); }
     library(*list, "lua", "src", "lua lauxlib lualib", "lapi lcode lctype ldebug ldo ldump lfunc lgc llex lmem lobject lopcodes lparser lstate lstring ltable ltm lundump lvm lzio lauxlib lbaselib lcorolib ldblib liolib lmathlib loadlib loslib lstrlib ltablib lutf8lib linit");
+    if system == .WASI {
+        array_add(*list[1].files, "+lua_wasi.c");
+        array_add(*list[1].options, "-DL_tmpnam=20");
+    }
     files := "adler32 compress crc32 deflate gzclose gzlib gzread gzwrite infback inffast inflate inftrees trees uncompr zutil";
     if system == .WINDOWS { library(*list, "zlib", ".", "zlib", files); } else { library(*list, "zlib", ".", "zlib", files, "-DHAVE_UNISTD_H"); }
     library(*list, "stb", ".", "stb_image stb_image_write", "+stb.c");
     library(*list, "cjson", ".", "cJSON", "cJSON");
     library(*list, "lz4", "lib", "lz4", "lz4 lz4hc xxhash lz4frame");
-    library(*list, "pcre2", "src", "pcre2", "pcre2_auto_possess pcre2_chartables pcre2_chkdint pcre2_compile pcre2_config pcre2_context pcre2_convert pcre2_dfa_match pcre2_error pcre2_extuni pcre2_find_bracket pcre2_jit_compile pcre2_maketables pcre2_match pcre2_match_data pcre2_newline pcre2_ord2utf pcre2_pattern_info pcre2_script_run pcre2_serialize pcre2_string_utils pcre2_study pcre2_substitute pcre2_substring pcre2_tables pcre2_ucd pcre2_valid_utf pcre2_xclass", "-DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC -DHAVE_CONFIG_H -DSUPPORT_UNICODE -DSUPPORT_JIT");
+    jit := " -DSUPPORT_JIT";
+    if system == .WASI { jit = ""; }
+    library(*list, "pcre2", "src", "pcre2", "pcre2_auto_possess pcre2_chartables pcre2_chkdint pcre2_compile pcre2_config pcre2_context pcre2_convert pcre2_dfa_match pcre2_error pcre2_extuni pcre2_find_bracket pcre2_jit_compile pcre2_maketables pcre2_match pcre2_match_data pcre2_newline pcre2_ord2utf pcre2_pattern_info pcre2_script_run pcre2_serialize pcre2_string_utils pcre2_study pcre2_substitute pcre2_substring pcre2_tables pcre2_ucd pcre2_valid_utf pcre2_xclass", fmt.sprint("-DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC -DHAVE_CONFIG_H -DSUPPORT_UNICODE%", jit));
+    if system == .WASI { return list; }
     library(*list, "miniaudio", ".", "miniaudio", "+miniaudio.c");
     list[list.count - 1].system_headers = true;
     if system == .WINDOWS {     // elsewhere its files need the headers of X11
@@ -141,6 +149,14 @@ compilers :: () -> [..]Compiler {
     list: [..]Compiler;
     c: Compiler;
     c.output = "-o";
+    if system == .WASI {
+        c.name = "clang";
+        c.words = kit.words(kit.path(LLVM, "clang.exe"), "--target=wasm32-wasip1", fmt.sprint("--sysroot=%", kit.path(store, "wasi-sysroot")), "-w", "-O2", "-c",
+            "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=false", "-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_PROCESS_CLOCKS", "-D_WASI_EMULATED_MMAN", "-D_WASI_EMULATED_GETPID");
+        c.archiver = kit.words(kit.path(LLVM, "llvm-ar.exe"), "rcs");
+        array_add(*list, c);
+        return list;
+    }
     if system != .WINDOWS {
         c.name = "gcc";
         c.words = kit.c_compiler(system);
@@ -236,12 +252,29 @@ make_module :: (c: Compiler, l: Library, directory: string) -> bool {
     }
     for h in l.headers { array_add(*b, kit.path(l.folder, h)); }
     kit.copy_file(kit.path(here, fmt.sprint("%.joy", l.name)), kit.path(directory, "main.joy"));
+    if system == .WASI { add_c_library(directory); }
     return step(fmt.sprint("%, joy bind", l.name), b, directory);
+}
+
+// Gives the program in directory the C library of WebAssembly, which no system has.
+add_c_library :: (directory: string) {
+    b: str.Builder;
+    str.append(*b, kit.read(kit.path(directory, "main.joy")));
+    for f, i in kit.words("wasi-sysroot/lib/wasm32-wasip1/libc.a", "wasi-sysroot/lib/wasm32-wasip1/libm.a", "wasi-sysroot/lib/wasm32-wasip1/libsetjmp.a",
+                          "wasi-sysroot/lib/wasm32-wasip1/libwasi-emulated-signal.a", "wasi-sysroot/lib/wasm32-wasip1/libwasi-emulated-process-clocks.a",
+                          "wasi-sysroot/lib/wasm32-wasip1/libwasi-emulated-mman.a", "wasi-sysroot/lib/wasm32-wasip1/libwasi-emulated-getpid.a",
+                          "wasi-rt/wasm32-unknown-wasip1/libclang_rt.builtins.a") {
+        str.append(*b, fmt.sprint("wasi_% :: #library \"%/%\";\n", i, kit.replace(store, "\\", "/"), f));
+    }
+    kit.write(kit.path(directory, "main.joy"), str.to_string(*b));
 }
 
 // The run r must have written the text of the library's .out file.
 check_output :: (name: string, l: Library, r: os.ProcessResult) {
-    want, there := os.read_file(kit.path(here, fmt.sprint("%.out", l.name)));
+    file := kit.path(here, fmt.sprint("%.out", l.name));
+    own := kit.path(here, fmt.sprint("%_wasi.out", l.name));
+    if system == .WASI && os.exists(own) { file = own; }
+    want, there := os.read_file(file);
     if there && r.exit_code == 0 && str.equal(kit.unix_lines(r.output), kit.unix_lines(want)) {
         passed += 1;
     } else {
@@ -282,6 +315,14 @@ main :: () -> s64 {
             if str.equal(n, l.name) { wanted = true; }
         }
         if wanted && get(l) { array_add(*chosen, l); }
+    }
+    if system == .WASI {
+        for name in kit.words("wasi-sysroot", "wasi-rt") {
+            l: Library;
+            l.name = name;
+            l.folder = kit.path(store, name);
+            if !get(l) { return 1; }
+        }
     }
     for c in compilers() {
         commands: [..]os.Command;
