@@ -272,9 +272,12 @@ def web(port, x, second):
     stuck = [connect(port) for _ in range(50)]
     for s in stuck[:25]:
         s.sendall(b"\x16\x03\x01\x02\x00")
-    many = [connect(port, x) for _ in range(100)]
-    for c in many:
-        request(c, "/many")
+    # Each one asks at once: on a slow machine 100 handshakes take more than the 2 seconds
+    # after which the server ends an idle connection.
+    many = []
+    for _ in range(100):
+        many.append(connect(port, x))
+        request(many[-1], "/many")
     check("https, 100 connections", {answer(c)[0] for c in many}, {b"/many"})
     check("https, a time limit", read(stuck[0])[0] + read(stuck[49])[0], b"")
     # An idle connection ends after 2 seconds, and TLS says so.
