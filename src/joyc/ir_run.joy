@@ -12,7 +12,8 @@
 // VirtualAlloc, and pointers are machine addresses, so foreign procedures
 // get pointers they can use. A foreign call goes to the real procedure:
 // ir_host_<system>.joy finds it and calls it (ir_ffi), and does some calls
-// itself, such as those for the program's command line. C cannot call back: a procedure value here is no machine address.
+// itself, such as those for the program's command line. C can call a procedure of the
+// program too (ir_back.joy).
 //
 // Values in slots are kept with the bits above their type zero.
 
@@ -34,16 +35,17 @@ IrFn :: struct {
     code: u32;          // first instruction, 0: not built
     nslots: u32;
     frame: u32;         // bytes of frame objects
-    pad: u32;
+    params: u32;        // the instructions from code up to the last PARAM
 }
 
 IR_STACK_MAX :: 0x40000000;        // 1 GB of interpreter stack
 IR_MAX_DEPTH :: 100000;            // nested calls: each takes joyc's own stack (64 MB)
 
-// Procedure values are ir_fn_tag | declaration; ir_interp_init changes both
-// for a target with 4-byte pointers.
-ir_fn_tag: u64 = 0x4A4F590000000000;
-ir_fn_mask: u64 = 0xFFFFFF0000000000;
+// The value of the procedure with number d is ir_fn_first + (d << ir_fn_shift). In a #run it
+// is no address of anything; ir_interp_init changes it for a target with 4-byte pointers, and
+// ir_back_start for the program.
+ir_fn_first: u64 = 0x4A4F590000000000;
+ir_fn_shift: u64;
 ir_code_arena: Arena;
 ir_code: *IrCode;
 ir_ncode: s64;
@@ -105,10 +107,7 @@ ir_interp_init :: () {
         arena_init(*ir_rarg_arena);
         ir_rargs = cast(*u32) ir_rarg_arena.base;
         arena_init_low(*ir_istack, IR_STACK_MAX);
-        if target_ptr == 4 {
-            ir_fn_tag = LOW_END;
-            ir_fn_mask = LOW_END;
-        }
+        if target_ptr == 4 { ir_fn_first = LOW_END; }
         ir_top = 0;
         arena_init(*ir_frame_arena);
         arena_commit(*ir_frame_arena, (IR_MAX_DEPTH + 2) * 8);
@@ -262,7 +261,8 @@ ir_lower_ins :: (i: u32, frame: s64) -> s64 {
     } else if op == .STR {
         ir_put_const_code(i, .PTR, cast(u64) cast(s64) strings[x.a].data);
     } else if op == .FUNC {
-        ir_put_const_code(i, .PTR, ir_fn_tag | cast(u64) x.a);
+        if ir_run_mode && ck_decls[x.a].kind == .FOREIGN { ir_back_note(x.a); }
+        ir_put_const_code(i, .PTR, ir_fn_value(x.a));
     } else if op == .OUT_OF_FRAME {
         // The interpreter's frames are not on the stack: never in one.
         ir_put_const_code(i, .I8, 1);
@@ -274,8 +274,12 @@ ir_lower_ins :: (i: u32, frame: s64) -> s64 {
         ir_put_code(.COPY, .NONE, 0, x.c, x.a, x.b);
     } else if op == .ZERO {
         ir_put_code(.ZERO, .NONE, 0, x.c, x.a, 0);
-    } else if op == .CONST || op == .PARAM {
+    } else if op == .CONST {
         ir_put_code(op, x.ty, 0, i, x.a, x.b);
+    } else if op == .PARAM {
+        ir_put_code(op, x.ty, x.aux, i, x.a, x.b);
+        fi := *ir_fns[w.ir_proc];
+        fi.params = cast(u32) ir_ncode - fi.code;
     } else {
         aux: u16 = 0;
         if (ir_uses(op) & 1) != 0 { aux = cast(u16) ir_mem_ty(w.ir_ins[x.a].ty); }
@@ -576,7 +580,8 @@ ir_signals_run :: () {
 // interpreted procedure is a machine address (from GetProcAddress, say)
 // and is called as a foreign procedure.
 ir_call_value :: (f: u64, v: *u64, c: *IrCode) -> u64 {
-    if (f & ir_fn_mask) != ir_fn_tag {
+    k := (f - ir_fn_first) >> ir_fn_shift;
+    if k >= cast(u64) ck_decl_count {
         if f == 0 {
             // As in the .exe: an access violation, traced from the call.
             if ir_ct_mode { ir_rt_error("call through a null procedure value"); }
@@ -585,7 +590,7 @@ ir_call_value :: (f: u64, v: *u64, c: *IrCode) -> u64 {
         if ir_ct_mode { ir_ct_fail(801, "this #run calls machine code through a procedure value: compile-time code may not call foreign procedures but through the host-call table", "", ""); }
         return ir_ffi(f, v, c);
     }
-    d := cast(u32) (f & ~ir_fn_mask);
+    d := cast(u32) k;
     if ck_decls[d].kind == .FOREIGN { return ir_foreign_call(d, v, c); }
     return ir_exec(d, v);
 }
@@ -658,6 +663,7 @@ ir_exec_call :: (c: *IrCode, slots: *u64, pc: s64) -> u64 {
     op := c.op;
     n := cast(s64) (c.aux & IR_CALL_COUNT);
     saved := ir_top;
+    depth := ir_depth;
     if ir_top + n * 8 + 40 > ir_istack.committed { arena_commit(*ir_istack, ir_top + n * 8 + 40); }
     args := cast(*u64) *ir_istack.base[ir_top];
     for j in 0..<n { args[j] = slots[ir_rargs[cast(s64) c.b + j]]; }
@@ -684,6 +690,7 @@ ir_exec_call :: (c: *IrCode, slots: *u64, pc: s64) -> u64 {
         ir_copy_bytes(args[n - 1], r, size);
     }
     ir_top = saved;
+    ir_depth = depth;       // a longjmp of C may have left some calls
     return r;
 }
 
@@ -1096,9 +1103,11 @@ ir_run_program :: (stop: s64) -> s64 {
     ir_steps_left = 0x7FFFFFFFFFFFFFFF;
     ir_depth = 0;
     ir_globals_init();
+    ir_back_start();
     code := ir_build_program(false, false, true);
     if code != 0 { return code; }
     if !lnr_load() { return EXIT_COMPILE_ERROR; }
+    ir_back_ready();
     // The type info table as compile-time code sees it (ir_typeinfo.joy),
     // with an entry for every type that building made.
     ir_poke(ir_gaddr[ck_rt_type_infos], ti_ct_table(), .PTR);

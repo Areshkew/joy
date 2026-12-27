@@ -1,0 +1,223 @@
+// ir_back.joy: C code that calls a procedure of a program in "joy run".
+//
+// A procedure value of the program is an address (ir_fn_first). For a #c_abi procedure
+// there is machine code at it, so C can call it as any other: IR_BACK_SIZE bytes, which put
+// the number of the declaration in a register and jump to the entry code
+// (ir_host_back_seal). That keeps the argument registers in an IrBackBlock and calls
+// ir_back_call, which runs the procedure in the interpreter.
+//
+// C may call from a thread that it made itself. So in a program with such code every call
+// of C gives the turn away (ir_thread.joy), and a call from C takes it.
+
+IR_BACK_SIZE :: 16;         // bytes of code for each declaration
+IR_BACK_SHIFT :: 4;
+IR_BACK_HANDLER :: 248;     // where the memory of the code has the address of ir_back_call
+IR_BACK_FIRST :: 256;       // and the code for declaration 0; the entry code is at 0
+
+// What the machine code keeps of a call from C, and what it gives back.
+IrBackBlock :: struct {
+    ints: [8]u64;           // the argument registers; then the result registers
+    floats: [8]u64;
+    result: u64;            // x8 on arm64: where a large result goes
+    stack: *u8;             // the arguments on the stack
+}
+
+ir_back_code: Arena;
+ir_back_names: Arena;       // u32 pairs: an instruction with the value of a #foreign procedure, the procedure
+
+// Gets ready for procedure values that C can call.
+ir_back_start :: () {
+    arena_init(*ir_back_code);
+    arena_init(*ir_back_names);
+    ir_fn_first = cast(u64) cast(s64) ir_back_code.base + IR_BACK_FIRST;
+    ir_fn_shift = IR_BACK_SHIFT;
+}
+
+// The value of procedure d.
+ir_fn_value :: (d: u32) -> u64 {
+    if ir_run_mode && ty_table[ck_decls[d].ty].c_abi { ir_back_write(d); }
+    return ir_fn_first + (cast(u64) d << ir_fn_shift);
+}
+
+// Notes that the next instruction is the value of #foreign procedure d.
+ir_back_note :: (d: u32) {
+    p := cast(*u32) arena_alloc(*ir_back_names, 8);
+    p[0] = cast(u32) ir_ncode;
+    p[1] = d;
+}
+
+// Writes the code at the value of procedure d: a jump to the entry code with d.
+ir_back_write :: (d: u32) {
+    place := IR_BACK_FIRST + cast(s64) d * IR_BACK_SIZE;
+    arena_commit(*ir_back_code, place + IR_BACK_SIZE);
+    p := *ir_back_code.base[place];
+    if HOST_ARCH == TARGET_ARM64 {
+        w := cast(*u32) p;
+        w[0] = 0x52800011 | (d & 0xFFFF) << 5;                          // movz w17, d
+        w[1] = 0x72A00011 | (d >> 16) << 5;                             // movk w17, d >> 16, lsl 16
+        w[2] = 0x14000000 | (cast(u32) (-(place + 8) / 4) & 0x3FFFFFF); // b entry
+        return;
+    }
+    p[0] = 0x41;                                                        // mov r11d, d
+    p[1] = 0xBB;
+    (cast(*u32) *p[2]).* = d;
+    p[6] = 0xE9;                                                        // jmp entry
+    (cast(*u32) *p[7]).* = cast(u32) (-(place + 11));
+}
+
+// The label of code for C code of a static library that calls the #export procedure d by
+// its name: a jump to its value.
+ir_back_label :: (d: u32) -> s64 {
+    code: [16]u8;
+    address := cast(*u64) *code[2];
+    size := 13;
+    if HOST_ARCH == TARGET_ARM64 {
+        w := cast(*u32) *code[0];
+        w[0] = 0x58000051;                                              // ldr x17, the address
+        w[1] = 0xD61F0220;                                              // br x17
+        address = cast(*u64) *code[8];
+        size = 16;
+    } else {
+        code[0] = 0x49;                                                 // mov r11, the address
+        code[1] = 0xBB;
+        code[10] = 0x41;                                                // jmp r11
+        code[11] = 0xFF;
+        code[12] = 0xE3;
+    }
+    address.* = ir_fn_value(d);
+    return ln_own_code([]u8{*code[0], size});
+}
+
+// Makes the code ready to run, when the program is built and its libraries are loaded.
+ir_back_ready :: () {
+    if ir_back_code.committed == 0 { return; }
+    // The value of a C procedure is its address.
+    notes := cast(*u32) ir_back_names.base;
+    for k in 0..<ir_back_names.used / 8 {
+        d := notes[2 * k + 1];
+        dll, fname := ir_foreign_names(d);
+        if ir_dll_exact(dll, "joyc") { continue; }
+        if ir_fkind[d] == 0 { ir_foreign_resolve(d); }
+        if ir_fkind[d] != 1 { continue; }
+        c := *ir_code[notes[2 * k]];
+        c.a = cast(u32) (ir_gaddr[d] & 0xFFFFFFFF);
+        c.b = cast(u32) (ir_gaddr[d] >> 32);
+    }
+    (cast(*u64) *ir_back_code.base[IR_BACK_HANDLER]).* = ir_back_address();
+    ir_host_back_seal(ir_back_code.base, ir_back_code.committed);
+    tg_init_regs();
+    ir_threads_start();
+}
+
+// Runs procedure d, which C calls with what is in b, and puts the result there.
+ir_back_call :: (d: u32, b: *IrBackBlock) {
+    taken := ir_back_turn();
+    top := ir_top;
+    depth := ir_depth;
+    pc := ir_fault_pc;
+    if ck_decls[d].kind == .FOREIGN { ir_rt_error("C code calls a system procedure of the program through its value; joy run cannot do that"); }
+    r := ir_exec(d, ir_back_args(d, b));
+    ir_back_result(ck_decls[d].ty, r, b);
+    ir_top = top;
+    ir_depth = depth;
+    ir_fault_pc = pc;
+    if taken { ir_turn_give(); }
+}
+
+// This thread takes the turn. A thread that C made gets a record at its first call. False
+// when it has the turn: in a signal handler.
+ir_back_turn :: () -> bool {
+    id := ir_host_self();
+    ir_host_lock(*ir_turn_lock[0]);
+    t := ir_threads;
+    while t != null && t.id != id { t = t.next; }
+    has := t != null && t == ir_turn;
+    ir_host_unlock(*ir_turn_lock[0]);
+    if has { return false; }
+    if t == null {
+        t = ir_thread_new(0, 0);
+        t.id = id;
+    }
+    ir_turn_take(t);
+    return true;
+}
+
+// The arguments of a call of procedure d from C, on the interpreter's stack. Each PARAM of
+// its code takes a register or bytes of the stack, by the rules that cg_place_value follows.
+ir_back_args :: (d: u32, b: *IrBackBlock) -> *u64 {
+    c := cast(s64) ir_fns[d].code;
+    end := c + cast(s64) ir_fns[d].params;
+    room := cast(s64) ir_fns[d].params * 8;
+    if ir_top + room > ir_istack.committed { arena_commit(*ir_istack, ir_top + room); }
+    args := cast(*u64) *ir_istack.base[ir_top];
+    ir_top += room;
+    ints := 0;
+    floats := 0;
+    stack: s64 = 0;
+    while c < end {
+        x := *ir_code[c];
+        c += 1;
+        if x.op != .PARAM { continue; }
+        float := cg_is_float(x.ty);
+        k := ints;
+        if float { k = floats; }
+        if cg_arg_by_place { k = ints + floats; }
+        v: u64 = 0;
+        if x.aux == IR_AUX_RESULT {
+            v = b.result;
+        } else if x.aux == IR_AUX_STACK {
+            v = cast(u64) cast(s64) *b.stack[stack];
+            stack += cast(s64) x.b;
+        } else if float && k < cg_nfloat_args {
+            v = b.floats[k];
+            floats += 1;
+        } else if !float && k < cg_nint_args {
+            v = b.ints[k];
+            ints += 1;
+        } else {
+            v = (cast(*u64) *b.stack[stack]).*;
+            stack += 8;
+        }
+        args[x.a] = ir_trunc_bits(v, x.ty);
+    }
+    return args;
+}
+
+// Puts result r of a procedure of type pt where C has it: in the registers of b.
+ir_back_result :: (pt: u32, r: u64, b: *IrBackBlock) {
+    mode := ir_ret_mode(pt);
+    if mode == IR_RET_NONE { return; }
+    ret := ty_table[pt].ret;
+    if mode != IR_RET_PAIR {
+        t := ir_ret_ty(pt);
+        b.ints[0] = r;
+        if cg_is_float(t) { b.floats[0] = r; }
+        // Apple's C code reads 32 bits of a smaller result.
+        if !is_aggregate(ret) && ty_table[ret].signed { b.ints[0] = cast(u64) ir_sx(r, t); }
+        return;
+    }
+    from := cast(*u8) cast(s64) r;
+    aux := cast(s64) ir_pair_aux(ret);
+    if target_arch == TARGET_ARM64 {
+        size := a64_c_pair_size(aux);
+        if aux == IR_PAIR {
+            RtlMoveMemory(cast(*u8) *b.ints[0], from, size);
+            return;
+        }
+        n := ((aux >> 1) & 3) + 1;
+        for k in 0..<n { RtlMoveMemory(cast(*u8) *b.floats[k], *from[k * (size / n)], size / n); }
+        return;
+    }
+    halves := cast(*u64) from;
+    ints := 0;
+    floats := 0;
+    for k in 0..<2 {
+        if (aux & (IR_PAIR_FLOAT0 << k)) != 0 {
+            b.floats[floats] = halves[k];
+            floats += 1;
+        } else {
+            b.ints[ints] = halves[k];
+            ints += 1;
+        }
+    }
+}
