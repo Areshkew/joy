@@ -7,12 +7,12 @@ The rules of the Joy language, as numbered clauses. Each clause is one rule and 
 - A clause starts with its number in bold, such as **5.3**. It ends with `Tests:` and the paths of the tests that check it.
 - A test is a `.joy` file in `tests/joy0/`, `tests/joy1/` or `tests/joy2/`. Its format is in `tests/joy0/README.md`. A test in `tests/joy2/` names its clauses on its second line, such as `// spec: 5.3, 5.4`.
 - `tests/check_spec.joy` checks the links: every clause names a test, every named test exists, and every clause a `tests/joy2/` test names exists.
-- "Joy-0 only" marks a rule of `joy0` that Joy-1 removes. `joy1` and `joyc` follow the Joy-1 rule.
+- The folders `tests/joy0/` and `tests/joy1/` are from the first compilers, which knew less of the language. A few of their tests expect an error where the full language has none.
 - "Undefined" means the program may do anything. Tests never do these things.
 
 ## 1. Source text
 
-**1.1** A source file is a sequence of bytes. Joy-0 and Joy-1 accept only tab (9), line feed (10), carriage return (13) and the printable ASCII bytes 32 to 126. Any other byte is a compile error, also inside a comment. Joy-2 also accepts UTF-8 characters inside comments and strings (30.9). Tests: `tests/joy0/130_err_bad_byte.joy`, `tests/joy2/reject/str_008_outside_text.joy`
+**1.1** A source file is a sequence of bytes. Outside comments and strings, only tab (9), line feed (10), carriage return (13) and the printable ASCII bytes 32 to 126 are allowed. Any other byte is a compile error. Comments and strings may also have UTF-8 characters (30.9). Tests: `tests/joy0/130_err_bad_byte.joy`, `tests/joy2/reject/str_008_outside_text.joy`
 
 **1.2** A line ends at a line feed. Outside a string, a carriage return counts as a space, so Windows line ends work. Tests: `tests/joy0/003_crlf_comments.joy`, `tests/joy0/052_cr_space.joy`
 
@@ -28,7 +28,7 @@ The rules of the Joy language, as numbered clauses. Each clause is one rule and 
 
 **2.3** A name is a letter or `_`, followed by letters, digits or `_`. Letters are `A` to `Z` and `a` to `z`. Tests: `tests/joy0/027_any_order.joy`, `tests/joy0/036_strings.joy`
 
-**2.4** These keywords are not names: `if` `else` `while` `break` `continue` `return` `struct` `cast` `size_of` `true` `false` `null`, and in Joy-1 also `enum` `switch` `case` `defer` `for` `in`. Tests: `tests/joy0/150_err_keyword_name.joy`, `tests/joy1/010_enums_switch.joy`
+**2.4** These keywords are not names: `if` `else` `while` `break` `continue` `return` `struct` `cast` `size_of` `true` `false` `null` `enum` `switch` `case` `defer` `for` `in`. Tests: `tests/joy0/150_err_keyword_name.joy`, `tests/joy1/010_enums_switch.joy`
 
 **2.5** An integer literal is decimal digits, or `0x` and hex digits in either case. It has no `_` and no sign. A decimal literal does not start with `0`, unless it is `0`. Tests: `tests/joy0/004_int_literals.joy`, `tests/joy0/117_err_leading_zero.joy`
 
@@ -42,9 +42,9 @@ The rules of the Joy language, as numbered clauses. Each clause is one rule and 
 
 **2.10** The escapes in a string are `\n` (10), `\t` (9), `\r` (13), `\0` (0), `\\`, `\"`, and `\x` with exactly two hex digits. Any other `\` is a compile error. Tests: `tests/joy0/006_string_escapes.joy`, `tests/joy0/111_err_bad_escape.joy`
 
-**2.11** A directive is `#` and a name, with no space between. Joy-0 has `#foreign`, `#library` and `#char`; Joy-1 adds `#load`, `#import` and `#all_cases`. Any other directive is a compile error. Tests: `tests/joy0/040_foreign_name_stderr.joy`, `tests/joy0/005_char_literals.joy`, `tests/joy1/016_modules.joy`, `tests/joy0/135_err_unknown_directive.joy`
+**2.11** A directive is `#` and a name, with no space between, such as `#import` or `#char`. `docs/errors/E0111.md` lists them. Any other directive is a compile error. Tests: `tests/joy0/040_foreign_name_stderr.joy`, `tests/joy0/005_char_literals.joy`, `tests/joy1/016_modules.joy`, `tests/joy0/135_err_unknown_directive.joy`
 
-**2.12** Punctuation is read as the longest match. The tokens of two or more characters are `::` `:=` `->` `==` `!=` `<=` `>=` `<<` `>>` `&&` `||` `.*`, and in Joy-1 also `..<` `..` `+=` `-=` `*=` `/=`, and `=>` (18.5). Tests: `tests/joy0/016_precedence.joy`, `tests/joy0/017_pointers.joy`, `tests/joy1/014_for.joy`, `tests/joy1/015_compound_comments.joy`
+**2.12** Punctuation is read as the longest match. The tokens of two or more characters are `::` `:=` `->` `==` `!=` `<=` `>=` `<<` `>>` `&&` `||` `.*` `..<` `..` `+=` `-=` `*=` `/=` and `=>` (18.5). There are no other operators with `=`: `x |= y` is `x = x | y`. Tests: `tests/joy0/016_precedence.joy`, `tests/joy0/017_pointers.joy`, `tests/joy1/014_for.joy`, `tests/joy1/015_compound_comments.joy`
 
 ## 3. Declarations and names
 
@@ -152,7 +152,7 @@ const_init  = const_expr | STRING | "null" | "true" | "false" ;
 
 **7.5** `x := e;` declares `x` with the type of `e`. `e` must have a type of its own, so `x := null;` is a compile error. Tests: `tests/joy0/055_infer_s64.joy`, `tests/joy0/121_err_infer_null.joy`
 
-**7.6** Joy-0 only: `x := "text";` is a compile error. In Joy-1 it declares a `string` (clause 13.3). Tests: `tests/joy0/122_err_infer_string.joy`, `tests/joy1/005_slices.joy`
+**7.6** `x := "text";` declares a `string` (clause 13.3). Tests: `tests/joy0/122_err_infer_string.joy`, `tests/joy1/005_slices.joy`
 
 **7.7** `cast(T) x` converts integer to integer: to a wider type it sign-extends a signed source and zero-extends an unsigned one; to a narrower type it keeps the low bytes. Tests: `tests/joy0/012_casts.joy`, `tests/joy1/002_int_widths.joy`
 
@@ -160,7 +160,7 @@ const_init  = const_expr | STRING | "null" | "true" | "false" ;
 
 **7.9** In `cast(T) x`, a constant `x` is an `s64`. `null` is not allowed inside a cast. Tests: `tests/joy0/057_cast_const.joy`, `tests/joy0/127_err_cast_null.joy`
 
-**7.10** A string literal may appear where a `*u8` is expected; it is the address of its bytes, followed by a 0 byte. The bytes are read-only. In Joy-1 it may also appear where a `string` is expected (clause 13.3); anywhere else it is a compile error. Tests: `tests/joy0/036_strings.joy`, `tests/joy0/110_err_string_not_ptr.joy`
+**7.10** A string literal may appear where a `*u8` is expected; it is the address of its bytes, followed by a 0 byte. The bytes are read-only. It may also appear where a `string` is expected (clause 13.3); anywhere else it is a compile error. Tests: `tests/joy0/036_strings.joy`, `tests/joy0/110_err_string_not_ptr.joy`
 
 **7.11** The condition of `if` and `while` must be a `bool`. Tests: `tests/joy0/106_err_if_not_bool.joy`
 
@@ -251,7 +251,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **10.1** In `a = b`, the address of `a` is computed first, then `b`. `a` is a variable, member, array element or dereference, and `b` has the same type. Tests: `tests/joy0/053_assign_order.joy`, `tests/joy0/043_assign_targets.joy`
 
-**10.2** Joy-0 only: only integers, `bool` and pointers can be assigned; structs and arrays cannot be copied as a whole. Joy-1 copies them (clause 14.1). Tests: `tests/joy0/109_err_struct_assign.joy`
+**10.2** Structs and arrays can be assigned as a whole, as integers, floats, `bool` and pointers can (clause 14.1). Tests: `tests/joy0/109_err_struct_assign.joy`
 
 **10.3** An expression statement must be a call. A call to a procedure with a return value may drop the value. Tests: `tests/joy0/116_err_expr_stmt.joy`, `tests/joy0/001_hello.joy`
 
@@ -265,7 +265,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **10.8** Procedures can call themselves and each other. Tests: `tests/joy0/023_recursion.joy`
 
-**10.9** Joy-0 only: parameters and return values are integers, `bool` or pointers. Joy-1 also allows structs, slices and floats (clause 14.2). Tests: `tests/joy0/148_err_struct_param.joy`
+**10.9** Parameters and return values are integers, floats, `bool`, pointers, structs or slices (clause 14.2). Tests: `tests/joy0/148_err_struct_param.joy`
 
 **10.10** The locals of one procedure use at most 4,096 bytes, counted over all its blocks with each local aligned. Parameters and temporary values do not count. Tests: `tests/joy0/037_big_buffers.joy`, `tests/joy0/112_err_frame_too_big.joy`, `tests/joy1/017_big_temps.joy`
 
@@ -653,7 +653,7 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 
 **31.1** A program that `joy build` writes is loaded at a random address (ASLR). Every procedure that pushes a register or takes stack space has unwind data (`.pdata` and `.xdata`), so Windows, debuggers and profilers walk the stack through Joy frames. Tests: `tests/joy2/trace/001_stack_walk.joy`
 
-**31.2** Some failures write a stack trace. These are a failed bounds check, `cast_checked` or `assert`, an integer overflow, a failed check of `#no_alias` (41.3), and an exception that the program does not handle (an access violation, an integer division by zero, a stack overflow). The program then writes to standard error, after the message, a stack trace. The trace has one line `  <file>:<line>: <procedure>` per frame, innermost first. Here `<line>` is the line of the statement the frame is at (where it starts). For the frame of a failed bounds check or `cast_checked`, or of an integer overflow, it is the line of the check. Frames of the runtime are left out, and so are frames of other modules, such as a Joy `.dll` the program calls, which traces its own frames only. After 64 frames the trace ends with a line `  ...` when there are more. A call through a null procedure value is an access violation traced from the call. For an exception the message is `<what> (exception 0x<code>)` and the exit code is the exception code. `joy run` writes the same, except for a stack overflow: the interpreter stops first at its own depth limit, 100,000 calls as in 22.10, with exit code 3. In these traces, in the messages of 13.7 and 30.8 and in `#caller_location` (28.11), a file is named by its path relative to the folder `joyc` runs in. A relative path is written as it was given, and an absolute one is made relative, with `\` between folders. A file of `joyc`'s library is `lib\<path>` and a package's file `packages\<name>\<path>` (27.7), so the program does not depend on where the project, `joyc` or the package store is. With `joy build --no-trace` there is no trace, and the program does not hold the names of its files and procedures. A program for `wasm32-wasi` has none with `--no-debug` either. Tests: `tests/joy2/trace/002_bounds.joy`, `tests/joy2/trace/003_cast_checked.joy`, `tests/joy2/trace/004_assert.joy`, `tests/joy2/trace/005_access_violation.joy`, `tests/joy2/trace/006_divide_by_zero.joy`, `tests/joy2/trace/007_null_call.joy`, `tests/joy2/trace/008_deep_trace.joy`, `tests/joy2/trace/009_lines_after_run.joy`, `tests/joy2/trace/011_no_alias.joy`
+**31.2** Some failures write a stack trace. These are a failed bounds check, `cast_checked` or `assert`, an integer overflow, a failed check of `#no_alias` (41.3), and an exception that the program does not handle (an access violation, an integer division by zero, a stack overflow). The program then writes to standard error, after the message, a stack trace. The trace has one line `  <file>:<line>: <procedure>` per frame, innermost first. Here `<line>` is the line of the statement the frame is at (where it starts). For the frame of a failed bounds check or `cast_checked`, or of an integer overflow, it is the line of the check. Frames of the runtime are left out, and so are frames of other modules, such as a Joy `.dll` the program calls, which traces its own frames only. After 64 frames the trace ends with a line `  ...` when there are more. A call through a null procedure value is an access violation traced from the call. For an exception the message is `<what> (exception 0x<code>)` and the exit code is the exception code. `joy run` writes the same, except for a stack overflow: the interpreter stops first at its own depth limit, 100,000 calls as in 22.10, with exit code 3. In these traces, in the messages of 13.7 and 30.8 and in `#caller_location` (28.11), a file is named by its path relative to the folder `joyc` runs in. A relative path is written as it was given, and an absolute one is made relative, with `\` between folders. A file of `joyc`'s library is `lib\<path>` and a package's file `packages\<name>\<path>` (27.7), so the program does not depend on where the project, `joyc` or the package store is. With `joy build --no-trace` there is no trace, and the program does not hold the names of its files and procedures. A program for `wasm32-wasi` has none with `--no-debug` either. Tests: `tests/joy2/trace/002_bounds.joy`, `tests/joy2/trace/003_cast_checked.joy`, `tests/joy2/trace/004_assert.joy`, `tests/joy2/trace/005_access_violation.joy`, `tests/joy2/trace/006_divide_by_zero.joy`, `tests/joy2/trace/007_null_call.joy`, `tests/joy2/trace/008_deep_trace.joy`, `tests/joy2/trace/009_lines_after_run.joy`, `tests/joy2/trace/011_no_alias.joy`, `tests/joy2/trace/012_line_after_check.joy`
 
 **31.3** `#export` after the signature of a procedure, in any order with `#c_abi`, `#must_use` and notes, exports it under its name from a `.dll` or `.obj`, and makes it `#c_abi` (20.7). In an `.exe` it changes nothing else. A `#foreign` procedure, a procedure type and a polymorphic procedure cannot be `#export` (E0550), and two `#export` procedures of one program cannot have the same name, also as overloads (E0551). Tests: `tests/joy2/lang/035_export.joy`, `tests/joy2/reject/lang_032_export_foreign.joy`, `tests/joy2/reject/lang_033_export_type.joy`, `tests/joy2/reject/lang_034_export_poly.joy`, `tests/joy2/reject/lang_035_export_twice.joy`
 

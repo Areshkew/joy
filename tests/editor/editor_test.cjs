@@ -197,7 +197,7 @@ async function project() {
     check('hover on a type', await hover(main, 'Sha|pe{'),
         '```joy~Shape :: struct {~    kind: Kind;~    side: s64;      // of a circle: across it~}~```~~What can be drawn. Its \\*side is in mm.~');
     check('hover on a member', await hover(main, '|side = 2'), '```joy~side: s64~```~~of a circle: across it~');
-    check('hover on a local', await hover(main, '|text)'), '```joy~text: []u8~```~~~');
+    check('hover on a local', await hover(main, '|text)'), '```joy~text: string~```~~~');
     check('hover on a parameter', await hover(shapes, 's|.kind'), '```joy~s: Shape~```~~~');
     check('hover in a procedure that nothing calls', await hover(shapes, 'si|de := s'), '```joy~side: s64~```~~~');
     check('references', await references(main, 'ar|ea(shape)', false), 'main.joy:7:25-29 main.joy:8:37-41');
