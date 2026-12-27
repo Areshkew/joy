@@ -18,6 +18,7 @@ This file lists every file in the repository that was copied from another projec
 | `tests/std/assets/JSONTestSuite` | nst/JSONTestSuite at `1ef36fa` | MIT | Copyright (c) 2016 Nicolas Seriot | `LICENSE` and the 318 files of `test_parsing/`, unchanged, for the tests of `std/json` (STD-1). |
 | `tests/std/assets/UTF-8-test.txt` | Markus Kuhn, "UTF-8 decoder capability and stress test", 2015-08-28, https://www.cl.cam.ac.uk/~mgk25/ucs/examples/UTF-8-test.txt | CC BY 4.0 | Markus Kuhn | The whole file, unchanged, for the tests of `std/str` (STD-1). |
 | `tests/std/assets/web-platform-tests` | web-platform-tests/wpt at `db49fbe` | BSD-3-Clause | Copyright © web-platform-tests contributors | `LICENSE.md` and `url/resources/urltestdata.json`, unchanged, for the tests of `std/http`. |
+| `tests/std/assets/wycheproof` | C2SP/wycheproof at `cb2308f` | Apache-2.0 | Copyright 2016-2026 The Wycheproof Authors | `LICENSE` and 7 files of `testvectors_v1/`, unchanged, for the tests of `std/crypto`. |
 | `lib/runtime/c_macos.txt` | ziglang/zig 0.17.1, `lib/libc/darwin/libSystem.tbd` | MIT | Copyright (c) Zig contributors | The names of the procedures of macOS, and nothing else. The lists for Windows and Linux were read from the libraries of the systems. |
 | (not in the repository) | fasm 1.73.35, `fasmw17335.zip` from https://flatassembler.net (`../bootstrap/fasm.sha256`) | fasm licence | Copyright (c) 1999-2026, Tomasz Grysztar | Nothing. The bootstrap downloads it and runs it to build the seed (TOOL-1); Joy does not ship it. |
 
@@ -28,6 +29,7 @@ This file lists every file in the repository that was copied from another projec
 | MIT | The same licence as Joy. A copy keeps the copyright line, which is in the table above. |
 | CC BY 4.0 | Copying is free if the author, the source and the licence are named, as the row above does. It covers a test file only, not Joy's code. |
 | BSD-3-Clause | Use and copies are free if the copyright line and the text of the licence stay. The text is in the folder of the copy, in `LICENSE.md`. |
+| Apache-2.0 | Use and copies are free if the text of the licence stays and changed files say so. The text is in the folder of the copy, in `LICENSE`, and no file is changed. It covers test files only. |
 | fasm licence | A BSD-style licence: use and redistribution are free if the copyright notice stays. Joy only runs the assembler and does not ship it or its code. |
 | none needed | Nothing was copied, so no licence applies. |
 

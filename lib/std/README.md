@@ -59,6 +59,48 @@ What the processor that runs the program has beyond what every one has. Ask befo
 | `Feature` | The features of x64, such as `AVX2`, `SHA` and `X86_64_V3` (all that `#cpu "x86-64-v3"` needs), and those of arm64, such as `ARM_AES` and `ARM_CRC32`. | `cpu.Feature.FMA` |
 | `prefetch` | Tells the processor that an element will be read soon. Any index is allowed. It changes only the speed. | `cpu.prefetch(list, at[k + 16])` |
 
+## crypto
+
+Texts that nobody without the key can read or change, keys that two sides agree on in public, signatures, and codes that prove who wrote a text. For a connection to a server use `tls`, which does all of this. The time that these procedures take does not depend on the bytes of a secret. The hashes are in `hash`.
+
+```joy
+crypto :: #import "std/crypto";
+
+main :: () -> s64 {
+    key := crypto.make_key();
+    nonce := crypto.make_nonce();
+    box := crypto.seal(key, nonce, "the text");
+    text, ok := crypto.open(key, nonce, box);
+    print("% %\n", ok, text);
+    free(text.data);
+    free(box.data);
+    return 0;
+}
+```
+
+In the examples `key` and `secret` are values of the type `Key`, and `salt` and `out` are arrays of bytes.
+
+| Procedure or type | What it does | Example |
+| --- | --- | --- |
+| `Key` | A key: 32 bytes in `bytes`. It is a secret, or the public part of one. | `key: crypto.Key;` |
+| `make_key` | Gives a new secret key, from the random numbers of the system. | `crypto.make_key()` |
+| `Nonce` | A number of 12 bytes that no two texts with the same key may have. It is no secret. | `n: crypto.Nonce;` |
+| `make_nonce` | Gives a new nonce, from the random numbers of the system. | `crypto.make_nonce()` |
+| `seal` | Makes a text unreadable, with a tag that shows each change (ChaCha20-Poly1305). A fourth argument stays readable but cannot be changed either. | `crypto.seal(key, nonce, "the text", "user 7")` |
+| `open` | Gives the text of a box again, or false when the key, the nonce, the fourth argument or the box is not the one of `seal`. | `text, ok := crypto.open(key, nonce, box, "user 7")` |
+| `SEAL_BYTES` | The bytes that a box has more than its text, 16. | `box.count - crypto.SEAL_BYTES` |
+| `x25519_public` | Gives the public key of a secret key, for the other side. | `crypto.x25519_public(secret)` |
+| `x25519` | Gives the secret that both sides can make, each with its secret key and the public key of the other. False for a public key that gives none. | `shared, ok := crypto.x25519(secret, public)` |
+| `ed25519_public` | Gives the public key with which everybody can check signatures. | `crypto.ed25519_public(secret)` |
+| `ed25519_sign` | Signs a text with a secret key. | `crypto.ed25519_sign(secret, "the text")` |
+| `ed25519_verify` | Says whether a signature is that of a text and a public key. | `crypto.ed25519_verify(public, "the text", signature)` |
+| `Signature` | A signature: 64 bytes in `bytes`. | `signature: crypto.Signature;` |
+| `hmac_sha256` | Gives a code for a text that only who has the key can make. | `crypto.hmac_sha256("key", "the text")` |
+| `hmac_sha512` | The same with SHA-512. | `crypto.hmac_sha512("key", "the text")` |
+| `equal` | Says whether two texts are the same, in a time that does not tell where they differ. Use it to check such a code. | `crypto.equal(code.bytes, sent)` |
+| `hkdf_sha256` | Fills a slice with key bytes made from a strong secret, such as that of `x25519`. | `crypto.hkdf_sha256(shared.bytes, salt, "file key", out)` |
+| `pbkdf2_sha256` | Fills a slice with key bytes made from a password, slowly, so that trying many passwords takes long. | `crypto.pbkdf2_sha256("password", salt, 600000, out)` |
+
 ## fmt
 
 Formats values as text, into a builder, a new string, or standard error.
@@ -75,7 +117,7 @@ Formats values as text, into a builder, a new string, or standard error.
 
 ## hash
 
-Utilities for hashing with FNV-1a, CRC-32, Adler-32, SHA-256 and SHA-1. SHA-256 and CRC-32 use the instructions that the processor has for them, if it has them.
+Utilities for hashing with FNV-1a, CRC-32, Adler-32, SHA-256, SHA-512 and SHA-1. SHA-256 and CRC-32 use the instructions that the processor has for them, if it has them.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
@@ -90,6 +132,12 @@ Utilities for hashing with FNV-1a, CRC-32, Adler-32, SHA-256 and SHA-1. SHA-256 
 | `sha256_add` | Adds data to a SHA-256 hash. | `hash.sha256_add(*h, "abc")` |
 | `sha256_end` | Ends a SHA-256 hash and gives its digest. | `hash.sha256_end(*h)` |
 | `sha256` | Gives the SHA-256 hash of data. | `hash.sha256("abc")` |
+| `Sha512Digest` | A SHA-512 hash: 64 bytes in `bytes`. | `dl: hash.Sha512Digest;` |
+| `Sha512` | The state of a SHA-512 hash given in parts. | `hl: hash.Sha512;` |
+| `sha512_begin` | Starts a SHA-512 hash. | `hash.sha512_begin(*hl)` |
+| `sha512_add` | Adds data to a SHA-512 hash. | `hash.sha512_add(*hl, "abc")` |
+| `sha512_end` | Ends a SHA-512 hash and gives its digest. | `hash.sha512_end(*hl)` |
+| `sha512` | Gives the SHA-512 hash of data. | `hash.sha512("abc")` |
 | `Sha1Digest` | A SHA-1 hash: 20 bytes in `bytes`. | `sd: hash.Sha1Digest;` |
 | `Sha1` | The state of a SHA-1 hash given in parts. | `sh: hash.Sha1;` |
 | `sha1_begin` | Starts a SHA-1 hash. | `hash.sha1_begin(*sh)` |
@@ -97,6 +145,7 @@ Utilities for hashing with FNV-1a, CRC-32, Adler-32, SHA-256 and SHA-1. SHA-256 
 | `sha1_end` | Ends a SHA-1 hash and gives its digest. | `hash.sha1_end(*sh)` |
 | `sha1` | Gives the SHA-1 hash of data. | `hash.sha1("abc")` |
 | `sha256_hex` | Gives a SHA-256 digest as 64 hex digits. | `hash.sha256_hex(hash.sha256("abc"))` |
+| `sha512_hex` | Gives a SHA-512 digest as 128 hex digits. | `hash.sha512_hex(hash.sha512("abc"))` |
 | `sha1_hex` | Gives a SHA-1 digest as 40 hex digits. | `hash.sha1_hex(hash.sha1("abc"))` |
 | `hex_of` | Gives bytes as lowercase hex digits. | `hash.hex_of("ab")` |
 

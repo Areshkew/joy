@@ -1,0 +1,262 @@
+// ChaCha20-Poly1305 (RFC 8439): a text made unreadable with ChaCha20, and a tag of
+// Poly1305 that shows each change of it.
+
+simd :: #import "std/simd";
+str :: #import "std/str";
+
+// A number that no two texts with the same key may have. It is no secret.
+Nonce :: struct { bytes: [12]u8; }
+
+// A new nonce, from the random numbers of the system. For more than 2^32 texts with one key
+// take a number that counts them in place of it: random ones could then be the same.
+make_nonce :: () -> Nonce {
+    n: Nonce;
+    random.secure_bytes(n.bytes);
+    return n;
+}
+
+// The bytes that a sealed text has more than the text.
+SEAL_BYTES :: 16;
+
+// The text made unreadable, with a tag at the end, in new memory. open gives the text again, with
+// the same key and nonce. extra is not in the result and stays readable, but open must get the
+// same: a text sealed for one user, for example, is then not taken for that of another one.
+seal :: (key: Key, nonce: Nonce, text: []u8, extra: []u8 = "", allocator: Allocator = context.allocator) -> string {
+    box := string{str.allocate(allocator, text.count + SEAL_BYTES), text.count + SEAL_BYTES};
+    s: Stream;
+    p := stream_begin(*s, *key, *nonce);
+    stream_mix(*s, box.data, text);
+    tag := seal_tag(*p, box[0..<text.count], extra);
+    for b, i in tag.bytes { box.data[text.count + i] = b; }
+    return box;
+}
+
+// The text of a box that seal made, in new memory. False, and no text, when the key, the nonce or
+// extra is another one, or when somebody has changed the box.
+open :: (key: Key, nonce: Nonce, box: []u8, extra: []u8 = "", allocator: Allocator = context.allocator) -> string, bool {
+    if box.count < SEAL_BYTES { return "", false; }
+    n := box.count - SEAL_BYTES;
+    s: Stream;
+    p := stream_begin(*s, *key, *nonce);
+    tag := seal_tag(*p, box[0..<n], extra);
+    if !equal(tag.bytes, box[n..<box.count]) { return "", false; }
+    text := string{str.allocate(allocator, n), n};
+    stream_mix(*s, text.data, box[0..<n]);
+    return text, true;
+}
+
+#private
+
+// --- ChaCha20 ---
+
+Lanes :: simd.U32x4;
+
+// The bytes that ChaCha20 makes of a key and a nonce, four blocks of 64 at a time.
+Stream :: struct {
+    start: [16]u32;         // the block before the rounds; number 12 counts the blocks
+    now: [16]Lanes;         // the bytes of the blocks start[12] to start[12] + 3
+}
+
+// Makes the first four blocks. The first one is the key of the tag, the text starts at the second.
+stream_begin :: (s: *Stream, key: *Key, nonce: *Nonce) -> Poly {
+    s.start[0] = 0x61707865;
+    s.start[1] = 0x3320646E;
+    s.start[2] = 0x79622D32;
+    s.start[3] = 0x6B206574;
+    for i in 0..<8 { s.start[4 + i] = (cast(*u32) *key.bytes[4 * i]).*; }
+    for i in 0..<3 { s.start[13 + i] = (cast(*u32) *nonce.bytes[4 * i]).*; }
+    stream_make(s);
+    first := cast(*u64) *s.now;
+    p: Poly;
+    p.r0 = first[0] & 0x0FFFFFFC0FFFFFFF;
+    p.r1 = first[1] & 0x0FFFFFFC0FFFFFFC;
+    p.s0 = first[2];
+    p.s1 = first[3];
+    return p;
+}
+
+// Puts text in out, changed with the bytes of the stream from the second block on.
+stream_mix :: (s: *Stream, out: *u8, text: []u8) {
+    assert(text.count <= 0x3FFFFFFFC0, "a text for seal has at most 256 GB");
+    made := 64;
+    at := 0;
+    while at < text.count {
+        if made == 256 {
+            s.start[12] += 4;
+            stream_make(s);
+            made = 0;
+        }
+        if made == 0 && text.count - at >= 256 {
+            for i in 0..<16 {
+                (cast(*Lanes) *out[at + 16 * i]).* = (cast(*Lanes) *text.data[at + 16 * i]).* ^ s.now[i];
+            }
+            at += 256;
+            made = 256;
+        } else {
+            now := cast(*u8) *s.now;
+            n := math.min(256 - made, text.count - at);
+            for i in 0..<n { out[at + i] = text.data[at + i] ^ now[made + i]; }
+            at += n;
+            made += n;
+        }
+    }
+}
+
+// Makes the four blocks of s.now: element k of each vector is a word of block k.
+stream_make :: (s: *Stream) #wrap {
+    w: [16]Lanes;
+    for i in 0..<16 { w[i] = cast(Lanes) s.start[i]; }
+    w[12] += Lanes{0, 1, 2, 3};
+    count := w[12];
+    x0 := w[0];
+    x1 := w[1];
+    x2 := w[2];
+    x3 := w[3];
+    x4 := w[4];
+    x5 := w[5];
+    x6 := w[6];
+    x7 := w[7];
+    x8 := w[8];
+    x9 := w[9];
+    x10 := w[10];
+    x11 := w[11];
+    x12 := w[12];
+    x13 := w[13];
+    x14 := w[14];
+    x15 := w[15];
+    for _ in 0..<10 {
+        x0, x4, x8, x12 = quarter(x0, x4, x8, x12);
+        x1, x5, x9, x13 = quarter(x1, x5, x9, x13);
+        x2, x6, x10, x14 = quarter(x2, x6, x10, x14);
+        x3, x7, x11, x15 = quarter(x3, x7, x11, x15);
+        x0, x5, x10, x15 = quarter(x0, x5, x10, x15);
+        x1, x6, x11, x12 = quarter(x1, x6, x11, x12);
+        x2, x7, x8, x13 = quarter(x2, x7, x8, x13);
+        x3, x4, x9, x14 = quarter(x3, x4, x9, x14);
+    }
+    turn(s, 0, x0 + w[0], x1 + w[1], x2 + w[2], x3 + w[3]);
+    turn(s, 1, x4 + w[4], x5 + w[5], x6 + w[6], x7 + w[7]);
+    turn(s, 2, x8 + w[8], x9 + w[9], x10 + w[10], x11 + w[11]);
+    turn(s, 3, x12 + count, x13 + w[13], x14 + w[14], x15 + w[15]);
+}
+
+// The quarter round of RFC 8439, section 2.1, for four blocks.
+quarter :: (a: Lanes, b: Lanes, c: Lanes, d: Lanes) -> Lanes, Lanes, Lanes, Lanes #inline {
+    a1 := a + b;
+    d1 := d ^ a1;
+    d1 = d1 << 16 | d1 >> 16;
+    c1 := c + d1;
+    b1 := b ^ c1;
+    b1 = b1 << 12 | b1 >> 20;
+    a1 = a1 + b1;
+    d1 = d1 ^ a1;
+    d1 = d1 << 8 | d1 >> 24;
+    c1 = c1 + d1;
+    b1 = b1 ^ c1;
+    b1 = b1 << 7 | b1 >> 25;
+    return a1, b1, c1, d1;
+}
+
+// Puts the words 4 * part to 4 * part + 3 of the four blocks where they are in the stream.
+turn :: (s: *Stream, part: s64, a: Lanes, b: Lanes, c: Lanes, d: Lanes) #inline {
+    ab := simd.shuffle(a, b, Lanes{0, 4, 1, 5});
+    cd := simd.shuffle(c, d, Lanes{0, 4, 1, 5});
+    s.now[part] = simd.shuffle(ab, cd, Lanes{0, 1, 4, 5});
+    s.now[part + 4] = simd.shuffle(ab, cd, Lanes{2, 3, 6, 7});
+    ab = simd.shuffle(a, b, Lanes{2, 6, 3, 7});
+    cd = simd.shuffle(c, d, Lanes{2, 6, 3, 7});
+    s.now[part + 8] = simd.shuffle(ab, cd, Lanes{0, 1, 4, 5});
+    s.now[part + 12] = simd.shuffle(ab, cd, Lanes{2, 3, 6, 7});
+}
+
+// --- Poly1305 ---
+
+// The sum of Poly1305, modulo 2^130 - 5, the number r that it is multiplied with, and the
+// number s that is added at the end.
+Poly :: struct {
+    h0: u64;
+    h1: u64;
+    h2: u64;            // a few bits
+    r0: u64;
+    r1: u64;
+    s0: u64;
+    s1: u64;
+}
+
+Tag :: struct { bytes: [16]u8; }
+
+// The tag of RFC 8439, section 2.8: that of extra, box and their sizes.
+seal_tag :: (p: *Poly, box: []u8, extra: []u8) -> Tag {
+    poly_add(p, extra);
+    poly_add(p, box);
+    poly_add_block(p, cast(u64) extra.count, cast(u64) box.count);
+    return poly_end(p);
+}
+
+// Adds data, with zeros up to a multiple of 16 bytes.
+poly_add :: (p: *Poly, data: []u8) {
+    full := data.count & ~15;
+    at := 0;
+    while at < full {
+        two := cast(*u64) *data.data[at];
+        poly_add_block(p, two[0], two[1]);
+        at += 16;
+    }
+    if at < data.count {
+        last: [2]u64;
+        for i in 0..<data.count - at {
+            last[i / 8] = last[i / 8] | cast(u64) data[at + i] << cast(u64) (8 * (i % 8));
+        }
+        poly_add_block(p, last[0], last[1]);
+    }
+}
+
+// h = (h + low + high * 2^64 + 2^128) * r, modulo 2^130 - 5 but for a small multiple of it.
+poly_add_block :: (p: *Poly, low: u64, high: u64) #inline #wrap {
+    h0 := p.h0 + low;
+    carry := cast(u64) (h0 < low);
+    h1 := p.h1 + high;
+    h2 := p.h2 + 1 + cast(u64) (h1 < high);
+    h1 += carry;
+    h2 += cast(u64) (h1 < carry);
+    // 2^130 is 5, and the lowest two bits of r1 are 0: so r1 * 2^128 is this.
+    s1 := p.r1 + (p.r1 >> 2);
+    l0, g0 := add_mul(0, 0, h0, p.r0);
+    l0, g0 = add_mul(l0, g0, h1, s1);
+    l1, g1 := add_mul(g0, 0, h0, p.r1);
+    l1, g1 = add_mul(l1, g1, h1, p.r0);
+    more := h2 * s1;
+    l1 += more;
+    g1 += h2 * p.r0 + cast(u64) (l1 < more);
+    five := 5 * (g1 >> 2);
+    h0 = l0 + five;
+    carry = cast(u64) (h0 < five);
+    h1 = l1 + carry;
+    p.h0 = h0;
+    p.h1 = h1;
+    p.h2 = (g1 & 3) + cast(u64) (h1 < carry);
+}
+
+// high * 2^64 + low, plus a * b.
+add_mul :: (low: u64, high: u64, a: u64, b: u64) -> u64, u64 #inline #wrap {
+    l := a * b + low;
+    return l, high + math.multiply_high(a, b) + cast(u64) (l < low);
+}
+
+// The tag: h modulo 2^130 - 5, plus the second half of the key, modulo 2^128.
+poly_end :: (p: *Poly) -> Tag #wrap {
+    // h + 5 has bit 130 when h is not below 2^130 - 5.
+    a := p.h0 + 5;
+    carry := cast(u64) (a < 5);
+    b := p.h1 + carry;
+    c := p.h2 + cast(u64) (b < carry);
+    take := 0 - cast(u64) (c >= 4);
+    low := (a & take) | (p.h0 & ~take);
+    high := (b & take) | (p.h1 & ~take);
+    low += p.s0;
+    high += p.s1 + cast(u64) (low < p.s0);
+    t: Tag;
+    (cast(*u64) *t.bytes[0]).* = low;
+    (cast(*u64) *t.bytes[8]).* = high;
+    return t;
+}

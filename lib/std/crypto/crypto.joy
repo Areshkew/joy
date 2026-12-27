@@ -1,0 +1,153 @@
+// crypto: codes that prove who wrote a text (HMAC), keys made from a secret (HKDF, PBKDF2),
+// a key that two sides agree on in public (X25519), signatures (Ed25519), and texts that
+// nobody without the key can read or change (ChaCha20-Poly1305).
+//
+//     key := crypto.make_key();
+//     nonce := crypto.make_nonce();
+//     box := crypto.seal(key, nonce, "the text");
+//     text, ok := crypto.open(key, nonce, box);
+//
+// The time that these procedures take does not depend on the bytes of a secret: no branch
+// and no index does. The hashes are in std/hash.
+
+hash :: #import "std/hash";
+math :: #import "std/math";
+random :: #import "std/random";
+
+// A key of 32 bytes: a secret, or the public part of one.
+Key :: struct { bytes: [32]u8; }
+
+// A new secret key, from the random numbers of the system.
+make_key :: () -> Key {
+    k: Key;
+    random.secure_bytes(k.bytes);
+    return k;
+}
+
+// Are the bytes of a and b the same? The time does not tell where they differ, so a code that
+// somebody sent can be compared with the right one. Only the counts are no secret.
+equal :: (a: []u8, b: []u8) -> bool {
+    if a.count != b.count { return false; }
+    different: u8 = 0;
+    for x, i in a { different = different | (x ^ b[i]); }
+    return different == 0;
+}
+
+// --- HMAC (RFC 2104) ---
+
+// The HMAC with SHA-256 of data: only who has the key can make it. Compare it with equal.
+hmac_sha256 :: (key: []u8, data: []u8) -> hash.Sha256Digest {
+    h: Hmac256;
+    hmac256_begin(*h, key);
+    return hmac256_of(*h, data, "", "");
+}
+
+// The HMAC with SHA-512 of data, as hmac_sha256.
+hmac_sha512 :: (key: []u8, data: []u8) -> hash.Sha512Digest {
+    block: [128]u8;
+    if key.count > 128 {
+        short := hash.sha512(key);
+        for b, i in short.bytes { block[i] = b; }
+    } else {
+        for b, i in key { block[i] = b; }
+    }
+    for i in 0..<128 { block[i] = block[i] ^ 0x36; }
+    h: hash.Sha512;
+    hash.sha512_begin(*h);
+    hash.sha512_add(*h, block);
+    hash.sha512_add(*h, data);
+    inner := hash.sha512_end(*h);
+    for i in 0..<128 { block[i] = block[i] ^ (0x36 ^ 0x5C); }
+    hash.sha512_begin(*h);
+    hash.sha512_add(*h, block);
+    hash.sha512_add(*h, inner.bytes);
+    return hash.sha512_end(*h);
+}
+
+// --- Keys from a secret ---
+
+// Fills out with key bytes made from secret, a strong one such as that of x25519 (HKDF with
+// SHA-256, RFC 5869). salt is random and no secret, and can be empty. info says what the key is
+// for: another info gives another key. out has at most 8160 bytes.
+hkdf_sha256 :: (secret: []u8, salt: []u8, info: []u8, out: []u8) {
+    assert(out.count <= 255 * 32, "hkdf_sha256 gives at most 8160 bytes");
+    strong := hmac_sha256(salt, secret);
+    h: Hmac256;
+    hmac256_begin(*h, strong.bytes);
+    part: hash.Sha256Digest;
+    before: []u8;
+    number: [1]u8;
+    at := 0;
+    while at < out.count {
+        number[0] += 1;
+        part = hmac256_of(*h, before, info, number);
+        before = part.bytes;
+        for b in part.bytes {
+            if at < out.count { out[at] = b; }
+            at += 1;
+        }
+    }
+}
+
+// Fills out with key bytes made from a password, which is slow on purpose: who tries many
+// passwords needs the time for each (PBKDF2 with SHA-256, RFC 8018). salt is random, 16 bytes or
+// more, another one for each password. To keep a password, keep salt, rounds and out in place of
+// it. 600000 rounds are a good number in 2026.
+pbkdf2_sha256 :: (password: []u8, salt: []u8, rounds: s64, out: []u8) {
+    assert(rounds > 0, "pbkdf2_sha256 needs 1 round or more");
+    h: Hmac256;
+    hmac256_begin(*h, password);
+    at := 0;
+    block: u32 = 0;
+    while at < out.count {
+        block += 1;
+        number: [4]u8;
+        for i in 0..<4 { number[i] = cast(u8) (block >> cast(u32) (24 - 8 * i)); }
+        step := hmac256_of(*h, salt, number, "");
+        sum := step;
+        for _ in 1..<rounds {
+            step = hmac256_of(*h, step.bytes, "", "");
+            for i in 0..<32 { sum.bytes[i] = sum.bytes[i] ^ step.bytes[i]; }
+        }
+        for b in sum.bytes {
+            if at < out.count { out[at] = b; }
+            at += 1;
+        }
+    }
+}
+
+#private
+
+// SHA-256 after the first block of each of the two hashes of an HMAC, which has the key.
+Hmac256 :: struct {
+    inner: hash.Sha256;
+    outer: hash.Sha256;
+}
+
+hmac256_begin :: (h: *Hmac256, key: []u8) {
+    block: [64]u8;
+    if key.count > 64 {
+        short := hash.sha256(key);
+        for b, i in short.bytes { block[i] = b; }
+    } else {
+        for b, i in key { block[i] = b; }
+    }
+    for i in 0..<64 { block[i] = block[i] ^ 0x36; }
+    hash.sha256_begin(*h.inner);
+    hash.sha256_add(*h.inner, block);
+    for i in 0..<64 { block[i] = block[i] ^ (0x36 ^ 0x5C); }
+    hash.sha256_begin(*h.outer);
+    hash.sha256_add(*h.outer, block);
+}
+
+// The HMAC of a, b and c, one after the other.
+hmac256_of :: (h: *Hmac256, a: []u8, b: []u8, c: []u8) -> hash.Sha256Digest {
+    s := h.inner;
+    hash.sha256_add(*s, a);
+    hash.sha256_add(*s, b);
+    hash.sha256_add(*s, c);
+    first := hash.sha256_end(*s);
+    s = h.outer;
+    hash.sha256_add(*s, first.bytes);
+    return hash.sha256_end(*s);
+}

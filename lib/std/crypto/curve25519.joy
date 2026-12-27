@@ -1,0 +1,666 @@
+// The curve of Bernstein: X25519 (RFC 7748) and Ed25519 (RFC 8032). Numbers are modulo
+// p = 2^255 - 19, points are those of the twisted Edwards curve in RFC 8032, section 5.1.
+
+// --- X25519 ---
+
+// The public key of secret, for the other side.
+x25519_public :: (secret: Key) -> Key {
+    base: Key;
+    base.bytes[0] = 9;
+    shared, _ := x25519(secret, base);
+    return shared;
+}
+
+// The secret that this side, with its secret key, and the other side, with its public key,
+// can both make, and nobody else. Give it to hkdf_sha256 to get keys. False when the public
+// key is one of the few that give no secret: end the connection then.
+x25519 :: (secret: Key, public: Key) -> Key, bool {
+    e := secret;
+    e.bytes[0] = e.bytes[0] & 248;
+    e.bytes[31] = (e.bytes[31] & 127) | 64;
+    x1 := fe_from(*public);
+    x2 := fe_small(1);
+    z2: Fe;
+    x3 := x1;
+    z3 := x2;
+    swap: u64 = 0;
+    for < t in 0..<255 {
+        bit := cast(u64) (e.bytes[t >> 3] >> cast(u8) (t & 7)) & 1;
+        swap = swap ^ bit;
+        fe_swap(*x2, *x3, swap);
+        fe_swap(*z2, *z3, swap);
+        swap = bit;
+        ladder_step(*x1, *x2, *z2, *x3, *z3);
+    }
+    fe_swap(*x2, *x3, swap);
+    fe_swap(*z2, *z3, swap);
+    fe_invert(*z2, *z2);
+    fe_mul(*x2, *x2, *z2);
+    result := fe_bytes(*x2);
+    zero: Key;
+    return result, !equal(result.bytes, zero.bytes);
+}
+
+// --- Ed25519 ---
+
+// A signature of Ed25519.
+Signature :: struct { bytes: [64]u8; }
+
+// The public key of secret, with which everybody can check its signatures.
+ed25519_public :: (secret: Key) -> Key {
+    h := hash.sha512(secret.bytes);
+    a := signing_number(*h);
+    p := times_base(*a);
+    return point_bytes(*p);
+}
+
+// The signature of message with a secret key. The same message has the same signature
+// each time.
+ed25519_sign :: (secret: Key, message: []u8) -> Signature {
+    h := hash.sha512(secret.bytes);
+    a := signing_number(*h);
+    p := times_base(*a);
+    public := point_bytes(*p);
+    s: hash.Sha512;
+    hash.sha512_begin(*s);
+    hash.sha512_add(*s, h.bytes[32..<64]);
+    hash.sha512_add(*s, message);
+    r := scalar_of(hash.sha512_end(*s));
+    p = times_base(*r);
+    first := point_bytes(*p);
+    k := challenge(*first, *public, message);
+    second := scalar_add_product(*r, *k, *a);
+    result: Signature;
+    for i in 0..<32 {
+        result.bytes[i] = first.bytes[i];
+        result.bytes[32 + i] = cast(u8) (second.n[i / 8] >> cast(u64) (8 * (i % 8)));
+    }
+    return result;
+}
+
+// Is signature that of message, made with the secret key of public?
+ed25519_verify :: (public: Key, message: []u8, signature: Signature) -> bool {
+    first: Key;
+    s: Scalar;
+    for i in 0..<32 {
+        first.bytes[i] = signature.bytes[i];
+        s.n[i / 8] = s.n[i / 8] | cast(u64) signature.bytes[32 + i] << cast(u64) (8 * (i % 8));
+    }
+    if !scalar_is_small(*s) { return false; }
+    a, ok := point_from(*public);
+    if !ok { return false; }
+    // s * B - k * A has to be the point of the first half.
+    fe_negate(*a.x);
+    fe_negate(*a.t);
+    k := challenge(*first, *public, message);
+    p := times_two(*s, *k, *a);
+    return equal(point_bytes(*p).bytes, first.bytes);
+}
+
+#private
+
+// --- Numbers modulo p ---
+
+// The number v[0] + v[1] * 2^51 + v[2] * 2^102 + v[3] * 2^153 + v[4] * 2^204, modulo p. After
+// fe_mul, fe_square and fe_sub each part is below 2^52, and they take parts below 2^54.
+Fe :: struct { v: [5]u64; }
+
+FE_MASK :: 0x7FFFFFFFFFFFF;     // 51 bits
+
+fe_of :: (a: u64, b: u64, c: u64, d: u64, e: u64) -> Fe {
+    r: Fe;
+    r.v[0] = a;
+    r.v[1] = b;
+    r.v[2] = c;
+    r.v[3] = d;
+    r.v[4] = e;
+    return r;
+}
+
+fe_small :: (n: u64) -> Fe {
+    r: Fe;
+    r.v[0] = n;
+    return r;
+}
+
+// The lowest 255 bits of k, as a number.
+fe_from :: (k: *Key) -> Fe {
+    w: [4]u64;
+    for i in 0..<32 { w[i / 8] = w[i / 8] | cast(u64) k.bytes[i] << cast(u64) (8 * (i % 8)); }
+    r: Fe;
+    r.v[0] = w[0] & FE_MASK;
+    r.v[1] = (w[0] >> 51 | w[1] << 13) & FE_MASK;
+    r.v[2] = (w[1] >> 38 | w[2] << 26) & FE_MASK;
+    r.v[3] = (w[2] >> 25 | w[3] << 39) & FE_MASK;
+    r.v[4] = w[3] >> 12 & FE_MASK;
+    return r;
+}
+
+// The bytes of a, which is made less than p.
+fe_bytes :: (a: *Fe) -> Key {
+    t := a.*;
+    fe_carry(*t);
+    fe_carry(*t);
+    // Now t < 2^255 + 2^51: t + 19 has bit 255 when t >= p.
+    q := (t.v[0] + 19) >> 51;
+    for i in 1..<5 { q = (t.v[i] + q) >> 51; }
+    t.v[0] += 19 * q;
+    for i in 0..<4 {
+        t.v[i + 1] += t.v[i] >> 51;
+        t.v[i] = t.v[i] & FE_MASK;
+    }
+    t.v[4] = t.v[4] & FE_MASK;
+    w: [4]u64;
+    w[0] = t.v[0] | t.v[1] << 51;
+    w[1] = t.v[1] >> 13 | t.v[2] << 38;
+    w[2] = t.v[2] >> 26 | t.v[3] << 25;
+    w[3] = t.v[3] >> 39 | t.v[4] << 12;
+    k: Key;
+    for i in 0..<32 { k.bytes[i] = cast(u8) (w[i / 8] >> cast(u64) (8 * (i % 8))); }
+    return k;
+}
+
+// Makes the parts of a smaller.
+fe_carry :: (a: *Fe) {
+    for i in 0..<4 {
+        a.v[i + 1] += a.v[i] >> 51;
+        a.v[i] = a.v[i] & FE_MASK;
+    }
+    a.v[0] += 19 * (a.v[4] >> 51);
+    a.v[4] = a.v[4] & FE_MASK;
+}
+
+fe_add :: (r: *Fe, a: *Fe, b: *Fe) {
+    for i in 0..<5 { r.v[i] = a.v[i] + b.v[i]; }
+}
+
+// a - b + 4 * p, so that no part is below 0.
+fe_sub :: (r: *Fe, a: *Fe, b: *Fe) {
+    r.v[0] = a.v[0] + 0x1FFFFFFFFFFFB4 - b.v[0];
+    for i in 1..<5 { r.v[i] = a.v[i] + 0x1FFFFFFFFFFFFC - b.v[i]; }
+    fe_carry(r);
+}
+
+fe_negate :: (a: *Fe) {
+    zero: Fe;
+    fe_sub(a, *zero, a);
+}
+
+// Changes a and b with each other when swap is 1, and not when it is 0, in the same time.
+fe_swap :: (a: *Fe, b: *Fe, swap: u64) #wrap {
+    mask := 0 - swap;
+    for i in 0..<5 {
+        t := mask & (a.v[i] ^ b.v[i]);
+        a.v[i] = a.v[i] ^ t;
+        b.v[i] = b.v[i] ^ t;
+    }
+}
+
+// high * 2^64 + low, plus a * b.
+add_product :: (low: u64, high: u64, a: u64, b: u64) -> u64, u64 #inline #wrap {
+    l := a * b + low;
+    return l, high + math.multiply_high(a, b) + cast(u64) (l < low);
+}
+
+fe_mul :: (r: *Fe, a: *Fe, b: *Fe) #wrap {
+    a0 := a.v[0];
+    a1 := a.v[1];
+    a2 := a.v[2];
+    a3 := a.v[3];
+    a4 := a.v[4];
+    b0 := b.v[0];
+    b1 := b.v[1];
+    b2 := b.v[2];
+    b3 := b.v[3];
+    b4 := b.v[4];
+    // 2^255 is 19.
+    c1 := 19 * b1;
+    c2 := 19 * b2;
+    c3 := 19 * b3;
+    c4 := 19 * b4;
+    l0, h0 := sum_of_five(a0, b0, a1, c4, a2, c3, a3, c2, a4, c1);
+    l1, h1 := sum_of_five(a0, b1, a1, b0, a2, c4, a3, c3, a4, c2);
+    l2, h2 := sum_of_five(a0, b2, a1, b1, a2, b0, a3, c4, a4, c3);
+    l3, h3 := sum_of_five(a0, b3, a1, b2, a2, b1, a3, b0, a4, c4);
+    l4, h4 := sum_of_five(a0, b4, a1, b3, a2, b2, a3, b1, a4, b0);
+    fe_reduce(r, l0, h0, l1, h1, l2, h2, l3, h3, l4, h4);
+}
+
+// a * b + c * d + e * f + g * h + i * k in 128 bits.
+sum_of_five :: (a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, k: u64) -> u64, u64 #inline #wrap {
+    low, high := add_product(0, 0, a, b);
+    low, high = add_product(low, high, c, d);
+    low, high = add_product(low, high, e, f);
+    low, high = add_product(low, high, g, h);
+    low, high = add_product(low, high, i, k);
+    return low, high;
+}
+
+// Puts the five sums of 128 bits in r, with parts below 2^52.
+fe_reduce :: (r: *Fe, l0: u64, h0: u64, l1: u64, h1: u64, l2: u64, h2: u64, l3: u64, h3: u64, l4: u64, h4: u64) #inline #wrap {
+    c := h0 << 13 | l0 >> 51;
+    m1 := l1 + c;
+    c = (h1 + cast(u64) (m1 < c)) << 13 | m1 >> 51;
+    m2 := l2 + c;
+    c = (h2 + cast(u64) (m2 < c)) << 13 | m2 >> 51;
+    m3 := l3 + c;
+    c = (h3 + cast(u64) (m3 < c)) << 13 | m3 >> 51;
+    m4 := l4 + c;
+    c = (h4 + cast(u64) (m4 < c)) << 13 | m4 >> 51;
+    m0 := (l0 & FE_MASK) + 19 * c;
+    r.v[0] = m0 & FE_MASK;
+    r.v[1] = (m1 & FE_MASK) + (m0 >> 51);
+    r.v[2] = m2 & FE_MASK;
+    r.v[3] = m3 & FE_MASK;
+    r.v[4] = m4 & FE_MASK;
+}
+
+fe_square :: (r: *Fe, a: *Fe) #wrap {
+    a0 := a.v[0];
+    a1 := a.v[1];
+    a2 := a.v[2];
+    a3 := a.v[3];
+    a4 := a.v[4];
+    l0, h0 := sum_of_three(a0, a0, 38 * a1, a4, 38 * a2, a3);
+    l1, h1 := sum_of_three(2 * a0, a1, 38 * a2, a4, 19 * a3, a3);
+    l2, h2 := sum_of_three(2 * a0, a2, a1, a1, 38 * a3, a4);
+    l3, h3 := sum_of_three(2 * a0, a3, 2 * a1, a2, 19 * a4, a4);
+    l4, h4 := sum_of_three(2 * a0, a4, 2 * a1, a3, a2, a2);
+    fe_reduce(r, l0, h0, l1, h1, l2, h2, l3, h3, l4, h4);
+}
+
+// a * b + c * d + e * f in 128 bits.
+sum_of_three :: (a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64, u64 #inline #wrap {
+    low, high := add_product(0, 0, a, b);
+    low, high = add_product(low, high, c, d);
+    low, high = add_product(low, high, e, f);
+    return low, high;
+}
+
+// a^(2^n).
+fe_square_times :: (r: *Fe, a: *Fe, n: s64) {
+    fe_square(r, a);
+    for _ in 1..<n { fe_square(r, r); }
+}
+
+// a^(2^250 - 1), and a^11.
+fe_long_power :: (a: *Fe) -> Fe, Fe {
+    two: Fe;
+    nine: Fe;
+    eleven: Fe;
+    p5: Fe;             // a^(2^5 - 1), and so on
+    p10: Fe;
+    p20: Fe;
+    p50: Fe;
+    p100: Fe;
+    t: Fe;
+    fe_square(*two, a);
+    fe_square_times(*t, *two, 2);
+    fe_mul(*nine, *t, a);
+    fe_mul(*eleven, *nine, *two);
+    fe_square(*t, *eleven);
+    fe_mul(*p5, *t, *nine);
+    fe_square_times(*t, *p5, 5);
+    fe_mul(*p10, *t, *p5);
+    fe_square_times(*t, *p10, 10);
+    fe_mul(*p20, *t, *p10);
+    fe_square_times(*t, *p20, 20);
+    fe_mul(*t, *t, *p20);
+    fe_square_times(*t, *t, 10);
+    fe_mul(*p50, *t, *p10);
+    fe_square_times(*t, *p50, 50);
+    fe_mul(*p100, *t, *p50);
+    fe_square_times(*t, *p100, 100);
+    fe_mul(*t, *t, *p100);
+    fe_square_times(*t, *t, 50);
+    fe_mul(*t, *t, *p50);
+    return t, eleven;
+}
+
+// 1 / a, which is a^(p - 2); 0 for 0.
+fe_invert :: (r: *Fe, a: *Fe) {
+    t, eleven := fe_long_power(a);
+    fe_square_times(*t, *t, 5);
+    fe_mul(r, *t, *eleven);
+}
+
+fe_is_zero :: (a: *Fe) -> bool {
+    k := fe_bytes(a);
+    zero: Key;
+    return equal(k.bytes, zero.bytes);
+}
+
+// The step of RFC 7748, section 5, for one bit.
+ladder_step :: (x1: *Fe, x2: *Fe, z2: *Fe, x3: *Fe, z3: *Fe) {
+    a: Fe;
+    b: Fe;
+    c: Fe;
+    d: Fe;
+    aa: Fe;
+    bb: Fe;
+    e: Fe;
+    fe_add(*a, x2, z2);
+    fe_sub(*b, x2, z2);
+    fe_add(*c, x3, z3);
+    fe_sub(*d, x3, z3);
+    fe_square(*aa, *a);
+    fe_square(*bb, *b);
+    fe_mul(*d, *d, *a);
+    fe_mul(*c, *c, *b);
+    fe_sub(*e, *aa, *bb);
+    fe_add(*a, *d, *c);
+    fe_square(x3, *a);
+    fe_sub(*b, *d, *c);
+    fe_square(*b, *b);
+    fe_mul(z3, x1, *b);
+    fe_mul(x2, *aa, *bb);
+    small := fe_small(121665);
+    fe_mul(*a, *e, *small);
+    fe_add(*a, *a, *aa);
+    fe_mul(z2, *e, *a);
+}
+
+// --- Points ---
+
+// The point (x / z, y / z) with t = x * y / z.
+Point :: struct {
+    x: Fe;
+    y: Fe;
+    z: Fe;
+    t: Fe;
+}
+
+// (0, 1), which changes no point that it is added to.
+point_zero :: () -> Point {
+    p: Point;
+    p.y = fe_small(1);
+    p.z = p.y;
+    return p;
+}
+
+point_base :: () -> Point {
+    p: Point;
+    p.x = fe_of(0x62D608F25D51A, 0x412A4B4F6592A, 0x75B7171A4B31D, 0x1FF60527118FE, 0x216936D3CD6E5);
+    p.y = fe_of(0x6666666666658, 0x4CCCCCCCCCCCC, 0x1999999999999, 0x3333333333333, 0x6666666666666);
+    p.z = fe_small(1);
+    p.t = fe_of(0x68AB3A5B7DDA3, 0xEEA2A5EADBB, 0x2AF8DF483C27E, 0x332B375274732, 0x67875F0FD78B7);
+    return p;
+}
+
+// a + b, also when they are the same (RFC 8032, section 5.1.4).
+point_add :: (r: *Point, p: *Point, q: *Point) {
+    a: Fe;
+    b: Fe;
+    c: Fe;
+    d: Fe;
+    e: Fe;
+    f: Fe;
+    fe_sub(*e, *p.y, *p.x);
+    fe_sub(*f, *q.y, *q.x);
+    fe_mul(*a, *e, *f);
+    fe_add(*e, *p.y, *p.x);
+    fe_add(*f, *q.y, *q.x);
+    fe_mul(*b, *e, *f);
+    d2 := fe_of(0x69B9426B2F159, 0x35050762ADD7A, 0x3CF44C0038052, 0x6738CC7407977, 0x2406D9DC56DFF);
+    fe_mul(*c, *p.t, *q.t);
+    fe_mul(*c, *c, *d2);
+    fe_mul(*d, *p.z, *q.z);
+    fe_add(*d, *d, *d);
+    point_finish(r, *a, *b, *c, *d);
+}
+
+// The end of point_add: x = (b - a) * (d - c), y = (d + c) * (b + a), z = (d - c) * (d + c)
+// and t = (b - a) * (b + a).
+point_finish :: (r: *Point, a: *Fe, b: *Fe, c: *Fe, d: *Fe) {
+    e: Fe;
+    f: Fe;
+    g: Fe;
+    h: Fe;
+    fe_sub(*e, b, a);
+    fe_sub(*f, d, c);
+    fe_add(*g, d, c);
+    fe_add(*h, b, a);
+    fe_mul(*r.x, *e, *f);
+    fe_mul(*r.y, *g, *h);
+    fe_mul(*r.z, *f, *g);
+    fe_mul(*r.t, *e, *h);
+}
+
+// 2 * p.
+point_double :: (r: *Point, p: *Point) {
+    a: Fe;
+    b: Fe;
+    c: Fe;
+    e: Fe;
+    f: Fe;
+    g: Fe;
+    h: Fe;
+    fe_square(*a, *p.x);
+    fe_square(*b, *p.y);
+    fe_square(*c, *p.z);
+    fe_add(*c, *c, *c);
+    fe_add(*h, *a, *b);
+    fe_add(*e, *p.x, *p.y);
+    fe_square(*e, *e);
+    fe_sub(*e, *h, *e);
+    fe_sub(*g, *a, *b);
+    fe_add(*f, *c, *g);
+    fe_mul(*r.x, *e, *f);
+    fe_mul(*r.y, *g, *h);
+    fe_mul(*r.z, *f, *g);
+    fe_mul(*r.t, *e, *h);
+}
+
+// The bytes of a point: y, and the lowest bit of x in the last bit.
+point_bytes :: (p: *Point) -> Key {
+    i: Fe;
+    x: Fe;
+    y: Fe;
+    fe_invert(*i, *p.z);
+    fe_mul(*x, *p.x, *i);
+    fe_mul(*y, *p.y, *i);
+    k := fe_bytes(*y);
+    k.bytes[31] = k.bytes[31] | (fe_bytes(*x).bytes[0] & 1) << 7;
+    return k;
+}
+
+// The point of its bytes, which are no secret. False when there is none (RFC 8032, section 5.1.3).
+point_from :: (k: *Key) -> Point, bool {
+    p: Point;
+    p.y = fe_from(k);
+    p.z = fe_small(1);
+    same := fe_bytes(*p.y);
+    same.bytes[31] = same.bytes[31] | (k.bytes[31] & 128);
+    if !equal(same.bytes, k.bytes) { return p, false; }     // y is not below p
+    // x^2 = u / v = (y^2 - 1) / (d * y^2 + 1), and x = u * v^3 * (u * v^7)^((p - 5) / 8) or
+    // that times the root of -1.
+    u: Fe;
+    v: Fe;
+    v3: Fe;
+    t: Fe;
+    d := fe_of(0x34DCA135978A3, 0x1A8283B156EBD, 0x5E7A26001C029, 0x739C663A03CBB, 0x52036CEE2B6FF);
+    fe_square(*t, *p.y);
+    fe_sub(*u, *t, *p.z);
+    fe_mul(*v, *t, *d);
+    fe_add(*v, *v, *p.z);
+    fe_square(*v3, *v);
+    fe_mul(*v3, *v3, *v);
+    fe_square(*t, *v3);
+    fe_mul(*t, *t, *v);
+    fe_mul(*t, *t, *u);
+    power, _ := fe_long_power(*t);
+    fe_square_times(*power, *power, 2);
+    fe_mul(*power, *power, *t);
+    fe_mul(*t, *v3, *u);
+    fe_mul(*p.x, *power, *t);
+    fe_square(*t, *p.x);
+    fe_mul(*t, *t, *v);
+    wrong: Fe;
+    fe_sub(*wrong, *t, *u);
+    if !fe_is_zero(*wrong) {
+        fe_add(*wrong, *t, *u);
+        if !fe_is_zero(*wrong) { return p, false; }
+        root := fe_of(0x61B274A0EA0B0, 0xD5A5FC8F189D, 0x7EF5E9CBD0C60, 0x78595A6804C9E, 0x2B8324804FC1D);
+        fe_mul(*p.x, *p.x, *root);
+    }
+    odd := fe_bytes(*p.x).bytes[0] & 1;
+    if odd != k.bytes[31] >> 7 {
+        if fe_is_zero(*p.x) { return p, false; }
+        fe_negate(*p.x);
+    }
+    fe_mul(*p.t, *p.x, *p.y);
+    return p, true;
+}
+
+// The points 0 * p to 15 * p.
+Multiples :: struct { of: [16]Point; }
+
+multiples_of :: (m: *Multiples, p: *Point) {
+    m.of[0] = point_zero();
+    for i in 1..<16 { point_add(*m.of[i], *m.of[i - 1], p); }
+}
+
+// n times the base point, in a time that does not depend on n.
+times_base :: (n: *Scalar) -> Point {
+    base := point_base();
+    m: Multiples;
+    multiples_of(*m, *base);
+    r := point_zero();
+    for < i in 0..<64 {
+        for _ in 0..<4 { point_double(*r, *r); }
+        chosen: Point;
+        point_choose(*chosen, *m, scalar_digit(n, i));
+        point_add(*r, *r, *chosen);
+    }
+    return r;
+}
+
+// Puts point number digit of m in r. It reads all of them, so the cache does not tell which.
+point_choose :: (r: *Point, m: *Multiples, digit: u64) #wrap {
+    to := cast(*u64) r;
+    for k in 0..<16 {
+        from := cast(*u64) *m.of[k];
+        mask := ((cast(u64) k ^ digit) - 1) >> 63;      // 1 for the right one
+        mask = 0 - mask;
+        for i in 0..<20 { to[i] = to[i] | (from[i] & mask); }
+    }
+}
+
+// n times the base point, plus k times a. The time depends on them: they are no secrets.
+times_two :: (n: *Scalar, k: *Scalar, a: *Point) -> Point {
+    base := point_base();
+    first: Multiples;
+    multiples_of(*first, *base);
+    return times_both(n, *first, k, a);
+}
+
+// n times the point that first has the multiples of, plus k times a.
+times_both :: (n: *Scalar, first: *Multiples, k: *Scalar, a: *Point) -> Point {
+    second: Multiples;
+    multiples_of(*second, a);
+    r := point_zero();
+    for < i in 0..<64 {
+        for _ in 0..<4 { point_double(*r, *r); }
+        point_add(*r, *r, *first.of[cast(s64) scalar_digit(n, i)]);
+        point_add(*r, *r, *second.of[cast(s64) scalar_digit(k, i)]);
+    }
+    return r;
+}
+
+// --- Numbers modulo the order of the base point ---
+
+// A number of 256 bits, the lowest 64 first.
+Scalar :: struct { n: [4]u64; }
+
+// The order L = 2^252 + 27742317777372353535851937790883648493.
+scalar_order :: () -> Scalar {
+    l: Scalar;
+    l.n[0] = 0x5812631A5CF5D3ED;
+    l.n[1] = 0x14DEF9DEA2F79CD6;
+    l.n[3] = 0x1000000000000000;
+    return l;
+}
+
+// The four bits number i of n.
+scalar_digit :: (n: *Scalar, i: s64) -> u64 { return n.n[i / 16] >> cast(u64) (4 * (i % 16)) & 15; }
+
+// a - L, and 1 when a is below L, else 0.
+scalar_minus_order :: (a: *Scalar) -> Scalar, u64 #wrap {
+    l := scalar_order();
+    r: Scalar;
+    borrow: u64 = 0;
+    for i in 0..<4 {
+        x := a.n[i] - l.n[i];
+        y := x - borrow;
+        borrow = cast(u64) (a.n[i] < l.n[i]) | cast(u64) (x < borrow);
+        r.n[i] = y;
+    }
+    return r, borrow;
+}
+
+// Is n below L?
+scalar_is_small :: (n: *Scalar) -> bool {
+    _, below := scalar_minus_order(n);
+    return below == 1;
+}
+
+// A number of 512 bits modulo L: takes in one bit after the other, from the highest.
+scalar_reduce :: (x: *u64) -> Scalar #wrap {
+    r: Scalar;
+    for < i in 0..<512 {
+        r.n[3] = r.n[3] << 1 | r.n[2] >> 63;
+        r.n[2] = r.n[2] << 1 | r.n[1] >> 63;
+        r.n[1] = r.n[1] << 1 | r.n[0] >> 63;
+        r.n[0] = r.n[0] << 1 | (x[i / 64] >> cast(u64) (i % 64) & 1);
+        less, below := scalar_minus_order(*r);
+        keep := 0 - below;
+        for k in 0..<4 { r.n[k] = (r.n[k] & keep) | (less.n[k] & ~keep); }
+    }
+    return r;
+}
+
+// The number of a hash, modulo L.
+scalar_of :: (d: hash.Sha512Digest) -> Scalar {
+    x: [8]u64;
+    for i in 0..<64 { x[i / 8] = x[i / 8] | cast(u64) d.bytes[i] << cast(u64) (8 * (i % 8)); }
+    return scalar_reduce(*x[0]);
+}
+
+// r + k * a, modulo L.
+scalar_add_product :: (r: *Scalar, k: *Scalar, a: *Scalar) -> Scalar #wrap {
+    x: [8]u64;
+    for i in 0..<4 { x[i] = r.n[i]; }
+    for i in 0..<4 {
+        carry: u64 = 0;
+        for j in 0..<4 {
+            low, high := add_product(x[i + j], 0, k.n[i], a.n[j]);
+            low += carry;
+            carry = high + cast(u64) (low < carry);
+            x[i + j] = low;
+        }
+        for j in i + 4..<8 {
+            x[j] += carry;
+            carry = cast(u64) (x[j] < carry);
+        }
+    }
+    return scalar_reduce(*x[0]);
+}
+
+// The number that a secret key signs with: the first half of its hash h.
+signing_number :: (h: *hash.Sha512Digest) -> Scalar {
+    a: Scalar;
+    for i in 0..<32 { a.n[i / 8] = a.n[i / 8] | cast(u64) h.bytes[i] << cast(u64) (8 * (i % 8)); }
+    a.n[0] = a.n[0] & 0xFFFFFFFFFFFFFFF8;
+    a.n[3] = (a.n[3] & 0x7FFFFFFFFFFFFFFF) | 0x4000000000000000;
+    return a;
+}
+
+// The number that a signature with the first half r answers to.
+challenge :: (r: *Key, public: *Key, message: []u8) -> Scalar {
+    s: hash.Sha512;
+    hash.sha512_begin(*s);
+    hash.sha512_add(*s, r.bytes);
+    hash.sha512_add(*s, public.bytes);
+    hash.sha512_add(*s, message);
+    return scalar_of(hash.sha512_end(*s));
+}

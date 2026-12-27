@@ -12,6 +12,7 @@ import base64
 import bisect
 import datetime
 import hashlib
+import hmac
 import ipaddress
 import json
 import math
@@ -61,11 +62,205 @@ def model_hash(out, s=None):
         n = r.below(201)
         data = bytes(r.below(256) for _ in range(n))
         r.below(n + 1)      # the cut, which does not change the hash
-        out.append("%d %d %d %d %d %s %s" % (
+        out.append("%d %d %d %d %d %s %s %s" % (
             n, zlib.crc32(data), zlib.adler32(data),
             fnv1a(data, 0x811C9DC5, 0x01000193, 0xFFFFFFFF),
             fnv1a(data, 0xCBF29CE484222325, 0x100000001B3, M64),
-            hashlib.sha256(data).hexdigest(), hashlib.sha1(data).hexdigest()))
+            hashlib.sha256(data).hexdigest(), hashlib.sha1(data).hexdigest(),
+            hashlib.sha512(data).hexdigest()))
+
+
+# The curve of RFC 7748 and RFC 8032, with the formulas of the two and plain integers.
+P25519 = 2**255 - 19
+L25519 = 2**252 + 27742317777372353535851937790883648493
+D25519 = -121665 * pow(121666, -1, P25519) % P25519
+
+
+def x25519(secret, public):
+    k = int.from_bytes(secret, "little") & ~7 & (2**255 - 1) | 2**254
+    x1 = int.from_bytes(public, "little") % 2**255 % P25519
+    x2, z2, x3, z3 = 1, 0, x1, 1
+    for t in reversed(range(255)):
+        if k >> t & 1:
+            x2, z2, x3, z3 = x3, z3, x2, z2
+        a, b, c, d = x2 + z2, x2 - z2, x3 + z3, x3 - z3
+        x3, z3 = pow(d * a + c * b, 2, P25519), x1 * (d * a - c * b)**2 % P25519
+        e = a * a - b * b
+        x2, z2 = a * a * b * b % P25519, e * (a * a + 121665 * e) % P25519
+        if k >> t & 1:
+            x2, z2, x3, z3 = x3, z3, x2, z2
+    return (x2 * pow(z2, -1, P25519) % P25519 if z2 else 0).to_bytes(32, "little")
+
+
+def ed_add(p, q):
+    x1, y1 = p
+    x2, y2 = q
+    t = D25519 * x1 * x2 * y1 * y2
+    return ((x1 * y2 + x2 * y1) * pow(1 + t, -1, P25519) % P25519,
+            (y1 * y2 + x1 * x2) * pow(1 - t, -1, P25519) % P25519)
+
+
+def ed_times(n, p):
+    r = (0, 1)
+    while n:
+        if n & 1:
+            r = ed_add(r, p)
+        p = ed_add(p, p)
+        n >>= 1
+    return r
+
+
+def ed_bytes(p):
+    return (p[1] | (p[0] & 1) << 255).to_bytes(32, "little")
+
+
+def ed_point(b):
+    """The point of its bytes, or None."""
+    y = int.from_bytes(b, "little")
+    odd, y = y >> 255, y % 2**255
+    if y >= P25519:
+        return None
+    xx = (y * y - 1) * pow(D25519 * y * y + 1, -1, P25519) % P25519
+    x = pow(xx, (P25519 + 3) // 8, P25519)
+    if x * x % P25519 != xx:
+        x = x * pow(2, (P25519 - 1) // 4, P25519) % P25519
+    if x * x % P25519 != xx or (x == 0 and odd):
+        return None
+    return (x if x & 1 == odd else P25519 - x), y
+
+
+ED_BASE = ed_point((4 * pow(5, -1, P25519) % P25519).to_bytes(32, "little"))
+
+
+def sha512_int(*parts):
+    return int.from_bytes(hashlib.sha512(b"".join(parts)).digest(), "little")
+
+
+def ed25519(secret, message):
+    """The public key and the signature."""
+    h = hashlib.sha512(secret).digest()
+    a = int.from_bytes(h[:32], "little") & ~7 & (2**255 - 1) | 2**254
+    public = ed_bytes(ed_times(a, ED_BASE))
+    r = sha512_int(h[32:], message) % L25519
+    first = ed_bytes(ed_times(r, ED_BASE))
+    s = (r + sha512_int(first, public, message) * a) % L25519
+    return public, first + s.to_bytes(32, "little")
+
+
+def ed25519_verify(public, message, signature):
+    a = ed_point(public)
+    s = int.from_bytes(signature[32:], "little")
+    if len(signature) != 64 or s >= L25519 or a is None:
+        return False
+    k = sha512_int(signature[:32], public, message) % L25519
+    r = ed_add(ed_times(s, ED_BASE), ed_times(k, (P25519 - a[0], a[1])))
+    return ed_bytes(r) == signature[:32]
+
+
+def chacha_block(key, count, nonce):
+    start = list(struct.unpack("<16I", b"expand 32-byte k" + key + struct.pack("<I", count) + nonce))
+    w = start[:]
+
+    def quarter(a, b, c, d):
+        for x, y, z, n in ((a, b, d, 16), (c, d, b, 12), (a, b, d, 8), (c, d, b, 7)):
+            w[x] = (w[x] + w[y]) & 0xFFFFFFFF
+            w[z] ^= w[x]
+            w[z] = (w[z] << n | w[z] >> (32 - n)) & 0xFFFFFFFF
+    for _ in range(10):
+        for i in range(4):
+            quarter(i, 4 + i, 8 + i, 12 + i)
+        for i in range(4):
+            quarter(i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4)
+    return struct.pack("<16I", *((a + b) & 0xFFFFFFFF for a, b in zip(w, start)))
+
+
+def chacha_seal(key, nonce, text, extra):
+    """The box of RFC 8439, section 2.8."""
+    stream = b"".join(chacha_block(key, 1 + i, nonce) for i in range(len(text) // 64 + 1))
+    box = bytes(a ^ b for a, b in zip(text, stream))
+    first = chacha_block(key, 0, nonce)
+    r = int.from_bytes(first[:16], "little") & 0x0FFFFFFC0FFFFFFC0FFFFFFC0FFFFFFF
+    h = 0
+    data = extra + bytes(-len(extra) % 16) + box + bytes(-len(box) % 16)
+    data += struct.pack("<QQ", len(extra), len(box))
+    for i in range(0, len(data), 16):
+        h = (h + int.from_bytes(data[i:i + 16], "little") + 2**128) * r % (2**130 - 5)
+    return box + ((h + int.from_bytes(first[16:32], "little")) % 2**128).to_bytes(16, "little")
+
+
+def hkdf_sha256(secret, salt, info, n):
+    key = hmac.digest(salt, secret, "sha256")
+    out = part = b""
+    for i in range(1, n // 32 + 2):
+        part = hmac.digest(key, part + info + bytes([i]), "sha256")
+        out += part
+    return out[:n]
+
+
+def setup_crypto(mode):
+    return {"args": ["1000", "12"] if mode in ("exe", "linux") else ["1", "3"]}
+
+
+def model_crypto(out, s):
+    rounds, keys = map(int, s["args"])
+    r = Rand(13)
+
+    def some(n):
+        return bytes(r.below(256) for _ in range(n))
+    base = bytes([9]) + bytes(31)
+    k = u = base
+    for _ in range(rounds):
+        k, u = x25519(k, u), k
+    out.append("rounds " + k.hex())
+    for _ in range(keys):
+        a, b = some(32), some(32)
+        text = some(r.below(1501))
+        extra = some(r.below(151))
+        public, signature = ed25519(a, text)
+        r.below(64)         # the byte that is changed
+        nonce = some(12)
+        n = r.below(101)
+        times = 1 + r.below(30)
+        for name, v in (
+                ("x25519", x25519(a, x25519(b, base))),
+                ("public", public),
+                ("signature", signature),
+                ("box", chacha_seal(a, nonce, text, extra)),
+                ("hmac256", hmac.digest(extra, text, "sha256")),
+                ("hmac512", hmac.digest(extra, text, "sha512")),
+                ("hkdf", hkdf_sha256(text, extra, b"a name", n)),
+                ("pbkdf2", hashlib.pbkdf2_hmac("sha256", extra, text, times, n) if n else b"")):
+            out.append("%s %s" % (name, v.hex()))
+
+
+WYCHEPROOF = ["x25519", "ed25519", "chacha20_poly1305", "hmac_sha256", "hmac_sha512",
+              "hkdf_sha256", "pbkdf2_hmacsha256"]
+
+
+def setup_wycheproof(mode):
+    folder = os.path.join(pinned_assets(), "wycheproof")
+    if mode == "wasm":
+        return {"args": ["wycheproof", "40"], "copy": {"wycheproof": folder}}
+    # joy run takes too long for all of them.
+    return {"args": [path_for(folder, mode), "40" if mode == "run" else "1"]}
+
+
+def model_wycheproof(out, s):
+    for name in WYCHEPROOF:
+        name += "_test.json"
+        with open(os.path.join(pinned_assets(), "wycheproof", name), encoding="utf-8") as f:
+            groups = json.load(f)["testGroups"]
+        out.append(name + " true")
+        step = int(s["args"][1])
+        for g, t in [(g, t) for g in groups for t in g["tests"]][step - 1::step]:
+            ok = t["result"] == "valid"
+            # Both answers are right for these: ours is that of RFC 7748, section 6.1, and for
+            # a signature that of the equation without the factor 8 (RFC 8032, section 5.1.7).
+            if t["result"] == "acceptable" and "shared" in t:
+                ok = t["shared"].strip("0") != ""
+            elif t["result"] == "acceptable":
+                ok = ed25519_verify(*map(bytes.fromhex, (g["publicKey"]["pk"], t["msg"], t["sig"])))
+            out.append("%d %d" % (t["tcId"], ok))
 
 
 def to_signed(u):
@@ -1060,6 +1255,7 @@ MODELS = {
     "base64": model_base64,
     "compress": model_compress,
     "cpu": lambda out, s=None: None,
+    "crypto": model_crypto,
     "fmt": model_fmt,
     "hash": model_hash,
     "http": model_http,
@@ -1087,10 +1283,12 @@ MODELS = {
     "websocket": lambda out, s: None,
     "thread": model_thread,
     "time": model_time,
+    "wycheproof": model_wycheproof,
 }
 
 SETUPS = {
     "compress": setup_compress,
+    "crypto": setup_crypto,
     "fmt": setup_fmt,
     "http": setup_http,
     "json": setup_json,
@@ -1099,6 +1297,7 @@ SETUPS = {
     "io": setup_io,
     "os": setup_os,
     "time": setup_time,
+    "wycheproof": setup_wycheproof,
 }
 
 

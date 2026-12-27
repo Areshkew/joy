@@ -1,0 +1,140 @@
+// Tests of std/crypto: boxes that somebody changed (@test), and random keys and texts, for
+// which tests/std/model.py computes the same with the integers of Python and its hashlib.
+// The known vectors are in wycheproof_test.joy. The arguments say how many rounds the example
+// of RFC 7748 takes, and how many random keys there are.
+
+#load "common/common.joy";
+crypto :: #import "std/crypto";
+os :: #import "std/os";
+
+test_equal :: () @test {
+    assert(crypto.equal("", ""), "nothing");
+    assert(crypto.equal("abc", "abc"), "the same");
+    assert(!crypto.equal("abc", "abd"), "another last byte");
+    assert(!crypto.equal("abc", "ab"), "another count");
+}
+
+// A box opens only as it was made.
+test_changed_box :: () @test {
+    key := crypto.make_key();
+    nonce := crypto.make_nonce();
+    box := crypto.seal(key, nonce, "a text for one user", "user 7");
+    assert(box.count == 19 + crypto.SEAL_BYTES, "the count of a box");
+    assert(opens(key, nonce, box, "user 7"), "the box");
+    assert(!opens(key, nonce, box, "user 8"), "another user");
+    assert(!opens(key, crypto.make_nonce(), box, "user 7"), "another nonce");
+    assert(!opens(crypto.make_key(), nonce, box, "user 7"), "another key");
+    assert(!opens(key, nonce, box[1..<box.count], "user 7"), "a byte less");
+    assert(!opens(key, nonce, "", "user 7"), "no box");
+    for i in 0..<box.count {
+        box.data[i] = box[i] ^ 1;
+        assert(!opens(key, nonce, box, "user 7"), "a changed byte");
+        box.data[i] = box[i] ^ 1;
+    }
+    free(box.data);
+}
+
+opens :: (key: crypto.Key, nonce: crypto.Nonce, box: string, extra: string) -> bool {
+    text, ok := crypto.open(key, nonce, box, extra);
+    if ok { free(text.data); }
+    return ok;
+}
+
+main :: () -> s64 {
+    test_equal();
+    test_changed_box();
+    words := os.args();
+    rounds, rounds_ok := str.to_int(words[1]);
+    keys, ok := str.to_int(words[2]);
+    assert(rounds_ok && ok, "the arguments");
+    for w in words { free(w.data); }
+    free(cast(*u8) words.data);
+    write_rounds(rounds);
+    rand_seed(13);
+    for _ in 0..<keys {
+        a := rand_key();
+        b := rand_key();
+        text := rand_bytes(1500);
+        extra := rand_bytes(150);
+        write_curve(a, b, text);
+        write_box(a, text, extra);
+        write_macs(text, extra);
+        free(text.data);
+        free(extra.data);
+    }
+    return 0;
+}
+
+rand_bytes :: (most: s64) -> string {
+    n := rand_below(most + 1);
+    p := alloc(n + 1);
+    for i in 0..<n { p[i] = cast(u8) rand_below(256); }
+    return string{p, n};
+}
+
+rand_key :: () -> crypto.Key {
+    k: crypto.Key;
+    for i in 0..<32 { k.bytes[i] = cast(u8) rand_below(256); }
+    return k;
+}
+
+write :: (name: string, b: []u8) {
+    text := hex(b);
+    print("% %\n", name, text);
+    free(text.data);
+}
+
+// n times the shared secret of the last two (RFC 7748, section 5.2).
+write_rounds :: (n: s64) {
+    k: crypto.Key;
+    k.bytes[0] = 9;
+    u := k;
+    for i in 0..<n {
+        r, ok := crypto.x25519(k, u);
+        assert(ok, "a shared secret");
+        u = k;
+        k = r;
+    }
+    write("rounds", k.bytes);
+}
+
+write_curve :: (a: crypto.Key, b: crypto.Key, text: string) {
+    public := crypto.x25519_public(b);
+    shared, ok := crypto.x25519(a, public);
+    write("x25519", shared.bytes);
+    back, back_ok := crypto.x25519(b, crypto.x25519_public(a));
+    assert(ok && back_ok && crypto.equal(back.bytes, shared.bytes), "both sides have the secret");
+    signer := crypto.ed25519_public(a);
+    write("public", signer.bytes);
+    s := crypto.ed25519_sign(a, text);
+    write("signature", s.bytes);
+    assert(crypto.ed25519_verify(signer, text, s), "the signature");
+    assert(!crypto.ed25519_verify(crypto.ed25519_public(b), text, s), "another signer");
+    place := rand_below(64);
+    s.bytes[place] = s.bytes[place] ^ 1;
+    assert(!crypto.ed25519_verify(signer, text, s), "another signature");
+}
+
+write_box :: (key: crypto.Key, text: string, extra: string) {
+    nonce: crypto.Nonce;
+    for i in 0..<12 { nonce.bytes[i] = cast(u8) rand_below(256); }
+    box := crypto.seal(key, nonce, text, extra);
+    write("box", box);
+    back, ok := crypto.open(key, nonce, box, extra);
+    assert(ok && str.equal(back, text), "the text of the box");
+    free(back.data);
+    free(box.data);
+}
+
+write_macs :: (text: string, extra: string) {
+    short := crypto.hmac_sha256(extra, text);
+    write("hmac256", short.bytes);
+    long := crypto.hmac_sha512(extra, text);
+    write("hmac512", long.bytes);
+    out: [100]u8;
+    n := rand_below(101);
+    crypto.hkdf_sha256(text, extra, "a name", out[0..<n]);
+    write("hkdf", out[0..<n]);
+    crypto.pbkdf2_sha256(extra, text, 1 + rand_below(30), out[0..<n]);
+    write("pbkdf2", out[0..<n]);
+}

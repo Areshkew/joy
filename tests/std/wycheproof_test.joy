@@ -1,0 +1,138 @@
+// std/crypto against the vectors of Project Wycheproof (C2SP/wycheproof, Apache-2.0; pinned in
+// tests/std/assets/SHA256SUMS), which look for the known mistakes of such code: each test
+// of a file, and whether std/crypto takes it (1) or not (0). tests/std/model.py gives the
+// answer each test must have. The arguments of the program are the folder, and n to do only
+// each n-th test of a file.
+
+#load "common/common.joy";
+crypto :: #import "std/crypto";
+json :: #import "std/json";
+os :: #import "std/os";
+
+step: s64;
+
+main :: () -> s64 {
+    words := os.args();
+    n, _ := str.to_int(words[2]);
+    step = n;
+    check_file(words[1], "x25519_test.json", takes_x25519);
+    check_file(words[1], "ed25519_test.json", takes_ed25519);
+    check_file(words[1], "chacha20_poly1305_test.json", takes_chacha);
+    check_file(words[1], "hmac_sha256_test.json", takes_hmac256);
+    check_file(words[1], "hmac_sha512_test.json", takes_hmac512);
+    check_file(words[1], "hkdf_sha256_test.json", takes_hkdf);
+    check_file(words[1], "pbkdf2_hmacsha256_test.json", takes_pbkdf2);
+    for k in 0..<words.count { free(words[k].data); }
+    free(cast(*u8) words.data);
+    return 0;
+}
+
+// Writes a line for each test of a file: its number, and 1 when takes says yes.
+check_file :: (folder: string, name: string, takes: (json.Value, json.Value) -> bool) {
+    path := os.join(folder, name);
+    data, _ := os.read_file(path);
+    all, ok := json.parse(data);
+    print("% %\n", name, ok);
+    k := 0;
+    groups := json.get(all, "testGroups");
+    for group in groups.items {
+        tests := json.get(group, "tests");
+        for test in tests.items {
+            k += 1;
+            if k % step != 0 { continue; }
+            with_context { allocator = context.temp_allocator; } {
+                print("% %\n", json.get(test, "tcId").text, cast(s64) takes(group, test));
+            }
+            reset_temp();
+        }
+    }
+    json.free_value(*all);
+    free(data.data);
+    free(path.data);
+}
+
+// The bytes of a member that has them in hex digits.
+bytes_of :: (v: json.Value, name: string) -> []u8 {
+    text := json.get(v, name).text;
+    p := alloc(text.count / 2 + 1);
+    for i in 0..<text.count / 2 { p[i] = digit(text[2 * i]) << 4 | digit(text[2 * i + 1]); }
+    return []u8{p, text.count / 2};
+}
+
+digit :: (c: u8) -> u8 {
+    if c >= #char "a" { return c - #char "a" + 10; }
+    return c - #char "0";
+}
+
+int_of :: (v: json.Value, name: string) -> s64 {
+    n, _ := json.as_int(json.get(v, name));
+    return n;
+}
+
+key_of :: (b: []u8) -> crypto.Key {
+    k: crypto.Key;
+    for i in 0..<32 { k.bytes[i] = b[i]; }
+    return k;
+}
+
+takes_x25519 :: (group: json.Value, test: json.Value) -> bool {
+    shared, ok := crypto.x25519(key_of(bytes_of(test, "private")), key_of(bytes_of(test, "public")));
+    assert(crypto.equal(shared.bytes, bytes_of(test, "shared")), "the shared secret");
+    return ok;
+}
+
+takes_ed25519 :: (group: json.Value, test: json.Value) -> bool {
+    public := key_of(bytes_of(json.get(group, "publicKey"), "pk"));
+    b := bytes_of(test, "sig");
+    if b.count != 64 { return false; }      // crypto.Signature has no other size
+    s: crypto.Signature;
+    for i in 0..<64 { s.bytes[i] = b[i]; }
+    return crypto.ed25519_verify(public, bytes_of(test, "msg"), s);
+}
+
+takes_chacha :: (group: json.Value, test: json.Value) -> bool {
+    key := key_of(bytes_of(test, "key"));
+    b := bytes_of(test, "iv");
+    if b.count != 12 { return false; }      // crypto.Nonce has no other size
+    nonce: crypto.Nonce;
+    for i in 0..<12 { nonce.bytes[i] = b[i]; }
+    extra := bytes_of(test, "aad");
+    text := bytes_of(test, "msg");
+    parts: [2]string;
+    parts[0] = bytes_of(test, "ct");
+    parts[1] = bytes_of(test, "tag");
+    box := str.join(parts, "");
+    same := crypto.equal(crypto.seal(key, nonce, text, extra), box);
+    opened, ok := crypto.open(key, nonce, box, extra);
+    assert(ok == same, "seal and open say the same");
+    assert(!ok || crypto.equal(opened, text), "the text");
+    return ok;
+}
+
+// The tag of a test can be only the first bytes of the HMAC.
+takes_hmac256 :: (group: json.Value, test: json.Value) -> bool {
+    tag := bytes_of(test, "tag");
+    h := crypto.hmac_sha256(bytes_of(test, "key"), bytes_of(test, "msg"));
+    return crypto.equal(h.bytes[0..<tag.count], tag);
+}
+
+takes_hmac512 :: (group: json.Value, test: json.Value) -> bool {
+    tag := bytes_of(test, "tag");
+    h := crypto.hmac_sha512(bytes_of(test, "key"), bytes_of(test, "msg"));
+    return crypto.equal(h.bytes[0..<tag.count], tag);
+}
+
+takes_hkdf :: (group: json.Value, test: json.Value) -> bool {
+    n := int_of(test, "size");
+    if n > 255 * 32 { return false; }       // crypto.hkdf_sha256 stops the program
+    out := []u8{alloc(n + 1), n};
+    crypto.hkdf_sha256(bytes_of(test, "ikm"), bytes_of(test, "salt"), bytes_of(test, "info"), out);
+    return crypto.equal(out, bytes_of(test, "okm"));
+}
+
+takes_pbkdf2 :: (group: json.Value, test: json.Value) -> bool {
+    n := int_of(test, "dkLen");
+    out := []u8{alloc(n + 1), n};
+    crypto.pbkdf2_sha256(bytes_of(test, "password"), bytes_of(test, "salt"), int_of(test, "iterationCount"), out);
+    return crypto.equal(out, bytes_of(test, "dk"));
+}
