@@ -116,6 +116,43 @@ append_f64 :: (b: *Builder, x: f64) {
     repr_digits(b, *digits, k, count + exp);
 }
 
+// Adds x to b with this many digits after the point, rounded to the nearest, with a tie to the
+// even digit, as printf writes "%.2f": "3.14", "-0.50", "1000". Also "inf", "-inf" and "nan".
+append_fixed :: (b: *Builder, x: f64, decimals: s64) {
+    u := f64_bits(x);
+    exponent := cast(s64) ((u >> 52) & 0x7FF);
+    mant := u & 0xFFFFFFFFFFFFF;
+    if exponent == 0x7FF {
+        append_f64(b, x);
+        return;
+    }
+    if (u >> 63) != 0 { append_byte(b, #char "-"); }
+    if exponent == 0 { exponent = 1; } else { mant = mant | 0x10000000000000; }
+    e2 := exponent - 1075;      // |x| = mant * 2^e2
+    places := 0;                // digits after the point that are worked out; the others are 0
+    n: FloatBig = ---;
+    big_set(*n, mant);
+    if e2 >= 0 {
+        big_shl(*n, e2);
+    } else {
+        places = decimals;
+        if places > 0 - e2 { places = 0 - e2; }
+        if places < 0 { places = 0; }
+        for k in 0..<places { big_mul_add(*n, 5, 0); }
+        big_shr_near(*n, 0 - e2 - places);
+    }
+    all: [800]u8;
+    count := big_digits(*n, *all);
+    if count <= places { append_byte(b, #char "0"); }
+    for k in 0..<count - places { append_byte(b, #char "0" + all[k]); }
+    if decimals <= 0 { return; }
+    append_byte(b, #char ".");
+    for k in count - places..<count {
+        if k < 0 { append_byte(b, #char "0"); } else { append_byte(b, #char "0" + all[k]); }
+    }
+    for k in places..<decimals { append_byte(b, #char "0"); }
+}
+
 #private
 
 MANT_DIGITS :: 19;                  // 10 to this fits in a u64
@@ -583,6 +620,27 @@ big_shl :: (b: *FloatBig, k: s64) {
     b.n = b.n + words + 1;
     while b.n > 0 && b.d[b.n - 1] == 0 { b.n -= 1; }
 }
+
+// b = b / 2^k, rounded to the nearest, a tie to the even number.
+big_shr_near :: (b: *FloatBig, k: s64) {
+    if k == 0 { return; }
+    rest := false;      // a bit after the first one that is left out is 1
+    for i in 0..<k - 1 { if big_bit(b, i) { rest = true; } }
+    up := big_bit(b, k - 1) && (rest || big_bit(b, k));
+    words := k / 32;
+    bits := cast(u64) (k % 32);
+    for i in 0..<b.n {
+        x: u64 = 0;
+        if i + words < b.n { x = cast(u64) b.d[i + words]; }
+        if i + words + 1 < b.n { x = x | cast(u64) b.d[i + words + 1] << 32; }
+        b.d[i] = cast(u32) (x >> bits & 0xFFFFFFFF);
+    }
+    while b.n > 0 && b.d[b.n - 1] == 0 { b.n -= 1; }
+    if up { big_mul_add(b, 1, 1); }
+}
+
+// Bit i of b.
+big_bit :: (b: *FloatBig, i: s64) -> bool { return i / 32 < b.n && (b.d[i / 32] >> cast(u32) (i % 32) & 1) != 0; }
 
 // b = b >> 1.
 big_shr1 :: (b: *FloatBig) {

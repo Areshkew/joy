@@ -815,20 +815,24 @@ def f64_text(v):
     if x > 1.7976931348623157e308:
         return sign + "inf"
     power = 0
-    while x >= 1000000000000000.0:
-        x = x / 10.0
-        power += 1
-    if power > 0:
+    if x >= 1000000000000000.0:
         while x >= 10.0:
             x = x / 10.0
             power += 1
+    elif 0.0 < x < 0.0001:
+        while x < 1.0:
+            x = x * 10.0
+            power -= 1
     whole = int(x)
     part = int((x - float(whole)) * 1000000.0 + 0.5)
     if part >= 1000000:
         whole += 1
         part -= 1000000
+    if power != 0 and whole == 10:
+        whole = 1
+        power += 1
     digits = ("%06d" % part).rstrip("0") or "0"
-    return sign + str(whole) + "." + digits + ("e%d" % power if power > 0 else "")
+    return sign + str(whole) + "." + digits + ("e%d" % power if power != 0 else "")
 
 
 def setup_fmt(mode):
@@ -863,7 +867,28 @@ def model_fmt(out, s):
             x = x * 10000000000000.0
         if k % 4 == 2:
             x = x / 100000.0
+        if k % 8 == 7:
+            x = x / 1e12
         out.append("%s %s" % (f64_text(x), f64_text(x)))
+    for k in range(3000):
+        x = fixed_number(r, k)
+        decimals = r.below(12)
+        if k % 50 == 0:
+            decimals = r.below(1200)
+        width = r.below(20)
+        spec = ("0%d.%df" if r.below(2) == 1 and x - x == 0.0 else "%d.%df") % (max(width, 1), decimals)
+        out.append("[%s]" % format(x, spec))
+
+
+def fixed_number(r, k):
+    """fixed_number of fmt_test.joy."""
+    if k % 4 == 0:
+        return from_bits(r.next())
+    if k % 4 == 1:
+        return to_signed(r.next()) / 1e15
+    if k % 4 == 2:
+        return (r.below(20001) - 10000) / 8.0
+    return (r.below(20001) - 10000) / 1000.0
 
 
 def json_text(v, indent=None):
