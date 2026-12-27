@@ -12,7 +12,9 @@
 //   __TEXT        the header, the load commands and __text
 //   __DATA_CONST  __const (.rdata); dyld makes it read only after the
 //                 rebases. Left out when it is empty
-//   __DATA        __data (.data, then the slots of the imports),
+//   __DATA        __data (.data, then the slots of the imports), with
+//                 __thread_vars and __thread_data in it when C code has
+//                 thread-local variables,
 //                 __mod_init_func in a .dylib (the address of what it runs
 //                 when it is loaded) and __bss. Left out when it is empty
 //   __DWARF       in a debug build, the sections of dwarf.joy
@@ -72,7 +74,9 @@ macho_write :: (path: *u8, entry: s64) -> bool {
     macho_make_commands(entry);
 
     arena_init(*macho_out);
-    if out_kind == OUT_DLL { macho_header(6, 0x100085); } else { macho_header(2, 0x200085); }
+    flags := 0x85;
+    if ln_thread_size > 0 { flags = 0x800085; }         // MH_HAS_TLV_DESCRIPTORS
+    if out_kind == OUT_DLL { macho_header(6, 0x100000 + flags); } else { macho_header(2, 0x200000 + flags); }
     macho_bytes(macho_file[SECT_TEXT], *w.obj_code);
     macho_bytes(macho_file[SECT_RDATA], *obj_rdata);
     macho_bytes(macho_file[SECT_DATA], *obj_data);
@@ -276,8 +280,18 @@ macho_segments :: () {
         init := 0;
         if out_kind == OUT_DLL { init = 8; }
         size := obj_data.used - init;
-        macho_segment("__DATA", macho_at[SECT_DATA], macho_end - macho_at[SECT_DATA], macho_file[SECT_DATA], data, 3, 2 + init / 8, 0);
-        macho_section("__data", "__DATA", macho_at[SECT_DATA], size, macho_file[SECT_DATA], 0);
+        n := 2 + init / 8;
+        if ln_thread_size > 0 { n += 3; }
+        macho_segment("__DATA", macho_at[SECT_DATA], macho_end - macho_at[SECT_DATA], macho_file[SECT_DATA], data, 3, n, 0);
+        if ln_thread_size > 0 {
+            // The thread-local variables have two sections in the middle of .data.
+            macho_data_section("__data", 0, ln_thread_vars, 0);
+            macho_data_section("__thread_vars", ln_thread_vars, ln_thread_vars_size, 0x13);
+            macho_data_section("__thread_data", ln_thread_pos, ln_thread_size, 0x11);
+            macho_data_section("__data2", ln_thread_pos + ln_thread_size, size - ln_thread_pos - ln_thread_size, 0);
+        } else {
+            macho_data_section("__data", 0, size, 0);
+        }
         if init > 0 { macho_section("__mod_init_func", "__DATA", macho_at[SECT_DATA] + size, 8, macho_file[SECT_DATA] + size, 9); }
         macho_section("__bss", "__DATA", macho_at[SECT_BSS], obj_bss_size, 0, 1);
     }
@@ -291,6 +305,11 @@ macho_segments :: () {
     start := macho_file[SECT_BSS] + macho_dwarf;
     size := macho_place[MACHO_SIGNATURE] - start + sign_size(macho_place[MACHO_SIGNATURE], cstr_len(macho_name));
     macho_segment("__LINKEDIT", macho_end + macho_dwarf, obj_align_up(size, MACHO_PAGE), start, size, 1, 0, 0);
+}
+
+// The section of the size bytes at pos of .data, with these flags.
+macho_data_section :: (name: string, pos: s64, size: s64, flags: s64) {
+    macho_section(name, "__DATA", macho_at[SECT_DATA] + pos, size, macho_file[SECT_DATA] + pos, flags);
 }
 
 // LC_SEGMENT_64: memory bytes at address addr, with size bytes from offset
@@ -311,8 +330,9 @@ macho_segment :: (name: string, addr: s64, memory: s64, pos: s64, size: s64, pro
 }
 
 // The header of a section of segment. The low byte of flags is its type:
-// 0 has bytes, 1 is zero (S_ZEROFILL) and 9 has addresses of procedures to
-// run (S_MOD_INIT_FUNC_POINTERS).
+// 0 has bytes, 1 is zero (S_ZEROFILL), 9 has addresses of procedures to
+// run (S_MOD_INIT_FUNC_POINTERS), 0x11 has the first values of thread-local
+// variables and 0x13 their descriptors.
 macho_section :: (name: string, segment: string, addr: s64, size: s64, pos: s64, flags: s64) {
     o := *macho_commands;
     macho_text16(name);
@@ -323,6 +343,9 @@ macho_section :: (name: string, segment: string, addr: s64, size: s64, pos: s64,
     align := 4;                                 // 1 << 4
     if flags == 9 { align = 3; }
     if flags == 0x02000000 { align = 0; }
+    if flags == 0x11 {
+        while 1 << align < ln_thread_align { align += 1; }
+    }
     obj_append(o, align, 4);
     obj_append(o, 0, 8);                        // the relocations (macho_obj.joy)
     obj_append(o, flags, 4);
@@ -435,7 +458,7 @@ macho_sort_exports :: () {
     for i in 1..<obj_export_count {
         e := exports[i];
         j := i;
-        while j > 0 && pe_name_before(e.name, exports[j - 1].name) {
+        while j > 0 && obj_name_before(e.name, exports[j - 1].name) {
             exports[j] = exports[j - 1];
             j -= 1;
         }

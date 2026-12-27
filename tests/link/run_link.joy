@@ -1,11 +1,13 @@
 // Tests of static C libraries (src/joyc/link.joy). The C files of this folder
-// become the libraries "parts.a", "more.a", "calls.a" and "align.a", once for each compiler
+// become the libraries "parts.a", "more.a", "calls.a", "align.a" and "own.a", once for each compiler
 // and set of options that is here, and main.joy is built with them:
 //
 //   - main.joy must write main.out: as a debug build, a release build and one
 //     with --debugger;
 //   - calls.joy must write calls.out: its C code calls the program;
 //   - align.joy must write align.out: it compares #align with _Alignas of C;
+//   - own.joy must write own.out: its C code has thread-local variables and code that runs before
+//     main; own_use.joy and own_dll.joy do the same with the code in a shared library;
 //   - crash.joy must write a stack trace that goes through the C code;
 //   - all of these do the same with "joy run", when it is for this system;
 //   - use.joy must write use.out: it calls the shared library of dll.joy, which
@@ -130,14 +132,16 @@ archive :: (c: Compiler, output: string, directory: string, objects: ..string) -
 // Makes the two libraries in directory, with a copy of the Joy files.
 make_libraries :: (c: Compiler, directory: string) -> bool {
     kit.make_dirs(directory);
-    for f in kit.words("main.joy", "crash.joy", "crash.c", "dll.joy", "use.joy", "calls.joy", "calls.c", "parts.c", "other.c", "back.c", "weak.c", "unused.c", "align.c", "align.joy") {
+    for f in kit.words("main.joy", "crash.joy", "crash.c", "dll.joy", "use.joy", "calls.joy", "calls.c", "parts.c", "other.c", "back.c", "weak.c", "unused.c", "align.c", "align.joy",
+                         "own.c", "own2.c", "own.joy", "own_dll.joy", "own_use.joy") {
         kit.copy_file(kit.path(here, f), kit.path(directory, f));
     }
-    for f in kit.words("parts", "other", "back", "crash", "weak", "unused", "calls", "align") {
+    for f in kit.words("parts", "other", "back", "crash", "weak", "unused", "calls", "align", "own", "own2") {
         if !compile(c, fmt.sprint("%.c", f), fmt.sprint("%.o", f), directory) { return false; }
     }
     return archive(c, "parts.a", directory, "unused.o", "parts.o", "other.o", "back.o", "crash.o") && archive(c, "more.a", directory, "weak.o")
-        && archive(c, "calls.a", directory, "calls.o") && archive(c, "align.a", directory, "align.o");
+        && archive(c, "calls.a", directory, "calls.o") && archive(c, "align.a", directory, "align.o")
+        && archive(c, "own.a", directory, "own.o", "own2.o");
 }
 
 // Builds file with options and runs it: it must write the text of file expected.
@@ -190,8 +194,10 @@ check_compiler :: (c: Compiler) {
     check_program(fmt.sprint("%, calls.joy --no-debug", c.name), directory, "calls.joy", "calls.out", "--no-debug");
     check_program(fmt.sprint("%, align.joy", c.name), directory, "align.joy", "align.out");
     check_program(fmt.sprint("%, align.joy --no-debug", c.name), directory, "align.joy", "align.out", "--no-debug");
+    check_program(fmt.sprint("%, own.joy", c.name), directory, "own.joy", "own.out");
+    check_program(fmt.sprint("%, own.joy --no-debug", c.name), directory, "own.joy", "own.out", "--no-debug");
     if system == kit.host() {
-        for f in kit.words("main", "calls", "align") {
+        for f in kit.words("main", "calls", "align", "own") {
             r := kit.run(kit.words(joyc, "run", fmt.sprint("%.joy", f)), directory, "", 60000);
             check_output(fmt.sprint("%, %.joy with joy run", c.name, f), r, fmt.sprint("%.out", f));
         }
@@ -199,6 +205,11 @@ check_compiler :: (c: Compiler) {
     library := kit.library_name("linkdll", system);
     if !step(c.name, kit.words(joyc, "build", "--dll", "--target", kit.target_name(system), "-o", library, "dll.joy"), directory) { return; }
     check_program(fmt.sprint("%, --dll", c.name), directory, "use.joy", "use.out");
+    // On Linux only code for a shared library (-fPIC) finds its thread-local variables there.
+    if system == .LINUX && !str.equal(c.name, "sections") { return; }
+    library = kit.library_name("linkown", system);
+    if !step(c.name, kit.words(joyc, "build", "--dll", "--target", kit.target_name(system), "-o", library, "own_dll.joy"), directory) { return; }
+    check_program(fmt.sprint("%, own_dll.joy", c.name), directory, "own_use.joy", "own_use.out");
 }
 
 // Appends the values as big endian numbers of 4 bytes.
@@ -259,9 +270,6 @@ check_errors :: (c: Compiler) -> s64 {
     array_add(*list, Bad{"no_name", "int g(void) { return 1; }", "", "f", "error E1003: 'bad.a' has no 'f'"});
     array_add(*list, Bad{"missing", "int g(void); int h(void); int f(void) { return g() + h(); }", "", "f",
         "error E1004: 'bad.a' needs 'g', 'h', but no #library and no part of the system has them"});
-    array_add(*list, Bad{"thread", "__thread int t; int f(void) { return ++t; }", "", "f", "(bad.o) has thread-local variables, which joyc cannot link"});
-    array_add(*list, Bad{"start", "int v; __attribute__((constructor)) void s(void) { v = 3; } int f(void) { return v; }", "", "f",
-        "(bad.o) has code that runs before main, as C++ does, which joyc cannot link"});
     array_add(*list, Bad{"flto", "int f(void) { return 1; }", "-flto", "f", "(bad.o) is made for optimization at link time (-flto): compile it without"});
     if system == .LINUX {
         // The small code of arm64 runs at any address.
@@ -274,6 +282,15 @@ check_errors :: (c: Compiler) -> s64 {
     if system == kit.host() {
         run := kit.run(kit.words(joyc, "run", "main.joy"), kit.path(work, "errors", "no_name"));
         if run.exit_code != 3 || !str.contains(run.errors, "unknown foreign procedure f in bad.a") { bad("no_name, joy run", run.errors); }
+    }
+    // The memory for thread-local variables in joy run has an end.
+    large := kit.path(work, "errors", "large");
+    kit.make_dirs(large);
+    kit.write(kit.path(large, "bad.c"), "__thread char t[20000]; int f(void) { return t[9]; }");
+    kit.write(kit.path(large, "main.joy"), "c :: #library \"bad.a\";\nf :: () -> s32 #foreign c;\nmain :: () -> s64 { return cast(s64) f(); }\n");
+    if system == kit.host() && compile(c, "bad.c", "bad.o", large) && archive(c, "bad.a", large, "bad.o") {
+        run := kit.run(kit.words(joyc, "run", "main.joy"), large);
+        if run.exit_code != 1 || !str.contains(run.errors, "more thread-local variables than joy run can do") { bad("large, joy run", run.errors); }
     }
     // A file that is no library.
     directory := kit.path(work, "errors", "no_file");

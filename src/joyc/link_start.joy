@@ -1,0 +1,263 @@
+// link_start.joy: what the C code of static libraries (link.joy) needs before it can run: the
+// procedures that it wants to run before main, and its thread-local variables.
+
+// --- Before main ---
+
+// The start code of a program or a .dll calls runtime_start_c with a table: the number of
+// addresses, then the addresses, some of them null. They are the sections .CRT$XI and .CRT$XC of
+// Windows, .init_array of Linux and __mod_init_func of macOS, one after the other.
+
+ln_start_label: s64;            // the label + 1 of the table
+
+// Can the program have such procedures: does it name a static library?
+ln_can_start :: () -> bool {
+    if out_kind == OUT_OBJ { return false; }
+    for d in 1..<ck_decl_count {
+        if ck_decls[d].kind == .LIBRARY && ln_is_file(strings[tokens[nodes[ck_decls[d].node].tok + 3].val].data) { return true; }
+    }
+    return false;
+}
+
+// The label of the table, which ln_link places.
+ln_start_table :: () -> s64 {
+    if ln_start_label == 0 { ln_start_label = obj_label() + 1; }
+    return ln_start_label - 1;
+}
+
+// Places the table with the sections that are needed, sorted by name: C compilers put the order
+// there.
+ln_place_start :: () {
+    if ln_start_label == 0 && !lnr_on { return; }
+    obj_align(SECT_RDATA, 8);
+    l := *obj_labels()[ln_start_table()];
+    l.sect = SECT_RDATA;
+    l.pos = obj_rdata.used;
+    obj_int(SECT_RDATA, 0, 8);
+    while true {
+        first := -1;
+        for i in 0..<ln_nsects {
+            s := ln_sect_at(i);
+            if !s.reached || s.special != LN_START || s.label != 0 { continue; }
+            if first < 0 || obj_name_before(s.order, ln_sect_at(first).order) { first = i; }
+        }
+        if first < 0 { break; }
+        ln_sect_at(first).sect = SECT_RDATA;
+        ln_place_sect(ln_sect_at(first));
+    }
+    obj_set(obj_rdata.base, l.pos, (obj_rdata.used - l.pos) / 8 - 1, 8);
+}
+
+// --- Thread-local variables ---
+
+// The first values of the thread-local variables are together in .data, zeros too. The system
+// copies them into memory of its own for each thread.
+
+ln_thread_pos: s64;             // where they are in .data
+ln_thread_size: s64;
+ln_thread_align: s64;
+ln_thread_vars: s64;            // macOS: where the descriptors of the variables are in .data,
+ln_thread_vars_size: s64;       // which code uses to find them
+ln_thread_index: s64;           // Windows: the label + 1 of _tls_index, which code uses for that
+ln_thread_directory: s64;       // and that of the table for the loader
+ln_thread_guard: s64;           // and that of __tls_guard
+
+// Places them.
+ln_place_threads :: () {
+    ln_thread_align = 16;
+    for i in 0..<ln_nsects {
+        s := ln_sect_at(i);
+        if s.reached && s.special == LN_THREAD && s.align > ln_thread_align { ln_thread_align = s.align; }
+    }
+    ln_thread_vars, ln_thread_vars_size = ln_place_kind(LN_THREAD_VAR, SECT_DATA, 16);
+    ln_thread_pos, ln_thread_size = ln_place_kind(LN_THREAD, SECT_DATA, ln_thread_align);
+    if ln_thread_guard != 0 {
+        l := *obj_labels()[ln_thread_guard - 1];
+        l.sect = SECT_DATA;
+        l.pos = obj_data.used;
+        obj_int(SECT_DATA, 1, 8);
+        ln_thread_size = obj_data.used - ln_thread_pos;
+    }
+    if lnr_on {
+        ln_fit_room();
+        return;
+    }
+    if target_os == TARGET_WINDOWS { ln_place_directory(); }
+    // The dynamic linker makes the memory of a thread, so there must be one.
+    if ln_thread_size > 0 && target_os == TARGET_LINUX { obj_lib("libc.so.6"); }
+}
+
+// Places the sections needed that have this special in section sect of the model, one after the
+// other. Gives where they start and their size.
+ln_place_kind :: (special: s64, sect: s64, align: s64) -> s64, s64 {
+    obj_align(sect, align);
+    start := obj_arena(sect).used;
+    for i in 0..<ln_nsects {
+        s := ln_sect_at(i);
+        if !s.reached || s.special != special { continue; }
+        s.sect = sect;
+        ln_place_sect(s);
+    }
+    return start, obj_arena(sect).used - start;
+}
+
+// Places the table for the loader of Windows (docs/specs/pe-coff.md, "The .tls Section"): where
+// the first values start and end, _tls_index, and the procedures to run when a thread starts or
+// ends, up to a 0.
+ln_place_directory :: () {
+    calls, size := ln_place_kind(LN_THREAD_START, SECT_RDATA, 8);
+    if ln_thread_size == 0 && size == 0 { return; }
+    obj_int(SECT_RDATA, 0, 8);
+    ln_thread_directory = obj_data_label(SECT_RDATA) + 1;
+    obj_addr(SECT_RDATA, obj_label_at(SECT_DATA, ln_thread_pos));
+    obj_addr(SECT_RDATA, obj_label_at(SECT_DATA, ln_thread_pos + ln_thread_size));
+    obj_addr(SECT_RDATA, ln_index_label());
+    obj_addr(SECT_RDATA, obj_label_at(SECT_RDATA, calls));
+    obj_int(SECT_RDATA, 0, 4);
+    // The alignment: 1 for 1 byte, 2 for 2, 3 for 4 and so on.
+    power := 1;
+    while 1 << (power - 1) < ln_thread_align { power += 1; }
+    obj_int(SECT_RDATA, power << 20, 4);
+}
+
+// The label of _tls_index.
+ln_index_label :: () -> s64 {
+    if ln_thread_index == 0 {
+        index := 0;
+        if lnr_on && joyc_thread_room[2] != 0 { index = cast(s64) (cast(*u32) cast(s64) joyc_thread_room[2]).*; }
+        ln_thread_index = ln_own_number(8, index) + 1;
+    }
+    return ln_thread_index - 1;
+}
+
+// The label of __tls_guard, a thread-local variable: not 0 when the variables of the thread that
+// C++ code has to fill in are ready. joyc links none of those.
+ln_guard_label :: () -> s64 {
+    if ln_thread_guard == 0 { ln_thread_guard = obj_label() + 1; }
+    return ln_thread_guard - 1;
+}
+
+// Where symbol sym of file f is among the thread-local variables, or -1 if it is none.
+ln_thread_place :: (f: s64, sym: s64) -> s64 {
+    label, addend := ln_sym_address(f, sym);
+    if label < 0 || obj_labels()[label].sect != SECT_DATA { return -1; }
+    place := obj_labels()[label].pos + addend - ln_thread_pos;
+    if place < 0 || place > ln_thread_size { return -1; }
+    return place;
+}
+
+// Reports a use in file f of a thread-local variable that joyc cannot link. Gives false.
+ln_no_thread :: (f: s64) -> bool {
+    ln_file_error(f, 1005, "has a kind of thread-local variable that joyc cannot link");
+    return false;
+}
+
+// --- In joy run ---
+
+// joy run puts the C code into the memory of joyc (link_run.joy), and the system makes memory for
+// the thread-local variables of a program only at its start. So joyc has room for some, which it
+// asks for with its variable joyc_thread_room: the place of the first values, a procedure that gives
+// the place of the room in this thread, and that of what code uses to find it: _tls_index on
+// Windows, a descriptor on macOS.
+
+LN_ROOM :: 0x4000;
+LN_ROOM_ALIGN :: 64;
+
+joyc_thread_room: [3]u64;       // ln_place_room fills it in; zeros in a joyc that the seed built
+ln_room_used: s64;              // the size of the first values, in joy run
+
+// Makes the room when the program has that variable.
+ln_place_room :: () {
+    d := ck_lookup_in(0, intern("joyc_thread_room", 16));
+    if d == 0 || out_kind != OUT_EXE || target_arch == TARGET_WASM32 || cg_global_labels[d] == 0 { return; }
+    ln_thread_align = LN_ROOM_ALIGN;
+    obj_align(SECT_DATA, 16);
+    ln_thread_vars = obj_data.used;
+    if target_os == TARGET_MACOS {
+        ln_thread_vars_size = 24;
+        obj_int(SECT_DATA, 0, 24);
+    }
+    obj_align(SECT_DATA, LN_ROOM_ALIGN);
+    ln_thread_pos = obj_data.used;
+    ln_thread_size = LN_ROOM;
+    arena_commit(*obj_data, obj_data.used + LN_ROOM);
+    obj_data.used += LN_ROOM;
+    found := obj_label_at(SECT_DATA, ln_thread_vars);
+    if target_os == TARGET_WINDOWS {
+        ln_place_directory();
+        found = ln_index_label();
+    }
+    code := ln_room_code(found);
+    obj_align(SECT_DATA, 8);
+    l := *obj_labels()[cg_global_labels[d] - 1];
+    l.sect = SECT_DATA;
+    l.pos = obj_data.used;
+    obj_addr(SECT_DATA, obj_label_at(SECT_DATA, ln_thread_pos));
+    obj_addr(SECT_DATA, code);
+    obj_addr(SECT_DATA, found);
+}
+
+// The label of code that gives the place of the room in this thread.
+ln_room_code :: (found: s64) -> s64 {
+    if target_os == TARGET_WINDOWS {
+        label := ln_own_code("\x8B\x05");                                  // mov eax, [_tls_index]
+        x64_rip_field(found, 0, 0);
+        // mov rcx, gs:[58h]; mov rax, [rcx + rax * 8]; ret
+        ln_own_bytes("\x65\x48\x8B\x0C\x25\x58\x00\x00\x00\x48\x8B\x04\xC1\xC3");
+        return label;
+    }
+    if target_arch == TARGET_X64 {
+        // mov rax, fs:0; sub rax, LN_ROOM; ret
+        return ln_own_code("\x64\x48\x8B\x04\x25\x00\x00\x00\x00\x48\x2D\x00\x40\x00\x00\xC3");
+    }
+    if target_os == TARGET_LINUX {
+        // mrs x0, tpidr_el0; add x0, x0, LN_ROOM_ALIGN; ret
+        return ln_own_code("\x40\xD0\x3B\xD5\x00\x00\x01\x91\xC0\x03\x5F\xD6");
+    }
+    label := ln_own_code("\xFD\x7B\xBF\xA9");                             // stp x29, x30, [sp, -16]!
+    a64_lea(0, A64_Mem{A64_LABEL, 0, found});
+    // ldr x1, [x0]; blr x1; ldp x29, x30, [sp], 16; ret
+    ln_own_bytes("\x01\x00\x40\xF9\x20\x00\x3F\xD6\xFD\x7B\xC1\xA8\xC0\x03\x5F\xD6");
+    return label;
+}
+
+// The thread-local variables of the C code of joy run are in the room.
+ln_fit_room :: () {
+    ln_room_used = ln_thread_size;
+    for i in 0..<ln_nsects {
+        s := ln_sect_at(i);
+        if !s.reached { continue; }
+        if s.special == LN_THREAD_START {
+            ln_file_error(s.file, 1005, "has code that runs when a thread starts, which joy run cannot do: use joy build");
+            return;
+        }
+        if s.special != LN_THREAD { continue; }
+        if joyc_thread_room[0] == 0 || ln_thread_size > LN_ROOM || ln_thread_align > LN_ROOM_ALIGN {
+            ln_file_error(s.file, 1005, "has more thread-local variables than joy run can do, which is 16 KB: use joy build");
+            return;
+        }
+    }
+    ln_thread_size = LN_ROOM;
+    ln_thread_align = LN_ROOM_ALIGN;
+}
+
+// The label of what joy run has for the first word of a descriptor of macOS: it is called with the
+// address of the descriptor in x0, gives the address of its variable, and keeps every register but x16
+// and x17.
+ln_room_thunk :: () -> s64 {
+    // stp x0, x30, [sp, -16]!; ldr x0, the last 8 bytes; ldr x16, [x0]; blr x16
+    // ldp x16, x30, [sp], 16; ldr x16, [x16, 16]; add x0, x0, x16; ret
+    label := ln_own_code("\xE0\x7B\xBF\xA9\xE0\x00\x00\x58\x10\x00\x40\xF9\x00\x02\x3F\xD6\xF0\x7B\xC1\xA8\x10\x0A\x40\xF9\x00\x00\x10\x8B\xC0\x03\x5F\xD6");
+    obj_imm(8, cast(s64) joyc_thread_room[2]);
+    return label;
+}
+
+// Puts the first values, which are at from, into the room: for the threads that start later, and
+// for this one.
+ln_fill_room :: (from: *u8) {
+    if ln_room_used == 0 { return; }
+    RtlMoveMemory(cast(*u8) cast(s64) joyc_thread_room[0], from, ln_room_used);
+    call: IrCode;
+    call.ty = .PTR;
+    nothing: u64 = 0;
+    RtlMoveMemory(cast(*u8) cast(s64) ir_ffi(joyc_thread_room[1], *nothing, *call), from, ln_room_used);
+}

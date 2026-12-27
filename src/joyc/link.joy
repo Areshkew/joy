@@ -45,7 +45,8 @@ LnSect :: struct {
     sect: s64;          // where it goes: SECT_*, or SECT_NONE if it is left out
     relocs: *u8;        // its relocations, as in the file
     nrelocs: s64;
-    special: s64;       // LN_UNWIND, LN_THREAD, LN_START or LN_OBJC
+    special: s64;       // LN_UNWIND to LN_OBJC
+    order: string;      // LN_START: its name, by which they are sorted
     reached: bool;
     pos: s64;           // where it is in the model
     label: s64;
@@ -53,8 +54,11 @@ LnSect :: struct {
 
 LN_UNWIND :: 1;         // .pdata
 LN_THREAD :: 2;         // thread-local variables
-LN_START :: 3;          // procedures to run before main
-LN_OBJC :: 4;           // Objective-C
+LN_THREAD_VAR :: 3;     // macOS: how to find them
+LN_THREAD_START :: 4;   // Windows: procedures to run when a thread starts or ends
+LN_START :: 5;          // procedures to run before main
+LN_OBJC :: 6;           // Objective-C
+LN_THREAD_CODE :: 7;    // Windows: C++ code that fills in the variables of a thread
 
 // A symbol of an object file.
 LnSym :: struct {
@@ -171,7 +175,11 @@ ln_init :: () {
 
 // Links the static libraries. False after an error.
 ln_link :: () -> bool {
-    if !ln_on { return true; }
+    if !ln_on {
+        ln_place_start();
+        ln_place_room();
+        return true;
+    }
     if target_arch == TARGET_WASM32 {
         d := (cast(*s64) ln_procs.base).*;
         dll, name := ir_foreign_names(cast(u32) d);
@@ -546,7 +554,6 @@ ln_reach_sect :: (s: s64) {
     t := ln_sect_at(s);
     if t.reached { return; }
     t.reached = true;
-    if t.special == LN_THREAD { ln_file_error(t.file, 1005, "has thread-local variables, which joyc cannot link"); }
     if t.sect == SECT_NONE { return; }
     (cast(*s64) arena_alloc(*ln_queue, 8)).* = s;
     ln_nqueue += 1;
@@ -566,8 +573,8 @@ ln_reach :: () {
     }
     for s in 0..<ln_nsects {
         t := ln_sect_at(s);
-        if t.special == LN_START && t.size > 0 {
-            ln_file_error(t.file, 1005, "has code that runs before main, as C++ does, which joyc cannot link");
+        if t.special == LN_THREAD_CODE {
+            ln_file_error(t.file, 1005, "has thread-local variables that C++ code fills in, which joyc cannot link");
             return;
         }
         if t.special == LN_OBJC {
@@ -582,11 +589,11 @@ ln_reach :: () {
 // Copies the sections that are needed into the model, in the order of the
 // files, and gives each a label.
 ln_place :: () {
+    ln_place_start();
+    ln_place_threads();
     for i in 0..<ln_nsects {
         s := ln_sect_at(i);
-        if !s.reached || s.sect == SECT_NONE { continue; }
-        s.pos = ln_append(s.sect, s.data, s.size, s.align);
-        s.label = obj_label_at(s.sect, s.pos);
+        if s.reached && s.sect != SECT_NONE && s.label == 0 { ln_place_sect(s); }
     }
     for n in 0..<ln_nnames {
         nm := ln_name_at(n);
@@ -597,6 +604,12 @@ ln_place :: () {
             nm.label = obj_label_at(SECT_BSS, ln_append(SECT_BSS, null, nm.size, align)) + 1;
         }
     }
+}
+
+// Copies section s into the model.
+ln_place_sect :: (s: *LnSect) {
+    s.pos = ln_append(s.sect, s.data, s.size, s.align);
+    s.label = obj_label_at(s.sect, s.pos);
 }
 
 // Adds size bytes to section sect of the model, zeros if data is null, at a
@@ -787,6 +800,12 @@ ln_open :: (f: s64) {
             ln_damaged(f);
             return;
         }
+    }
+    // What runs before main is needed when anything of the file is.
+    file := ln_file_at(f);
+    for s in file.sects - 1..<file.sects - 1 + file.nsects {
+        special := ln_sect_at(s).special;
+        if special == LN_START || special == LN_THREAD_START { ln_reach_sect(s); }
     }
 }
 

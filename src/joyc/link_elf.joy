@@ -185,7 +185,12 @@ lne_open_sect :: (fi: s64, c: *LnElf, h: s64) -> bool {
     // .rodata has addresses that are filled in before it is made read only.
     if ln_starts(lne_text(c, c.sect_names, ln_get(*d[h], 4)), ".data.rel.ro") { s.sect = SECT_RDATA; }
     if flags & 0x400 != 0 { s.special = LN_THREAD; }
-    if kind == 14 || kind == 16 { s.special = LN_START; }
+    if kind == 14 || ln_starts(lne_text(c, c.sect_names, ln_get(*d[h], 4)), ".ctors") {
+        s.special = LN_START;
+        s.order = lne_text(c, c.sect_names, ln_get(*d[h], 4));
+        // One with a number comes before those without.
+        if same_text(s.order, ".init_array") { s.order = ".init_array.A"; }
+    }
     if kind != 8 {
         pos, size := lne_bytes(c, h);
         if size < 0 { return false; }
@@ -235,6 +240,7 @@ lne_relocate_one :: (s: *LnSect, pos: s64, kind: s64, sym: s64, addend: s64) -> 
         obj_reloc(s.sect, pos, RELOC_PC32, slot, addend);
         return true;
     }
+    if kind >= 19 && kind <= 23 { return lne_relocate_thread(s, pos, kind, sym, addend); }
     absolute := kind == 1 && s.sect != SECT_TEXT;
     if !absolute && kind != 2 && kind != 4 { return lne_no_pic(s.file); }
     label, more := ln_sym_address(s.file, sym);
@@ -253,6 +259,74 @@ lne_relocate_one :: (s: *LnSect, pos: s64, kind: s64, sym: s64, addend: s64) -> 
     return true;
 }
 
+// The same for the thread-local kinds (docs/specs/elf.md, "Thread-local variables").
+lne_relocate_thread :: (s: *LnSect, pos: s64, kind: s64, sym: s64, addend: s64) -> bool {
+    place := ln_thread_place(s.file, sym);
+    if place < 0 { return ln_no_thread(s.file); }
+    if kind == 21 {
+        // DTPOFF32: from the start of the variables of the program or .so.
+        obj_set(obj_sect_base(s.sect), pos, place + addend, 4);
+    } else if kind == 23 {
+        // TPOFF32: from the end of those of the program, where fs points.
+        if out_kind == OUT_DLL { return lne_no_pic(s.file); }
+        obj_set(obj_sect_base(s.sect), pos, place + lne_thread_base() + addend, 4);
+    } else if kind == 22 {
+        obj_reloc(s.sect, pos, RELOC_PC32, lne_thread_slot(18, place), addend);         // GOTTPOFF
+    } else {
+        if kind == 20 { place = 0; }            // TLSLD: the start of the variables, else TLSGD
+        obj_reloc(s.sect, pos, RELOC_PC32, lne_thread_slot(16, place), addend);
+    }
+    return true;
+}
+
+// Where the thread-local variables of the program start, from the address in the register for
+// them: they end there on x64, and on arm64 they come 16 bytes or more after it.
+lne_thread_base :: () -> s64 {
+    if target_arch == TARGET_ARM64 { return obj_align_up(16, ln_thread_align); }
+    return -obj_align_up(ln_thread_size, ln_thread_align);
+}
+
+// The 8 or 16 bytes with which code finds a thread-local variable, or in a .so the relocation with
+// which the dynamic linker fills them in.
+LneThreadSlot :: struct {
+    kind: s64;          // DTPMOD64 16 and TPOFF64 18 of x64, TLS_TPREL 1030 and TLSDESC 1031 of arm64
+    place: s64;         // of the variable
+    label: s64;
+}
+
+lne_thread_slots: Arena;        // LneThreadSlot array
+lne_nthread_slots: s64;
+lne_descriptor: s64;            // the label + 1 of the code for TLSDESC
+
+// The label of those for the variable at place.
+lne_thread_slot :: (kind: s64, place: s64) -> s64 {
+    if lne_nthread_slots == 0 { arena_init(*lne_thread_slots); }
+    slots := cast(*LneThreadSlot) lne_thread_slots.base;
+    for i in 0..<lne_nthread_slots {
+        if slots[i].kind == kind && slots[i].place == place { return slots[i].label; }
+    }
+    obj_align(SECT_DATA, 8);
+    t := cast(*LneThreadSlot) arena_alloc(*lne_thread_slots, size_of(LneThreadSlot));
+    lne_nthread_slots += 1;
+    t.kind = kind;
+    t.place = place;
+    t.label = obj_data_label(SECT_DATA);
+    from_base := place + lne_thread_base();
+    if kind == 16 {
+        // For __tls_get_addr: the number of the program, 1, and the place.
+        obj_int(SECT_DATA, 1, 8);
+        obj_int(SECT_DATA, place, 8);
+    } else if kind == 1031 {
+        // A procedure to call with the address of these bytes: ldr x0, [x0, 8]; ret.
+        if lne_descriptor == 0 { lne_descriptor = ln_own_code("\x00\x04\x40\xF9\xC0\x03\x5F\xD6") + 1; }
+        if out_kind == OUT_DLL { obj_int(SECT_DATA, 0, 8); } else { obj_addr(SECT_DATA, lne_descriptor - 1); }
+        obj_int(SECT_DATA, from_base, 8);
+    } else {
+        obj_int(SECT_DATA, from_base, 8);
+    }
+    return t.label;
+}
+
 // The same for arm64 (AAELF64, "Relocation types").
 lne_relocate_arm64 :: (s: *LnSect, pos: s64, kind: s64, sym: s64, addend: s64) -> bool {
     if kind == 257 || kind == 261 {
@@ -269,6 +343,7 @@ lne_relocate_arm64 :: (s: *LnSect, pos: s64, kind: s64, sym: s64, addend: s64) -
         obj_reloc(s.sect, pos, model, label, more + addend);
         return true;
     }
+    if (kind >= 541 && kind <= 571) || kind == 1031 { return lne_relocate_thread_arm64(s, pos, kind, sym, addend); }
     got := kind == 311 || kind == 312;          // ADR_GOT_PAGE and LD64_GOT_LO12_NC
     page := kind == 275 || kind == 276 || kind == 311;      // ADR_PREL_PG_HI21 and its _NC
     low := kind == 277 || kind == 278 || kind == 299 || (kind >= 284 && kind <= 286) || kind == 312;
@@ -286,6 +361,41 @@ lne_relocate_arm64 :: (s: *LnSect, pos: s64, kind: s64, sym: s64, addend: s64) -
         return false;
     }
     obj_reloc(SECT_TEXT, pos, model, label, more + addend);
+    return true;
+}
+
+// The thread-local kinds of arm64: TLSIE 541 and 542 and TLSDESC 562 to 564 with a slot, and TLSLE
+// 544 to 559 with the distance in the instruction. 569 only marks the call for a linker.
+lne_relocate_thread_arm64 :: (s: *LnSect, pos: s64, kind: s64, sym: s64, addend: s64) -> bool {
+    if kind == 569 { return true; }
+    place := ln_thread_place(s.file, sym);
+    if place < 0 || s.sect != SECT_TEXT || pos & 3 != 0 { return ln_no_thread(s.file); }
+    if kind == 541 || kind == 542 || (kind >= 562 && kind <= 564) {
+        slot := 0;
+        if kind < 562 { slot = lne_thread_slot(1030, place + addend); } else { slot = lne_thread_slot(1031, place + addend); }
+        model := RELOC_PAGEOFF12;
+        if kind == 541 || kind == 562 { model = RELOC_PAGE21; }
+        if !a64_field_fits(model, pos, kind == 542 || kind == 563, obj_labels()[slot].pos) { return ln_no_thread(s.file); }
+        obj_reloc(SECT_TEXT, pos, model, slot, 0);
+        return true;
+    }
+    if out_kind == OUT_DLL { return lne_no_pic(s.file); }
+    from_base := place + addend + lne_thread_base();
+    p := cast(*u32) *obj_sect_base(SECT_TEXT)[pos];
+    if kind >= 544 && kind <= 548 {
+        // movz and movk: 16 bits, from bit 32 (G2), 16 (G1) or 0 (G0).
+        shift := 16 * ((549 - kind) / 2);
+        p.* = p.* | (cast(u32) ((from_base >> shift) & 0xFFFF) << 5);
+    } else if kind == 549 {
+        p.* = p.* | (cast(u32) ((from_base >> 12) & 0xFFF) << 10);
+    } else if kind == 550 || kind == 551 {
+        p.* = p.* | (cast(u32) (from_base & 0xFFF) << 10);
+    } else if kind >= 552 && kind <= 559 {
+        // A load or store of 1, 2, 4 or 8 bytes.
+        p.* = p.* | (cast(u32) ((from_base & 0xFFF) >> ((kind - 552) / 2)) << 10);
+    } else {
+        return ln_no_thread(s.file);
+    }
     return true;
 }
 

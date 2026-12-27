@@ -709,6 +709,70 @@ static struct image *load_library(struct image *from, const char *name, int weak
   die("%s: Library not loaded: %s\n  tried:%s", from->path, name, tried);
 }
 
+// --- Thread-local variables ---
+
+// As dyld does (libdyld/ThreadLocalVariables.cpp): every descriptor of an image gets the
+// procedure that finds the variable and the number of the image; the program put the offset there.
+struct thunk { void *fn; uint64_t key, offset; };
+static struct { char *first; uint64_t size, align; } threads[64];
+static uint64_t nthreads = 1;
+
+__attribute__((used)) static void *thread_var(struct thunk *t) {
+  static __thread char *blocks[64];
+  if (!blocks[t->key]) {
+    uint64_t align = threads[t->key].align;
+    blocks[t->key] = aligned_alloc(align, (threads[t->key].size + align - 1) & -align);
+    memcpy(blocks[t->key], threads[t->key].first, threads[t->key].size);
+  }
+  return blocks[t->key] + t->offset;
+}
+
+// Called with the descriptor in x0: gives the address there and keeps every other register but
+// x16, x17 and x30.
+void thread_thunk(void);
+__asm__(".text\n.globl thread_thunk\nthread_thunk:\n sub sp, sp, 528\n stp x29, x30, [sp]\n mov x29, sp\n"
+  " stp x1, x2, [sp, 16]\n stp x3, x4, [sp, 32]\n stp x5, x6, [sp, 48]\n stp x7, x8, [sp, 64]\n stp x9, x10, [sp, 80]\n"
+  " stp x11, x12, [sp, 96]\n stp x13, x14, [sp, 112]\n stp x15, x18, [sp, 128]\n"
+  " stp q0, q1, [sp, 144]\n stp q2, q3, [sp, 176]\n stp q4, q5, [sp, 208]\n stp q6, q7, [sp, 240]\n"
+  " stp q16, q17, [sp, 272]\n stp q18, q19, [sp, 304]\n stp q20, q21, [sp, 336]\n stp q22, q23, [sp, 368]\n"
+  " stp q24, q25, [sp, 400]\n stp q26, q27, [sp, 432]\n stp q28, q29, [sp, 464]\n stp q30, q31, [sp, 496]\n"
+  " bl thread_var\n"
+  " ldp x1, x2, [sp, 16]\n ldp x3, x4, [sp, 32]\n ldp x5, x6, [sp, 48]\n ldp x7, x8, [sp, 64]\n ldp x9, x10, [sp, 80]\n"
+  " ldp x11, x12, [sp, 96]\n ldp x13, x14, [sp, 112]\n ldp x15, x18, [sp, 128]\n"
+  " ldp q0, q1, [sp, 144]\n ldp q2, q3, [sp, 176]\n ldp q4, q5, [sp, 208]\n ldp q6, q7, [sp, 240]\n"
+  " ldp q16, q17, [sp, 272]\n ldp q18, q19, [sp, 304]\n ldp q20, q21, [sp, 336]\n ldp q22, q23, [sp, 368]\n"
+  " ldp q24, q25, [sp, 400]\n ldp q26, q27, [sp, 432]\n ldp q28, q29, [sp, 464]\n ldp q30, q31, [sp, 496]\n"
+  " ldp x29, x30, [sp]\n add sp, sp, 528\n ret\n");
+
+static void thread_vars(struct image *im) {
+  struct a_section *vars = 0;
+  uint64_t first = 0, end = 0, align = 16;
+  for EACH_COMMAND(im, c) {
+    if (c->cmd != A_LC_SEGMENT_64) continue;
+    struct a_segment *g = (void *)c;
+    struct a_section *s = (void *)(g + 1);
+    for (uint32_t k = 0; k < g->nsects; k++) {
+      int t = s[k].flags & A_SECTION_TYPE;
+      if (t == 0x13) vars = &s[k];
+      if (t != 0x11 && t != 0x12) continue;
+      if (!first) first = s[k].addr;
+      end = s[k].addr + s[k].size;
+      if (1ull << s[k].align > align) align = 1ull << s[k].align;
+    }
+  }
+  if (!vars) return;
+  if (!(im->mh->flags & 0x800000)) refuse(im, "it has thread-local variables, but not the flag MH_HAS_TLV_DESCRIPTORS");
+  if (vars->size % sizeof(struct thunk)) refuse(im, "the size of __thread_vars is not a multiple of 24");
+  if (nthreads == 64) die("%s: too many images with thread-local variables", im->path);
+  threads[nthreads].first = (char *)(first + im->slide), threads[nthreads].size = end - first, threads[nthreads].align = align;
+  struct thunk *t = (void *)(vars->addr + im->slide);
+  for (uint64_t i = 0; i < vars->size / sizeof *t; i++) {
+    if (t[i].offset > end - first) refuse(im, "a thread-local variable has offset 0x%lx, but all have only 0x%lx bytes", t[i].offset, end - first);
+    t[i].fn = thread_thunk, t[i].key = nthreads;
+  }
+  nthreads++;
+}
+
 static struct image *load(struct image *parent, const char *path, uint8_t *file, uint64_t size) {
   int exec = !images;
   struct image *im = calloc(1, sizeof *im);
@@ -722,6 +786,7 @@ static struct image *load(struct image *parent, const char *path, uint8_t *file,
   bind_opcodes(im, im->info->bind_off, im->info->bind_size, 0);
   bind_opcodes(im, im->info->lazy_bind_off, im->info->lazy_bind_size, 1);
   if (im->info->weak_bind_size) bind_opcodes(im, im->info->weak_bind_off, im->info->weak_bind_size, 2);
+  thread_vars(im);
   protect_image(im);
   return im;
 }
@@ -2056,7 +2121,7 @@ static const struct shim { const char *name; void *fn; const char *args; } shims
   SH(getaddrinfo, "i:sspp"), SH(freeaddrinfo, "v:p"), SH(pthread_detach, "i:p"),
   SH(shutdown, "i:ii"), SH(getsockname, "i:ipp"), SH(getpeername, "i:ipp"), SH(setsockopt, "i:ixxpi"), SH(getsockopt, "i:ixxpp"),
   AS(sys_icache_invalidate, sh_icache, "v:pn"), { "dyld_stub_binder", sh_stub_binder, "v:" },
-  AS(__stack_chk_fail, abort, "N:"),
+  AS(__stack_chk_fail, abort, "N:"), AS(_tlv_bootstrap, abort, "N:"),
   // variables
   { "___stdoutp", sh_stdoutp, 0 }, { "___stack_chk_guard", sh_guard, 0 },
 };
