@@ -86,7 +86,7 @@ Joy counted to 3
 17 / 5 is 3, rest 2, ratio 0.5
 ```
 
-- `s64` is a signed integer of 64 bits. The others are `s8`, `s16`, `s32`, and `u8` to `u64` without a sign. `f32` and `f64` are floats.
+- `s64` is a signed integer of 64 bits. The others are `s8`, `s16`, `s32`, and `u8` to `u64` without a sign. `f32` and `f64` are floats. [Types](types.md) has all types.
 - Joy does not mix number types by itself. Write `cast(f64) count` to convert.
 - `0..<3` counts 0, 1, 2. `0..3` also counts 3.
 - `print` writes each value in the place of a `%`.

@@ -45,6 +45,7 @@ The other targets are `windows-x64`, `linux-arm64`, `macos-arm64` and `wasm32-wa
 |---|---|
 | [getting-started.md](getting-started.md) | From installing Joy to a tested program, with a short tour of the language |
 | [../examples/README.md](../examples/README.md) | Every feature in a small program, with its output |
+| [types.md](types.md) | Every type, with its size and examples |
 | [language/spec.md](language/spec.md) | The rules of the language, as numbered clauses, each with the tests that check it |
 | [../lib/std/README.md](../lib/std/README.md) | The standard library: every module and procedure, with examples |
 | [packages.md](packages.md) | How to use packages |
