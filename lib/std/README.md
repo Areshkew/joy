@@ -376,7 +376,7 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `dir_name` | Gives a path without its last name. | `os.dir_name("C:\\a\\b.txt")` |
 | `extension` | Gives a path's extension with its dot. | `os.extension("a.txt")` |
 | `join` | Joins two path parts. | `os.join("a", "b")` |
-| `ProcessResult` | What a process did: `started`, `exit_code`, `timed_out`, `output`, `errors`, `wall_ns`, `cpu_ns` and `peak_memory`. | `pr: os.ProcessResult;` |
+| `ProcessResult` | What a process did: `started`, `exit_code` (-1 when it could not start), `timed_out`, `output`, `errors`, `wall_ns`, `cpu_ns` and `peak_memory`. | `pr: os.ProcessResult;` |
 | `Command` | One process for `run_processes`: `words`, `input`, `directory`, `timeout_ms` and `show`. | `cmd: os.Command;` |
 | `run_process` | Runs a program and gives its result and a bool. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. With `show = true` it writes the command and lets the program use the terminal. | `os.run_process(words2)` |
 | `run_processes` | Runs several programs and gives their results in order: some at a time, or as many as there are processors. On WASI none starts. | `os.run_processes(cmds, 4)` |

@@ -44,7 +44,7 @@ def split_command(text):
 def read_header(path):
     with open(path, "rb") as f:
         first = f.readline().decode("ascii", "replace").rstrip("\r\n")
-    m = re.fullmatch(r"// (exit|error): (\d+)", first)
+    m = re.fullmatch(r"// (exit|error): (\d+)(?: E\d+)?", first)
     if not m:
         return None, None
     return m.group(1), int(m.group(2))
