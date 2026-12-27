@@ -1,0 +1,166 @@
+// The public names of the library (docs/compatibility.md): what a later version must
+// keep. They are the names in the tables of lib/std/README.md. For each one this test
+// takes the declaration from the source: the parameters and results of a procedure,
+// the values of an enum, and the members of a struct that the page names.
+// tests/std/names.txt has them as they are now, and must be the same.
+//
+// A difference is a mistake when it breaks a program: docs/compatibility.md says what
+// may change. For a change that may be, write the file again with --write.
+//
+// Usage: joy run tests/std/check_names.joy [-- --write]
+
+kit :: #import "../kit";
+str :: #import "std/str";
+os :: #import "std/os";
+fmt :: #import "std/fmt";
+
+ROOT: string;
+problems: s64;
+
+main :: () -> s64 {
+    ROOT = kit.root();
+    o := kit.options();
+    write := kit.flag(*o, "--write");
+    kit.rest(*o);
+    now: [..]string;
+    module: string;
+    source: [..]string;     // the lines that a program can reach, of all files of the module
+    for line in kit.lines(kit.read(kit.path(ROOT, "lib", "std", "README.md"))) {
+        if str.starts_with(line, "## ") {
+            module = line[3..<line.count];
+            source = lines_of(module);
+        }
+        if module.count == 0 || !str.starts_with(line, "| `") { continue; }
+        cells := str.split(line, " | ");
+        named := quoted(cells[1]);
+        for name in quoted(cells[0]) {
+            if !add_declarations(*now, module, name, source, named) { problem(fmt.sprint("lib/std/README.md names %.%, which the source does not have", module, name)); }
+        }
+    }
+    path := kit.path(ROOT, "tests", "std", "names.txt");
+    if write { os.write_file(path, fmt.sprint("%\n", str.join(now, "\n"))); }
+    file := kit.lines(kit.read(path));
+    for x in file { if !has(now, x) { problem(fmt.sprint("gone or changed: %", x)); } }
+    for x in now { if !has(file, x) { problem(fmt.sprint("not in tests/std/names.txt: %", x)); } }
+    if problems > 0 {
+        print("check_names: % problems\n", problems);
+        return 1;
+    }
+    print("check_names: % declarations, all as in tests/std/names.txt\n", now.count);
+    return 0;
+}
+
+problem :: (text: string) {
+    print("check_names: %\n", text);
+    problems += 1;
+}
+
+// The lines of the files of a module, without what is after #private.
+lines_of :: (module: string) -> [..]string {
+    folder := kit.path(ROOT, "lib", "std", module);
+    if str.equal(module, "Runtime") { folder = kit.path(ROOT, "lib", "runtime"); }
+    all: [..]string;
+    for f in kit.files_under(folder, ".joy") {
+        for line in kit.lines(kit.read(f)) {
+            if str.starts_with(line, "#private") { break; }
+            array_add(*all, line);
+        }
+    }
+    return all;
+}
+
+// The texts between backquotes.
+quoted :: (text: string) -> [..]string {
+    out: [..]string;
+    for part, i in str.split(text, "`") {
+        if i % 2 == 1 { array_add(*out, part); }
+    }
+    return out;
+}
+
+// Adds each declaration of a name once: the files of different systems have the same one.
+// False if there is none.
+add_declarations :: (now: *[..]string, module: string, name: string, source: []string, named: []string) -> bool {
+    found := false;
+    start := fmt.sprint("% ::", name);
+    variable := fmt.sprint("%:", name);
+    for line, i in source {
+        if !str.starts_with(line, start) && !str.starts_with(line, variable) { continue; }
+        text := fmt.sprint("%.%", module, declaration(source, i, named));
+        if !has(now.*, text) { array_add(now, text); }
+        found = true;
+    }
+    return found;
+}
+
+// The declaration at line i on one line: a type with its members, another one up to its body.
+declaration :: (source: []string, i: s64, named: []string) -> string {
+    head := without_note(source[i]);
+    if !is_type(head) { return header(source, i); }
+    if str.ends_with(head, "}") || str.ends_with(head, ";") { return head; }
+    b: str.Builder;
+    str.append(*b, head);
+    every := str.contains(head, ":: enum");
+    k := i + 1;
+    while !str.equal(source[k], "}") && !str.equal(source[k], "};") {
+        member := without_note(source[k]);
+        if member.count > 0 && (every || is_named(member, named)) { fmt.bprint(*b, " %", member); }
+        k += 1;
+    }
+    str.append(*b, " }");
+    return str.to_string(*b);
+}
+
+is_type :: (head: string) -> bool {
+    for word in str.split("struct,enum,union", ",") {
+        at := str.find(head, ":: ");
+        if at >= 0 && str.starts_with(head[at + 3..<head.count], word) { return true; }
+    }
+    return false;
+}
+
+// Is one of the members of a line, such as "x, y: f64;", among the names?
+is_named :: (member: string, named: []string) -> bool {
+    colon := str.find_byte(member, #char ":");
+    if colon < 0 { return false; }
+    for m in str.split(member[0..<colon], ",") {
+        for n in named { if str.equal(str.trim(m), n) { return true; } }
+    }
+    return false;
+}
+
+// A declaration from line i up to its body, a mark such as #inline, or its end.
+header :: (source: []string, i: s64) -> string {
+    b: str.Builder;
+    depth := 0;
+    k := i;
+    while true {
+        line := without_note(source[k]);
+        if k > i { str.append(*b, " "); }
+        for c, at in line {
+            if c == #char "(" { depth += 1; }
+            if c == #char ")" { depth -= 1; }
+            before := line[0..<at];
+            end := c == #char "{" || c == #char ";" || c == #char "#" && !str.ends_with(before, ":: ") && !str.ends_with(before, "-> ");
+            if depth == 0 && end {
+                str.append(*b, str.trim(before));
+                return str.to_string(*b);
+            }
+        }
+        str.append(*b, line);
+        k += 1;
+    }
+    return "";
+}
+
+// A line without its comment and the spaces around it.
+without_note :: (line: string) -> string {
+    at := str.find(line, "//");
+    if at < 0 { return str.trim(line); }
+    return str.trim(line[0..<at]);
+}
+
+has :: (lines: []string, x: string) -> bool {
+    for line in lines { if str.equal(line, x) { return true; } }
+    return false;
+}

@@ -756,5 +756,5 @@ Available to every program without an import.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
-| `Maybe` | A value that may be missing, with value and ok. | `m: Maybe(s64);` |
+| `Maybe` | A value that may be missing, with `value` and `ok`. | `m: Maybe(s64);` |
 | `some` | Makes a Maybe that has a value. | `some(1)` |

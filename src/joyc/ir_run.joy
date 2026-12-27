@@ -107,7 +107,7 @@ ir_interp_init :: () {
         arena_init(*ir_rarg_arena);
         ir_rargs = cast(*u32) ir_rarg_arena.base;
         arena_init_low(*ir_istack, IR_STACK_MAX);
-        if target_ptr == 4 { ir_fn_first = LOW_END; }
+        if target_ptr == 4 { ir_fn_first = ir_window_ptr(LOW_END); }
         ir_top = 0;
         arena_init(*ir_frame_arena);
         arena_commit(*ir_frame_arena, (IR_MAX_DEPTH + 2) * 8);
@@ -240,7 +240,8 @@ ir_lower_proc :: () {
 }
 
 // Lowers instruction i; frame is the size of the frame objects so far.
-// Returns it after an ALLOC.
+// Returns it after an ALLOC. For a target with 4-byte pointers the slot of a pointer
+// has its address in low_window, and that of an integer only the 4 bytes.
 ir_lower_ins :: (i: u32, frame: s64) -> s64 {
     w := cast(*Work) context.user_data;
     x := *w.ir_ins[i];
@@ -267,6 +268,8 @@ ir_lower_ins :: (i: u32, frame: s64) -> s64 {
         ir_put_const_code(i, .I8, 1);
     } else if op == .CALL || op == .CALLI {
         ir_lower_call(i);
+    } else if op == .CONST && ir_mem_ty(x.ty) != x.ty {
+        ir_put_const_code(i, .PTR, ir_window_ptr(cast(u64) x.a));
     } else if op == .STORE {
         ir_put_code(.STORE, w.ir_ins[x.b].ty, 0, 0, x.a, x.b);
     } else if op == .COPY {
@@ -282,10 +285,13 @@ ir_lower_ins :: (i: u32, frame: s64) -> s64 {
     } else {
         aux: u16 = 0;
         if (ir_uses(op) & 1) != 0 { aux = cast(u16) ir_mem_ty(w.ir_ins[x.a].ty); }
-        ir_put_code(op, x.ty, aux, i, x.a, x.b);
+        t := x.ty;
+        if op == .BITS && t == .I64 && aux == cast(u16) IrTy.I32 { t = .I32; }     // of a 4-byte pointer
+        ir_put_code(op, t, aux, i, x.a, x.b);
         // The position goes in a word of its own, which ir_exec steps over.
         if op >= .ADDO { ir_put_code(.NOP, .NONE, 0, 0, x.c, 0); }
     }
+    if op > .FUNC && ir_mem_ty(x.ty) != x.ty { ir_put_code(.WINDOW, .NONE, 0, i, i, 0); }
     return frame;
 }
 
@@ -355,6 +361,12 @@ ir_peek :: (addr: u64, t: IrTy) -> u64 {
     if t == .I16 { return cast(u64) (cast(*u16) p).*; }
     if t == .I32 || t == .F32 { return cast(u64) (cast(*u32) p).*; }
     return (cast(*u64) p).*;
+}
+
+// The address that a pointer of compile-time code at addr stands for.
+ir_peek_ptr :: (addr: u64) -> u64 {
+    if target_ptr == 4 { return ir_window_ptr(ir_peek(addr, .I32)); }
+    return ir_peek(addr, .PTR);
 }
 
 // Writes the low bytes of v, as many as type t has, to memory at
@@ -733,10 +745,8 @@ ir_exec_rest :: (c: *IrCode, slots: *u64, pc: s64) {
         slots[c.d] = ir_trunc_bits(slots[c.a], c.ty);
     } else if op == .COPY {
         ir_fault_pc = pc;
-        if ir_ct_mode {
-            ir_ct_access(slots[c.b], cast(s64) c.d, false);
-            ir_ct_access(slots[c.a], cast(s64) c.d, true);
-        }
+        if ir_ct_mode { ir_ct_access(slots[c.b], cast(s64) c.d, false); }
+        if ir_ct_mode { ir_ct_access(slots[c.a], cast(s64) c.d, true); }
         ir_copy_bytes(slots[c.a], slots[c.b], cast(s64) c.d);
     } else if op == .ZERO {
         ir_fault_pc = pc;
@@ -760,6 +770,8 @@ ir_exec_rest :: (c: *IrCode, slots: *u64, pc: s64) {
         slots[c.d] = ins_run_high(slots[c.a], slots[c.b]);
     } else if op == .FAIL {
         ir_bounds_fail(slots[c.a]);
+    } else if op == .WINDOW {
+        slots[c.d] = ir_window_ptr(slots[c.a]);
     } else {
         ir_rt_error("unknown instruction");
     }
