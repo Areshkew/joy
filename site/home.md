@@ -40,13 +40,13 @@ The largest square is 81.
 
 | What | Joy |
 |---|---:|
-| Time to build a program of 100,000 lines | 0.08 s |
-| Memory that this build uses | 62 MB |
+| Time to build a program of 100,000 lines | 0.07 s |
+| Memory that this build uses | 64 MB |
 | Time to build a program of a million lines | 0.4 s |
-| Size of the compiler with its library | 2.2 MB |
+| Size of the compiler with its library | 2.4 MB |
 | Size of a hello world program on Windows, without debug data | 13.5 KB |
 
-Measured on one PC on 24 and 25 December 2026, the million lines with Linux and the rest with Windows. The [comparison](comparison.md) has the same numbers for other compilers, and says how they were measured.
+Measured on one PC on 26 December 2026, the million lines with Linux and the rest with Windows. The [comparison](comparison.md) has the same numbers for other compilers, and says how they were measured.
 
 ## Where it runs
 
@@ -64,8 +64,9 @@ There is no release yet, and the language may still change.
 
 ## News
 
+- **26 December 2026**: `std/soa` has lists that keep each member of a struct in [an array of its own](../docs/fast-programs.md), for loops that need only a few of the members.
 - **26 December 2026**: `joy lsp` helps [your editor](../editors/vscode/README.md): errors while you type, go to definition, completion, and more. `joy fmt` lays out source files.
-- **26 December 2026**: the web server of the [library](../lib/std/README.md) shares a few threads between all connections, and `std/net` can wait for thousands of sockets at once.
+- **26 December 2026**: the web server of the [library](../lib/std/README.md) shares a few threads between all connections, and `std/net` can wait for thousands of sockets at once. The server answers 640,000 requests in a second on 4 cores, before 390,000.
 - **26 December 2026**: `#parallel for` runs the passes of a loop [on all processors](../docs/fast-programs.md). On 8 cores, a picture of the Mandelbrot set takes a thirteenth of the time.
 - **26 December 2026**: `joy build --optimize` uses the vector instructions of the processor for loops over arrays. Ten test programs need 1.09 times the time of C, before 1.21. A new guide tells [how to make a program fast](../docs/fast-programs.md).
 - **26 December 2026**: Joy has [vectors](../docs/fast-programs.md) as a type, and procedures can be written in [assembly](../docs/assembly.md).
