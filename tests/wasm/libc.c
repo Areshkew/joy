@@ -75,7 +75,9 @@ int fflush(void *file) { (void)file; return 0; }
 typedef struct { void *call; unsigned label; struct { void *place; int value; } thrown; } Jump;
 void __wasm_setjmp(Jump *j, unsigned label, void *call) { j->call = call; j->label = label; }
 unsigned __wasm_setjmp_test(Jump *j, void *call) { return j->call == call ? j->label : 0; }
+#if __clang_major__ >= 22      /* before, clang puts it in each object file itself */
 __asm__(".globl __c_longjmp\n.tagtype __c_longjmp i32\n__c_longjmp:\n");
+#endif
 _Noreturn void __wasm_longjmp(Jump *j, int value) {
     j->thrown.place = j;
     j->thrown.value = value ? value : 1;
