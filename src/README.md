@@ -8,7 +8,6 @@ Joy builds itself from a small program in assembly, so no other compiler is need
 | `boot0/` | Joy-0 | The support library of `joy1`: files, memory, tables, the system | step B of the chain |
 | `joy1/` | Joy-0 | `joy1`, a compiler for a larger part of Joy, enough for `joyc` | step C of the chain; its parser is the reference for `tests/joyc/compare_trees.joy` |
 | `joyc/` | Joy | The compiler: `joyc build`, `run`, `check`, `test`, `fmt`, `lsp` and the rest | everyone |
-| `proto/` | Joy | An early prototype of the IR and its interpreter, from which `joyc/ir/ir.joy` grew | only as input files for `tests/joyc/compare_trees.joy` |
 
 ## The chain
 
