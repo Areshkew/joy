@@ -51,6 +51,7 @@ SystemIdentity :: struct {
 
 PIECE_ROOM :: 16640;        // more than a piece of 16,384 bytes takes with what is around it
 
+// Windows: connects c to name and port with SChannel and checks the server certificate.
 system_connect :: (c: *Connection, name: string, port: u16, timeout_ms: s64, roots: []string) -> Error {
     s := *c.system;
     if !open_credentials() { return .NOT_SUPPORTED; }
@@ -67,6 +68,7 @@ system_connect :: (c: *Connection, name: string, port: u16, timeout_ms: s64, roo
     return problem;
 }
 
+// Windows: loads certificates and key of identity i into a store and SChannel.
 system_identity :: (i: *Identity, certificates: []string, key: Pem) -> Error {
     x := *i.system;
     x.store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, null);
@@ -108,6 +110,7 @@ system_identity :: (i: *Identity, certificates: []string, key: Pem) -> Error {
     return .NONE;
 }
 
+// Windows: frees the credentials, certificates, store and key of identity i.
 system_free_identity :: (i: *Identity) {
     x := *i.system;
     if x.has_credential { FreeCredentialsHandle(*x.credential); }
@@ -116,23 +119,27 @@ system_free_identity :: (i: *Identity) {
     if x.key != 0 { NCryptDeleteKey(x.key, NCRYPT_SILENT_FLAG); }
 }
 
+// Windows: marks c as waiting for the first bytes of the handshake.
 system_start :: (c: *Connection) -> Error {
     c.system.hungry = true;
     return .NONE;
 }
 
+// Windows: goes on with the SChannel handshake of c and reads the stream sizes.
 system_shake :: (c: *Connection) -> Error {
     error := shake(c, true);
     if error != .NONE { return error; }
     return read_sizes(*c.system);
 }
 
+// Windows: lends room to c as raw buffer space, or gives it back.
 system_lend :: (c: *Connection, room: *u8) -> *u8 {
     if c.system.raw != null { return room; }
     c.system.raw = room;
     return null;
 }
 
+// Windows: takes the raw buffer of c when no unread bytes remain, else null.
 system_take :: (c: *Connection) -> *u8 {
     s := *c.system;
     if s.start != s.end || s.plain.count > 0 { return null; }
@@ -143,6 +150,7 @@ system_take :: (c: *Connection) -> *u8 {
     return room;
 }
 
+// Windows: decrypts bytes from c into buffer and gives how many.
 system_receive :: (c: *Connection, buffer: []u8) -> s64, Error {
     s := *c.system;
     while !has_something(s) {
@@ -157,6 +165,7 @@ system_receive :: (c: *Connection, buffer: []u8) -> s64, Error {
     return n, .NONE;
 }
 
+// Windows: encrypts all of data with SChannel and sends it on c.
 system_send :: (c: *Connection, data: string) -> Error {
     s := *c.system;
     thread.lock(*s.sending);
@@ -174,6 +183,7 @@ system_send :: (c: *Connection, data: string) -> Error {
     return .NONE;
 }
 
+// Windows: encrypts pieces of data with SChannel into place.
 system_encrypt :: (c: *Connection, data: string, place: string) -> s64, s64, Error {
     s := *c.system;
     at := 0;
@@ -197,6 +207,7 @@ system_encrypt :: (c: *Connection, data: string, place: string) -> s64, s64, Err
     return at, used, .NONE;
 }
 
+// Windows: waits up to ms until c has decrypted bytes, an end or an error.
 system_wait :: (c: *Connection, ms: s64) -> bool {
     s := *c.system;
     handles: [1]s64;
@@ -213,6 +224,7 @@ system_wait :: (c: *Connection, ms: s64) -> bool {
     return true;
 }
 
+// Windows: sends the SChannel shutdown message on c and ends sending on its socket.
 system_end_send :: (c: *Connection) -> Error {
     s := *c.system;
     if !s.shaken { return .OTHER; }
@@ -240,8 +252,10 @@ system_end_send :: (c: *Connection) -> Error {
     return net_error(error);
 }
 
+// Windows: throws away what still comes from the other end of c until it ends.
 system_finish :: (c: *Connection) -> Error { return receive_rest(c); }
 
+// Windows: deletes the SChannel context of c, closes its socket and frees its raw buffer.
 system_close :: (c: *Connection) {
     s := *c.system;
     if s.context_open { DeleteSecurityContext(*s.context_); }
@@ -381,12 +395,14 @@ credentials_lock: thread.Mutex;
 
 PackageName :: struct { text: [64]u16; }
 
+// Gives the wide name of the SChannel security package.
 package_name :: () -> PackageName {
     p: PackageName;
     for c, k in "Microsoft Unified Security Protocol Provider" { p.text[k] = cast(u16) c; }
     return p;
 }
 
+// Opens the shared SChannel credentials for clients once; false when that fails.
 open_credentials :: () -> bool {
     if atomic.load(*credentials_state) == 1 { return true; }
     thread.lock(*credentials_lock);
@@ -499,6 +515,7 @@ shake :: (c: *Connection, first: bool) -> Error {
     return .OTHER;
 }
 
+// Allocates the raw buffer of s when it has none.
 need_room :: (s: *SystemConnection) {
     if s.raw == null { s.raw = str.allocate(runtime_context.allocator, ROOM_BYTES); }
 }
@@ -555,8 +572,10 @@ decrypt_next :: (c: *Connection) -> bool {
     return true;
 }
 
+// Says whether s has decrypted bytes, has ended, or has an error.
 has_something :: (s: *SystemConnection) -> bool { return s.plain.count > 0 || s.ended || s.failed != .NONE; }
 
+// Copies n bytes from from to to.
 copy_bytes :: (to: *u8, from: *u8, n: s64) {
     k := 0;
     while k + 8 <= n {
@@ -905,6 +924,7 @@ check_certificate :: (c: *Connection, name: string, roots: []string) -> Error {
     return error;
 }
 
+// Checks the chain, purpose, validity and name of certificate with engine for server c.
 check_chain :: (c: *Connection, name: string, certificate: *CertificateContext, engine: *u8) -> Error {
     if !has_name(certificate.info, name) { return .WRONG_NAME; }
     // At least SHA-256, and keys of 2048 bits for RSA or 256 for ECDSA (szOID_CERT_STRONG_SIGN_OS_1).
