@@ -101,7 +101,7 @@ bits_plain :: (x: u64) -> u64 {
     n: u64 = 0;
     rest := x;
     while rest != 0 {
-        rest = rest & (rest - 1);
+        rest &= rest - 1;
         n += 1;
     }
     return n;
