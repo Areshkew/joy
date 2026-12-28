@@ -10,6 +10,8 @@ This page lists what a program can use: the names in the tables, and the members
 
 `Maybe` and `some` are in the runtime and need no import. The `windows`, `linux`, `macos` and `wasi` modules hold internal bindings and are not listed here. The names below are the same on Windows, Linux, macOS and WASI, unless the table says otherwise. A file named `*_windows.joy`, `*_linux.joy`, `*_macos.joy` or `*_wasi.joy` has the part for that system. Examples assume the variables they use exist, as shown by the call itself.
 
+A procedure that can fail gives an error, or a bool after its value. A call must use that result: a call alone as a statement does not compile (E0623). Where a failure does not matter, write `_ = net.send(s, text);`.
+
 A procedure that gives new memory has `allocator` as its last parameter. Without it the memory comes from `context.allocator` and is yours to free: `free(text.data)` for a string, `free(cast(*u8) list.data)` for another slice. What is inside a result is new too, such as each name of `os.list_directory` or the `output` of `os.run_process`. But the parts that `str.split` gives lie in its text.
 
 With `context.temp_allocator` the memory goes at the next `reset_temp()`. To use it for every call in a block, also for those without the parameter, such as `fmt.sprint`, write this:
@@ -397,7 +399,7 @@ while true {
 
 Operating system calls for files, directories, paths, arguments, environment, processes and exit.
 
-A procedure that changes something gives a bool that says whether it worked. A call of `write_file`, `append_file`, `rename`, `copy_file` or `copy_tree` must use it, because without it a full disk loses data unseen.
+A procedure that changes something gives a bool that says whether it worked. A call of `write_file`, `append_file`, `rename`, `copy_file` or `copy_tree` must use it, because without it a full disk loses data unseen. Those that make or remove files and folders, such as `remove_file`, can be called alone.
 
 On WASI a program reaches files only through the folders that the host opened for it. A relative path starts at the folder `.`. An absolute path starts at the folder with the longest name that fits. In a browser there are no folders.
 

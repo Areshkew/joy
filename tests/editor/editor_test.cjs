@@ -306,7 +306,7 @@ async function calls() {
     check('a condition', await call(d, 'if ('), 'null');
     check('a declaration of more lines', await call(d, 'pick(a, "b", '), 'pick :: (first: []s64, text: string = "é,(b", <use: (s64, string) -> s64>) -> s64');
     check('any number of arguments', await call(d, 'print("%, %", 1, 2, '), 'print :: (format: string, <args: ..Any>)');
-    check('a procedure of a module', await call(d, 'map.get('), 'get :: (<m: *Map($K, $V)>, key: K) -> V, bool');
+    check('a procedure of a module', await call(d, 'map.get('), 'get :: (<m: *Map($K, $V)>, key: K) -> V, bool #must_use');
     check('a type', await call(d, 'p: Pair(s64, '), 'Pair :: struct (A: Type, <B: Type>)');
     check('a value that is a procedure', await call(d, 'h.run(null, '), 'run: (*u8, <s64>) -> s64');
     d.change('/* here */', 'add(/* here */');
