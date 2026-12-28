@@ -11,6 +11,7 @@ ps_tokens: *Token;
 ps_i: s64;
 ps_no_literal: bool;
 
+// Makes a syntax node of kind kind at position pos.
 new_node :: (kind: s64, pos: s64) -> *Node {
     n := cast(*Node) mem_alloc(size_of(Node));
     n.kind = kind;
@@ -18,10 +19,12 @@ new_node :: (kind: s64, pos: s64) -> *Node {
     return n;
 }
 
+// Gives the current token.
 ps_tok :: () -> *Token {
     return *ps_tokens[ps_i];
 }
 
+// Gives the token k places after the current one, or EOF.
 tok_at :: (k: s64) -> *Token {
     i := ps_i;
     while k > 0 && ps_tokens[i].kind != TK_EOF {
@@ -31,27 +34,32 @@ tok_at :: (k: s64) -> *Token {
     return *ps_tokens[i];
 }
 
+// Returns the current token and moves past it, unless it is EOF.
 advance :: () -> *Token {
     t := *ps_tokens[ps_i];
     if t.kind != TK_EOF { ps_i = ps_i + 1; }
     return t;
 }
 
+// Says whether the current token is the PUNCT value v.
 at_punct :: (v: s64) -> bool {
     t := ps_tok();
     return t.kind == TK_PUNCT && t.val == v;
 }
 
+// Says whether the current token is keyword kw.
 at_keyword :: (kw: s64) -> bool {
     t := ps_tok();
     return t.kind == TK_KEYWORD && t.val == kw;
 }
 
+// Says whether the current token is directive d.
 at_directive :: (d: s64) -> bool {
     t := ps_tok();
     return t.kind == TK_DIRECTIVE && t.val == d;
 }
 
+// Says whether token t is the PUNCT value v.
 is_punct_token :: (t: *Token, v: s64) -> bool {
     return t.kind == TK_PUNCT && t.val == v;
 }
@@ -86,6 +94,7 @@ fail_expected :: (what: *u8) {
     err_found(t);
 }
 
+// Expects and consumes the PUNCT token v.
 expect_punct :: (v: s64) -> *Token {
     t := ps_tok();
     if !is_punct_token(t, v) {
@@ -98,11 +107,13 @@ expect_punct :: (v: s64) -> *Token {
     return advance();
 }
 
+// Expects and consumes a token of kind kind with description what.
 expect_kind :: (kind: s64, what: *u8) -> *Token {
     if ps_tok().kind != kind { fail_expected(what); }
     return advance();
 }
 
+// Expects and consumes a name token and gives its Name.
 expect_name :: (what: *u8) -> *Name {
     return cast(*Name) expect_kind(TK_NAME, what).val;
 }
@@ -133,6 +144,7 @@ parse_file :: (tokens: *Token, m: *Module, file: *SrcFile) {
     }
 }
 
+// Parses one top-level declaration or #load line.
 parse_top_level :: () -> *Node {
     if at_directive(DIR_LOAD) {
         t := advance();
@@ -174,6 +186,7 @@ parse_top_level :: () -> *Node {
     return null;
 }
 
+// Parses the right side after '::' of a top-level declaration.
 parse_top_value :: (name: *Name, pos: s64) -> *Node {
     if at_punct(#char "(") && starts_procedure() {
         return parse_procedure(name, pos);
@@ -213,6 +226,7 @@ starts_procedure :: () -> bool {
     return tok_at(1).kind == TK_NAME && is_punct_token(tok_at(2), #char ":");
 }
 
+// Parses a procedure declaration with name name at pos.
 parse_procedure :: (name: *Name, pos: s64) -> *Node {
     proc := new_node(D_PROC, pos);
     proc.name = name;
@@ -259,6 +273,7 @@ parse_procedure :: (name: *Name, pos: s64) -> *Node {
     return proc;
 }
 
+// Parses a struct declaration with name name at pos.
 parse_struct :: (name: *Name, pos: s64) -> *Node {
     advance();
     n := new_node(D_STRUCT, pos);
@@ -365,6 +380,7 @@ parse_type :: () -> *Node {
 
 // --- Statements ---
 
+// Parses a '{ ... }' block and its statements.
 parse_block :: () -> *Node {
     open := expect_punct(#char "{");
     b := new_node(S_BLOCK, open.pos);
@@ -386,6 +402,69 @@ parse_head :: () -> *Node {
     return e;
 }
 
+// Parses the statement that keyword token t starts; gives null for other keywords.
+parse_keyword_statement :: (t: *Token) -> *Node {
+    kw := t.val;
+    if kw == KW_IF { return parse_if(); }
+    if kw == KW_WHILE {
+        advance();
+        n := new_node(S_WHILE, t.pos);
+        n.a = parse_head();
+        n.b = parse_block();
+        return n;
+    }
+    if kw == KW_BREAK || kw == KW_CONTINUE {
+        advance();
+        expect_punct(#char ";");
+        if kw == KW_BREAK { return new_node(S_BREAK, t.pos); }
+        return new_node(S_CONTINUE, t.pos);
+    }
+    if kw == KW_RETURN {
+        advance();
+        n := new_node(S_RETURN, t.pos);
+        if !at_punct(#char ";") { n.list = parse_expression_list(); }
+        expect_punct(#char ";");
+        return n;
+    }
+    if kw == KW_DEFER {
+        advance();
+        n := new_node(S_DEFER, t.pos);
+        n.a = parse_statement();
+        return n;
+    }
+    if kw == KW_FOR { return parse_for(); }
+    if kw == KW_SWITCH { return parse_switch(); }
+    return null;
+}
+
+// Parses the rest of a multiple declaration or assignment; t starts it and e is the first target.
+parse_multi_assign :: (t: *Token, e: *Node) -> *Node {
+    // a, b := f(); or a, b = f();
+    n := new_node(S_MULTI, t.pos);
+    last: *Node;
+    n.list = append(n.list, *last, e);
+    while at_punct(#char ",") {
+        advance();
+        n.list = append(n.list, *last, parse_expression(1));
+    }
+    op := ps_tok();
+    if is_punct_token(op, P_DEFINE) {
+        v := n.list;
+        while v != null {
+            if v.kind != N_NAME { fail(v.pos, "only names can be declared with ':='"); }
+            v = v.next;
+        }
+    } else if !is_punct_token(op, #char "=") {
+        fail_expected("':=' or '='");
+    }
+    advance();
+    n.op = op.val;
+    n.a = parse_expression(1);
+    expect_punct(#char ";");
+    return n;
+}
+
+// Parses one statement and returns its node.
 parse_statement :: () -> *Node {
     t := ps_tok();
     if t.kind == TK_NAME && is_punct_token(tok_at(1), #char ":") {
@@ -411,64 +490,12 @@ parse_statement :: () -> *Node {
         return n;
     }
     if t.kind == TK_KEYWORD {
-        kw := t.val;
-        if kw == KW_IF { return parse_if(); }
-        if kw == KW_WHILE {
-            advance();
-            n := new_node(S_WHILE, t.pos);
-            n.a = parse_head();
-            n.b = parse_block();
-            return n;
-        }
-        if kw == KW_BREAK || kw == KW_CONTINUE {
-            advance();
-            expect_punct(#char ";");
-            if kw == KW_BREAK { return new_node(S_BREAK, t.pos); }
-            return new_node(S_CONTINUE, t.pos);
-        }
-        if kw == KW_RETURN {
-            advance();
-            n := new_node(S_RETURN, t.pos);
-            if !at_punct(#char ";") { n.list = parse_expression_list(); }
-            expect_punct(#char ";");
-            return n;
-        }
-        if kw == KW_DEFER {
-            advance();
-            n := new_node(S_DEFER, t.pos);
-            n.a = parse_statement();
-            return n;
-        }
-        if kw == KW_FOR { return parse_for(); }
-        if kw == KW_SWITCH { return parse_switch(); }
+        n := parse_keyword_statement(t);
+        if n != null { return n; }
     }
     if is_punct_token(t, #char "{") { return parse_block(); }
     e := parse_expression(1);
-    if at_punct(#char ",") {
-        // a, b := f(); or a, b = f();
-        n := new_node(S_MULTI, t.pos);
-        last: *Node;
-        n.list = append(n.list, *last, e);
-        while at_punct(#char ",") {
-            advance();
-            n.list = append(n.list, *last, parse_expression(1));
-        }
-        op := ps_tok();
-        if is_punct_token(op, P_DEFINE) {
-            v := n.list;
-            while v != null {
-                if v.kind != N_NAME { fail(v.pos, "only names can be declared with ':='"); }
-                v = v.next;
-            }
-        } else if !is_punct_token(op, #char "=") {
-            fail_expected("':=' or '='");
-        }
-        advance();
-        n.op = op.val;
-        n.a = parse_expression(1);
-        expect_punct(#char ";");
-        return n;
-    }
+    if at_punct(#char ",") { return parse_multi_assign(t, e); }
     op := ps_tok();
     if op.kind == TK_PUNCT && (op.val == #char "=" || op.val == P_ADD_EQ || op.val == P_SUB_EQ
             || op.val == P_MUL_EQ || op.val == P_DIV_EQ) {
@@ -486,6 +513,7 @@ parse_statement :: () -> *Node {
     return n;
 }
 
+// Parses comma-separated expressions into a list and gives the first node.
 parse_expression_list :: () -> *Node {
     first := parse_expression(1);
     last := first;
@@ -496,6 +524,7 @@ parse_expression_list :: () -> *Node {
     return first;
 }
 
+// Parses an if statement, with any else if or else branch.
 parse_if :: () -> *Node {
     t := advance();
     n := new_node(S_IF, t.pos);
@@ -583,6 +612,7 @@ binary_level :: (t: *Token) -> s64 {
     return 0;
 }
 
+// Says whether operator value v is a comparison operator.
 is_comparison :: (v: s64) -> bool {
     return v == P_EQ || v == P_NE || v == #char "<" || v == P_LE || v == #char ">" || v == P_GE;
 }
@@ -609,6 +639,7 @@ parse_expression :: (min_level: s64) -> *Node {
     return left;
 }
 
+// Parses unary operators, casts and postfix expressions.
 parse_unary :: () -> *Node {
     t := ps_tok();
     if t.kind == TK_PUNCT && (t.val == #char "-" || t.val == #char "~" || t.val == #char "!" || t.val == #char "*") {
@@ -636,6 +667,7 @@ names_type :: (e: *Node) -> bool {
     return e.kind == N_FIELD && e.a.kind == N_NAME;
 }
 
+// Parses calls, indexes, slices, fields, dereferences and literals after e.
 parse_postfix :: (e: *Node) -> *Node {
     saved := ps_no_literal;
     while true {
@@ -714,14 +746,8 @@ parse_literal :: (type_node: *Node, pos: s64) -> *Node {
     return n;
 }
 
-parse_primary :: () -> *Node {
-    t := ps_tok();
-    if t.kind == TK_NAME {
-        advance();
-        n := new_node(N_NAME, t.pos);
-        n.name = cast(*Name) t.val;
-        return n;
-    }
+// Parses a number, string or #char literal; gives null when t starts none.
+parse_token_literal :: (t: *Token) -> *Node {
     if t.kind == TK_INT {
         advance();
         n := new_node(N_INT, t.pos);
@@ -750,6 +776,20 @@ parse_primary :: () -> *Node {
         n.ival = cast(s64) s.str[0];
         return n;
     }
+    return null;
+}
+
+// Parses a name, literal, parenthesized expression or other basic operand.
+parse_primary :: () -> *Node {
+    t := ps_tok();
+    if t.kind == TK_NAME {
+        advance();
+        n := new_node(N_NAME, t.pos);
+        n.name = cast(*Name) t.val;
+        return n;
+    }
+    literal := parse_token_literal(t);
+    if literal != null { return literal; }
     if t.kind == TK_KEYWORD {
         if t.val == KW_TRUE || t.val == KW_FALSE {
             advance();

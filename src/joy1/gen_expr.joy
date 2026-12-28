@@ -20,6 +20,7 @@ g_fails: List;          // *FailStub
 
 // --- Value slots and struct memory ---
 
+// Writes the rbp-relative address of value slot k.
 emit_slot :: (k: s64) {
     emit_rbp(g_locals + 8 * (k + 1));
 }
@@ -80,6 +81,7 @@ emit_ins_dec :: (ins: *u8, v: s64) {
 
 // --- Loads, stores and normal form ---
 
+// Says whether integer or enum type t is signed.
 type_signed :: (t: *Type) -> bool {
     return (t.kind == TY_INT || t.kind == TY_ENUM) && t.signed;
 }
@@ -137,6 +139,7 @@ e_store :: (t: *Type) {
     e_store_bytes(t.size);
 }
 
+// Stores the low s bytes of rax at address rcx.
 e_store_bytes :: (s: s64) {
     if s == 1 { emit_line("mov [rcx], al"); }
     else if s == 2 { emit_line("mov [rcx], ax"); }
@@ -300,6 +303,22 @@ gen_index_addr :: (e: *Node) {
 
 // --- Expressions ---
 
+// Writes the code that makes a slice of the whole array e.a.
+gen_to_slice :: (e: *Node) {
+    gen_expr(e.a);
+    x := agg_alloc(16);
+    emit_ins("mov ");
+    emit_agg(x, 0);
+    emit(", rax\n");
+    emit_ins("mov qword ");
+    emit_agg(x, 8);
+    emit(", ");
+    emit_dec(e.a.ty.count);
+    emit_nl();
+    emit_agg_lea("rax", x);
+}
+
+// Writes the code of expression e, leaving its value in rax.
 gen_expr :: (e: *Node) {
     k := e.kind;
     if k == N_CONST {
@@ -340,17 +359,7 @@ gen_expr :: (e: *Node) {
     } else if k == N_SLICING {
         gen_slicing(e);
     } else if k == N_TO_SLICE {
-        gen_expr(e.a);
-        x := agg_alloc(16);
-        emit_ins("mov ");
-        emit_agg(x, 0);
-        emit(", rax\n");
-        emit_ins("mov qword ");
-        emit_agg(x, 8);
-        emit(", ");
-        emit_dec(e.a.ty.count);
-        emit_nl();
-        emit_agg_lea("rax", x);
+        gen_to_slice(e);
     } else if k == N_UNARY {
         gen_unary(e);
     } else if k == N_BINARY {
@@ -364,6 +373,7 @@ gen_expr :: (e: *Node) {
     }
 }
 
+// Writes the code of unary expression e into rax.
 gen_unary :: (e: *Node) {
     op := e.op;
     if op == #char "*" {
@@ -423,10 +433,12 @@ e_to_xmm :: (size: s64) {
     }
 }
 
+// Moves a float result from xmm0 into rax as its bits.
 e_from_xmm0 :: (size: s64) {
     if size == 4 { emit_line("movd eax, xmm0"); } else { emit_line("movq rax, xmm0"); }
 }
 
+// Writes the code of binary expression e into rax.
 gen_binary :: (e: *Node) {
     op := e.op;
     if op == P_ANDAND || op == P_OROR {
@@ -743,26 +755,9 @@ arg_reg :: (j: s64, float: bool) -> *u8 {
     return "r9";
 }
 
-// A call (Windows x64 convention). The arguments are computed left to
-// right into value slots, then moved to their registers and stack slots.
-gen_call :: (e: *Node) {
-    callee := e.a;
-    pt := callee.ty;
-    direct := callee.kind == N_NAME && (callee.decl.kind == DK_PROC || callee.decl.kind == DK_FOREIGN);
-    hidden: s64 = 0;
-    if hidden_return(pt) { hidden = 1; }
-    ret := pt.ret;
-    rx: s64 = 0;
-    if hidden == 1 { rx = agg_alloc(ret.size); }
-    base := g_depth;
-    if !direct {
-        gen_expr(callee);
-        temp_push();
-    }
-    first := g_depth;
+// Computes the arguments of a call into value slots and gives their number.
+gen_call_args :: (f: *Field, arg: *Node) -> s64 {
     n: s64 = 0;
-    f := pt.fields;
-    arg := e.list;
     while arg != null {
         gen_expr(arg);
         at := f.ty;
@@ -782,9 +777,12 @@ gen_call :: (e: *Node) {
         f = f.next;
         arg = arg.next;
     }
-    if n + hidden > g_max_args { g_max_args = n + hidden; }
+    return n;
+}
+
+// Moves the n argument slots from first on to their registers and stack slots.
+gen_move_args :: (f: *Field, first: s64, n: s64, hidden: s64) {
     i: s64 = 0;
-    f = pt.fields;
     while i < n {
         j := i + hidden;
         if j >= 4 {
@@ -803,6 +801,28 @@ gen_call :: (e: *Node) {
         f = f.next;
         i = i + 1;
     }
+}
+
+// A call (Windows x64 convention). The arguments are computed left to
+// right into value slots, then moved to their registers and stack slots.
+gen_call :: (e: *Node) {
+    callee := e.a;
+    pt := callee.ty;
+    direct := callee.kind == N_NAME && (callee.decl.kind == DK_PROC || callee.decl.kind == DK_FOREIGN);
+    hidden: s64 = 0;
+    if hidden_return(pt) { hidden = 1; }
+    ret := pt.ret;
+    rx: s64 = 0;
+    if hidden == 1 { rx = agg_alloc(ret.size); }
+    base := g_depth;
+    if !direct {
+        gen_expr(callee);
+        temp_push();
+    }
+    first := g_depth;
+    n := gen_call_args(pt.fields, e.list);
+    if n + hidden > g_max_args { g_max_args = n + hidden; }
+    gen_move_args(pt.fields, first, n, hidden);
     if hidden == 1 { emit_agg_lea("rcx", rx); }
     if !direct {
         emit_ins("call qword ");
