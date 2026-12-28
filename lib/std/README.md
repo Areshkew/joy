@@ -616,7 +616,7 @@ Constants: `RUNE_ERROR`, `RUNE_MAX`.
 | `append_rune` | Adds a rune as UTF-8 to a builder. | `str.append_rune(*b, 0x41)` |
 | `append_int` | Adds an s64 in a base to a builder. | `str.append_int(*b, -5)` |
 | `append_u64` | Adds a u64 in a base to a builder. | `str.append_u64(*b, 5)` |
-| `to_string` | Gives a builder's bytes as a string. | `str.to_string(*b)` |
+| `to_string` | Gives a builder's bytes as a string, with no copy: it is right until the builder changes. `str.copy` makes one that stays. | `str.to_string(*b)` |
 | `reset` | Makes a builder empty, keeping its memory. | `str.reset(*b)` |
 | `free_builder` | Frees a builder's memory. | `str.free_builder(*b)` |
 | `to_f64` | Parses decimal text as an f64 and a bool. | `str.to_f64("1.5")` |
