@@ -80,8 +80,9 @@ Joy counted to 3
 - `print` writes each value in the place of a `%`, and `%%` as one `%`. Give it one value for each `%`: values that are left over are not written.
 - `fmt.format_float(ratio, 2)` of `std/fmt` gives a number as text with 2 decimals.
 - A variable with no value starts as zero.
-- `count += 1` is short for `count = count + 1`. There are also `-=`, `*=` and `/=`, but no others.
+- `count += 1` is short for `count = count + 1`. There are also `-=` `*=` `/=` `%=` `&=` `|=` `^=` `<<=` and `>>=`, but no `&&=` or `||=`.
 - A name has one meaning at each place. A variable cannot have the name of a parameter, of a variable around it, or of something at the top level of the file.
+- `_` is the name for a value that you do not need, as in `line, _ := f();` or `_ = f();`. It can be there any number of times, and nothing can read it.
 
 ## Structs, enums and pointers
 

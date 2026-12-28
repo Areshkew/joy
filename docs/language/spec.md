@@ -26,7 +26,7 @@ The rules of the Joy language, as numbered clauses. Each clause is one rule and 
 
 **2.2** A `/* */` comment can span lines and can nest: each `/*` needs its own `*/`. A comment that is not closed by the end of the file is a compile error. Tests: `tests/joy1/015_compound_comments.joy`, `tests/joy1/110_err_unclosed_comment.joy`
 
-**2.3** A name is a letter or `_`, followed by letters, digits or `_`. Letters are `A` to `Z` and `a` to `z`. Tests: `tests/joy0/027_any_order.joy`, `tests/joy0/036_strings.joy`
+**2.3** A name is a letter or `_`, followed by letters, digits or `_`. Letters are `A` to `Z` and `a` to `z`. `_` alone is a name with rules of its own (3.9). Tests: `tests/joy0/027_any_order.joy`, `tests/joy0/036_strings.joy`
 
 **2.4** These keywords are not names: `if` `else` `while` `break` `continue` `return` `struct` `cast` `size_of` `true` `false` `null` `enum` `switch` `case` `defer` `for` `in`. Tests: `tests/joy0/150_err_keyword_name.joy`, `tests/joy1/010_enums_switch.joy`
 
@@ -44,7 +44,7 @@ The rules of the Joy language, as numbered clauses. Each clause is one rule and 
 
 **2.11** A directive is `#` and a name, with no space between, such as `#import` or `#char`. `docs/errors/E0111.md` lists them. Any other directive is a compile error. Tests: `tests/joy0/040_foreign_name_stderr.joy`, `tests/joy0/005_char_literals.joy`, `tests/joy1/016_modules.joy`, `tests/joy0/135_err_unknown_directive.joy`
 
-**2.12** Punctuation is read as the longest match. The tokens of two or more characters are `::` `:=` `->` `==` `!=` `<=` `>=` `<<` `>>` `&&` `||` `.*` `..<` `..` `+=` `-=` `*=` `/=` and `=>` (18.5). There are no other operators with `=`: `x |= y` is `x = x | y`. Tests: `tests/joy0/016_precedence.joy`, `tests/joy0/017_pointers.joy`, `tests/joy1/014_for.joy`, `tests/joy1/015_compound_comments.joy`
+**2.12** Punctuation is read as the longest match. The tokens of two or more characters are `::` `:=` `->` `==` `!=` `<=` `>=` `<<` `>>` `&&` `||` `.*` `..<` `..` `+=` `-=` `*=` `/=` `%=` `&=` `|=` `^=` `<<=` `>>=` and `=>` (18.5). There are no other operators with `=`: `x &&= y` is not Joy. Tests: `tests/joy0/016_precedence.joy`, `tests/joy0/017_pointers.joy`, `tests/joy1/014_for.joy`, `tests/joy1/015_compound_comments.joy`, `tests/joy1/019_compound_bits.joy`, `tests/joy2/reject/lang_137_and_and_assign.joy`
 
 ## 3. Declarations and names
 
@@ -85,6 +85,8 @@ const_init  = const_expr | STRING | "null" | "true" | "false" ;
 **3.7** A program has exactly one `main`, declared as `main :: () -> s64`. Tests: `tests/joy0/114_err_two_mains.joy`, `tests/joy0/115_err_no_main.joy`, `tests/joy0/149_err_main_signature.joy`
 
 **3.8** The value that `main` returns is the exit code of the process, modulo 2^32. Tests: `tests/joy0/002_exit_code.joy`, `tests/joy0/033_exit_code_large.joy`, `tests/joy0/034_exit_code_modulo.joy`
+
+**3.9** `_` stands for a value that the program does not use. A local, a loop variable or a parameter can have this name, also when another one in the same place has it: 3.3 and 3.4 are not for `_`. `_` has no value, so to use it as one, or as a type, is an error (E0429). No named argument can go to a parameter `_` (E0535). A name that only starts with `_`, such as `_x`, is an ordinary name. Tests: `tests/joy2/lang/089_blank.joy`, `tests/joy2/reject/lang_138_blank_read.joy`, `tests/joy2/reject/lang_139_blank_change.joy`, `tests/joy2/reject/lang_140_blank_param.joy`, `tests/joy2/reject/lang_141_blank_type.joy`, `tests/joy2/reject/lang_142_blank_call.joy`, `tests/joy2/reject/lang_143_blank_named.joy`
 
 ## 4. Modules
 
@@ -236,7 +238,7 @@ statement   = NAME ":" type [ "=" expr ] ";"
             | NAME { "," NAME } ":=" call ";"
             | lvalue { "," lvalue } "=" call ";"
             | lvalue "=" expr ";"
-            | lvalue ( "+=" | "-=" | "*=" | "/=" ) expr ";"
+            | lvalue ( "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ) expr ";"
             | expr ";"
             | "if" expr block [ "else" ( block | if_stmt ) ]
             | "while" expr block
@@ -270,6 +272,8 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 **10.10** The locals of one procedure use at most 4,096 bytes, counted over all its blocks with each local aligned. Parameters and temporary values do not count. Tests: `tests/joy0/037_big_buffers.joy`, `tests/joy0/112_err_frame_too_big.joy`, `tests/joy1/017_big_temps.joy`
 
 **10.11** Calls follow the Windows x64 calling convention, with any number of arguments; in a program for Linux, that of Linux for the processor (34.4), and in one for macOS, Apple's (36.4). Tests: `tests/joy2/lang/068_unused_result.joy`, `tests/joy0/024_many_args.joy`, `tests/joy1/013_proc_pointers.joy`
+
+**10.12** `_ = e;` computes `e` and drops its value. `e` must have a type of its own, as in 7.5. It declares nothing, so it can be deferred. Tests: `tests/joy2/lang/089_blank.joy`, `tests/joy2/reject/lang_144_blank_no_type.joy`, `tests/joy2/reject/lang_145_blank_no_value.joy`
 
 ## 11. Globals, libraries and foreign procedures
 
@@ -349,7 +353,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **16.1** A procedure can return several values: `-> s64, bool` and `return v, true;`. Tests: `tests/joy1/011_multi_return.joy`
 
-**16.2** The values are received only with `a, b := f();` or `a, b = f();`, or returned with `return f();` (16.3), and the count must match. A call on its own as a statement drops them. Tests: `tests/joy1/011_multi_return.joy`, `tests/joy1/105_err_multi_count.joy`
+**16.2** The values are received only with `a, b := f();` or `a, b = f();`, or returned with `return f();` (16.3), and the count must match. A call on its own as a statement drops them. A place can be `_`, which drops that value: `a, _ := f();` or `a, _ = f();`. Tests: `tests/joy1/011_multi_return.joy`, `tests/joy1/105_err_multi_count.joy`, `tests/joy2/lang/089_blank.joy`
 
 **16.3** In a procedure with several return values, `return f();` returns all the values of the call when its return types are the procedure's return types, in the same order (E0501 otherwise). Tests: `tests/joy2/lang/037_return_call.joy`, `tests/joy2/reject/lang_041_return_call_types.joy`
 
@@ -385,7 +389,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **19.3** The loop variables are new names in the loop's block; changing them does not change the loop. `break` and `continue` work as in `while`. Tests: `tests/joy1/014_for.joy`, `tests/joy1/117_err_shadow_loop_var.joy`
 
-**19.4** `a += b` means `a = a + b` with `a` computed once; `-=`, `*=` and `/=` are alike. Tests: `tests/joy1/015_compound_comments.joy`
+**19.4** `a op= b` is `a = a op (b)`, where `op` is one of `+` `-` `*` `/` `%` `&` `|` `^` `<<` `>>`. The operands have the types that `a op b` needs, and the result has the type of `a`. The place `a` is computed once, before `b`. The value in it is read after `b` is computed. So where `b` changes `a`, `a += b` uses the new value. For a struct with an operator the value is read before `b` (28.17). Tests: `tests/joy1/015_compound_comments.joy`, `tests/joy1/019_compound_bits.joy`, `tests/joy1/129_err_compound_float_bits.joy`, `tests/joy2/lang/088_compound_assignment.joy`, `tests/joy2/reject/lang_131_and_assign_float.joy`, `tests/joy2/reject/lang_135_shift_assign_count.joy`, `tests/joy2/reject/lang_136_or_assign_type.joy`
 
 ## 20. The implicit context
 
@@ -565,7 +569,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **28.11** `#caller_location` as the whole default value of a parameter of the runtime's type `SourceLocation :: struct { file: string; line: s64; column: s64; }` is the place of the call that leaves the parameter out. That place is the file as `joyc` names it, and the line and column of the call, also in `#run`. It is an error anywhere else, and for a parameter of another type (E0545). The runtime's `assert` takes `loc: SourceLocation = #caller_location` as its third parameter and gives the handler its file and line. Tests: `tests/joy2/lang/006_caller_location.joy`, `tests/joy2/reject/lang_013_location_type.joy`, `tests/joy2/reject/lang_014_location_place.joy`
 
-**28.12** `#must_use` after the return types of a procedure means a call of it may not stand alone as a statement, which would drop its result (E0623); it may be kept, passed or returned. A procedure that returns nothing cannot be `#must_use` (E0206). `#must_use`, `#c_abi` and notes may come in any order. Tests: `tests/joy2/lang/007_must_use.joy`, `tests/joy2/reject/lang_001_must_use.joy`, `tests/joy2/reject/lang_002_must_use_no_result.joy`
+**28.12** `#must_use` after the return types of a procedure means a call of it may not stand alone as a statement, which would drop its result (E0623); it may be kept, passed, returned, or dropped with `_ = f();` (10.12). A procedure that returns nothing cannot be `#must_use` (E0206). `#must_use`, `#c_abi` and notes may come in any order. Tests: `tests/joy2/lang/007_must_use.joy`, `tests/joy2/reject/lang_001_must_use.joy`, `tests/joy2/reject/lang_002_must_use_no_result.joy`, `tests/joy2/lang/089_blank.joy`
 
 **28.13** A procedure may have notes after its signature, each `@` and a name, any number, before `where`, `#foreign` or its body. Tests: `tests/joy2/lang/008_notes.joy`, `tests/joy2/lang/007_must_use.joy`
 
@@ -575,7 +579,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **28.16** `+` `-` `*` `/` `==` or `<` with a struct as an operand calls an operator. It is one of the module that declares the left operand's struct; when none of those takes the operands, it is one of the module of the right operand's struct. The operators need no import, but one after `#private` is for its file only (E0427). The operators of a module are overloads: the operands choose one as arguments do (28.9, 28.10), and a constant operand takes the type of the parameter. A struct without the operator is E0516, and operands that no operator takes are E0543. `u == .NAME` for an enum union `u` always compares its tag. Tests: `tests/joy2/lang/054_operators.joy`, `tests/joy2/lang/055_operators_poly.joy`, `tests/joy2/lang/056_operators_module.joy`, `tests/joy2/reject/lang_054_operator_private.joy`, `tests/joy2/reject/lang_055_operator_operands.joy`, `tests/joy2/reject/lang_056_operator_missing.joy`
 
-**28.17** The other comparisons follow from these two: `a != b` is `!(a == b)`, `a > b` is `b < a`, `a <= b` is `!(b < a)` and `a >= b` is `!(a < b)`. The operands are still computed left to right. `a += b` is `a = a + b`, but the place of `a` is computed once; the operator must give the type of `a` (E0501). `-=`, `*=` and `/=` work the same way. Tests: `tests/joy2/lang/054_operators.joy`, `tests/joy2/reject/lang_059_operator_assign_type.joy`
+**28.17** The other comparisons follow from these two: `a != b` is `!(a == b)`, `a > b` is `b < a`, `a <= b` is `!(b < a)` and `a >= b` is `!(a < b)`. The operands are still computed left to right. `a += b` is `a = a + b`, but the place of `a` is computed once; the operator must give the type of `a` (E0501). `-=`, `*=` and `/=` work the same way. `%=` `&=` `|=` `^=` `<<=` and `>>=` are not for structs (E0608). Tests: `tests/joy2/lang/054_operators.joy`, `tests/joy2/reject/lang_059_operator_assign_type.joy`, `tests/joy2/reject/lang_133_or_assign_struct.joy`
 
 **28.18** `operator [] :: (m: *M, i: I) -> *T { ... }` gives a struct `M` an index: `m[i]` is `operator [](*m, i).*`. So one operator serves to read an element, to assign to it and to take its address. The first parameter must be a pointer to a struct of the module, and the result must be a pointer (E0558). The struct in `m[i]` must be a place (E0518). The index may have any type. A pointer `p` to a struct is still indexed as a pointer: `p[i]` is the struct at place `i`. Tests: `tests/joy2/lang/054_operators.joy`, `tests/joy2/lang/055_operators_poly.joy`, `tests/joy2/reject/lang_051_operator_index_value.joy`, `tests/joy2/reject/lang_052_operator_index_result.joy`, `tests/joy2/reject/lang_058_operator_index_place.joy`
 
@@ -597,7 +601,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **29.5** `Name :: union { members }` declares an untagged union: a struct whose members are all at offset 0, of the size of the largest member rounded up to the largest alignment. Reading a member reads the bytes of the union as that member's type. A member of a union has no default value (E0425), and a literal of a union gives at most one member (E0547). A union may be a using member. Tests: `tests/joy2/lang/012_union.joy`, `tests/joy2/reject/data_003_union_default.joy`, `tests/joy2/reject/data_009_union_literal.joy`
 
-**29.6** `Name :: enum_flags [type] { values }` declares an enum whose value with no `::` is the previous value times 2, or 1 for the first value and after a value 0 (E0701 or E0706 past the base type). `|`, `&` and `^` take two values of the same enum_flags and give one of that type, and `~` takes one; with `.NAME` on both sides they take the expected type. On a plain enum they are errors (E0516). Two constant values give a constant, and so does `~` on a constant value, in the bytes of the base type; so a constant declaration, a global or a member default may be `.A | .B` or `~F.A`. Tests: `tests/joy2/lang/013_enum_flags.joy`, `tests/joy2/lang/032_flags_not_const.joy`, `tests/joy2/reject/data_010_flags_or_plain_enum.joy`
+**29.6** `Name :: enum_flags [type] { values }` declares an enum whose value with no `::` is the previous value times 2, or 1 for the first value and after a value 0 (E0701 or E0706 past the base type). `|`, `&` and `^` take two values of the same enum_flags and give one of that type, and `~` takes one; with `.NAME` on both sides they take the expected type. `|=` `&=` and `^=` work on it too. On a plain enum they are errors (E0516). Two constant values give a constant, and so does `~` on a constant value, in the bytes of the base type; so a constant declaration, a global or a member default may be `.A | .B` or `~F.A`. Tests: `tests/joy2/lang/013_enum_flags.joy`, `tests/joy2/lang/032_flags_not_const.joy`, `tests/joy2/reject/data_010_flags_or_plain_enum.joy`, `tests/joy2/lang/088_compound_assignment.joy`, `tests/joy2/reject/lang_132_shift_assign_flags.joy`
 
 **29.7** `[..]T` is a resizable array of `T`: 40 bytes with the members `data: *T`, `count: s64`, `allocated: s64` and `allocator: Allocator`, in that order (E0513 for another name). It is indexed with a bounds check on `count`, sliced and looped over like a slice, and it is a `[]T` where one is expected (the slice of its `count` items; E0501 for another element type). It starts empty, with no memory. It cannot be the result of a `#run` (E0806). `T` need not be laid out yet, so a struct may hold a `[..]` of itself. Tests: `tests/joy2/lang/014_resizable.joy`, `tests/joy2/reject/data_011_resizable_member.joy`, `tests/joy2/reject/data_012_resizable_run.joy`, `tests/joy2/reject/data_014_resizable_to_slice.joy`
 
@@ -805,11 +809,11 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 
 **39.2** A vector is a value like a number: a variable, a parameter, a result, a member or an element of an array can be one, and a copy is a new value. In memory it has the layout of `[N]T`, at a multiple of 16. A read or write through a pointer takes any address, so `(cast(*V) p).*` has the 16 or 32 bytes at `p`. `v[i]` is element `i`, which can be changed when `v` is a variable, and `*v` and `*v[i]` are addresses. The index is checked like that of an array (13.7). `for` does not go over a vector (E0616). Tests: `tests/joy2/lang/073_vector_values.joy`, `tests/joy2/lang/074_vector_bounds.joy`, `tests/joy2/reject/lang_111_vector_loop.joy`
 
-**39.3** `+` `-` `*` work on two vectors of the same type, element by element, and give that type. So do `/` for floats, and `&` `|` `^` for integers. `+=` `-=` `*=` `/=` do so too. A result that does not fit an element wraps in every build: 9.1 is not for vectors. There is no `/` or `%` for vectors of integers (E0516). A number and a vector do not mix (E0501): `cast(V) x` makes a vector of the number (39.7). Tests: `tests/joy2/lang/072_vector_operators.joy`, `tests/joy2/reject/lang_105_vector_divide.joy`, `tests/joy2/reject/lang_106_vector_and_number.joy`
+**39.3** `+` `-` `*` work on two vectors of the same type, element by element, and give that type. So do `/` for floats, and `&` `|` `^` for integers. The compound assignments of these operators do so too. A result that does not fit an element wraps in every build: 9.1 is not for vectors. There is no `/` or `%` for vectors of integers (E0516). A number and a vector do not mix (E0501): `cast(V) x` makes a vector of the number (39.7). Tests: `tests/joy2/lang/072_vector_operators.joy`, `tests/joy2/reject/lang_105_vector_divide.joy`, `tests/joy2/reject/lang_106_vector_and_number.joy`, `tests/joy2/lang/088_compound_assignment.joy`, `tests/joy2/reject/lang_134_rem_assign_vector.joy`
 
 **39.4** `==` `!=` `<` `<=` `>` `>=` compare two vectors of the same type element by element. The result is not a `bool` but a vector of unsigned integers, with elements of the same size. An element of it has all bits set where the comparison is true, else it is 0. A comparison with a NaN is false, but `!=` is true. With `m := a < b`, `(x & m) | (y & ~m)` takes `x` where `a < b`, and else `y`. Tests: `tests/joy2/lang/072_vector_operators.joy`
 
-**39.5** `<<` and `>>` shift each element of a vector of integers by one count, a number of any integer type. `>>` keeps the sign of signed elements. Only the low 6 bits of the count matter. With a count that is not less than the bits of an element, `<<` gives 0, and `>>` gives 0, or -1 for a negative element. Tests: `tests/joy2/lang/072_vector_operators.joy`, `tests/joy2/reject/lang_110_vector_shift.joy`
+**39.5** `<<` and `>>` shift each element of a vector of integers by one count, a number of any integer type. `>>` keeps the sign of signed elements. Only the low 6 bits of the count matter. With a count that is not less than the bits of an element, `<<` gives 0, and `>>` gives 0, or -1 for a negative element. `<<=` and `>>=` work the same way. Tests: `tests/joy2/lang/072_vector_operators.joy`, `tests/joy2/reject/lang_110_vector_shift.joy`, `tests/joy2/lang/088_compound_assignment.joy`
 
 **39.6** Prefix `-` negates each element, and prefix `~` flips the bits of a vector of integers. `-` of the least integer is that integer again, and `-` of a float changes only its sign. Tests: `tests/joy2/lang/072_vector_operators.joy`
 
