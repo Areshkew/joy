@@ -266,7 +266,7 @@ Parameter: `MAX_DEPTH` (256), how many arrays and objects can be inside each oth
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
 | `Kind` | The kind of a JSON value: NULL, BOOL, NUMBER, STRING, ARRAY or OBJECT. | `k: json.Kind = .NULL;` |
-| `Value` | A JSON value; a zero Value is null. Its `kind` says which of the others counts: `boolean`, `number`, `text` or `items`. An object has its names in `keys` and their values in `items`. A number has its digits in `text`. | `v: json.Value;` |
+| `Value` | A JSON value; a zero Value is null. Its `kind` says which of the others counts: `boolean`, `number`, `text` or `items`. An object has its names in `keys` and their values in `items`. A number is in `number`, as the nearest f64; one that was read or is from `from_int` has its digits in `text` too. | `v: json.Value;` |
 | `parse` | Parses text into a value and a bool. | `json.parse("{\"a\":1}")` |
 | `write` | Writes a value as JSON text, with optional indent. | `json.write(v)` |
 | `append_string` | Adds text to a builder as a JSON string, for programs that write JSON themselves. | `json.append_string(*b, "x")` |

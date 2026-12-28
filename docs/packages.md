@@ -50,6 +50,30 @@ A name is 1 to 64 letters, digits, `_` and `-`. It cannot be the name of a modul
 - Downloaded packages are in the folder of `JOY_STORE`. When it is not set, that is `%LOCALAPPDATA%\joy\store` on Windows and `~/.local/share/joy/store` on Linux and macOS.
 - A package has at most 20,000 files and 256 MB, and a path in it has at most 200 bytes. The history of its repository, which Git downloads too, has no limit.
 
+## Files that a package reads while it is compiled
+
+A `#run` of a package can read the files of the package. Their names start with `packages/<name>/`, wherever the package is on the computer:
+
+```joy
+os :: #import "std/os";
+
+load :: (path: string) -> string {
+    text, ok := os.read_file(path);
+    assert(ok, path);
+    return text;
+}
+
+COLORS :: #run load("packages/image/data/colors.txt");
+```
+
+While you work on the package, it is no package but a folder of your project, and its files have other names. `#caller_location` knows the right one in both cases:
+
+```joy
+this_file :: (place: SourceLocation = #caller_location) -> string { return place.file; }
+
+COLORS :: #run load(os.join(os.dir_name(this_file()), "data/colors.txt"));
+```
+
 ## Known problems
 
 An advisory list is a Git repository with a file `advisories.txt`. Anyone can keep one: a company, a group of authors or a single person. A project names the lists that it trusts, with `advisories` lines in its `joy.pkg`. There is no list that every project uses.

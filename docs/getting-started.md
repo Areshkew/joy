@@ -384,7 +384,7 @@ On Windows this prints:
 6765 on Windows
 ```
 
-Compile-time code cannot write files, start programs, use the network or call C. So other people's code cannot change your files while you build it. `#run` can read a file with `os.read_file`, if it is in the folder of your source file or below. When a build needs more, write a program for that step and run it first with `joyc run`.
+Compile-time code cannot write files, start programs, use the network or call C. So other people's code cannot change your files while you build it. `#run` can read a file with `os.read_file`, if it is in the folder of your source file or below. A relative path starts at the folder in which you call `joyc`, not at that of the source file. When a build needs more, write a program for that step and run it first with `joyc run`.
 
 For a program that you trust, `joyc build --allow-c` lets `#run` call the C procedures that your own files declare, for example those of a library that packs pictures. A [package](packages.md) needs a right for that too.
 
