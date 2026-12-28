@@ -104,61 +104,85 @@ a64_asm_size :: (o: *AsmOp) -> s64 {
     return o.size;
 }
 
+// The sizes that the operands of an instruction have in common, 0 for none.
+A64AsmSizes :: struct {
+    ints: s64;
+    floats: s64;
+    elem: s64;
+    say: bool;          // the text has to say the type of a vector
+}
+
 // The instruction of row r with the operands in asm_ops, or A64_ASM_NO or A64_ASM_SAY when
 // they do not fit it.
 a64_asm_fits :: (r: *AsmRow) -> s64 {
     w := cast(*Work) context.user_data;
     more := w.asm_nops - r.count;
     if more < 0 || more > 1 { return A64_ASM_NO; }
-    ints := 0;
-    floats := 0;
-    elem := 0;
-    say := false;
-    // The sizes that the operands have in common.
+    sizes: A64AsmSizes;
+    if !a64_asm_common(r, *sizes) { return A64_ASM_NO; }
+    code := a64_asm_sized(r, *sizes);
+    if code < 0 { return A64_ASM_NO; }
     for k in 0..<r.count {
-        o := *w.asm_ops[k];
-        c := r.letter[k];
-        if !a64_asm_kind(c, o.kind) { return A64_ASM_NO; }
-        if o.kind != .REG && o.kind != .FREG && o.kind != .LIST { continue; }
-        if asm_one_of(c, "DNMAPROXWT") && o.elem == 0 && r.figure[k] != #char "0" { say = true; }
-        if r.figure[k] != 0 && c != #char "T" { continue; }
-        if asm_one_of(c, "dnma") {
-            if ints != 0 && ints != a64_asm_size(o) { return A64_ASM_NO; }
-            ints = a64_asm_size(o);
-        } else if asm_one_of(c, "FGHI") {
-            if floats != 0 && floats != o.size { return A64_ASM_NO; }
-            floats = o.size;
-        } else if o.elem != 0 {
-            if elem != 0 && elem != o.elem { return A64_ASM_NO; }
-            elem = o.elem;
-        }
-    }
-    if floats != 0 && floats != 4 && floats != 8 { return A64_ASM_NO; }
-    code := r.code;
-    if asm_has(r, #char "S") && ints == 8 { code = code | 0x80000000; }
-    if asm_has(r, #char "Z") && ints == 8 { code = code | 0x40000000; }
-    if asm_has(r, #char "F") && floats == 8 { code = code | 0x400000; }
-    if elem != 0 && !say {
-        if !asm_has(r, "bh.s...d"[elem - 1]) { return A64_ASM_NO; }
-        if asm_has(r, #char "E") { code = code | a64_vec_size(elem); }
-        if asm_has(r, #char "f") && elem == 8 { code = code | 0x400000; }
-        if asm_has(r, #char "G") { code = code | a64_vec_size(elem) >> 12; }
-        if asm_has(r, #char "K") { code = code | elem << 16; }
-        if asm_has(r, #char "Y") { code = code | elem << 19; }
-    }
-    for k in 0..<r.count {
-        bits := a64_asm_field(r, k, ints, elem);
-        if bits < 0 && !say { return A64_ASM_NO; }
+        bits := a64_asm_field(r, k, sizes.ints, sizes.elem);
+        if bits < 0 && !sizes.say { return A64_ASM_NO; }
         code = code | bits;
     }
     if more == 1 {
-        bits := a64_asm_last(r, *w.asm_ops[r.count], ints, elem);
+        bits := a64_asm_last(r, *w.asm_ops[r.count], sizes.ints, sizes.elem);
         if bits < 0 { return A64_ASM_NO; }
         code = code ^ bits;
     }
-    if say { return A64_ASM_SAY; }
+    if sizes.say { return A64_ASM_SAY; }
     if a64_asm_clash(r, code, more) { return A64_ASM_NO; }
     if asm_has(r, #char "N") { code = code | (code >> 5 & 31) << 16; }
+    return code;
+}
+
+// Finds the sizes that the operands in asm_ops have in common. False when an operand is not
+// of the kind that row r has there, or two sizes differ.
+a64_asm_common :: (r: *AsmRow, sizes: *A64AsmSizes) -> bool {
+    w := cast(*Work) context.user_data;
+    for k in 0..<r.count {
+        o := *w.asm_ops[k];
+        c := r.letter[k];
+        if !a64_asm_kind(c, o.kind) { return false; }
+        if o.kind != .REG && o.kind != .FREG && o.kind != .LIST { continue; }
+        if asm_one_of(c, "DNMAPROXWT") && o.elem == 0 && r.figure[k] != #char "0" { sizes.say = true; }
+        if r.figure[k] != 0 && c != #char "T" { continue; }
+        same := true;
+        if asm_one_of(c, "dnma") {
+            same = a64_asm_same(*sizes.ints, a64_asm_size(o));
+        } else if asm_one_of(c, "FGHI") {
+            same = a64_asm_same(*sizes.floats, o.size);
+        } else if o.elem != 0 {
+            same = a64_asm_same(*sizes.elem, o.elem);
+        }
+        if !same { return false; }
+    }
+    return sizes.floats == 0 || sizes.floats == 4 || sizes.floats == 8;
+}
+
+// Takes size, that of one more operand, as the common one. False when that is another one.
+a64_asm_same :: (common: *s64, size: s64) -> bool {
+    if common.* != 0 && common.* != size { return false; }
+    common.* = size;
+    return true;
+}
+
+// The code of row r with the bits for sizes, or A64_ASM_NO when it has no such elements.
+a64_asm_sized :: (r: *AsmRow, sizes: *A64AsmSizes) -> s64 {
+    code := r.code;
+    elem := sizes.elem;
+    if asm_has(r, #char "S") && sizes.ints == 8 { code = code | 0x80000000; }
+    if asm_has(r, #char "Z") && sizes.ints == 8 { code = code | 0x40000000; }
+    if asm_has(r, #char "F") && sizes.floats == 8 { code = code | 0x400000; }
+    if elem == 0 || sizes.say { return code; }
+    if !asm_has(r, "bh.s...d"[elem - 1]) { return A64_ASM_NO; }
+    if asm_has(r, #char "E") { code = code | a64_vec_size(elem); }
+    if asm_has(r, #char "f") && elem == 8 { code = code | 0x400000; }
+    if asm_has(r, #char "G") { code = code | a64_vec_size(elem) >> 12; }
+    if asm_has(r, #char "K") { code = code | elem << 16; }
+    if asm_has(r, #char "Y") { code = code | elem << 19; }
     return code;
 }
 

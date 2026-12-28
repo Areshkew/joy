@@ -179,61 +179,91 @@ round_up :: (n: s64, to: s64) -> s64 {
     return (n + to - 1) / to * to;
 }
 
+// Where the next member of a struct goes, and the alignment of the struct so far.
+Place :: struct {
+    bits: s64;          // the end of the last member, in bits
+    align: s64;
+    unit: s64;          // Microsoft: bytes of the open unit of bit fields, 0 for none
+    unit_end: s64;      // the bit after that unit
+}
+
 // Gives the members of struct type their places, and it its size. pack is
 // that of #pragma pack, packed that of the attribute, and least the
 // alignment that the source asks for (0 for none).
 layout :: (type: s32, pack: s64, packed: bool, least: s64) {
     t := *types[type];
-    bits := 0;          // the end of the last member, in bits
-    align := 1;
+    p: Place;
+    p.align = 1;
     size := 0;
-    unit := 0;          // Microsoft: bytes of the open unit of bit fields, 0 for none
-    unit_end := 0;      // the bit after that unit
     for i in t.first..<t.first + t.members {
         m := *members[i];
         bytes, a := size_of_type(m.type);
         if packed { a = 1; }
         if pack > 0 && a > pack { a = pack; }
         if m.least > a { a = m.least; }
-        if t.kind == .UNION { bits = 0; unit = 0; }
+        if t.kind == .UNION { p.bits = 0; p.unit = 0; }
         if m.bits < 0 {
-            if unit > 0 { bits = unit_end; }
-            unit = 0;
-            m.offset = round_up((bits + 7) / 8, a);
-            bits = (m.offset + bytes) * 8;
-            if a > align { align = a; }
-        } else if windows_layout {
-            if unit == bytes && m.bits > 0 && bits + cast(s64) m.bits <= unit_end {
-                m.bit = bits;
-                bits += cast(s64) m.bits;
-            } else {
-                if unit > 0 { bits = unit_end; }
-                if m.bits == 0 && unit == 0 { continue; }
-                unit = 0;
-                start := round_up((bits + 7) / 8, a);
-                m.bit = start * 8;
-                if m.bits == 0 { bits = start * 8; if t.kind != .UNION { continue; } }
-                else {
-                    unit = bytes;
-                    bits = start * 8 + cast(s64) m.bits;
-                    unit_end = (start + bytes) * 8;
-                }
-                if a > align { align = a; }
-            }
-        } else {
-            if m.bits == 0 { bits = round_up(bits, bytes * 8); }
-            else if !packed && crosses(bits, cast(s64) m.bits, bytes) { bits = round_up(bits, a * 8); }
-            m.bit = bits;
-            bits += cast(s64) m.bits;
-            if m.name != 0 && a > align { align = a; }
+            place_member(*p, m, bytes, a);
+        } else if !windows_layout {
+            place_bits(*p, m, bytes, a, packed);
+        } else if !place_bits_windows(*p, m, bytes, a) {
+            continue;
         }
-        end := bits;
-        if unit > 0 { end = unit_end; }
+        end := p.bits;
+        if p.unit > 0 { end = p.unit_end; }
         if (end + 7) / 8 > size { size = (end + 7) / 8; }
     }
-    if least > align { align = least; }
-    t.size = round_up(size, align);
-    t.align = align;
+    if least > p.align { p.align = least; }
+    t.size = round_up(size, p.align);
+    t.align = p.align;
+}
+
+// Ends the open unit of bit fields: the next member goes after it.
+close_unit :: (p: *Place) {
+    if p.unit > 0 { p.bits = p.unit_end; }
+    p.unit = 0;
+}
+
+// Gives m, a member of bytes bytes that is no bit field, its place with alignment a.
+place_member :: (p: *Place, m: *Member, bytes: s64, a: s64) {
+    close_unit(p);
+    m.offset = round_up((p.bits + 7) / 8, a);
+    p.bits = (m.offset + bytes) * 8;
+    if a > p.align { p.align = a; }
+}
+
+// Gives bit field m, of a type with bytes bytes and alignment a, its place as gcc and clang do.
+place_bits :: (p: *Place, m: *Member, bytes: s64, a: s64, packed: bool) {
+    width := cast(s64) m.bits;
+    if width == 0 {
+        p.bits = round_up(p.bits, bytes * 8);
+    } else if !packed && crosses(p.bits, width, bytes) {
+        p.bits = round_up(p.bits, a * 8);
+    }
+    m.bit = p.bits;
+    p.bits += width;
+    if m.name != 0 && a > p.align { p.align = a; }
+}
+
+// The same as Microsoft's compiler does. False for a bit field of 0 bits, which only ends the
+// open unit and takes no place in the struct.
+place_bits_windows :: (p: *Place, m: *Member, bytes: s64, a: s64) -> bool {
+    width := cast(s64) m.bits;
+    if width == 0 && p.unit == 0 { return false; }
+    if width > 0 && p.unit == bytes && p.bits + width <= p.unit_end {
+        m.bit = p.bits;
+        p.bits += width;
+        return true;
+    }
+    close_unit(p);
+    start := round_up((p.bits + 7) / 8, a);
+    m.bit = start * 8;
+    p.bits = start * 8 + width;
+    if width == 0 { return false; }
+    p.unit = bytes;
+    p.unit_end = (start + bytes) * 8;
+    if a > p.align { p.align = a; }
+    return true;
 }
 
 // Does a bit field of width bits at bit pos go over the end of a unit of
