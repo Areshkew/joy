@@ -73,7 +73,7 @@ You need no task to see errors. A task shows those of files that are not open.
 The Joy repository has `.vscode/tasks.json` with four tasks:
 
 - "joyc check" (Ctrl+Shift+B): the current file as a program.
-- "joyc check folder": all `.joy` files of the current file's folder as one module, such as `lib/std/str` or `src/joyc`. It uses `--obj`, so no `main` is needed.
+- "joyc check folder": all `.joy` files of the current file's folder as one module, such as `lib/std/str`. It uses `--obj`, so no `main` is needed.
 - "joyc build": into `build/`.
 - "joyc run".
 
@@ -101,7 +101,7 @@ In another project, put this in `.vscode/tasks.json` (with `joyc` on your PATH, 
 - In a generic procedure that nothing calls, only names with a written type have one.
 - The entries of a task count columns in bytes, VS Code in characters. On a line with a non-ASCII character (in a string or comment) before the error, the mark of a task is a few columns to the right. Those of the language server are right.
 - What a `#run` program writes before it fails (for example a failed `assert`) is not a Problems entry; the error at the `#run` is.
-- A file of a module (most files of `lib/` and `src/joyc/`) gives false errors with "joyc check", which checks one file as a whole program; use "joyc check folder".
+- A file of a module (most files of `lib/` and `src/joyc/`) gives false errors with "joyc check", which checks one file as a whole program; use "joyc check folder". `src/joyc/` is one module in several folders: run `joyc check` in the repository root, which reads `build.joy`.
 - A TextMate grammar sees text, not meaning: `int`, `float` and `Type` used as a plain variable (`if float {`) keep the type color, and a polymorphic struct with arguments (`Pair(s32, bool)`) has the color of a call.
 - Folding follows indentation, so a `#string` whose text starts at column 0 ends the fold of the procedure around it.
 - When a program writes text with no line end just before a failed check, that text joins the check's line and `$joy-run` cannot find the file.
