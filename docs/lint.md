@@ -57,7 +57,7 @@ Comments:
 | Rule | What it reports |
 |---|---|
 | `unexplained-opt-out` | `#no_bounds_check`, `#wrap` and similar marks with no comment that says why |
-| `stale-path` | A comment that names a file that does not exist |
+| `stale-path` | A comment that names a file that does not exist. `xx` and `NN` in a name stand for any number. |
 | `exception` | An exception with no reason, for a rule that does not exist, or with nothing to except |
 
 A variable whose name starts with `_` may stay unread.
