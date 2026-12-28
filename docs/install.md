@@ -7,7 +7,7 @@ Joy is one folder, `joy`, with the compiler, its library and the licences. It ne
 For Windows 10 and 11 on x64. It also runs on Windows for arm64, which translates it. In PowerShell:
 
 ```text
-$v = "0.1.0"
+$v = "0.1.1"
 Invoke-WebRequest "https://github.com/Areshkew/joy/releases/download/v$v/joy-$v-windows-x64.zip" -OutFile joy.zip
 Expand-Archive joy.zip $HOME
 [Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$HOME\joy", "User")
@@ -16,38 +16,29 @@ Expand-Archive joy.zip $HOME
 Open a new terminal:
 
 ```text
-joy.exe version
+joyc version
 ```
-
-**Write `joy.exe` in PowerShell, not `joy`.** Windows has a `joy` of its own, the settings of game controllers (`joy.cpl`), and PowerShell finds that one first. To write only `joy`, give PowerShell a second name for it, once:
-
-```text
-if (!(Test-Path $PROFILE)) { New-Item -ItemType File -Force $PROFILE }
-Add-Content $PROFILE 'Set-Alias joy "$HOME\joy\joy.exe"'
-```
-
-If PowerShell then says that running scripts is disabled, allow your own scripts with `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser`. In the Command Prompt and in Git Bash, `joy` works with no change.
 
 The program has no signature yet, so Windows can warn about it, and Defender can take it for malware by mistake. `SHA256SUMS`, next to the downloads, has the SHA-256 of each one: compare it with `Get-FileHash joy.zip`.
 
 ## Linux
 
-For x64 and arm64, with glibc 2.31 or newer: Ubuntu 20.04, Debian 11, Fedora, openSUSE, Arch Linux, Amazon Linux 2023 and later ones. `joy` does not start on Alpine Linux, which has another C library, but the programs that it makes run there.
+For x64 and arm64, with glibc 2.31 or newer: Ubuntu 20.04, Debian 11, Fedora, openSUSE, Arch Linux, Amazon Linux 2023 and later ones. `joyc` does not start on Alpine Linux, which has another C library, but the programs that it makes run there.
 
 ```text
-v=0.1.0
+v=0.1.1
 curl -L https://github.com/Areshkew/joy/releases/download/v$v/joy-$v-linux-x64.tar.gz | tar -xz -C ~
 echo 'export PATH="$HOME/joy:$PATH"' >> ~/.bashrc
 ```
 
-On arm64 the name ends in `linux-arm64.tar.gz`. If your shell is zsh, write `~/.zshrc` in place of `~/.bashrc`. Open a new terminal and run `joy version`.
+On arm64 the name ends in `linux-arm64.tar.gz`. If your shell is zsh, write `~/.zshrc` in place of `~/.bashrc`. Open a new terminal and run `joyc version`.
 
 ## macOS
 
 For Macs with Apple silicon, with macOS 15 or newer:
 
 ```text
-v=0.1.0
+v=0.1.1
 curl -L https://github.com/Areshkew/joy/releases/download/v$v/joy-$v-macos-arm64.tar.gz | tar -xz -C ~
 echo 'export PATH="$HOME/joy:$PATH"' >> ~/.zprofile
 ```
@@ -59,7 +50,7 @@ Use the terminal for the download. macOS blocks programs that came through a bro
 The extension colors Joy code, shows errors while you type, and completes names. Get it from the same release, with this in the terminal, on Linux and macOS:
 
 ```text
-v=0.1.0
+v=0.1.1
 curl -LO https://github.com/Areshkew/joy/releases/download/v$v/joy-$v.vsix
 code --install-extension joy-$v.vsix
 ```
@@ -67,12 +58,12 @@ code --install-extension joy-$v.vsix
 On Windows, in PowerShell:
 
 ```text
-$v = "0.1.0"
+$v = "0.1.1"
 Invoke-WebRequest "https://github.com/Areshkew/joy/releases/download/v$v/joy-$v.vsix" -OutFile joy.vsix
 code --install-extension joy.vsix
 ```
 
-It uses the `joy` on your `PATH`. [Editors](../editors/vscode/README.md) has the settings, and tells how other editors use the language server.
+It uses the `joyc` on your `PATH`. [Editors](../editors/vscode/README.md) has the settings, and tells how other editors use the language server.
 
 ## A newer version
 

@@ -32,7 +32,7 @@ main :: () -> s64 {
 ```
 
 ```text
-> joy run squares.joy
+> joyc run squares.joy
 The largest square is 81.
 ```
 
@@ -64,19 +64,20 @@ Windows, Linux and macOS each build programs for every system in this table.
 
 ## News
 
+- **27 December 2026**: Joy 0.1.1 names the command `joyc`. In 0.1.0 it was `joy`, and Windows has a program with that name.
 - **27 December 2026**: Joy 0.1.0, the first release, [is here](../docs/install.md), with an extension for VS Code. From now on, [new versions keep your programs working](../docs/compatibility.md).
 - **27 December 2026**: on Linux and macOS each thread keeps small free blocks of memory for itself, so `alloc` and `free` are faster. Ten test programs need [1.04 times the time of C](comparison.md), before 1.09.
 - **27 December 2026**: the [examples](../examples/README.md) show every feature of Joy in a small program, with what goes in and what comes out. Some of them run in the page with your own input.
 - **27 December 2026**: a program for WebAssembly can use [C libraries](../docs/c-headers.md) such as SQLite, and the web server of the [library](../lib/std/README.md) speaks `https`.
 - **26 December 2026**: `std/soa` has lists that keep each member of a struct in [an array of its own](../docs/fast-programs.md), for loops that need only a few of the members.
-- **26 December 2026**: `joy lsp` helps [your editor](../editors/vscode/README.md): errors while you type, go to definition, completion, and more. `joy fmt` lays out source files.
+- **26 December 2026**: `joyc lsp` helps [your editor](../editors/vscode/README.md): errors while you type, go to definition, completion, and more. `joyc fmt` lays out source files.
 - **26 December 2026**: the web server of the [library](../lib/std/README.md) shares a few threads between all connections, and `std/net` can wait for thousands of sockets at once. The server answers 640,000 requests in a second on 4 cores, before 390,000.
 - **26 December 2026**: `#parallel for` runs the passes of a loop [on all processors](../docs/fast-programs.md). On 8 cores, a picture of the Mandelbrot set takes a thirteenth of the time.
-- **26 December 2026**: `joy build --optimize` uses the vector instructions of the processor for loops over arrays. Ten test programs need 1.09 times the time of C, before 1.21. A new guide tells [how to make a program fast](../docs/fast-programs.md).
+- **26 December 2026**: `joyc build --optimize` uses the vector instructions of the processor for loops over arrays. Ten test programs need 1.09 times the time of C, before 1.21. A new guide tells [how to make a program fast](../docs/fast-programs.md).
 - **26 December 2026**: Joy has [vectors](../docs/fast-programs.md) as a type, and procedures can be written in [assembly](../docs/assembly.md).
-- **25 December 2026**: `joy build --optimize` makes faster programs. Ten test programs need 1.21 times the time of C, before 2.43.
+- **25 December 2026**: `joyc build --optimize` makes faster programs. Ten test programs need 1.21 times the time of C, before 2.43.
 - **25 December 2026**: a program of a million lines builds in 0.4 seconds, before in 0.5.
-- **24 December 2026**: `joy build` uses all threads of the processor. A program of a million lines builds in 0.5 seconds, before in 1.4.
+- **24 December 2026**: `joyc build` uses all threads of the processor. A program of a million lines builds in 0.5 seconds, before in 1.4.
 - **24 December 2026**: the [library](../lib/std/README.md) has `exp`, `log`, `pow`, `sin`, `cos`, `tan` and `atan2`. They give the same bits on every system.
 - **24 December 2026**: Joy builds programs for Linux on arm64, and the compiler runs there.
 - **24 December 2026**: a `for` loop can go over [your own structs](../docs/getting-started.md), and over a map or a set.
