@@ -12,7 +12,8 @@ Colors for Joy (`.joy` files), and the help of the language server `joyc lsp`: e
 - An outline of the file, and Format Document (Shift+Alt+F), which does what `joyc fmt` does.
 - Colors comments (also nested `/* */`), strings and their escapes (a bad escape is marked), `#string` texts, numbers, keywords, directives such as `#import` and `#run`, notes such as `@test`, built-in types, `$T`, and the names of declared procedures and types. The colors come from your color theme.
 - Comments with Ctrl+/, matching brackets, auto-closing of brackets and quotes, indentation after `{`.
-- A problem matcher, `$joy`, that turns each error line of `joyc check`, `joyc build` or `joyc run` into an entry of the Problems panel, at its file, line and column; and `$joy-run`, for the `bounds check failed`, `cast check failed`, `integer overflow` and `the enum union holds another member` lines of a program that `joyc run` runs.
+- A problem matcher, `$joy`. It turns each error line of `joyc check`, `joyc build` or `joyc run` into an entry of the Problems panel, at its file, line and column.
+- A second problem matcher, `$joy-run`, for the lines of a program that `joyc run` runs: `bounds check failed`, `cast check failed`, `integer overflow` and `the enum union holds another member`.
 
 ## Install
 
@@ -69,7 +70,14 @@ language-servers = ["joy"]
 
 You need no task to see errors. A task shows those of files that are not open.
 
-The Joy repository has `.vscode/tasks.json` with "joyc check" (Ctrl+Shift+B: the current file as a program), "joyc check folder" (all `.joy` files of the current file's folder as one module, such as `lib/std/str` or `src/joyc`, with `--obj` so no `main` is needed), "joyc build" (into `build/`) and "joyc run". In another project, put this in `.vscode/tasks.json` (with `joy` on your PATH, or its full path):
+The Joy repository has `.vscode/tasks.json` with four tasks:
+
+- "joyc check" (Ctrl+Shift+B): the current file as a program.
+- "joyc check folder": all `.joy` files of the current file's folder as one module, such as `lib/std/str` or `src/joyc`. It uses `--obj`, so no `main` is needed.
+- "joyc build": into `build/`.
+- "joyc run".
+
+In another project, put this in `.vscode/tasks.json` (with `joyc` on your PATH, or its full path):
 
 ```json
 {
