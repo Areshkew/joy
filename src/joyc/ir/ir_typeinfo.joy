@@ -695,38 +695,38 @@ ti_ct_count: s64;           // types with an entry
 ti_ct_wait: Arena;          // u32: struct and enum types whose entry waits for them
 ti_ct_nwait: s64;
 ti_ct_started: bool;
-ti_ct_busy: bool;           // in ti_ct_sync: a #run it starts sees the table as it is
+ti_ct_busy: bool;           // in the layouts of ti_ct_sync, which can start a #run
 
 // Entries for every type there is now, and for structs and enums done
-// since.
+// since. Laying out may start a #run, which comes here too: it gets the entries of all that is
+// done by then.
 ti_ct_sync :: () {
-    if ti_ct_busy { return; }
-    ti_ct_busy = true;
-    if !ti_ct_started {
-        ti_init();
-        arena_init_low(*ir_ct_ti, 0x8000000);
-        arena_init_low(*ir_ct_ti_data, 0x8000000);
-        arena_init(*ti_ct_wait);
-        ti_ct_started = true;
-    }
+    ti_ct_table();
     saved_ct := ti_ct;
     ti_ct = true;
-    size := ti_lay.size;
-    more := true;
-    while more {
-        while ti_ct_count < ty_count {
-            t := cast(u32) ti_ct_count;
-            ti_ct_count += 1;
-            arena_commit(*ir_ct_ti, (ty_count + 1) * size);
-            ti_ct_fill(t);
-            if !ti_final(t) {
-                arena_commit(*ti_ct_wait, (ti_ct_nwait + 1) * 4);
-                (cast(*u32) ti_ct_wait.base)[ti_ct_nwait] = t;
-                ti_ct_nwait += 1;
-            }
-        }
+    ti_ct_fill_new();
+    if !ti_ct_busy {
+        ti_ct_busy = true;
         // Laying out may make new types.
-        more = ti_ct_lay_out();
+        while ti_ct_lay_out() { ti_ct_fill_new(); }
+        ti_ct_busy = false;
+    }
+    ti_ct = saved_ct;
+}
+
+// Builds the entries of new types, and again those of waiting ones that are final now.
+ti_ct_fill_new :: () {
+    size := ti_lay.size;
+    while ti_ct_count < ty_count {
+        t := cast(u32) ti_ct_count;
+        ti_ct_count += 1;
+        arena_commit(*ir_ct_ti, (ty_count + 1) * size);
+        ti_ct_fill(t);
+        if !ti_final(t) {
+            arena_commit(*ti_ct_wait, (ti_ct_nwait + 1) * 4);
+            (cast(*u32) ti_ct_wait.base)[ti_ct_nwait] = t;
+            ti_ct_nwait += 1;
+        }
     }
     arena_commit(*ir_ct_ti, (ty_count + 1) * size);
     wait := cast(*u32) ti_ct_wait.base;
@@ -742,8 +742,6 @@ ti_ct_sync :: () {
         }
     }
     ir_ct_ti.used = ti_ct_count * size;
-    ti_ct = saved_ct;
-    ti_ct_busy = false;
 }
 
 // Lays out the waiting structs and works out the waiting enums that the
@@ -765,12 +763,99 @@ ti_ct_lay_out :: () -> bool {
 }
 
 // A struct or enum declaration d that may be laid out now: not an
-// instance whose where condition is false, failed or being worked out.
+// instance whose where condition is false, failed or being worked out, and
+// not one that needs a declaration that is being worked out, such as the
+// constant of this #run. Nobody asked for its layout yet, so that is no error.
 ti_may_lay_out :: (d: u32) -> bool {
     i := ck_decls[d].offset;
-    if i == 0 || ck_decls[d].kind != .TYPE { return true; }
-    rec := *ck_insts[i];
-    return !rec.where_false && !rec.where_failed && !rec.in_where;
+    if i != 0 && ck_decls[d].kind == .TYPE {
+        rec := *ck_insts[i];
+        if rec.where_false || rec.where_failed || rec.in_where { return false; }
+    }
+    arena_commit(*ti_seen, (ck_decl_count + 1) * 8);
+    ti_round += 1;
+    return !ti_decl_waits(d, false);
+}
+
+ti_seen: Arena;             // u32, two for each declaration: the last round that looked at it
+ti_round: u32;
+
+// Does working out declaration d need one that is being worked out? behind: d is needed only as a
+// type behind a pointer or a slice, so not its layout.
+ti_decl_waits :: (d: u32, behind: bool) -> bool {
+    dd := *ck_decls[d];
+    if dd.kind == .TYPE && behind { return false; }
+    if dd.kind == .PSTRUCT {
+        i := cast(s64) dd.target;
+        while i != 0 {
+            if ck_insts[i].in_where { return true; }
+            i = cast(s64) ck_insts[i].next;
+        }
+    }
+    if dd.kind != .TYPE && dd.kind != .CONST && dd.kind != .PSTRUCT { return false; }
+    if dd.state == 1 { return true; }
+    if dd.state != 0 { return false; }
+    seen := cast(s64) d * 2;
+    if behind { seen += 1; }
+    rounds := cast(*u32) ti_seen.base;
+    if rounds[seen] == ti_round { return false; }
+    rounds[seen] = ti_round;
+    if dd.kind == .TYPE && dd.offset != 0 {
+        rec := *ck_insts[dd.offset];
+        for k in 0..<cast(s64) rec.nbinds {
+            b := *ck_decls[ck_bind_decls[cast(s64) rec.binds + k]];
+            if b.ty != ty_type { continue; }
+            kind := ty_table[b.mag].kind;
+            if (kind == .STRUCT || kind == .ENUM) && ti_decl_waits(ty_table[b.mag].decl, false) { return true; }
+        }
+    }
+    if dd.kind == .CONST { return ti_list_waits(nodes[dd.node].a, dd.module, behind); }
+    if nodes[dd.node].kind == .D_ENUM && ti_list_waits(nodes[dd.node].b, dd.module, false) { return true; }
+    return !behind && ti_list_waits(nodes[dd.node].a, dd.module, false);
+}
+
+// The same for the types and expressions of a list of nodes in module m.
+ti_list_waits :: (first: u32, m: u32, behind: bool) -> bool {
+    n := first;
+    while n != 0 {
+        if ti_node_waits(n, m, behind) { return true; }
+        n = nodes[n].next;
+    }
+    return false;
+}
+
+// The same for node n alone.
+ti_node_waits :: (n: u32, m: u32, behind: bool) -> bool {
+    x := *nodes[n];
+    switch x.kind {
+    case .NAME, .T_NAME:
+        return ti_decl_waits(ti_named(m, ck_nm(n)), behind);
+    case .FIELD, .T_QUALIFIED:
+        if nodes[x.a].kind == .NAME || nodes[x.a].kind == .T_NAME {
+            d := ti_named(m, ck_nm(x.a));
+            if ck_decls[d].kind == .MODULE { return ti_decl_waits(ti_named(ck_decls[d].target, ck_nm(n)), behind); }
+        }
+        return ti_node_waits(x.a, m, false);
+    case .T_POINTER, .T_SLICE, .T_RESIZABLE:
+        return ti_node_waits(x.a, m, true);
+    case .T_PROC:
+        return ti_list_waits(x.a, m, true) || ti_list_waits(x.b, m, true);
+    case .T_INST:
+        return ti_node_waits(x.a, m, behind) || ti_list_waits(x.b, m, false);     // its arguments are laid out
+    case .D_PARAM:
+        return ti_list_waits(x.b, m, behind);
+    case .D_MEMBER, .D_ENUM_VALUE, .UNARY, .BINARY, .CALL, .INDEX, .CAST, .SIZE_OF, .ALIGN_OF, .TYPE_OF, .LITERAL, .NAMED, .T_ARRAY, .RUN:
+        return ti_list_waits(x.a, m, false) || ti_list_waits(x.b, m, false);
+    case:
+    }
+    return false;
+}
+
+// The declaration that name has in module m or in the runtime, or 0.
+ti_named :: (m: u32, name: u32) -> u32 {
+    d := ck_scope_vals[ck_scope_slot(ck_scope_key(m, name))];
+    if d == 0 { d = ck_scope_vals[ck_scope_slot(ck_scope_key(cast(u32) rt_module, name))]; }
+    return d;
 }
 
 // Builds the entry of type t and copies it to its place in the
@@ -782,8 +867,17 @@ ti_ct_fill :: (t: u32) {
     ti_copy_to(*ir_ct_ti.base[cast(s64) t * ti_lay.size]);
 }
 
-// The value of runtime_type_infos at compile time.
+// The value of runtime_type_infos at compile time. The entries come with ti_ct_sync, not here: a
+// procedure that is being lowered needs only the address, and laying out a struct can start a #run,
+// which builds and lowers others.
 ti_ct_table :: () -> u64 {
-    ti_ct_sync();
+    if !ti_ct_started {
+        ti_init();
+        arena_init_low(*ir_ct_ti, 0x8000000);
+        arena_init_low(*ir_ct_ti_data, 0x8000000);
+        arena_init(*ti_ct_wait);
+        arena_init(*ti_seen);
+        ti_ct_started = true;
+    }
     return cast(u64) cast(s64) ir_ct_ti.base;
 }

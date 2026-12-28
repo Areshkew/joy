@@ -433,7 +433,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **22.2** A top-level `#run e;` runs for its effects; its value is dropped. Top-level `#run`s run after the whole program is checked, in source order, and only when it has no errors. Tests: `tests/joy2/meta/011_top_level.joy`, `tests/joy2/reject/meta_010_top_level.joy`
 
-**22.3** A `#run` runs when the checker needs its value. The procedures it calls are checked and built the first time they are called, so a `#run` can use declarations that come after it, and a procedure that no `#run` calls does not run. A `#run` that needs the value it is computing is a cycle (E0419). Tests: `tests/joy2/meta/012_on_demand.joy`, `tests/joy2/meta/010_run_places.joy`, `tests/joy2/reject/meta_008_cycle.joy`
+**22.3** A `#run` runs when the checker needs its value. The procedures it calls are checked and built the first time they are called, so a `#run` can use declarations that come after it, and a procedure that no `#run` calls does not run. A `#run` that needs the value it is computing is a cycle (E0419). Tests: `tests/joy2/meta/012_on_demand.joy`, `tests/joy2/meta/010_run_places.joy`, `tests/joy2/reject/meta_008_cycle.joy`, `tests/joy2/meta/039_run_in_layout.joy`, `tests/joy2/meta/040_run_and_later_layout.joy`
 
 **22.4** Each `#run` starts with every global at its first value. What a `#run` changes in globals does not reach the next `#run` or the program. Tests: `tests/joy2/meta/009_fresh_globals.joy`
 
@@ -503,7 +503,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **25.3** The same arguments give the same type everywhere in the program: `Buffer(2 + 2, u8)` and `Buffer(4, u8)` are one type, and a constant that names an instance is that type. Instances are made in the order they are first needed. Tests: `tests/joy2/type/010_poly_structs.joy`
 
-**25.4** `where c` after the parameters is a condition over them, worked out at compile time like a `#run` once per instance. When it is false, the use is an error that names the values (E0907). An instance needed to work out its own `where` condition is an error (E0910). Tests: `tests/joy2/type/010_poly_structs.joy`, `tests/joy2/reject/pstruct_003_where_false.joy`, `tests/joy2/reject/pstruct_014_where_cycle.joy`, `tests/joy2/reject/lang_129_map_key.joy`
+**25.4** `where c` after the parameters is a condition over them, worked out at compile time like a `#run` once per instance. When it is false, the use is an error that names the values (E0907). An instance needed to work out its own `where` condition is an error (E0910). Tests: `tests/joy2/type/010_poly_structs.joy`, `tests/joy2/reject/pstruct_003_where_false.joy`, `tests/joy2/reject/pstruct_014_where_cycle.joy`, `tests/joy2/reject/lang_129_map_key.joy`, `tests/joy2/meta/039_run_in_layout.joy`
 
 **25.5** `X.P`, where `X` names an instance (written in place, or a constant of type `Type`) and `P` is a parameter, is the argument of that instance: a type, an integer constant, or a `bool` or enum constant. Tests: `tests/joy2/type/010_poly_structs.joy`, `tests/joy2/type/011_struct_patterns.joy`
 
@@ -525,7 +525,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **26.5** When the value is a variable, a parameter, a global, a member, an element or a value behind a pointer, `value` is its address, so a change to the variable shows through the `Any`. Any other value is copied to a place of the procedure that makes the `Any`, and `value` points at the copy; that copy lives as long as the procedure's own variables. Tests: `tests/joy2/meta/025_any.joy`
 
-**26.6** The table has the same contents at compile time and at run time: a struct used in `#run` has the same layout, members, notes and names, so `#run` and the program give the same results (META-3). This holds also for a struct or enum declared after the `#run` and reached only through other types, and for an instance of a polymorphic struct reached only through a pointer. Every instance is laid out, as every plain struct is. So a value cycle in an instance is E0417 even when the program uses the instance only through pointers. Tests: `tests/joy2/meta/024_type_info.joy`, `tests/joy2/meta/026_thread_layout.joy`, `tests/joy2/meta/028_late_types.joy`, `tests/joy2/meta/032_late_instances.joy`
+**26.6** The table has the same contents at compile time and at run time: a struct used in `#run` has the same layout, members, notes and names, so `#run` and the program give the same results (META-3). This holds also for a struct or enum declared after the `#run` and reached only through other types, and for an instance of a polymorphic struct reached only through a pointer. A type that needs the constant or the `where` condition that a `#run` works out is not laid out yet: in that `#run` its entry, reached through another type, has size 0 and no members. Every instance is laid out, as every plain struct is. So a value cycle in an instance is E0417 even when the program uses the instance only through pointers. Tests: `tests/joy2/meta/024_type_info.joy`, `tests/joy2/meta/026_thread_layout.joy`, `tests/joy2/meta/028_late_types.joy`, `tests/joy2/meta/032_late_instances.joy`, `tests/joy2/meta/039_run_in_layout.joy`, `tests/joy2/meta/040_run_and_later_layout.joy`
 
 ## 27. build.joy and the build module
 
