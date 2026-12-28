@@ -302,6 +302,8 @@ A hash table from keys to values that keeps the order keys were added.
 
 Keys are strings, integers, enums, bools, pointers, or structs of these with an `operator ==` and no unused bytes between the members. Another key type is a compile error (E0907).
 
+A string key is not copied. Its bytes must stay as they are while it is in the map.
+
 The hash of a key starts from a secret number that is another one in each run. So a person who chooses the keys, such as the names in a request to a server, cannot make a map slow.
 
 ## math
@@ -353,11 +355,11 @@ For some hundred connections, a thread for each one is the simplest way. For tho
 ```
 p, error := net.open_poller();
 defer net.close_poller(*p);
-net.watch(*p, s, 7);                // 7 is the number that the event gives
+error = net.watch(*p, s, 7);        // 7 is the number that the event gives
 room: [64]s64;
-while true {
+while error == .NONE {
     for data in net.wait_events(*p, room) {
-        if data == 7 { receive_some(s); net.watch(*p, s, 7); }
+        if data == 7 { receive_some(s); error = net.watch(*p, s, 7); }
     }
 }
 ```
@@ -382,7 +384,7 @@ while true {
 | `Socket` | One end of a connection, a listener, or a socket for packets. It has a time limit, `timeout_ms`, and says whether it is `open`. `handle` is the number that the system gave it. | `s.timeout_ms = 5000;` |
 | `NO_WAIT` | A time limit that is always over: a call that has to wait gives `TIMED_OUT` at once. | `s.time_end = net.NO_WAIT;` |
 | `open_poller` | Opens a poller, which waits for many sockets at once; gives an error too. | `p, error := net.open_poller()` |
-| `watch` | Asks for one event when a socket has something to receive, or with `write` room to send. | `error := net.watch(*p, s, 7)` |
+| `watch` | Asks for one event when a socket has something to receive, or with `write` room to send. Ask for one of the two at a time. Closing the socket ends the watch, but an event from just before can still come. | `error := net.watch(*p, s, 7)` |
 | `wait_events` | Waits for events, with a time limit in milliseconds; gives the numbers of the events that came. | `for data in net.wait_events(*p, room) { }` |
 | `wake_poller` | Gives the event `WOKEN` to a thread that waits. | `net.wake_poller(*p)` |
 | `close_poller` | Closes a poller, but not the sockets that it watches. | `net.close_poller(*p)` |
@@ -450,8 +452,8 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `extension` | Gives a path's extension with its dot. | `os.extension("a.txt")` |
 | `join` | Joins two path parts. | `os.join("a", "b")` |
 | `ProcessResult` | What a process did: `started`, `exit_code` (-1 when it could not start), `timed_out`, `output`, `errors`, `wall_ns`, `cpu_ns` and `peak_memory`. | `pr: os.ProcessResult;` |
-| `Command` | One process for `run_processes`: `words`, `input`, `directory`, `timeout_ms` and `show`. | `cmd: os.Command;` |
-| `run_process` | Runs a program and gives its result and a bool. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. With `show = true` it writes the command and lets the program use the terminal. | `os.run_process(words2)` |
+| `Command` | One process for `run_processes`: `words`, `input`, `directory`, `timeout_ms` and `show`. After `timeout_ms` milliseconds the process is killed, and so are those that it started. With 0 there is no limit. | `cmd: os.Command;` |
+| `run_process` | Runs a program and gives its result and a bool. It also takes the other members of a `Command`, such as `timeout_ms = 5000`. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. With `show = true` it writes the command and lets the program use the terminal. | `os.run_process(words2)` |
 | `run_processes` | Runs several programs and gives their results in order: some at a time, or as many as there are processors. On WASI none starts. | `os.run_processes(cmds, 4)` |
 | `to_wide` | Converts UTF-8 to zero-terminated UTF-16. | `os.to_wide("a")` |
 | `from_wide` | Converts UTF-16 to UTF-8. | `os.from_wide(wide, 1)` |
@@ -494,7 +496,7 @@ A set of items that keeps the order they were added.
 | `free_set` | Frees a set's memory. | `set.free_set(*s)` |
 | `operator for` | Goes over the items of a set. | `for x in s { print("%\n", x); }` |
 
-The items can be of the same types as the keys of a map.
+The items can be of the same types as the keys of a map. A string is not copied here either.
 
 ## simd
 
@@ -683,8 +685,9 @@ Connections that nobody on the way can read or change, with TLS 1.2 or 1.3. `htt
 ```
 c, error := tls.connect("example.com", 443, 5000);
 if error == .NONE {
-    tls.send(c, "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n");
-    n, problem := tls.receive(c, buffer);
+    if tls.send(c, "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n") == .NONE {
+        n, problem := tls.receive(c, buffer);
+    }
     tls.close(c);
 }
 ```
@@ -696,8 +699,7 @@ identity, error := tls.load_identity(certificates, key);
 socket, from, problem := net.accept(listener);
 c, failed := tls.accept(identity, socket, 5000);
 if failed == .NONE {
-    tls.send(c, "Hello!");
-    tls.finish(c, 1000);
+    if tls.send(c, "Hello!") == .NONE { _ = tls.finish(c, 1000); }
     tls.close(c);
 }
 ```
@@ -734,8 +736,9 @@ Messages both ways over a connection that starts as HTTP: WebSockets (RFC 6455).
 ```
 ws, error := websocket.connect("ws://example.com/chat");
 if error == .NONE {
-    websocket.send(ws, "Hello!");
-    text, problem := websocket.receive(ws);
+    if websocket.send(ws, "Hello!") == .NONE {
+        text, problem := websocket.receive(ws);
+    }
     websocket.close(ws);
 }
 ```
@@ -749,7 +752,7 @@ echo :: (q: *http.Request, r: *http.Response, data: *u8) {
     while true {
         text, error := websocket.receive(ws);
         if error != .NONE { break; }
-        websocket.send(ws, text, ws.binary);
+        if websocket.send(ws, text, ws.binary) != .NONE { break; }
     }
     websocket.close(ws);
 }
