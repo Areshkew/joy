@@ -33,6 +33,7 @@ os :: #import "std/os";
 str :: #import "std/str";
 fmt :: #import "std/fmt";
 time :: #import "std/time";
+hash :: #import "std/hash";
 
 ROOT: string;
 WORK: string;
@@ -53,6 +54,7 @@ main :: () -> s64 {
     os.set_env("GIT_CONFIG_GLOBAL", kit.path(WORK, "gitconfig"));
     kit.write(kit.path(WORK, "gitconfig"), "[user]\n\tname = joyc test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[core]\n\tautocrlf = false\n");
     pkg1();
+    contents();
     pkg2();
     pkg3();
     pkg4();
@@ -201,6 +203,27 @@ pkg1 :: () {
     }
     check("PKG-1 two projects, one copy in the store", ra.exit_code == 0 && rb.exit_code == 0 && copies == 1 &&
           str.equal(run_main(a, store), "5") && str.equal(run_main(b, store), "5"), fmt.sprint("copies %\n%%", copies, text_of(ra), text_of(rb)));
+}
+
+// joy.lock has the SHA-256 of std/hash, for files of the lengths where the last block changes.
+contents :: () {
+    lib := new_repo("h-lib");
+    files: [..]string;
+    array_add(*files, "joy.pkg");
+    array_add(*files, manifest("h-lib", "v1.0.0"));
+    for t in str.split("0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 5000", ", ") {
+        n, ok := str.to_int(t);
+        b: str.Builder;
+        for i in 0..<n { str.append_byte(*b, cast(u8) ((i * 7 + n) % 251)); }
+        array_add(*files, fmt.sprint("n%.bin", 10000 + n));
+        array_add(*files, str.to_string(*b));
+    }
+    release(lib, 30, "v1.0.0", ..files);
+    lines: str.Builder;
+    for i in 0..<files.count / 2 { fmt.bprint(*lines, "%  %\n", hash.sha256_hex(hash.sha256(files[2 * i + 1])), files[2 * i]); }
+    app := new_project("h-app", require("h-lib", "v1.0.0"));
+    g := joy(app, kit.path(WORK, "store-h"), "get");
+    check("the SHA-256 of a package in joy.lock", str.contains(lock_line(app, "h-lib"), hash.sha256_hex(hash.sha256(str.to_string(*lines)))), text_of(g));
 }
 
 pkg2 :: () {
@@ -525,6 +548,21 @@ audit :: () {
     warned, warned_ok := build_main(app, store);
     check("PKG-7 joyc build warns when the program calls it", warned_ok &&
           str.equal(warned, "joyc: warning: the program calls 'decode' of package 'a-png', which has a known problem: JOY-1: a damaged ? file writes outside its buffer\n"), warned);
+    libc := "c";
+    if kit.on_windows() { libc = "msvcrt"; }
+    c := new_repo("a-c");
+    release(c, 30, "v1.0.0", "joy.pkg", manifest("a-c", "v1.0.0"), "c.joy", fmt.sprint("libc :: #library \"%\";\nabs :: (n: s32) -> s32 #foreign libc;\nlabs :: (n: s32) -> s32 #foreign libc;\n", libc));
+    c_list := new_repo("a-c-list");
+    release(c_list, 5, "v0.0.1", "advisories.txt", kit.join(kit.words("advisory JOY-C\npackage ", c, "\nversions v1.0.0\nprocedure abs\ntext wrong\n"), ""));
+    c_app := new_project("a-c-app", kit.join(kit.words(require("a-c", "v1.0.0"), "advisories ", c_list, "\n"), ""));
+    joy(c_app, store, "get");
+    kit.write(kit.path(c_app, "main.joy"), "c :: #import \"a-c\";\nmain :: () -> s64 { return cast(s64) c.abs(0); }\n");
+    c_said, c_ok := build_main(c_app, store);
+    check("PKG-7 joyc build warns when the program calls a C procedure of the package", c_ok &&
+          str.equal(c_said, "joyc: warning: the program calls 'abs' of package 'a-c', which has a known problem: JOY-C: wrong\n"), c_said);
+    kit.write(kit.path(c_app, "main.joy"), "c :: #import \"a-c\";\nmain :: () -> s64 { return cast(s64) c.labs(0); }\n");
+    c_said, c_ok = build_main(c_app, store);
+    check("PKG-7 and says nothing when it calls another one", c_ok && c_said.count == 0, c_said);
     kit.write(kit.path(app, "joy.pkg"), kit.join(kit.words(pkg, "audit stop\n"), ""));
     joy(app, store, "audit");
     stopped, stopped_ok := build_main(app, store);
