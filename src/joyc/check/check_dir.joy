@@ -16,7 +16,8 @@
 // decided after every module's names are known and before any declaration
 // is checked, in source order. A name that is not found waits for them
 // (decision C): ck_lookup_in decides first the directives of that module
-// that may declare it, in source order, and looks again. If the #if being
+// that may declare it, in source order, and looks again. One that needs
+// what is being worked out just then waits for its turn (ck_decide_for). If the #if being
 // decided declares the name its condition needs, that is one error, E0809.
 // After a directive failed, unknown names of its module are not reported:
 // it may have declared them.
@@ -39,7 +40,7 @@ ck_lookup_wait :: (m: u32, name: u32) -> u32 {
     if !ck_dirs_ready { return 0; }
     mi := cast(s64) m;
     if ck_dir_pending[mi] > 0 {
-        ck_decide_module(m, name);
+        ck_decide_for(m, name);
         d := ck_scope_vals[ck_scope_slot(ck_scope_key(m, name))];
         if d != 0 { return d; }
     }
@@ -48,34 +49,69 @@ ck_lookup_wait :: (m: u32, name: u32) -> u32 {
 }
 
 // Decides the top-level directives of module m that are not decided yet,
-// in source order: all of them when name is 0, else those that may
-// declare name, until it is declared.
-ck_decide_module :: (m: u32, name: u32) {
+// in source order.
+ck_decide_module :: (m: u32) {
     w := cast(*Work) context.user_data;
+    x := ck_next_directive(m, 0);
+    while x != 0 {
+        // The declarations phase: a clean place for each.
+        w.ck_module = m;
+        w.ck_cur = 0;
+        w.ck_proc = 0;
+        w.ck_silent = false;
+        w.ck_local_count = 0;
+        w.ck_local_base = 0;
+        ck_decide(node_ref[x]);
+        x = ck_next_directive(m, 0);
+    }
+}
+
+// The first directive of module m that is not decided yet, after directive node
+// after in source order when that is not 0; or 0.
+ck_next_directive :: (m: u32, after: u32) -> u32 {
+    found := after == 0;
     for i in 0..<src_count {
-        f := src_files[i];
-        if f.module != m { continue; }
-        x := f.decls;
+        if src_files[i].module != m { continue; }
+        x := src_files[i].decls;
         while x != 0 {
             k := nodes[x].kind;
-            if (k == .D_IF || k == .D_INSERT) && node_ref[x] != 0 && ck_decls[node_ref[x]].state == 0 {
-                if name == 0 {
-                    // The declarations phase: a clean place for each.
-                    w.ck_module = m;
-                    w.ck_cur = 0;
-                    w.ck_proc = 0;
-                    w.ck_silent = false;
-                    w.ck_local_count = 0;
-                    w.ck_local_base = 0;
-                    ck_decide(node_ref[x]);
-                } else if ck_may_declare(x, name, true) {
-                    ck_decide(node_ref[x]);
-                    if ck_scope_vals[ck_scope_slot(ck_scope_key(m, name))] != 0 { return; }
-                }
-            }
+            if found && (k == .D_IF || k == .D_INSERT) && node_ref[x] != 0 && ck_decls[node_ref[x]].state == 0 { return x; }
+            if x == after { found = true; }
             x = nodes[x].next;
         }
     }
+    return 0;
+}
+
+// Decides the directives of module m that may declare name, in source
+// order, until it is declared. Those that must wait themselves are left.
+ck_decide_for :: (m: u32, name: u32) {
+    slot_key := ck_scope_key(m, name);
+    careful := true;        // first those with no unknown name
+    waits := false;
+    x := ck_next_directive(m, 0);
+    while x != 0 {
+        next := ck_next_directive(m, x);
+        if ck_may_declare(x, name, true) {
+            open := ck_open_directive(x, m);
+            if open == 0 || (open == CK_OPEN_UNKNOWN && !careful && !ck_unknown_waits(x)) {
+                ck_decide(node_ref[x]);
+                if ck_scope_vals[ck_scope_slot(slot_key)] != 0 { return; }
+                // What it declared may be the name that another one waits for.
+                careful = true;
+                waits = false;
+                next = ck_next_directive(m, 0);
+            } else {
+                waits = true;
+            }
+        }
+        if next == 0 && waits && careful {
+            careful = false;
+            next = ck_next_directive(m, 0);
+        }
+        x = next;
+    }
+    if waits { ck_note_late(slot_key); }
 }
 
 // May directive node x declare name? An #insert may declare anything when
@@ -99,6 +135,206 @@ ck_list_declares :: (first: u32, name: u32, any: bool) -> bool {
         x = nodes[x].next;
     }
     return false;
+}
+
+// --- Directives that wait ---
+//
+// A name can be looked up while a constant or a type is worked out, such as
+// the name of a local in a procedure that its #run calls. A directive that
+// needs that constant or type itself cannot be decided then, and that is no
+// cycle: it waits, and the name counts as not declared. If the directive
+// declares the name later after all, that is E0809 (ck_check_late).
+
+CK_OPEN_UNKNOWN :: 0xFFFFFFFF;          // ck_open_node: a name that nothing declares yet
+
+ck_open_seen: Arena;                    // u32 per declaration: the last search that came by
+ck_open_round: u32;
+ck_open_missing: u32;                   // the name of the last CK_OPEN_UNKNOWN
+ck_open_module: u32;                    // and the module that it was looked for in
+ck_open_locals: Arena;                  // u32: the names of locals that the search has seen
+ck_open_nlocals: s64;
+ck_late: Arena;                         // u64: the scope keys that were looked up in vain
+ck_late_count: s64;
+
+// Directive node x needs ck_open_missing, which nothing declares yet. May a directive declare it that is
+// being decided or must wait, and none that can be decided now?
+ck_unknown_waits :: (x: u32) -> bool {
+    name := ck_open_missing;
+    m := ck_open_module;
+    waits := false;
+    for i in 0..<src_count {
+        if src_files[i].module != m { continue; }
+        y := src_files[i].decls;
+        while y != 0 {
+            k := nodes[y].kind;
+            if (k == .D_IF || k == .D_INSERT) && y != x && node_ref[y] != 0 && ck_decls[node_ref[y]].state < 2 && ck_may_declare(y, name, true) {
+                open := node_ref[y];
+                if ck_decls[open].state == 0 { open = ck_open_directive(y, m); }
+                if open == 0 || (open == CK_OPEN_UNKNOWN && k == .D_IF) { return false; }
+                if open != CK_OPEN_UNKNOWN { waits = true; }
+            }
+            y = nodes[y].next;
+        }
+    }
+    return waits;
+}
+
+// Name was looked up in vain, though a directive that waits may declare it: key is its place in the scope.
+ck_note_late :: (key: u64) {
+    if ck_late.base == null { arena_init(*ck_late); }
+    keys := cast(*u64) ck_late.base;
+    for i in 0..<ck_late_count {
+        if keys[i] == key { return; }
+    }
+    arena_commit(*ck_late, (ck_late_count + 1) * 8);
+    keys[ck_late_count] = key;
+    ck_late_count += 1;
+}
+
+// What the condition or text of directive node x needs that is being worked out: a declaration,
+// CK_OPEN_UNKNOWN, or 0. The declaration stays in target, for the next name.
+ck_open_directive :: (x: u32, m: u32) -> u32 {
+    dd := *ck_decls[node_ref[x]];
+    if dd.target != 0 && ck_decls[dd.target].state == 1 { return dd.target; }
+    if ck_open_seen.base == null {
+        arena_init(*ck_open_seen);
+        arena_init(*ck_open_locals);
+    }
+    arena_commit(*ck_open_seen, (ck_decl_count + 1) * 4);
+    ck_open_round += 1;
+    ck_open_nlocals = 0;
+    open := ck_open_node(nodes[x].a, m);
+    dd.target = 0;
+    if open != CK_OPEN_UNKNOWN { dd.target = open; }
+    return open;
+}
+
+// The same for the nodes of a list.
+ck_open_list :: (first: u32, m: u32) -> u32 {
+    unknown: u32 = 0;
+    n := first;
+    while n != 0 {
+        open := ck_open_node(n, m);
+        if open != 0 && open != CK_OPEN_UNKNOWN { return open; }
+        unknown |= open;
+        n = nodes[n].next;
+    }
+    return unknown;
+}
+
+// The same for node n alone, with all that is in it.
+ck_open_node :: (n: u32, m: u32) -> u32 {
+    x := *nodes[n];
+    unknown: u32 = 0;
+    switch x.kind {
+    case .NONE, .ASM, .D_IMPORT, .D_LIBRARY, .D_LOAD, .T_POLY:
+        if x.kind == .T_POLY { ck_open_local(ck_nm(n)); }
+        return 0;
+    case .NAME, .T_NAME:
+        return ck_open_name(m, ck_nm(n));
+    case .FIELD, .T_QUALIFIED:
+        if nodes[x.a].kind == .NAME || nodes[x.a].kind == .T_NAME {
+            d := ck_scope_vals[ck_scope_slot(ck_scope_key(m, ck_nm(x.a)))];
+            if ck_decls[d].kind == .MODULE { return ck_open_name(ck_decls[d].target, ck_nm(n)); }
+        }
+    case .S_VAR:
+        ck_open_local(ck_nm(n));
+    case .D_PARAM:
+        ck_open_local(ck_nm(n));
+    case .S_FOR:
+        ck_open_local(tokens[for_var_tok(n)].val);
+        if ck_flag(n, F_INDEX) { ck_open_local(tokens[for_var_tok(n) + 2].val); }
+    case .S_MULTI:
+        place := x.b;
+        while place != 0 && x.op == .DEFINE {
+            ck_open_local(ck_nm(place));
+            place = nodes[place].next;
+        }
+    case:
+    }
+    parts: [3]u32;
+    parts[0] = x.a;
+    if x.kind != .S_BLOCK { parts[1] = x.b; }       // a token
+    if x.kind != .S_SWITCH { parts[2] = x.c; }      // a token
+    for part in parts {
+        open := ck_open_list(part, m);
+        if open != 0 && open != CK_OPEN_UNKNOWN { return open; }
+        unknown |= open;
+    }
+    return unknown;
+}
+
+// Adds the name of a local: what a use of it means is not a declaration.
+ck_open_local :: (name: u32) {
+    arena_commit(*ck_open_locals, (ck_open_nlocals + 1) * 4);
+    (cast(*u32) ck_open_locals.base)[ck_open_nlocals] = name;
+    ck_open_nlocals += 1;
+}
+
+// The same for what name means in module m.
+ck_open_name :: (m: u32, name: u32) -> u32 {
+    d := ck_scope_vals[ck_scope_slot(ck_scope_key(m, name))];
+    if d == 0 { d = ck_scope_vals[ck_scope_slot(ck_scope_key(cast(u32) rt_module, name))]; }
+    if d != 0 { return ck_open_decl(d); }
+    if ty_builtin_of[name] != 0 || ck_hidable_type(name) != 0 || name == ck_name_blank || ck_dir_pending[cast(s64) m] == 0 { return 0; }
+    for i in 0..<ck_open_nlocals {
+        if (cast(*u32) ck_open_locals.base)[i] == name { return 0; }
+    }
+    ck_open_missing = name;
+    ck_open_module = m;
+    return CK_OPEN_UNKNOWN;
+}
+
+// The same for declaration d: itself when it is being worked out.
+ck_open_decl :: (d: u32) -> u32 {
+    dd := *ck_decls[d];
+    seen := cast(*u32) ck_open_seen.base;
+    if seen[d] == ck_open_round { return 0; }
+    seen[d] = ck_open_round;
+    if dd.kind == .OVERLOAD {
+        unknown: u32 = 0;
+        x := dd.target;
+        while x != 0 {
+            open := ck_open_decl(x);
+            if open != 0 && open != CK_OPEN_UNKNOWN { return open; }
+            unknown |= open;
+            x = ck_ovl_next[x];
+        }
+        return unknown;
+    }
+    if dd.kind == .CONST || dd.kind == .TYPE || dd.kind == .GLOBAL {
+        if dd.state == 1 { return d; }
+        if dd.state != 0 { return 0; }
+    } else if dd.kind != .PROC && dd.kind != .POLY && dd.kind != .PSTRUCT {
+        return 0;
+    }
+    n := *nodes[dd.node];
+    unknown: u32 = 0;
+    parts: [3]u32;
+    parts[0] = n.a;
+    parts[1] = n.b;
+    parts[2] = n.c;
+    for part in parts {
+        open := ck_open_list(part, dd.module);
+        if open != 0 && open != CK_OPEN_UNKNOWN { return open; }
+        unknown |= open;
+    }
+    return unknown;
+}
+
+// E0809 if the text or branch that declares node n was made with code that uses the name.
+ck_check_late :: (n: u32, m: u32) {
+    if ck_late_count == 0 { return; }
+    key := ck_scope_key(m, ck_nm(n));
+    for i in 0..<ck_late_count {
+        if (cast(*u64) ck_late.base)[i] != key { continue; }
+        ck_begin(ck_tok(n), 809);
+        err_text("'");
+        ck_name(ck_nm(n));
+        err_text("' is declared by an #if or #insert that needs code which uses this name already");
+        err_finish();
+        return;
+    }
 }
 
 // Name is still not found while a directive of module m is being decided.
@@ -258,6 +494,7 @@ ck_splice_decls :: (n: u32, list: u32, d: u32) {
     while x != after {
         w.ck_module = m;
         ck_add_top_decl(x);
+        if nodes[x].kind != .D_RUN && nodes[x].kind != .D_IF && nodes[x].kind != .D_INSERT { ck_check_late(x, m); }
         x = nodes[x].next;
     }
     w.ck_module = m;
