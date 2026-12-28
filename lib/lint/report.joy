@@ -1,0 +1,162 @@
+// report.joy: the rules, the findings, and the exceptions to them.
+//
+// An exception is a comment on the line of the finding or alone on the line before it:
+//
+//     // lint: <rule>: <reason>
+//
+// It is for one rule and one line. One with no reason, with a rule that does not exist or
+// with nothing to except is an error too.
+
+Rule :: enum {
+    MIXED_LOGIC; ENUM_IFS; OPEN_SWITCH; LITERAL_RESULT;
+    UNREAD_ERROR; DEAD_STORE; REPEATED_CONDITION; UNUSED_LOCAL; UNUSED_PARAM;
+    COMPLEXITY; NESTING; MANY_PARAMS; SIMPLER_FORM; MISSING_MUST_USE;
+    UNUSED_DECLARATION; COPIED_CODE; UNEXPLAINED_OPT_OUT; STALE_PATH;
+    EXCEPTION;
+}
+
+RULE_COUNT :: 19;
+RULE_NAMES :: "mixed-logic enum-ifs open-switch literal-result unread-error dead-store repeated-condition unused-local unused-param complexity nesting many-params simpler-form missing-must-use unused-declaration copied-code unexplained-opt-out stale-path exception";
+
+enabled: [RULE_COUNT]bool;
+
+// The number of the rule with this name, or -1.
+rule_of :: (name: string) -> s64 {
+    for w, i in str.split(RULE_NAMES, " ") { if str.equal(w, name) { return i; } }
+    return -1;
+}
+
+Finding :: struct {
+    path: string;
+    line: s64;
+    column: s64;
+    rule: Rule;
+    text: string;
+    targets: s64;       // a bit for each target that has it
+}
+
+findings: [..]Finding;
+found: map.Map(string, s64);        // the place, rule and text of a finding, and its index
+target_bit: s64;                    // the bit of the target now
+file_targets: map.Map(string, s64); // the targets that have each file, as bits
+
+// Notes that the target now has the file at path.
+note_file :: (path: string) {
+    old, _ := map.get(*file_targets, path);
+    map.put(*file_targets, path, old | target_bit);
+}
+
+// Notes a finding at token t.
+report :: (rule: Rule, t: s64, text: string) {
+    line, column := place_of(t);
+    add_finding(rule, file_of(t).path, line, column, text);
+}
+
+// Notes a finding at a line and column of the file at path.
+add_finding :: (rule: Rule, path: string, line: s64, column: s64, text: string) {
+    if !enabled[cast(s64) rule] { return; }
+    key := fmt.sprint("%:%:%:%:%", path, line, column, cast(s64) rule, text);
+    i, seen := map.get(*found, key);
+    if seen {
+        findings[i].targets = findings[i].targets | target_bit;
+        return;
+    }
+    map.put(*found, key, findings.count);
+    array_add(*findings, Finding{path, line, column, rule, text, target_bit});
+}
+
+// Must every target that has the file have the finding? Code that one of them leaves out
+// can be what uses a value.
+needs_all_targets :: (rule: Rule) -> bool {
+    return rule == .UNUSED_LOCAL || rule == .UNUSED_PARAM || rule == .UNREAD_ERROR || rule == .DEAD_STORE || rule == .UNUSED_DECLARATION;
+}
+
+Exception :: struct {
+    path: string;
+    line: s64;          // the line it is for
+    own_line: s64;      // the line it is on
+    rule: s64;
+    used: bool;
+}
+
+exceptions: [..]Exception;
+
+// Is byte k of line in a string?
+in_string :: (line: string, k: s64) -> bool {
+    quotes := 0;
+    for c in line[0..<k] { if c == #char "\"" { quotes += 1; } }
+    return quotes % 2 == 1;
+}
+
+// Reads the exceptions of the file at path.
+read_exceptions :: (path: string) {
+    text, ok := os.read_file(path);
+    if !ok { return; }
+    for line, i in str.split(text, "\n") {
+        k := str.find(line, "//");
+        if k < 0 || in_string(line, k) || !str.starts_with(line[k..<line.count], "// lint:") { continue; }
+        rest := str.trim(line[k + 8..<line.count]);
+        colon := str.find_byte(rest, #char ":");
+        name := rest;
+        if colon >= 0 { name = rest[0..<colon]; }
+        r := rule_of(name);
+        if r < 0 {
+            add_finding(.EXCEPTION, path, i + 1, k + 1, fmt.sprint("there is no rule \"%\"", name));
+        } else if colon < 0 || str.trim(rest[colon + 1..<rest.count]).count == 0 {
+            add_finding(.EXCEPTION, path, i + 1, k + 1, "an exception needs a reason: // lint: <rule>: <reason>");
+        } else {
+            at_line := i + 1;
+            if str.trim(line[0..<k]).count == 0 { at_line += 1; }
+            array_add(*exceptions, Exception{path, at_line, i + 1, r, false});
+        }
+    }
+}
+
+// Is there an exception for finding f? It is used then.
+excepted :: (f: Finding) -> bool {
+    for *e in exceptions {
+        if e.line == f.line && e.rule == cast(s64) f.rule && str.equal(e.path, f.path) {
+            e.used = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Does finding a come before finding b?
+before :: (a: Finding, b: Finding) -> bool {
+    c := str.compare(a.path, b.path);
+    if c != 0 { return c < 0; }
+    if a.line != b.line { return a.line < b.line; }
+    return a.column < b.column;
+}
+
+// Is e about a declaration that this program uses, but that others may not?
+is_elsewhere :: (e: Exception) -> bool {
+    if e.rule != cast(s64) Rule.UNUSED_DECLARATION { return false; }
+    for *f in files { if str.equal(f.path, e.path) { return !is_named(f); } }
+    return true;
+}
+
+// Writes the findings that count, in order. Gives the exit code.
+write_findings :: () -> s64 {
+    list: [..]Finding;
+    for path, _ in file_targets { read_exceptions(path); }
+    for f in findings {
+        has, _ := map.get(*file_targets, f.path);
+        if needs_all_targets(f.rule) && f.targets != has { continue; }
+        if !excepted(f) { array_add(*list, f); }
+    }
+    for e in exceptions {
+        if e.used || !enabled[e.rule] || !enabled[cast(s64) Rule.EXCEPTION] || is_elsewhere(e) { continue; }
+        array_add(*list, Finding{e.path, e.own_line, 1, .EXCEPTION, "this exception matches no finding: remove it", 0});
+    }
+    sort.sort(list, before);
+    rules := str.split(RULE_NAMES, " ");
+    out: str.Builder;
+    for f in list { fmt.bprint(*out, "%:%:%: error %: %\n", f.path, f.line, f.column, rules[cast(s64) f.rule], f.text); }
+    print("%", str.to_string(*out));
+    if list.count == 0 { return 0; }
+    fmt.eprint("% findings\n", list.count);
+    return EXIT_FINDINGS;
+}

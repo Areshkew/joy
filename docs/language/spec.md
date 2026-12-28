@@ -699,7 +699,7 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 
 **32.3** A test that leaks (31.8) fails with exit code 1 when its exit code would be 0, after its leak report; a test procedure also noted `@leaks` may leak and pass, and its report is still written. Tests: `tests/mem/run_mem.joy`
 
-## 33. joyc run, joyc check, joyc fmt and joyc lsp
+## 33. joyc run, joyc check, joyc fmt, joyc lsp and joyc lint
 
 **33.1** `joyc run [--allow-c] [--no-check <group>] <input.joy> ... [-- <word> ...]` checks the program made of the files before `--`, as `joyc build` does, and runs its `#run` code. It then runs `main` in the interpreter and writes no `.exe`. `os.args()` gives the first input file, as it was given, and then the words after `--`. The program may call foreign procedures, so it may read and write files; only vectors cannot go from or to C (31.4). The exit code is the result of `main`. Tests: `tests/cli/check_cli.joy`
 
@@ -714,6 +714,8 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 **33.6** `joyc check --ask <what> <file> <line> <column> <input.joy> ...` answers a question of an editor about a place in a file of the program: `name` says what the name there is and where its declaration stands, `uses` gives all places of that name, `members` the names that can stand there, and `outline` the declarations of the file. Each answer is one line on standard output, a JSON object. Lines and columns count from 1, columns in UTF-16 units. It reports no errors and runs no `#run` statement. The exit code is 1 when the program does not have the file. `--text <file> <copy>` makes `joyc check` read the text of `file` from the file `copy`. Tests: `tests/editor/check_editor.joy`
 
 **33.7** The options of `joyc build`, `joyc run`, `joyc test`, `joyc check` and `joyc fmt` may stand before the files, after them or between them. In `joyc run`, every word after `--` belongs to the program. `joyc help` prints the commands, and `joyc help <command>` or `joy <command> --help` the options of one. An unknown command or option, or an option with a wrong value, is an error with exit code 2. Tests: `tests/cli/check_cli.joy`
+
+**33.8** `joyc lint [<option> ...] [<input.joy> ...]` checks the program as `joyc check` does, and then looks for probable mistakes and needless complexity with the rules of [lint.md](../lint.md). A finding is one line on standard output: the place, the rule and what is wrong. It is never a compile error, and no other command shows it. Findings are only for files below the current folder. A comment `// lint: <rule>: <reason>`, on the line of a finding or alone on the line before it, takes that finding out. The exit code is 0 with no findings, 1 with findings or compile errors, and 2 for a wrong command line. It runs `lib/lint/`, a Joy program, in the interpreter. Tests: `tests/lint/run_lint.joy`
 
 ## 34. Programs on Linux
 

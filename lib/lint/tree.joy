@@ -1,0 +1,381 @@
+// tree.joy: reads what joyc check --lint-dump writes, and gives the nodes of a checked
+// program and what the checker knows of them. The structs are those of joyc
+// (src/joyc/front/syntax.joy, src/joyc/check/check.joy, src/joyc/check/types.joy).
+
+Node :: struct { kind: Nk; op: Tk; flags: u16; tok: u32; a: u32; b: u32; c: u32; next: u32; }
+Token :: struct { start: u32; val: u32; }
+Field :: struct { name: u32; ty: u32; tok: u32; next: u32; offset: s64; init: u32; using_: bool; }
+
+Declaration :: struct {
+    kind: Dk;
+    state: u8;
+    neg: bool;
+    body: u8;
+    node: u32;
+    name: u32;
+    module: u32;
+    ty: u32;
+    target: u32;
+    mag: u64;
+    offset: s64;
+}
+
+CheckedType :: struct {
+    kind: TyKind;
+    signed: bool;
+    c_abi: bool;
+    count: u32;
+    size: s64;
+    align: s64;
+    elem: u32;
+    ret: u32;
+    fields: u32;
+    name: u32;
+    decl: u32;
+    links: [6]u32;
+    flags: [4]u8;
+}
+
+SourceFile :: struct {
+    path: string;       // from the current folder, with "/", when it is below it
+    ours: bool;         // it is below the current folder
+    text: string;
+    first: s64;         // its first token
+    count: s64;         // its tokens
+    decls: u32;         // its first declaration
+    module: s64;
+    starts: [..]s64;    // where each line starts
+}
+
+// Flags of a node (syntax.joy, and those of the checker in src/joyc/check/check.joy).
+F_MUST_USE :: 2;
+F_LABEL :: 16;
+F_ALL_CASES :: 4;
+F_FOREIGN :: 8;
+F_EXPORT :: 1;
+F_PRIVATE :: 4;
+F_PARALLEL :: 32;
+F_C_ABI :: 32;
+F_FOR_PTR :: 1;
+F_FOR_REV :: 4;
+F_INDEX :: 2;
+F_CONST :: 0x8000;      // the checker knows its value: its reference is a constant
+F_MODULE :: 0x4000;     // a FIELD that is a name of a module
+F_DEREF :: 0x2000;      // a FIELD through a pointer
+F_CONTEXT :: 0x1000;
+F_BLOB :: 0x0200;
+
+files: [..]SourceFile;
+by_token: [..]s64;      // the files, by their first token
+nodes: *Node;
+node_count: s64;
+node_types: *u32;
+node_refs: *u32;
+kinds: *Tk;             // of the tokens
+tokens: *Token;
+token_count: s64;
+decls: *Declaration;
+decl_count: s64;
+types: *CheckedType;
+fields: *Field;
+names: [..]string;
+
+MARK :: "JOYLINT1";
+
+Reader :: struct { data: string; pos: s64; }
+
+// The next number.
+read_number :: (r: *Reader) -> s64 {
+    p := cast(*s64) *r.data[r.pos];
+    r.pos += 8;
+    return p.*;
+}
+
+// The bytes of the next part.
+read_part :: (r: *Reader) -> string {
+    n := read_number(r);
+    if n == 0 { return ""; }
+    s := r.data[r.pos..<r.pos + n];
+    r.pos += (n + 7) / 8 * 8;
+    return s;
+}
+
+// Reads the dump in output; what the program's #run code wrote may come before it.
+// False when there is none.
+read_tree :: (output: string, folder: string) -> bool {
+    start := str.find(output, MARK);
+    if start < 0 { return false; }
+    r := Reader{str.copy(output[start..<output.count]), 8};
+    files.count = 0;
+    by_token.count = 0;
+    names.count = 0;
+    for i in 0..<read_number(*r) {
+        f: SourceFile;
+        f.path, f.ours = short_path(read_part(*r), folder);
+        f.text = read_part(*r);
+        f.first = read_number(*r);
+        f.count = read_number(*r);
+        f.decls = cast(u32) read_number(*r);
+        f.module = read_number(*r);
+        array_add(*f.starts, 0);
+        for c, k in f.text { if c == 10 { array_add(*f.starts, k + 1); } }
+        array_add(*files, f);
+        array_add(*by_token, i);
+    }
+    sort.sort(by_token, (a, b) => files[a].first < files[b].first);
+    read_tables(*r);
+    return true;
+}
+
+// The tables after the files.
+read_tables :: (r: *Reader) {
+    part := read_part(r);
+    nodes = cast(*Node) part.data;
+    node_count = part.count / size_of(Node);
+    node_types = cast(*u32) read_part(r).data;
+    node_refs = cast(*u32) read_part(r).data;
+    kinds = cast(*Tk) read_part(r).data;
+    part = read_part(r);
+    tokens = cast(*Token) part.data;
+    token_count = part.count / size_of(Token);
+    part = read_part(r);
+    decls = cast(*Declaration) part.data;
+    decl_count = part.count / size_of(Declaration);
+    types = cast(*CheckedType) read_part(r).data;
+    fields = cast(*Field) read_part(r).data;
+    for i in 0..<read_number(r) { array_add(*names, read_part(r)); }
+}
+
+// Path p with "/" and without folder at its start, and whether it is below folder.
+short_path :: (p: string, folder: string) -> string, bool #must_use {
+    s := str.replace(p, "\\", "/");
+    f := str.replace(folder, "\\", "/");
+    if s.count > f.count && str.equal(str.to_lower(s[0..<f.count]), str.to_lower(f)) && s[f.count] == #char "/" { return clean_path(s[f.count + 1..<s.count]), true; }
+    outside := str.starts_with(s, "/") || str.starts_with(s, "../") || str.starts_with(s, "<") || (s.count > 1 && s[1] == #char ":");
+    return clean_path(s), !outside;
+}
+
+// Path p without the parts "." and "name/..".
+clean_path :: (p: string) -> string {
+    parts: [..]string;
+    for x in str.split(p, "/") {
+        if str.equal(x, ".") { continue; }
+        if str.equal(x, "..") && parts.count > 0 && !str.equal(parts[parts.count - 1], "..") { parts.count -= 1; }
+        else { array_add(*parts, x); }
+    }
+    return str.join(parts, "/");
+}
+
+// The file that token t is in.
+file_of :: (t: s64) -> *SourceFile {
+    lo := 0;
+    hi := by_token.count - 1;
+    while lo < hi {
+        mid := (lo + hi + 1) / 2;
+        if files[by_token[mid]].first <= t { lo = mid; } else { hi = mid - 1; }
+    }
+    return *files[by_token[lo]];
+}
+
+// The line of token t, from 1, and its column.
+place_of :: (t: s64) -> s64, s64 {
+    f := file_of(t);
+    start := cast(s64) tokens[t].start;
+    lo := 0;
+    hi := f.starts.count - 1;
+    while lo < hi {
+        mid := (lo + hi + 1) / 2;
+        if f.starts[mid] <= start { lo = mid; } else { hi = mid - 1; }
+    }
+    return lo + 1, start - f.starts[lo] + 1;
+}
+
+// The text of token t, up to the next one, without spaces and comments after it.
+token_text :: (t: s64) -> string {
+    f := file_of(t);
+    from := cast(s64) tokens[t].start;
+    to := f.text.count;
+    if t + 1 < f.first + f.count { to = cast(s64) tokens[t + 1].start; }
+    s := f.text[from..<to];
+    if kinds[t] != .STRING {
+        for c, i in s { if str.is_space(c) || (c == #char "/" && i > 0) { return s[0..<i]; } }
+    }
+    return str.trim(s);
+}
+
+// The name of token t.
+token_name :: (t: s64) -> string { return names[tokens[t].val]; }
+
+// The name of node n.
+name_of :: (n: u32) -> string { return token_name(cast(s64) nodes[n].tok); }
+
+// The kind of the type of node n, .ERR when the checker gave it none.
+type_kind :: (n: u32) -> TyKind { return types[node_types[n]].kind; }
+
+// The declaration that node n names, or null.
+decl_of :: (n: u32) -> *Declaration {
+    if n == 0 || (nodes[n].kind != .NAME && (nodes[n].kind != .FIELD || (nodes[n].flags & F_MODULE) == 0)) { return null; }
+    if (nodes[n].flags & (F_CONST | F_BLOB | F_CONTEXT)) != 0 || node_refs[n] == 0 || cast(s64) node_refs[n] >= decl_count { return null; }
+    return *decls[node_refs[n]];
+}
+
+// The first nodes of the lists of children of node n.
+children :: (n: u32) -> u32, u32, u32 {
+    x := nodes[n];
+    switch x.kind {
+    case .NONE, .NAME, .INT, .FLOAT, .STRING, .BOOL, .NULL, .ENUM_DOT, .UNINIT, .CALLER_LOCATION, .IS_COMPILE_TIME: return 0, 0, 0;
+    case .S_BREAK, .S_CONTINUE, .ASM, .T_NAME, .T_POLY, .TARGET, .D_LIBRARY, .D_IMPORT, .D_LOAD: return 0, 0, 0;
+    case .S_BLOCK, .S_STATIC_IF, .S_INSERT, .D_INSERT, .FIELD, .T_QUALIFIED: return x.a, 0, 0;
+    case .S_SWITCH, .CALL, .BINARY, .CAST, .INDEX, .S_ASSIGN, .LITERAL: return x.a, x.b, 0;
+    case .SIZE_OF, .ALIGN_OF: return 0, x.b, 0;
+    case .S_FOR:
+        if x.op == .EOF { return x.a, 0, x.c; }
+        return x.a, x.b, x.c;
+    case .D_PROC:
+        if (x.flags & F_FOREIGN) != 0 { return x.a, x.b, 0; }
+        return x.a, x.b, x.c;
+    case: return x.a, x.b, x.c;
+    }
+    return 0, 0, 0;
+}
+
+// Adds node n and all below it to out, n first.
+add_subtree :: (n: u32, out: *[..]u32) {
+    if n == 0 { return; }
+    array_add(out, n);
+    a, b, c := children(n);
+    add_list(a, out);
+    add_list(b, out);
+    add_list(c, out);
+}
+
+// Adds the nodes of the list that starts with first, and all below them, to out.
+add_list :: (first: u32, out: *[..]u32) {
+    n := first;
+    while n != 0 {
+        add_subtree(n, out);
+        n = nodes[n].next;
+    }
+}
+
+// Node n and all below it.
+subtree :: (n: u32) -> [..]u32 {
+    out: [..]u32;
+    add_subtree(n, *out);
+    return out;
+}
+
+// The nodes of the list that starts with first.
+list_of :: (first: u32) -> [..]u32 {
+    out: [..]u32;
+    n := first;
+    while n != 0 {
+        array_add(*out, n);
+        n = nodes[n].next;
+    }
+    return out;
+}
+
+// The statements of block n.
+statements :: (n: u32) -> [..]u32 { return list_of(nodes[n].a); }
+
+// Can computing node n change something? A call can.
+has_call :: (n: u32) -> bool {
+    all := subtree(n);
+    defer array_free(*all);
+    for x in all { if nodes[x].kind == .CALL || nodes[x].kind == .RUN || nodes[x].kind == .LAMBDA { return true; } }
+    return false;
+}
+
+// The first token of expression n.
+first_token :: (n: u32) -> s64 {
+    x := n;
+    while true {
+        k := nodes[x].kind;
+        if k == .ENUM_DOT { return cast(s64) nodes[x].tok - 1; }
+        m: u32 = 0;
+        if k == .BINARY || k == .INDEX || k == .SLICING || k == .FIELD || k == .DEREF || k == .CALL || k == .T_QUALIFIED { m = nodes[x].a; }
+        if k == .LITERAL { m = nodes[x].b; }
+        if m == 0 { return cast(s64) nodes[x].tok; }
+        x = m;
+    }
+    return 0;
+}
+
+// Does operand x of the binary node parent have parentheses of its own?
+in_parens :: (x: u32, parent: u32) -> bool {
+    t := first_token(x) - 1;
+    while kinds[t] == .LPAREN {
+        depth := 0;
+        end := t;
+        while true {
+            if kinds[end] == .LPAREN { depth += 1; }
+            if kinds[end] == .RPAREN { depth -= 1; }
+            if depth == 0 { break; }
+            end += 1;
+        }
+        if end > cast(s64) nodes[x].tok { return x != nodes[parent].a || end < cast(s64) nodes[parent].tok; }
+        t -= 1;
+    }
+    return false;
+}
+
+// Are the trees a and b written the same way?
+same_tree :: (a: u32, b: u32) -> bool {
+    if a == 0 || b == 0 { return a == b; }
+    x := nodes[a];
+    y := nodes[b];
+    if x.kind != y.kind || x.op != y.op || ((x.flags ^ y.flags) & 0x7F) != 0 { return false; }
+    switch x.kind {
+    case .NAME, .FIELD, .ENUM_DOT, .T_NAME, .T_QUALIFIED, .NAMED, .S_VAR, .D_PARAM:
+        if !str.equal(name_of(a), name_of(b)) { return false; }
+    case .INT, .FLOAT, .STRING, .BOOL:
+        if !str.equal(token_text(cast(s64) x.tok), token_text(cast(s64) y.tok)) { return false; }
+        if x.kind == .INT && (x.flags & 1) != 0 && !str.equal(token_text(cast(s64) x.tok + 1), token_text(cast(s64) y.tok + 1)) { return false; }
+    case .S_FOR, .S_STATIC_IF, .S_INSERT, .LAMBDA, .ASM, .D_PROC: return false;
+    case:
+    }
+    a1, b1, c1 := children(a);
+    a2, b2, c2 := children(b);
+    return same_list(a1, a2) && same_list(b1, b2) && same_list(c1, c2);
+}
+
+// Are the lists that start with a and b written the same way?
+same_list :: (a: u32, b: u32) -> bool {
+    x := a;
+    y := b;
+    while x != 0 && y != 0 {
+        if !same_tree(x, y) { return false; }
+        x = nodes[x].next;
+        y = nodes[y].next;
+    }
+    return x == y;
+}
+
+// The text of expression n on its first line, at most 60 bytes.
+shown :: (n: u32) -> string {
+    t := first_token(n);
+    f := file_of(t);
+    last := t;
+    all := subtree(n);
+    for x in all { if cast(s64) nodes[x].tok > last { last = cast(s64) nodes[x].tok; } }
+    array_free(*all);
+    depth := 0;
+    for k in t..last { depth += nesting_of(kinds[k]); }
+    while depth > 0 && last + 1 < f.first + f.count {
+        last += 1;
+        depth += nesting_of(kinds[last]);
+    }
+    from := cast(s64) tokens[t].start;
+    end := cast(s64) tokens[last].start + token_text(last).count;
+    to := from;
+    while to < end && to < from + 60 && f.text[to] != 10 && f.text[to] != 13 { to += 1; }
+    return f.text[from..<to];
+}
+
+// 1 for a token that opens parentheses, brackets or braces, -1 for one that closes them.
+nesting_of :: (k: Tk) -> s64 {
+    if k == .LPAREN || k == .LBRACKET || k == .LBRACE { return 1; }
+    if k == .RPAREN || k == .RBRACKET || k == .RBRACE { return -1; }
+    return 0;
+}

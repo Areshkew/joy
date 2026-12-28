@@ -1,0 +1,219 @@
+// program.joy: the rules that look at the whole program: unused-declaration and copied-code,
+// and those for comments.
+
+MIN_COPY :: 100;        // tokens
+
+// --- Declarations ---
+
+// Rule unused-declaration: a name that is private, or that a file of the command line or of
+// build.joy declares (another file that the program loads can be a part of other programs too),
+// and that no other token of the program is, nor a word in a string, which can be the text
+// of an #insert.
+check_declarations :: () {
+    uses: [..]s64;
+    for i in 0..<names.count { array_add(*uses, 0); }
+    for t in 0..<token_count { if kinds[t] == .NAME { uses[tokens[t].val] += 1; } }
+    words: map.Map(string, bool);
+    for *f in files { if f.ours { for t in f.first..<f.first + f.count { if kinds[t] == .STRING && kinds[t - 1] != .IMPORT { add_words(token_text(t), *words); } } } }
+    for name, i in names { if map.has(*words, name) { uses[i] += 2; } }
+    for *f in files {
+        if !f.ours { continue; }
+        for n in list_of(f.decls) { check_declaration(f, n, uses); }
+    }
+}
+
+// Adds the words of text that can be names to words.
+add_words :: (text: string, words: *map.Map(string, bool)) {
+    start := -1;
+    for c, i in text {
+        in_name := is_path_byte(c) && c != #char "." && c != #char "/" && c != #char "-";
+        if in_name && start < 0 { start = i; }
+        if !in_name && start >= 0 {
+            map.put(words, text[start..<i], true);
+            start = -1;
+        }
+    }
+    if start >= 0 { map.put(words, text[start..<text.count], true); }
+}
+
+// Is f a file of the command line, or of the program when that names none?
+is_named :: (f: *SourceFile) -> bool {
+    if f.module != 0 { return false; }
+    named := false;
+    for w in check_words {
+        if str.starts_with(w, "-") { continue; }
+        named = true;
+        path, _ := short_path(w, os.current_directory());
+        if str.equal(path, f.path) { return true; }
+    }
+    return !named;
+}
+
+// Rule unused-declaration for declaration n of file f. uses: how often each name stands.
+check_declaration :: (f: *SourceFile, n: u32, uses: []s64) {
+    x := nodes[n];
+    t := cast(s64) x.tok;
+    if kinds[t] != .NAME || (!is_named(f) && (x.flags & F_PRIVATE) == 0) || uses[tokens[t].val] > 1 { return; }
+    name := token_name(t);
+    if str.equal(name, "main") || str.equal(name, "configure") || (x.kind == .D_PROC && (x.flags & F_EXPORT) != 0) || (t > 0 && kinds[t - 1] == .MODULE_PARAM) { return; }
+    if x.kind == .D_PROC && has_note(f, t) { return; }
+    if (t > 0 && (kinds[t - 1] == .ADD_CONTEXT || str.equal(token_text(t - 1), "operator"))) || str.starts_with(name, "operator") { return; }
+    switch x.kind {
+    case .D_PROC, .D_STRUCT, .D_ENUM, .D_CONST, .D_GLOBAL, .D_IMPORT: report(.UNUSED_DECLARATION, t, fmt.sprint("nothing uses %", name));
+    case:
+    }
+}
+
+// Has the procedure with its name at token t a note, as "@test", before its body?
+has_note :: (f: *SourceFile, t: s64) -> bool {
+    k := t;
+    while k < f.first + f.count && kinds[k] != .LBRACE && kinds[k] != .SEMI {
+        if kinds[k] == .AT { return true; }
+        k += 1;
+    }
+    return false;
+}
+
+// --- Copies ---
+
+// Rule copied-code: the same MIN_COPY tokens or more in two places of our files.
+check_copies :: () {
+    values: [..]u64;        // a number for each token, the same for the same text
+    places: [..]s64;        // the token
+    for *f in files {
+        if !f.ours { continue; }
+        for t in f.first..<f.first + f.count {
+            array_add(*places, t);
+            if kinds[t] == .EOF { array_add(*values, cast(u64) t << 32 | 0xFFFFFFFF); } else { array_add(*values, token_number(t)); }
+        }
+    }
+    first: map.Map(u64, s64);       // the hash of MIN_COPY tokens and where they start first
+    skip := 0;                      // the end of the last copy
+    #wrap {     // the hash is modulo 2^64
+        top: u64 = 1;
+        for k in 1..<MIN_COPY { top *= COPY_BASE; }
+        hash: u64 = 0;
+        for v, i in values {
+            hash = hash * COPY_BASE + v;
+            start := i - MIN_COPY + 1;
+            if start < 0 { continue; }
+            other, seen := map.get(*first, hash);
+            if !seen {
+                map.put(*first, hash, start);
+            } else if start >= skip && other + MIN_COPY <= start {
+                n := same_run(values, other, start);
+                if n >= MIN_COPY {
+                    report_copy(places[other], places[start], n);
+                    skip = start + n;
+                }
+            }
+            hash -= values[start] * top;
+        }
+    }
+}
+
+COPY_BASE :: 0x100000001B3;       // the prime of FNV-1a
+
+// How many values from a on are the same as from b on, up to b.
+same_run :: (values: []u64, a: s64, b: s64) -> s64 {
+    n := 0;
+    while a + n < b && b + n < values.count && values[a + n] == values[b + n] { n += 1; }
+    return n;
+}
+
+// Reports n tokens from b on that are the same as from a on.
+report_copy :: (a: s64, b: s64, n: s64) {
+    line, _ := place_of(a);
+    report(.COPIED_CODE, b, fmt.sprint("% tokens are the same as from line % of %", n, line, file_of(a).path));
+}
+
+// A number for token t.
+token_number :: (t: s64) -> u64 {
+    k := cast(u64) cast(s64) kinds[t];
+    if kinds[t] == .NAME { return k << 32 | cast(u64) tokens[t].val; }
+    if kinds[t] != .INT && kinds[t] != .FLOAT && kinds[t] != .STRING { return k; }
+    hash: u64 = k;
+    #wrap { for c in token_text(t) { hash = (hash ^ cast(u64) c) * COPY_BASE; } }      // FNV-1a
+    return hash;
+}
+
+// --- Comments ---
+
+// Rules unexplained-opt-out and stale-path for file f.
+check_comments :: (f: *SourceFile) {
+    for t in f.first..<f.first + f.count {
+        k := kinds[t];
+        if k != .WRAP && k != .NO_BOUNDS_CHECK && k != .NO_ALIAS && k != .ASM { continue; }
+        line, _ := place_of(t);
+        if !is_explained(f, line) { report(.UNEXPLAINED_OPT_OUT, t, fmt.sprint("say in a comment why % is safe or needed here", token_text(t))); }
+    }
+    for i in 0..<f.starts.count {
+        line := line_text(f, i + 1);
+        at_comment := str.find(line, "//");
+        if at_comment >= 0 && !str.contains(line, "://") { check_paths(f, i + 1, line, at_comment); }
+    }
+}
+
+// Line number n of file f, from 1.
+line_text :: (f: *SourceFile, n: s64) -> string {
+    if n < 1 || n > f.starts.count { return ""; }
+    end := f.text.count;
+    if n < f.starts.count { end = f.starts[n]; }
+    return f.text[f.starts[n - 1]..<end];
+}
+
+// Is there a comment on line n of f, on the line before, or above the declaration around it?
+is_explained :: (f: *SourceFile, n: s64) -> bool {
+    if str.contains(line_text(f, n), "//") || str.contains(line_text(f, n - 1), "//") { return true; }
+    k := n;
+    while k > 1 && (line_text(f, k).count == 0 || str.is_space(line_text(f, k)[0]) || line_text(f, k)[0] == #char "}") { k -= 1; }
+    while k > 1 && str.trim(line_text(f, k - 1)).count > 0 {
+        k -= 1;
+        if str.starts_with(str.trim(line_text(f, k)), "//") { return true; }
+    }
+    return false;
+}
+
+// Rule stale-path: the words of the comment at column from of line n that are the path of a
+// file which is not there.
+check_paths :: (f: *SourceFile, n: s64, line: string, from: s64) {
+    i := from + 2;
+    while i < line.count {
+        if !is_path_byte(line[i]) {
+            i += 1;
+            continue;
+        }
+        start := i;
+        while i < line.count && is_path_byte(line[i]) { i += 1; }
+        word := line[start..<i];
+        while word.count > 0 && word[word.count - 1] == #char "." { word.count -= 1; }
+        outside := start > 0 && (line[start - 1] == #char ":" || line[start - 1] == #char "<" || line[start - 1] == #char ">" || line[start - 1] == #char "*" || line[start - 1] == #char "\\");
+        if outside || !is_file_path(word) || path_exists(f.path, word) { continue; }
+        add_finding(.STALE_PATH, f.path, n, start + 1, fmt.sprint("there is no file %", word));
+    }
+}
+
+// Can byte c stand in a path?
+is_path_byte :: (c: u8) -> bool {
+    return (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z") || (c >= #char "0" && c <= #char "9") || c == #char "_" || c == #char "-" || c == #char "." || c == #char "/";
+}
+
+// Is word a path with a folder, for a file of a kind that a project has?
+is_file_path :: (word: string) -> bool {
+    if str.find_byte(word, #char "/") <= 0 || str.contains(word, "...") { return false; }
+    for e in str.split(".joy .md .asm .py .sh .yml", " ") { if str.ends_with(word, e) { return true; } }
+    return false;
+}
+
+// Is there a file word from the current folder, or from the folder of path or one above it?
+path_exists :: (path: string, word: string) -> bool {
+    if os.exists(word) { return true; }
+    folder := path;
+    while true {
+        k := str.find_last(folder, "/");
+        if k < 0 { return false; }
+        folder = folder[0..<k];
+        if os.exists(fmt.sprint("%/%", folder, word)) { return true; }
+    }
+    return false;
+}

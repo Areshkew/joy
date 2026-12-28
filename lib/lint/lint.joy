@@ -1,0 +1,133 @@
+// lint.joy: joyc lint, which finds probable mistakes and needless complexity in Joy code that
+// compiles. joyc runs it in its interpreter:
+//
+//     joyc lint [--rule <name>] [--no-rule <name>] [--target <target>] ...
+//             [--allow-c] [--dll | --obj] [<file.joy> ...]
+//
+// It reads the checked program from joyc check --lint-dump (tree.joy), once for each target,
+// and reports the findings in the files below the current folder. Each one is an error.
+// report.joy has the rules, their names and the exceptions.
+
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+map :: #import "std/map";
+sort :: #import "std/sort";
+
+EXIT_FINDINGS :: 1;     // there are findings, or the program has compile errors
+EXIT_USAGE :: 2;        // the command line is wrong, or joyc cannot start
+
+joyc_path: string;
+check_words: [..]string;    // options and files for joyc check
+targets: [..]string;
+
+// joyc gives the words "lint" and its own path, and then those of the command line.
+main :: () -> s64 {
+    words := os.args();
+    if words.count < 3 { return usage(); }
+    joyc_path = words[2];
+    for r in 0..<RULE_COUNT { enabled[r] = true; }
+    if !read_words(words) { return usage(); }
+    if targets.count == 0 { array_add(*targets, ""); }
+    for target, i in targets {
+        code := lint_target(target, i);
+        if code != 0 { return code; }
+    }
+    return write_findings();
+}
+
+// Reads the words of the command line. False when one is wrong.
+read_words :: (words: []string) -> bool {
+    first_rule := true;
+    i := 3;
+    while i < words.count {
+        w := words[i];
+        i += 1;
+        if !str.starts_with(w, "-") || str.equal(w, "--allow-c") || str.equal(w, "--dll") || str.equal(w, "--obj") {
+            array_add(*check_words, w);
+            continue;
+        }
+        if i >= words.count { return false; }
+        value := words[i];
+        i += 1;
+        if str.equal(w, "--target") {
+            array_add(*targets, value);
+            continue;
+        }
+        r := rule_of(value);
+        if r < 0 {
+            fmt.eprint("joyc lint: error: there is no rule %\n", value);
+            return false;
+        }
+        if str.equal(w, "--rule") {
+            if first_rule { for k in 0..<RULE_COUNT { enabled[k] = false; } }
+            first_rule = false;
+            enabled[r] = true;
+        } else if str.equal(w, "--no-rule") {
+            enabled[r] = false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Prints the usage text. Gives EXIT_USAGE.
+usage :: () -> s64 {
+    fmt.eprint("usage: joyc lint [--rule <name>] [--no-rule <name>] [--target <target>] ... [--allow-c] [--dll | --obj] [<file.joy> ...]\n");
+    return EXIT_USAGE;
+}
+
+// Checks the program for target number index, "" for this machine, and collects its
+// findings. Gives 0 or an exit code.
+lint_target :: (target: string, index: s64) -> s64 {
+    words: [..]string;
+    array_add(*words, joyc_path);
+    array_add(*words, "check");
+    array_add(*words, "--lint-dump");
+    if target.count > 0 {
+        array_add(*words, "--target");
+        array_add(*words, target);
+    }
+    for w in check_words { array_add(*words, w); }
+    r, started := os.run_process(words);
+    if !started {
+        fmt.eprint("joyc lint: error: cannot start %\n", joyc_path);
+        return EXIT_USAGE;
+    }
+    if r.exit_code != 0 {
+        fmt.eprint("%", r.errors);
+        return r.exit_code;
+    }
+    if !read_tree(r.output, os.current_directory()) {
+        fmt.eprint("joyc lint: error: % does not give the checked program\n", joyc_path);
+        return EXIT_USAGE;
+    }
+    target_bit = 1 << index;
+    for f in files { if f.ours { note_file(f.path); } }
+    find_values();
+    for *f in files {
+        if !f.ours { continue; }
+        lint_file(f);
+        check_comments(f);
+    }
+    check_declarations();
+    if enabled[cast(s64) Rule.COPIED_CODE] { check_copies(); }
+    return 0;
+}
+
+// Runs the rules over file f.
+lint_file :: (f: *SourceFile) {
+    for n in list_of(f.decls) {
+        x := nodes[n];
+        if x.kind != .D_PROC || (x.flags & F_FOREIGN) != 0 || x.c == 0 || nodes[x.c].kind != .S_BLOCK { continue; }
+        procedure = n;
+        check_size(n);
+        check_signature(n);
+        all := subtree(n);
+        check_expressions(all);
+        check_blocks(all);
+        check_locals(n);
+        array_free(*all);
+    }
+}

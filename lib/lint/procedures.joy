@@ -1,0 +1,173 @@
+// procedures.joy: the rules for a whole procedure and for the statements of a block.
+
+MAX_COMPLEXITY :: 25;
+MAX_NESTING :: 4;
+MAX_PARAMS :: 7;
+MIN_ENUM_IFS :: 3;
+
+procedure: u32;         // the D_PROC that the rules look at
+complexity: s64;        // of the procedure so far (measure)
+deepest: s64;
+
+// Rules complexity and nesting. The complexity is the cognitive complexity of SonarSource:
+// 1 for each branch and loop, 1 more for each level it is in, 1 for each else and for each
+// change between && and ||.
+check_size :: (n: u32) {
+    complexity = 0;
+    deepest = 0;
+    measure_list(nodes[nodes[n].c].a, 0);
+    t := cast(s64) nodes[n].tok;
+    if complexity > MAX_COMPLEXITY { report(.COMPLEXITY, t, fmt.sprint("the complexity is %, more than %", complexity, MAX_COMPLEXITY)); }
+    if deepest > MAX_NESTING { report(.NESTING, t, fmt.sprint("statements are % levels deep, more than %", deepest, MAX_NESTING)); }
+}
+
+// Adds the statements of the list that starts with first, in level nest.
+measure_list :: (first: u32, nest: s64) {
+    n := first;
+    while n != 0 {
+        measure(n, nest);
+        n = nodes[n].next;
+    }
+}
+
+// Counts a branch or loop in level nest.
+enter :: (nest: s64) {
+    complexity += 1 + nest;
+    if nest + 1 > deepest { deepest = nest + 1; }
+}
+
+// Adds statement n in level nest.
+measure :: (n: u32, nest: s64) {
+    x := nodes[n];
+    switch x.kind {
+    case .S_BLOCK: measure_list(x.a, nest);
+    case .S_IF:
+        enter(nest);
+        measure_if(x, nest);
+    case .S_WHILE:
+        enter(nest);
+        measure_logic(x.a);
+        measure_list(nodes[x.b].a, nest + 1);
+    case .S_FOR:
+        enter(nest);
+        measure_list(nodes[loop_body(n)].a, nest + 1);
+    case .S_SWITCH:
+        enter(nest);
+        for c in list_of(x.b) { measure_list(nodes[nodes[c].b].a, nest + 1); }
+    case .S_WITH: measure_list(nodes[x.b].a, nest);
+    case .S_BREAK, .S_CONTINUE: if (x.flags & F_LABEL) != 0 { complexity += 1; }
+    case .S_VAR, .S_RETURN: for e in list_of(x.a) { measure_logic(e); }
+    case .S_ASSIGN: measure_logic(x.b);
+    case:
+    }
+}
+
+// Adds the condition and the branches of the if x, which is in level nest.
+measure_if :: (x: Node, nest: s64) {
+    measure_logic(x.a);
+    measure_list(nodes[x.b].a, nest + 1);
+    if x.c == 0 { return; }
+    complexity += 1;
+    if nodes[x.c].kind == .S_IF { measure_if(nodes[x.c], nest); } else { measure_list(nodes[x.c].a, nest + 1); }
+}
+
+// Adds 1 for each run of the same operator && or || in expression n.
+measure_logic :: (n: u32) {
+    last: Tk = .EOF;
+    measure_operators(n, *last);
+}
+
+// Counts the && and || of expression n: a new one each time the operator is not last.
+measure_operators :: (n: u32, last: *Tk) {
+    x := nodes[n];
+    if n == 0 || x.kind != .BINARY || (x.op != .ANDAND && x.op != .OROR) { return; }
+    measure_operators(x.a, last);
+    if x.op != last.* {
+        complexity += 1;
+        last.* = x.op;
+    }
+    measure_operators(x.b, last);
+}
+
+// The block of the loop n, a S_FOR.
+loop_body :: (n: u32) -> u32 {
+    c := nodes[n].c;
+    if nodes[c].kind == .D_PROC { return nodes[c].c; }
+    return c;
+}
+
+// Rules many-params, missing-must-use and literal-result for procedure n.
+check_signature :: (n: u32) {
+    x := nodes[n];
+    t := cast(s64) x.tok;
+    params := list_of(x.a);
+    if params.count > MAX_PARAMS { report(.MANY_PARAMS, t, fmt.sprint("% parameters, more than %", params.count, MAX_PARAMS)); }
+    results := list_of(x.b);
+    if results.count > 0 && (x.flags & F_MUST_USE) == 0 && kinds[t] == .NAME && !str.starts_with(name_of(n), "operator") && !map.has(*value_uses, n) {
+        last := shown(results[results.count - 1]);
+        if (results.count > 1 && is_word(last, "bool")) || ends_with_error(results) { report(.MISSING_MUST_USE, t, "the result says if the call worked: add #must_use"); }
+    }
+    for p in params { if str.equal(name_of(p), "allocator") { check_literals(n); } }
+}
+
+// Is one of the types in results named Error?
+ends_with_error :: (results: []u32) -> bool {
+    for r in results { if (nodes[r].kind == .T_NAME || nodes[r].kind == .T_QUALIFIED) && str.ends_with(name_of(r), "Error") { return true; } }
+    return false;
+}
+
+// Is word the first word of s?
+is_word :: (s: string, word: string) -> bool {
+    return str.starts_with(s, word) && (s.count == word.count || s[word.count] == #char " ");
+}
+
+// Rule literal-result: procedure n has an allocator, so the caller frees the result, but it
+// returns a literal.
+check_literals :: (n: u32) {
+    for x in subtree(nodes[n].c) {
+        if nodes[x].kind != .S_RETURN { continue; }
+        for r in list_of(nodes[x].a) {
+            if nodes[r].kind == .STRING { report(.LITERAL_RESULT, cast(s64) nodes[r].tok, "the caller frees this result, which is a literal; return an empty string variable"); }
+        }
+    }
+}
+
+// Runs the rules for the statements of each block in all.
+check_blocks :: (all: []u32) {
+    for n in all {
+        if nodes[n].kind != .S_BLOCK { continue; }
+        list := statements(n);
+        for s, i in list {
+            if i > 0 && enum_test(list[i - 1]) != 0 && same_tree(enum_test(list[i - 1]), enum_test(s)) { continue; }
+            check_enum_ifs(list[i..<list.count]);
+        }
+        array_free(*list);
+    }
+}
+
+// The value that statement s compares with a value of its enum, when it is an if with no
+// else: "if x == .A { }". 0 for another statement.
+enum_test :: (s: u32) -> u32 {
+    x := nodes[s];
+    if x.kind != .S_IF || x.c != 0 || nodes[x.a].kind != .BINARY || nodes[x.a].op != .EQ { return 0; }
+    a := nodes[x.a].a;
+    b := nodes[nodes[x.a].b].kind;
+    if type_kind(a) != .ENUM || (b != .ENUM_DOT && b != .FIELD) { return 0; }
+    return a;
+}
+
+// Rule enum-ifs: list starts with several ifs that set something for values of one enum.
+check_enum_ifs :: (list: []u32) {
+    a := enum_test(list[0]);
+    if a == 0 { return; }
+    n := 1;
+    while n < list.count && enum_test(list[n]) != 0 && same_tree(enum_test(list[n]), a) { n += 1; }
+    if n < MIN_ENUM_IFS { return; }
+    for s in list[0..<n] {
+        body := statements(nodes[s].b);
+        if body.count == 0 { return; }
+        last := nodes[body[body.count - 1]].kind;
+        if last == .S_RETURN || last == .S_BREAK || last == .S_CONTINUE { return; }
+    }
+    report(.ENUM_IFS, cast(s64) nodes[list[0]].tok, fmt.sprint("% ifs test values of one enum, and a new value is left out silently: use a switch on %", n, shown(a)));
+}

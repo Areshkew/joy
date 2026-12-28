@@ -1,0 +1,107 @@
+// expressions.joy: the rules that look at one expression.
+
+// The nodes of the procedures that are used as values, not only called: their signature is
+// that of a callback.
+value_uses: map.Map(u32, bool);
+
+// Fills value_uses.
+find_values :: () {
+    map.reset(*value_uses);
+    callees: map.Map(u32, bool);
+    for i in 1..<node_count { if nodes[i].kind == .CALL { map.put(*callees, nodes[i].a, true); } }
+    for i in 1..<node_count {
+        d := decl_of(cast(u32) i);
+        if d == null || (d.kind != .PROC && d.kind != .POLY) || map.has(*callees, cast(u32) i) { continue; }
+        map.put(*value_uses, d.node, true);
+    }
+}
+
+// Runs the rules over the nodes of a procedure.
+check_expressions :: (all: []u32) {
+    for n in all {
+        switch nodes[n].kind {
+        case .BINARY: check_binary(n);
+        case .UNARY: check_unary(n);
+        case .S_ASSIGN: check_assign(n);
+        case .S_SWITCH: check_switch(n);
+        case:
+        }
+    }
+}
+
+// Rules mixed-logic, repeated-condition and simpler-form for the binary node n.
+check_binary :: (n: u32) {
+    x := nodes[n];
+    if x.op == .OROR {
+        if mixes_and(x.a, n) || mixes_and(x.b, n) { report(.MIXED_LOGIC, cast(s64) x.tok, fmt.sprint("&& inside || needs parentheses: %", shown(n))); }
+    }
+    if x.op == .OROR || x.op == .ANDAND { check_repeated(n); }
+    if (x.op == .EQ || x.op == .NE) && (nodes[x.a].kind == .BOOL || nodes[x.b].kind == .BOOL) {
+        report(.SIMPLER_FORM, cast(s64) x.tok, fmt.sprint("compares with true or false: use the value itself: %", shown(n)));
+    }
+    if x.op == .MINUS && nodes[x.a].kind == .INT && str.equal(token_text(cast(s64) nodes[x.a].tok), "0") && type_kind(x.b) != .FLOAT {      // 0 - 0.0 is 0.0, not -0.0
+        report(.SIMPLER_FORM, cast(s64) x.tok, fmt.sprint("0 - x is -x: %", shown(n)));
+    }
+}
+
+// Is operand x of || an && with no parentheses?
+mixes_and :: (x: u32, parent: u32) -> bool { return nodes[x].kind == .BINARY && nodes[x].op == .ANDAND && !in_parens(x, parent); }
+
+// Adds the operands of a chain of op to out.
+add_operands :: (n: u32, op: Tk, out: *[..]u32) {
+    if nodes[n].kind == .BINARY && nodes[n].op == op {
+        add_operands(nodes[n].a, op, out);
+        add_operands(nodes[n].b, op, out);
+    } else {
+        array_add(out, n);
+    }
+}
+
+// Rule repeated-condition: an operand of the chain n that is there twice, or that an operand
+// of the other operator beside it has again, as in "a || b && a".
+check_repeated :: (n: u32) {
+    op := nodes[n].op;
+    other: Tk = .ANDAND;
+    if op == .ANDAND { other = .OROR; }
+    parts: [..]u32;
+    add_operands(n, op, *parts);
+    for x, i in parts {
+        inner: [..]u32;
+        add_operands(x, other, *inner);
+        for z, j in parts {
+            if i == j || (inner.count == 1 && j > i) || has_call(z) { continue; }
+            for y in inner {
+                if !same_tree(y, z) { continue; }
+                report(.REPEATED_CONDITION, cast(s64) nodes[n].tok, fmt.sprint("% is there twice and cannot change the result", shown(z)));
+                return;
+            }
+        }
+    }
+}
+
+// Rule simpler-form: !(a == b).
+check_unary :: (n: u32) {
+    x := nodes[n];
+    if x.op != .BANG || nodes[x.a].kind != .BINARY { return; }
+    op := nodes[x.a].op;
+    ordered := op == .LT || op == .GT || op == .LE || op == .GE;
+    if op != .EQ && op != .NE && (!ordered || type_kind(nodes[x.a].a) != .INT) { return; }
+    report(.SIMPLER_FORM, cast(s64) x.tok, fmt.sprint("use the opposite comparison: %", shown(n)));
+}
+
+// Rule simpler-form: x = x + y.
+check_assign :: (n: u32) {
+    x := nodes[n];
+    if x.op != .EOF || nodes[x.b].kind != .BINARY || !same_tree(x.a, nodes[x.b].a) || has_call(x.a) { return; }
+    op := nodes[x.b].op;
+    if op != .PLUS && op != .MINUS && op != .STAR && op != .SLASH { return; }
+    report(.SIMPLER_FORM, cast(s64) x.tok, fmt.sprint("x = x % y is x %= y: %", token_text(cast(s64) nodes[x.b].tok), token_text(cast(s64) nodes[x.b].tok), shown(x.a)));
+}
+
+// Rule open-switch: a switch on an enum with neither #all_cases nor "case:".
+check_switch :: (n: u32) {
+    x := nodes[n];
+    if type_kind(x.a) != .ENUM || (x.flags & F_ALL_CASES) != 0 { return; }
+    for c in list_of(x.b) { if nodes[c].a == 0 { return; } }
+    report(.OPEN_SWITCH, cast(s64) x.tok, fmt.sprint("a new value of the enum is left out silently: add #all_cases or case: to switch %", shown(x.a)));
+}

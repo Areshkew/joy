@@ -103,6 +103,7 @@ Joy's aim is a fast, open-source language with what Jai offers, and more. The [r
 | [Compatibility](compatibility.md) | What stays the same in later versions |
 | [C headers](c-headers.md) | How to use a C library: Joy declarations from its header |
 | [Fast programs](fast-programs.md) | `--optimize`, vectors, all processors at once and newer processors |
+| [Lint](lint.md) | `joyc lint`: the rules that find probable mistakes, and how to make an exception |
 | [Assembly](assembly.md) | How to write a procedure in assembly, with the list of instructions |
 | [Error messages](errors/) | One page per compile error, with a wrong and a fixed example |
 | [VS Code](../editors/vscode/README.md) | The extension for VS Code |

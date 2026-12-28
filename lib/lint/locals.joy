@@ -1,0 +1,517 @@
+// locals.joy: the rules for the variables of a procedure: unused-local, unused-param,
+// unread-error and dead-store.
+//
+// name_locals goes over the body once, finds the variable that each name is, and counts its
+// reads and writes. live_statement then goes over it backwards with the set of the
+// variables whose value is still read; a store to one that is not in the set is dead.
+// Variables whose address is taken, that are written in parts, or that a defer uses, are left out
+// of dead-store.
+
+VarKind :: enum { VAR; RESULT; SURE_RESULT; PARAM; LOOP; INDEX; }    // SURE_RESULT: of a call that cannot fail
+
+Variable :: struct {
+    name: u32;          // the index of its name
+    tok: s64;
+    kind: VarKind;
+    ty: u32;
+    reads: s64;
+    writes: s64;
+    escapes: bool;      // its value can be read or changed in a way that is not followed
+}
+
+variables: [..]Variable;
+scope: [..]s64;             // the variables that a name can mean now
+node_variable: [..]s64;     // the variable of a node plus 1, for the nodes of the procedure
+used_nodes: [..]u32;        // the nodes that have one
+
+// Rules for the variables of procedure n.
+check_locals :: (n: u32) {
+    x := nodes[n];
+    if nodes[x.c].next != 0 { return; }     // its body is #asm
+    variables.count = 0;
+    scope.count = 0;
+    while node_variable.count < node_count { array_add(*node_variable, 0); }
+    for u in used_nodes { node_variable[u] = 0; }
+    used_nodes.count = 0;
+    name_params(x);
+    name_block(x.c);
+    unread := true;
+    for v in variables { if v.kind == .PARAM && v.reads > 0 { unread = false; } }
+    stand_in := unread && statements(x.c).count <= 1;       // it only has the signature of another one
+    for v in variables { if v.kind != .PARAM || !stand_in { report_unread(v, n); } }
+    check_dead_stores(nodes[x.c].a);
+}
+
+// Adds the parameters of the procedure x, and counts the reads in its types.
+name_params :: (x: Node) {
+    for p in list_of(x.a) { add_variable(p, cast(s64) nodes[p].tok, .PARAM, 0); }
+    for p in list_of(x.a) {
+        for t in subtree(p) {
+            if nodes[t].kind == .T_NAME { name_type(t); }
+            if nodes[t].kind == .T_POLY { variables[node_variable[p] - 1].reads += 1; }     // it gives the type
+        }
+    }
+    for r in list_of(x.b) { for t in subtree(r) { if nodes[t].kind == .T_NAME { name_type(t); } } }
+}
+
+// A new variable, declared at token tok by node n (0: none).
+add_variable :: (n: u32, tok: s64, kind: VarKind, ty: u32) {
+    array_add(*variables, Variable{tokens[tok].val, tok, kind, ty, 0, 0, false});
+    array_add(*scope, variables.count - 1);
+    if n != 0 { set_variable(n, variables.count - 1); }
+}
+
+// Notes that node n is variable v.
+set_variable :: (n: u32, v: s64) {
+    node_variable[n] = v + 1;
+    array_add(*used_nodes, n);
+}
+
+// The variable that the name at token tok means, or -1.
+find_variable :: (tok: s64) -> s64 {
+    for < v in scope { if variables[v].name == tokens[tok].val { return v; } }
+    return -1;
+}
+
+// The rules for a variable that nothing reads.
+report_unread :: (v: Variable, n: u32) {
+    if v.reads > 0 || v.escapes { return; }
+    name := names[v.name];
+    if str.starts_with(name, "_") { return; }
+    if v.kind == .VAR || v.kind == .INDEX { report(.UNUSED_LOCAL, v.tok, fmt.sprint("nothing reads %", name)); }
+    if v.kind == .RESULT && is_outcome(v.ty) { report(.UNREAD_ERROR, v.tok, fmt.sprint("nothing reads if the call worked: test %, or name it _", name)); }
+    if v.kind == .PARAM && !fixed_signature(n) { report(.UNUSED_PARAM, v.tok, fmt.sprint("the procedure does not read %", name)); }
+}
+
+// Must procedure n have the parameters it has: is it a callback, called from C, an operator, in a
+// file for one system, or called from a file that is a part of other programs too?
+fixed_signature :: (n: u32) -> bool {
+    if map.has(*value_uses, n) || (nodes[n].flags & (F_EXPORT | F_C_ABI)) != 0 || kinds[nodes[n].tok] != .NAME { return true; }
+    f := file_of(cast(s64) nodes[n].tok);
+    for s in str.split("_windows.joy _linux.joy _macos.joy _wasi.joy", " ") { if str.ends_with(f.path, s) { return true; } }
+    if !is_named(f) { return false; }
+    for t in 0..<token_count {
+        if kinds[t] == .NAME && tokens[t].val == tokens[nodes[n].tok].val && !is_named(file_of(t)) && file_of(t).module == f.module { return true; }
+    }
+    return false;
+}
+
+// Does type ty say if something worked: a bool, or an enum with Error in its name?
+is_outcome :: (ty: u32) -> bool {
+    t := types[ty];
+    return t.kind == .BOOL || (t.kind == .ENUM && str.contains(names[t.name], "Error"));
+}
+
+// --- Names ---
+
+// The variable that place n is or is a part of: the NAME below its members and elements.
+base_of :: (n: u32) -> u32 {
+    x := n;
+    while true {
+        k := nodes[x].kind;
+        if k == .FIELD && (nodes[x].flags & F_DEREF) == 0 { x = nodes[x].a; }
+        else if k == .INDEX && (type_kind(nodes[x].a) == .ARRAY || type_kind(nodes[x].a) == .VECTOR) { x = nodes[x].a; }
+        else { return x; }
+    }
+    return x;
+}
+
+// Notes that the variable below place n can change without being followed.
+let_escape :: (n: u32) {
+    b := base_of(n);
+    if nodes[b].kind != .NAME { return; }
+    v := find_variable(cast(s64) nodes[b].tok);
+    if v >= 0 { variables[v].escapes = true; }
+}
+
+// Counts the reads in expression n.
+name_expression :: (n: u32) {
+    if n == 0 { return; }
+    x := nodes[n];
+    if x.kind == .NAME || x.kind == .T_NAME {
+        v := find_variable(cast(s64) x.tok);
+        if v < 0 { return; }
+        variables[v].reads += 1;
+        set_variable(n, v);
+        return;
+    }
+    if x.kind == .LAMBDA || x.kind == .D_PROC { return; }
+    if x.kind == .UNARY && x.op == .STAR { let_escape(x.a); }
+    if x.kind == .SLICING && type_kind(x.a) == .ARRAY { let_escape(x.a); }
+    a, b, c := children(n);
+    name_list(a);
+    name_list(b);
+    name_list(c);
+}
+
+// Counts the read of a parameter "$T: Type" by the type name n.
+name_type :: (n: u32) {
+    v := find_variable(cast(s64) nodes[n].tok);
+    if v >= 0 { variables[v].reads += 1; }
+}
+
+// Counts the reads in the expressions of the list that starts with first.
+name_list :: (first: u32) {
+    n := first;
+    while n != 0 {
+        name_expression(n);
+        n = nodes[n].next;
+    }
+}
+
+// Counts the write to place n, and the reads that finding the place needs.
+name_place :: (n: u32) {
+    b := base_of(n);
+    v := -1;
+    if nodes[b].kind == .NAME { v = find_variable(cast(s64) nodes[b].tok); }
+    if v < 0 {
+        name_expression(n);
+        return;
+    }
+    set_variable(b, v);
+    variables[v].writes += 1;
+    if b == n { return; }
+    variables[v].reads += 1;        // a part of it: not followed
+    variables[v].escapes = true;
+    x := n;
+    while x != b {
+        if nodes[x].kind == .INDEX { name_expression(nodes[x].b); }
+        x = nodes[x].a;
+    }
+}
+
+// Goes over the statements of block n, in a scope of their own.
+name_block :: (n: u32) {
+    count := scope.count;
+    for s in statements(n) { name_statement(s); }
+    scope.count = count;
+}
+
+// Goes over statement n: adds its variables and counts the reads and writes.
+name_statement :: (n: u32) {
+    x := nodes[n];
+    switch x.kind {
+    case .S_BLOCK: name_block(n);
+    case .S_VAR:
+        name_expression(x.a);
+        name_expression(x.b);
+        add_variable(n, cast(s64) x.tok, .VAR, declared_type(n));
+    case .S_ASSIGN:
+        name_place(x.a);
+        name_expression(x.b);
+    case .S_MULTI: name_results(n);
+    case .S_IF:
+        name_expression(x.a);
+        name_block(x.b);
+        if x.c != 0 { name_statement(x.c); }
+    case .S_WHILE:
+        name_expression(x.a);
+        name_block(x.b);
+    case .S_FOR: name_for(n);
+    case .S_DEFER: name_defer(x.a);
+    case .S_SWITCH:
+        name_expression(x.a);
+        for c in list_of(x.b) {
+            name_list(nodes[c].a);
+            name_block(nodes[c].b);
+        }
+    case .S_WITH:
+        name_list(x.a);
+        name_block(x.b);
+    case .S_STATIC_IF: name_left_out(x);
+    case .S_INSERT: for v in scope { variables[v].reads += 1; variables[v].escapes = true; }
+    case .S_EXPR, .S_RETURN: name_list(x.a);
+    case:
+    }
+}
+
+// The type of the local that node n declares.
+declared_type :: (n: u32) -> u32 {
+    if node_refs[n] == 0 || cast(s64) node_refs[n] >= decl_count { return 0; }
+    return decls[node_refs[n]].ty;
+}
+
+// "a, b := f()" and "a, b = f()".
+name_results :: (n: u32) {
+    x := nodes[n];
+    name_list(x.a);
+    kind := VarKind.RESULT;
+    if !can_fail(x) { kind = .SURE_RESULT; }
+    for q in list_of(x.b) {
+        if x.op == .DEFINE && nodes[q].kind == .NAME { add_variable(q, cast(s64) nodes[q].tok, kind, declared_type(q)); }
+        else { name_place(q); }
+    }
+}
+
+// Can the call of the S_MULTI x fail? Not when it converts a literal, as parse_ip("127.0.0.1")
+// does, and not when two results are bools: then they are values.
+can_fail :: (x: Node) -> bool {
+    bools := 0;
+    for q in list_of(x.b) { if types[declared_type(q)].kind == .BOOL { bools += 1; } }
+    if bools > 1 { return false; }
+    call := nodes[x.a];
+    if call.kind != .CALL { return true; }
+    name := name_of(call.a);
+    if !str.starts_with(name, "parse_") && !str.starts_with(name, "to_") { return true; }
+    return nodes[call.b].kind != .STRING && nodes[call.b].kind != .INT;
+}
+
+// The loop n: its variables are in a scope of their own.
+name_for :: (n: u32) {
+    x := nodes[n];
+    name_expression(x.a);
+    if (x.flags & F_FOR_PTR) != 0 { let_escape(x.a); }
+    if x.op != .EOF { name_expression(x.b); }
+    count := scope.count;
+    t := cast(s64) x.tok + 1;
+    if (x.flags & F_PARALLEL) != 0 { t += 1; }
+    if (x.flags & F_FOR_REV) != 0 { t += 1; }
+    if (x.flags & F_FOR_PTR) != 0 { t += 1; }
+    add_variable(0, t, .LOOP, 0);
+    if (x.flags & F_INDEX) != 0 { add_variable(0, t + 2, .INDEX, 0); }
+    name_block(loop_body(n));
+    scope.count = count;
+}
+
+// The statement of a defer: what it uses is read later.
+name_defer :: (n: u32) {
+    from := used_nodes.count;
+    name_statement(n);
+    for i in from..<used_nodes.count { variables[node_variable[used_nodes[i]] - 1].escapes = true; }
+}
+
+// A #if: its taken part comes after it as statements of its own, and each name in the
+// whole of it can be read for another target.
+name_left_out :: (x: Node) {
+    name_expression(x.a);
+    t := cast(s64) x.tok;
+    depth := 0;
+    while true {
+        if kinds[t] == .LBRACE { depth += 1; }
+        if kinds[t] == .RBRACE {
+            depth -= 1;
+            if depth == 0 && kinds[t + 1] != .ELSE { break; }
+        }
+        if kinds[t] == .NAME && kinds[t - 1] != .DOT {
+            v := find_variable(t);
+            if v >= 0 {
+                variables[v].reads += 1;
+                variables[v].escapes = true;
+            }
+        }
+        t += 1;
+    }
+}
+
+// --- Dead stores ---
+
+Loop :: struct {
+    label: string;
+    after: []bool;      // what is live after the loop
+    head: *[]bool;      // and at the start of its next turn
+}
+
+loops: [..]Loop;
+stores: [..]u32;                // the nodes that store
+store_dead: map.Map(u32, bool); // is the store dead
+
+// Rule dead-store for the statements of the list that starts with first.
+check_dead_stores :: (first: u32) {
+    loops.count = 0;
+    stores.count = 0;
+    map.reset(*store_dead);
+    live := new_set();
+    live_list(first, live);
+    for n in stores {
+        dead, _ := map.get(*store_dead, n);
+        if !dead { continue; }
+        map.put(*store_dead, n, false);
+        report(.DEAD_STORE, cast(s64) nodes[n].tok, fmt.sprint("nothing reads this value of %", names[variables[node_variable[target_of_store(n)] - 1].name]));
+    }
+}
+
+// The node with the variable that store n writes.
+target_of_store :: (n: u32) -> u32 {
+    if nodes[n].kind == .S_ASSIGN { return nodes[n].a; }
+    return n;
+}
+
+// A set of variables with none in it.
+new_set :: () -> []bool {
+    s: [..]bool;
+    for v in variables { array_add(*s, false); }
+    return s;
+}
+
+// A copy of the set from.
+copy_set :: (from: []bool) -> []bool {
+    s: [..]bool;
+    for x in from { array_add(*s, x); }
+    return s;
+}
+
+// Adds what is in from to to. Was something new?
+add_set :: (to: []bool, from: []bool) -> bool {
+    added := false;
+    for x, i in from {
+        if x && !to[i] {
+            to[i] = true;
+            added = true;
+        }
+    }
+    return added;
+}
+
+// Makes the set to the same as from.
+set_to :: (to: []bool, from: []bool) { for x, i in from { to[i] = x; } }
+
+// Is variable v followed? A struct can be read in parts.
+followed :: (v: s64) -> bool {
+    x := *variables[v];
+    if x.escapes || x.reads == 0 || x.kind == .LOOP || x.kind == .INDEX { return false; }
+    k := types[x.ty].kind;
+    return x.kind == .PARAM || k == .INT || k == .FLOAT || k == .BOOL || k == .POINTER || k == .ENUM || k == .SLICE || k == .PROC;
+}
+
+// Adds the variables that expression n reads.
+live_expression :: (n: u32, live: []bool) {
+    if n == 0 { return; }
+    all := subtree(n);
+    for x in all { if node_variable[x] != 0 { live[node_variable[x] - 1] = true; } }
+    array_free(*all);
+}
+
+// Adds the variables that the expressions of the list that starts with first read.
+live_expressions :: (first: u32, live: []bool) { for n in list_of(first) { live_expression(n, live); } }
+
+// Node n, whose variable is that of place, stores a value that counts when counts.
+live_store :: (n: u32, place: u32, counts: bool, live: []bool) {
+    v := node_variable[place] - 1;
+    if v < 0 || !followed(v) { return; }
+    if counts {
+        if !map.has(*store_dead, n) { array_add(*stores, n); }
+        map.put(*store_dead, n, !live[v]);
+    }
+    live[v] = false;
+}
+
+// Goes backwards over the statements of the list that starts with first. live: what is
+// read after them, and then what is read from their start on.
+live_list :: (first: u32, live: []bool) {
+    list := list_of(first);
+    for < s in list { live_statement(s, live); }
+    array_free(*list);
+}
+
+// Goes backwards over statement n. live is as in live_list.
+live_statement :: (n: u32, live: []bool) {
+    x := nodes[n];
+    switch x.kind {
+    case .S_BLOCK: live_list(x.a, live);
+    case .S_VAR:
+        live_store(n, n, x.a != 0 && !is_start_value(x.a), live);
+        live_expression(x.a, live);
+    case .S_ASSIGN: live_assign(n, live);
+    case .S_MULTI:
+        other := has_live_result(x.b, live);
+        for q in list_of(x.b) { if nodes[q].kind == .NAME { live_store(q, q, !other || is_outcome(node_types[q]), live); } else { live_expression(q, live); } }
+        live_expressions(x.a, live);
+    case .S_IF: live_if(x, live);
+    case .S_WHILE, .S_FOR: live_loop(n, live);
+    case .S_BREAK, .S_CONTINUE: live_jump(x, live);
+    case .S_RETURN:
+        for i in 0..<live.count { live[i] = false; }
+        live_expressions(x.a, live);
+    case .S_SWITCH: live_switch(x, live);
+    case .S_WITH:
+        live_list(nodes[x.b].a, live);
+        live_expressions(x.a, live);
+    case .S_EXPR: live_expression(x.a, live);
+    case:
+    }
+}
+
+// Is a result of the list of places that starts with first read later? Then one beside it
+// that is not read is only unwanted.
+has_live_result :: (first: u32, live: []bool) -> bool {
+    for q in list_of(first) { if node_variable[q] == 0 || live[node_variable[q] - 1] || !followed(node_variable[q] - 1) { return true; } }
+    return false;
+}
+
+// Is n a value that a variable only starts with, which takes no call to compute?
+is_start_value :: (n: u32) -> bool { return !has_call(n); }
+
+// The assignment n, backwards.
+live_assign :: (n: u32, live: []bool) {
+    x := nodes[n];
+    if nodes[x.a].kind != .NAME || node_variable[x.a] == 0 {
+        live_expression(x.a, live);
+    } else if x.op == .EOF {
+        live_store(n, x.a, true, live);
+    } else {
+        live[node_variable[x.a] - 1] = true;
+    }
+    live_expression(x.b, live);
+}
+
+// The if x, backwards: what one of its two ways reads is read.
+live_if :: (x: Node, live: []bool) {
+    other := copy_set(live);
+    live_list(nodes[x.b].a, live);
+    if x.c != 0 { live_statement(x.c, other); }
+    add_set(live, other);
+    live_expression(x.a, live);
+}
+
+// The switch x, backwards: what one of its cases reads is read.
+live_switch :: (x: Node, live: []bool) {
+    after := copy_set(live);
+    whole := (x.flags & F_ALL_CASES) != 0;
+    cases := list_of(x.b);
+    for c in cases { if nodes[c].a == 0 { whole = true; } }
+    if whole { for i in 0..<live.count { live[i] = false; } }
+    for c in cases {
+        one := copy_set(after);
+        live_list(nodes[nodes[c].b].a, one);
+        add_set(live, one);
+    }
+    live_expression(x.a, live);
+}
+
+// A loop: over its body until what is live at its head stays the same.
+live_loop :: (n: u32, live: []bool) {
+    x := nodes[n];
+    after := copy_set(live);
+    head := copy_set(live);
+    body := loop_body(n);
+    if x.kind == .S_WHILE {
+        body = x.b;
+        if nodes[x.a].kind == .BOOL { set_to(head, new_set()); }
+        live_expression(x.a, head);
+    }
+    label := "";
+    if (x.flags & F_LABEL) != 0 { label = token_name(cast(s64) x.tok - 2); }
+    while true {
+        turn := copy_set(head);
+        array_add(*loops, Loop{label, after, *head});
+        live_list(nodes[body].a, turn);
+        loops.count -= 1;
+        if !add_set(head, turn) { break; }
+    }
+    set_to(live, head);
+    if x.kind == .S_FOR {
+        live_expression(x.a, live);
+        if x.op != .EOF { live_expression(x.b, live); }
+    }
+}
+
+// The break or continue x, backwards: what is read where it goes to is read.
+live_jump :: (x: Node, live: []bool) {
+    i := loops.count - 1;
+    if (x.flags & F_LABEL) != 0 {
+        label := token_name(cast(s64) x.tok + 1);
+        while i > 0 && !str.equal(loops[i].label, label) { i -= 1; }
+    }
+    if i < 0 { return; }
+    if x.kind == .S_BREAK { set_to(live, loops[i].after); } else { set_to(live, loops[i].head.*); }
+}
