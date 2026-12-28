@@ -40,13 +40,13 @@ The largest square is 81.
 
 | What | Joy |
 |---|---:|
-| Time to build a program of 100,000 lines | 0.07 s |
-| Memory that this build uses | 64 MB |
+| Time to build a program of 100,000 lines | 0.06 s |
+| Memory that this build uses | 63 MB |
 | Time to build a program of a million lines | 0.4 s |
-| Size of the compiler with its library | 2.4 MB |
-| Size of a hello world program on Windows, without debug data | 13.5 KB |
+| Size of the compiler with its library | 2.8 MB |
+| Size of a hello world program on Windows, without debug data | 14 KB |
 
-Measured on one PC on 26 December 2026, the million lines with Linux and the rest with Windows. The [comparison](comparison.md) has the same numbers for other compilers, and says how they were measured.
+Measured on one PC on 27 December 2026, the million lines with Linux and the rest with Windows. The [comparison](comparison.md) has the same numbers for other compilers, and says how they were measured.
 
 ## Where it runs
 

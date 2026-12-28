@@ -10,8 +10,8 @@ Joy needs nothing else to build a program: no linker, no C compiler and no SDK. 
 
 ## Why Joy
 
-- **Fast builds.** A program of 100,000 lines builds in 0.07 s, and one of a million lines in 0.4 s.
-- **Fast programs.** With `--optimize`, ten test programs need 1.04 times the time of C.
+- **Fast builds.** A program of 100,000 lines builds in 0.06 s, and one of a million lines in 0.4 s.
+- **Fast programs.** With `--optimize`, ten test programs need 1.05 times the time of C.
 - **Code at compile time.** `#run` runs your procedures while the program compiles, and `#insert` adds the code it writes.
 - **Your memory, your rules.** Allocators, temporary memory and an implicit `context`, as in Jai.
 - **Mistakes found early.** Debug builds check indexes, overflow, casts and leaks, and `--race` finds data races.
@@ -51,13 +51,13 @@ The largest square is 81.
 
 | What | Joy |
 |---|---:|
-| Time to build a program of 100,000 lines | 0.07 s |
-| Memory that this build uses | 64 MB |
+| Time to build a program of 100,000 lines | 0.06 s |
+| Memory that this build uses | 63 MB |
 | Time to build a program of a million lines | 0.4 s |
-| Size of the compiler with its library | 2.4 MB |
-| Size of a hello world program on Windows, without debug data | 13.5 KB |
+| Size of the compiler with its library | 2.8 MB |
+| Size of a hello world program on Windows, without debug data | 14 KB |
 
-Measured on one PC on 26 December 2026. The [comparison](../site/comparison.md) has the same numbers for other compilers, and says how they were measured.
+Measured on one PC on 27 December 2026. The [comparison](../site/comparison.md) has the same numbers for other compilers, and says how they were measured.
 
 ## Where it runs
 
