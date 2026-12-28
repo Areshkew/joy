@@ -1,10 +1,14 @@
-// READ-4: every procedure of src/joyc is 60 lines or less and has a comment
+// READ-4: every procedure of the compilers, the libraries and the test kit is
+// 60 lines or less and has a comment (source_files says which folders)
 // (docs/requirements.md READ-4; docs/plan/joyc-std.md, step 2.6.2).
 //
 // A procedure is a top-level declaration "name :: (" with a body; its lines
 // run from the declaration to the "}" at the start of a line that ends it.
 // Its comment is a "//" line just above the declaration. Foreign
-// declarations have no body and are not counted.
+// declarations have no body and are not counted. A body in assembly (#asm)
+// has no length limit: splitting it would add a call to its loop. The
+// procedures of KEPT_WHOLE have none either, for the same reason: split, they
+// were slower in builds without --optimize.
 //
 // Usage: joyc run tests/joyc/check_read4.joy [-- [--list] [folder]]
 //   --list   name every procedure that fails, not only the counts
@@ -18,11 +22,16 @@ fmt :: #import "std/fmt";
 MAX_LINES :: 60;
 DECL_RE: kit.Regex;
 
+// Long procedures that stay whole, as "<file> <procedure>", joined by ", ": the decode loop of
+// inflate is 40% slower in a debug build when it calls helpers.
+KEPT_WHOLE :: "inflate.joy read_block";
+
 Proc :: struct {
     name: string;
     line: s64;
     count: s64;
     commented: bool;
+    asm: bool;          // its body is assembly (#asm), which has no length limit
 }
 
 LongEntry :: struct {
@@ -35,17 +44,23 @@ main :: () -> s64 {
     o := kit.options();
     show := kit.flag(*o, "--list");
     words := kit.rest(*o);
-    src := kit.path(kit.root(), "src", "joyc");
-    if words.count > 0 { src = words[0]; }
+    root := kit.root();
+    files: [..]string;
+    if words.count > 0 {
+        for file_name in kit.names(words[0], ".joy") { array_add(*files, kit.path(words[0], file_name)); }
+    } else {
+        files = source_files(root);
+    }
     total := 0;
     long: [..]LongEntry;
     bare: [..]string;
-    for file_name in kit.names(src, ".joy") {
-        path := kit.path(src, file_name);
+    for path in files {
+        name := path;
+        if str.starts_with(path, root) { name = path[root.count + 1..<path.count]; }
         for p in procedures(path) {
             total += 1;
-            where := fmt.sprint("%:%: %", file_name, p.line, p.name);
-            if p.count > MAX_LINES {
+            where := fmt.sprint("%:%: %", name, p.line, p.name);
+            if p.count > MAX_LINES && !p.asm && !kept_whole(path, p.name) {
                 e: LongEntry;
                 e.n = p.count;
                 e.where = where;
@@ -78,6 +93,20 @@ main :: () -> s64 {
     return 0;
 }
 
+// The .joy files checked when no folder is named: the compilers of the chain, its
+// scripts, the libraries and the test kit. The joy0 programs of bootstrap/joy0i are
+// test inputs, not checked.
+source_files :: (root: string) -> [..]string {
+    out: [..]string;
+    for folder in kit.words("src/joyc", "src/joy1", "src/boot0", "bootstrap", "lib", "tests/kit") {
+        for path in kit.files_under(kit.path(root, folder), ".joy") {
+            if !str.contains(path, "joy0i") { array_add(*out, path); }
+        }
+    }
+    return out;
+}
+
+// The procedures of the file at path, with their lengths and whether each has a comment.
 procedures :: (path: string) -> [..]Proc {
     text := kit.lines(kit.read(path));
     out: [..]Proc;
@@ -94,7 +123,7 @@ procedures :: (path: string) -> [..]Proc {
             j += 1;
         }
         if j < text.count {
-            trimmed := str.trim_right(text[j]);
+            trimmed := code_of(text[j]);
             if trimmed.count > 0 && trimmed[trimmed.count - 1] == #char "}" && str.contains(text[j], "{") {
                 p: Proc;
                 p.name = kit.group(m, line, 1);
@@ -121,6 +150,7 @@ procedures :: (path: string) -> [..]Proc {
         p.name = kit.group(m, line, 1);
         p.line = i + 1;
         p.count = k - i + 1;
+        p.asm = str.contains(text[j], "#asm");
         p.commented = has_comment(text, i);
         array_add(*out, p);
         i = k + 1;
@@ -129,7 +159,7 @@ procedures :: (path: string) -> [..]Proc {
 }
 
 ends_body_line :: (s: string) -> bool {
-    trimmed := str.trim_right(s);
+    trimmed := code_of(s);
     if trimmed.count == 0 { return false; }
     c := trimmed[trimmed.count - 1];
     return c == #char "{" || c == #char ";" || c == #char "}";
@@ -144,4 +174,21 @@ has_comment :: (text: [..]string, i: s64) -> bool {
 less_long :: (a: LongEntry, b: LongEntry) -> bool {
     if a.n != b.n { return a.n > b.n; }
     return str.compare(a.where, b.where) > 0;
+}
+
+// The text of line s without a comment at its end (" //" and what follows) and
+// without spaces at its end, so that "X :: 1;  // note" ends with ";".
+code_of :: (s: string) -> string {
+    at := str.find(s, " //");
+    if at >= 0 { s = s[0..<at]; }
+    return str.trim_right(s);
+}
+
+// Says whether the procedure name of the file at path is one of KEPT_WHOLE.
+kept_whole :: (path: string, name: string) -> bool {
+    base := os.base_name(path);
+    for entry in str.split(KEPT_WHOLE, ", ") {
+        if str.equal(entry, fmt.sprint("% %", base, name)) { return true; }
+    }
+    return false;
 }
