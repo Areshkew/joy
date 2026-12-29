@@ -778,8 +778,8 @@ Available to every program without an import.
 | `print` | Writes text to standard output, with a value in the place of each `%`. | `print("% of %\n", 1, 2)` |
 | `assert` | Stops the program with a message when a condition is false. | `assert(n > 0, "n is positive")` |
 | `log` | Writes a message through `context.logger`, to standard error if left as it is. | `log("started")` |
-| `new` | Gives the address of a new value of a type, all zero. | `n := new(Node)` |
-| `alloc` | Gives new memory with a size in bytes, all zero. | `p := alloc(100)` |
+| `new` | Gives the address of a new value of a type, with the default values of its members, else zero. | `n := new(Node)` |
+| `alloc` | Gives new memory with a size in bytes, all zero. An allocator that you write must give zeroed memory itself. | `p := alloc(100)` |
 | `resize` | Gives a block another size, and its new address. | `p = resize(p, 100, 200)` |
 | `free` | Gives memory back. | `free(p)` |
 | `temp_alloc` | Gives temporary memory, which `reset_temp` takes back. | `p := temp_alloc(100)` |
