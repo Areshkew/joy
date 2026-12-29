@@ -572,7 +572,7 @@ The member `x` of the items is the slice `all.x`, with one value for each item. 
 
 ## sort
 
-A stable sort for slices and arrays, and binary search.
+A stable sort for slices and arrays, and binary search. A sort of more than 16 items takes memory from `context.allocator` while it runs.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |

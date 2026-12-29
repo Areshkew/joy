@@ -125,6 +125,7 @@ main :: () -> s64 {
 ```
 
 - The body reads the variables around it, but it cannot assign them. Let each pass write its own element of an array, and put these together after the loop. The result is then the same with any number of threads, also for floats.
+- Several passes can take memory at the same time. The usual allocator is made for that. An allocator of your own must be too, or give the body another one: `with_context { allocator = context.temp_allocator; }`. Some procedures of the library, such as `sort.sort`, also take memory only while they run.
 - Temporary memory that a pass takes is of use only in that pass. This is also true for `new` and the like in `with_context { allocator = context.temp_allocator; }`. What the program needs after the loop comes from another allocator.
 - To count something in all passes, use `atomic.add(*count, 1)` of `std/atomic`.
 - Two passes that write the same memory are a mistake that the compiler does not see. `joyc build --race` makes a program that finds it.
