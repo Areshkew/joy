@@ -304,6 +304,7 @@ ir_ct_init :: () {
     arena_init(*ir_ct_gl_list);
     ir_ct_ngl = 0;
     arena_init(*ir_ct_heap.a);
+    arena_init(*ir_ct_young.a);
     arena_init(*ir_ct_pages.a);
     arena_init(*ir_ct_resv.a);
     arena_init(*ir_ct_files);
@@ -493,7 +494,14 @@ CtRanges :: struct {
     n: s64;
 }
 
-ir_ct_heap: CtRanges;       // blocks from HeapAlloc and HeapReAlloc
+// Blocks from HeapAlloc and HeapReAlloc. A new one goes to the few of
+// ir_ct_young, because a place in the middle of a long list takes long.
+// When these are IR_CT_YOUNG, they go to ir_ct_heap together. There a
+// freed block stays with the end 0 until then. A new block can lie over
+// freed ones, so ir_ct_young is the first place to look.
+ir_ct_heap: CtRanges;
+ir_ct_young: CtRanges;
+IR_CT_YOUNG :: 512;
 ir_ct_pages: CtRanges;      // pages committed by VirtualAlloc
 ir_ct_resv: CtRanges;       // address space reserved by VirtualAlloc
 ir_ct_resv_bytes: s64;
@@ -567,6 +575,68 @@ ir_ct_starting :: (r: *CtRanges, x: u64) -> s64 {
     i := ir_ct_find(r, x);
     if i >= 0 && ir_ct_pairs(r)[i * 2] == x { return i; }
     return -1;
+}
+
+// Adds the heap block [s, e).
+ir_ct_block_add :: (s: u64, e: u64) {
+    if ir_ct_young.n == IR_CT_YOUNG { ir_ct_blocks_join(); }
+    ir_ct_insert(*ir_ct_young, ir_ct_find(*ir_ct_young, s) + 1, s, e);
+}
+
+// Moves the blocks of ir_ct_young to ir_ct_heap, and leaves out the freed
+// ones there.
+ir_ct_blocks_join :: () {
+    r := *ir_ct_heap;
+    q := ir_ct_pairs(r);
+    n := 0;
+    for i in 0..<r.n {
+        if q[i * 2 + 1] == 0 { continue; }
+        q[n * 2] = q[i * 2];
+        q[n * 2 + 1] = q[i * 2 + 1];
+        n += 1;
+    }
+    r.n = n + ir_ct_young.n;
+    ir_room(*r.a, r.n * 2, 8);
+    q = ir_ct_pairs(r);
+    y := ir_ct_pairs(*ir_ct_young);
+    // From the end, so that no pair is written over before it moved.
+    i := n - 1;
+    k := ir_ct_young.n - 1;
+    to := r.n - 1;
+    while k >= 0 {
+        from := *y[k * 2];
+        if i >= 0 && q[i * 2] > from[0] {
+            from = *q[i * 2];
+            i -= 1;
+        } else {
+            k -= 1;
+        }
+        q[to * 2] = from[0];
+        q[to * 2 + 1] = from[1];
+        to -= 1;
+    }
+    ir_ct_young.n = 0;
+}
+
+// The pair of the heap block that starts at s, or null.
+ir_ct_block_at :: (s: u64) -> *u64 {
+    i := ir_ct_starting(*ir_ct_young, s);
+    if i >= 0 { return *ir_ct_pairs(*ir_ct_young)[i * 2]; }
+    i = ir_ct_starting(*ir_ct_heap, s);
+    if i < 0 || ir_ct_pairs(*ir_ct_heap)[i * 2 + 1] == 0 { return null; }
+    return *ir_ct_pairs(*ir_ct_heap)[i * 2];
+}
+
+// Takes out the heap block that starts at s, which is there.
+ir_ct_block_drop :: (s: u64) {
+    i := ir_ct_starting(*ir_ct_young, s);
+    if i >= 0 {
+        ir_ct_delete(*ir_ct_young, i);
+        return;
+    }
+    ir_ct_block_at(s)[1] = 0;
+    ir_ct_hit_lo = 0;
+    ir_ct_hit_hi = 0;
 }
 
 // The smaller of a and b.
@@ -652,7 +722,7 @@ ir_ct_mem_ok :: (x: u64, n: u64, write: bool) -> bool {
     if !write && ir_ct_in_arena(*work_main.str_bytes, x, e, work_main.str_bytes.used) { return true; }
     if !write && ir_ct_in_arena(*ir_ct_ti, x, e, ir_ct_ti.used) { return true; }
     if !write && ir_ct_in_arena(*ir_ct_ti_data, x, e, ir_ct_ti_data.used) { return true; }
-    return ir_ct_inside(*ir_ct_heap, x, n) || ir_ct_inside(*ir_ct_pages, x, n);
+    return ir_ct_inside(*ir_ct_young, x, n) || ir_ct_inside(*ir_ct_heap, x, n) || ir_ct_inside(*ir_ct_pages, x, n);
 }
 
 // Stops the #run unless it owns the n bytes at x.
@@ -905,11 +975,11 @@ ir_ct_heap_args :: (d: u32, v: *u64, flags: u64) {
     if (v[1] & ~flags) != 0 { ir_ct_deny_here(d, ": compile-time code may not use these heap flags"); }
 }
 
-// The heap block of compile-time code that starts at p.
-ir_ct_heap_block :: (d: u32, p: u64) -> s64 {
-    i := ir_ct_starting(*ir_ct_heap, p);
-    if i < 0 { ir_ct_host_access(d, 0, 1, false); }
-    return i;
+// The size of the heap block of compile-time code that starts at p.
+ir_ct_heap_size :: (d: u32, p: u64) -> u64 {
+    block := ir_ct_block_at(p);
+    if block == null { ir_ct_host_access(d, 0, 1, false); }
+    return block[1] - block[0];
 }
 
 // A foreign call of compile-time code: through the host-call table.
@@ -1116,7 +1186,7 @@ ir_ct_create_file :: (d: u32, v: *u64) -> u64 {
 }
 
 // HeapAlloc, HeapReAlloc and HeapFree (kind k) of compile-time code: the
-// blocks are kept in ir_ct_heap and count against the memory limit.
+// blocks are kept (ir_ct_block_add) and count against the memory limit.
 ir_ct_heap_call :: (d: u32, v: *u64, k: s64) -> u64 {
     if k == CT_HEAP_ALLOC {
         ir_ct_heap_args(d, v, 9);
@@ -1128,32 +1198,32 @@ ir_ct_heap_call :: (d: u32, v: *u64, k: s64) -> u64 {
             ir_ct_give(cost);
             return 0;
         }
-        ir_ct_insert(*ir_ct_heap, ir_ct_find(*ir_ct_heap, p) + 1, p, p + v[2]);
+        ir_ct_block_add(p, p + v[2]);
         return p;
     } else if k == CT_HEAP_REALLOC {
         ir_ct_heap_args(d, v, 0x19);
-        i := ir_ct_heap_block(d, v[2]);
+        old_size := ir_ct_heap_size(d, v[2]);
         if v[3] > cast(u64) ir_ct_mem_limit { ir_ct_take(v[3]); }
-        old_cost := ir_ct_heap_cost(ir_ct_pairs(*ir_ct_heap)[i * 2 + 1] - v[2]);
+        old_cost := ir_ct_heap_cost(old_size);
         rcost := ir_ct_heap_cost(v[3]);
         ir_ct_take(rcost);
-        rp := cast(u64) cast(s64) ct_heap_resize(cast(u32) v[1], cast(*u8) cast(s64) v[2], ir_ct_pairs(*ir_ct_heap)[i * 2 + 1] - v[2], v[3]);
+        rp := cast(u64) cast(s64) ct_heap_resize(cast(u32) v[1], cast(*u8) cast(s64) v[2], old_size, v[3]);
         if rp == 0 {
             ir_ct_give(rcost);
             return 0;
         }
-        ir_ct_delete(*ir_ct_heap, ir_ct_starting(*ir_ct_heap, v[2]));
+        ir_ct_block_drop(v[2]);
         ir_ct_give(old_cost);
-        ir_ct_insert(*ir_ct_heap, ir_ct_find(*ir_ct_heap, rp) + 1, rp, rp + v[3]);
+        ir_ct_block_add(rp, rp + v[3]);
         return rp;
     }
     ir_ct_heap_args(d, v, 1);
-    fi: s64 = -1;
-    if v[2] != 0 { fi = ir_ct_heap_block(d, v[2]); }
+    size: u64 = 0;
+    if v[2] != 0 { size = ir_ct_heap_size(d, v[2]); }
     r := cast(u64) ct_heap_free(cast(u32) v[1], cast(*u8) cast(s64) v[2]);
-    if fi >= 0 && r != 0 {
-        ir_ct_give(ir_ct_heap_cost(ir_ct_pairs(*ir_ct_heap)[fi * 2 + 1] - v[2]));
-        ir_ct_delete(*ir_ct_heap, fi);
+    if v[2] != 0 && r != 0 {
+        ir_ct_give(ir_ct_heap_cost(size));
+        ir_ct_block_drop(v[2]);
     }
     return r;
 }
