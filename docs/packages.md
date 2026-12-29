@@ -30,6 +30,8 @@ The right `c <library>` lets the `#run` code of a package call the C library wit
 
 A name is 1 to 64 letters, digits, `_` and `-`. It cannot be the name of a module of the library.
 
+A local folder such as `../shapes` starts at the folder of the project that uses it.
+
 ## joy.lock
 
 `joyc get`, `joyc update` and `joyc audit` write this file, and the compiler reads it. It has the exact version, commit and SHA-256 of each package, its signing keys, its known problems, and the rights that were granted. Keep it in the project's repository. The compiler uses no package whose content has another SHA-256.
