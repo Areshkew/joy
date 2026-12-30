@@ -5,14 +5,15 @@
 //
 //   - "joyc test" must run N @test procedures and pass them all (when N > 0);
 //   - "joyc run" and the .exe of "joyc build", run in the port's folder,
-//     must exit with 0 and write the same output;
-//   - when the folder has expected.txt, that output must be its bytes.
+//     must exit with 0 and write the bytes of expected.txt.
 //
 // With --target linux-x64 or macos-arm64 the program is built for that system
-// and run in WSL (kit.joy), and must write what "joyc run" writes on Windows;
-// "joyc test" is left out.
+// and run in WSL (kit.joy).
 //
-// Usage: joyc run tests/ports/run_ports.joy [--joyc build/joyc/joyc.exe] [--target linux-x64] [--optimize] [--show] [name ...]
+// "joyc test" and "joyc run" do the same with --optimize or --target and without
+// them, so only the runner without them does them. --all does them always.
+//
+// Usage: joyc run tests/ports/run_ports.joy [--joyc build/joyc/joyc.exe] [--target linux-x64] [--optimize] [--all] [--show] [name ...]
 // A name picks the ports whose folder path contains it. --show prints each
 // program's output, and --optimize makes optimizing builds. Work files go to
 // tests/work/ports/, or tests/work/ports-linux/ or -macos/, with -optimize at
@@ -26,6 +27,7 @@ sort :: #import "std/sort";
 
 sort_base: string = "";
 optimize: bool;         // --optimize
+with_joyc: bool;        // does this runner do "joyc test" and "joyc run"?
 
 concat :: (a: string, b: string) -> string {
     sb: str.Builder;
@@ -99,11 +101,6 @@ folder_before :: (a: string, b: string) -> bool {
     return ap.count < bp.count;
 }
 
-run_cmd :: (w: []string, cwd: string) -> s64, string, string {
-    p := kit.run(w, cwd, "", 600000);
-    return p.exit_code, p.output, p.errors;
-}
-
 tests_wanted :: (folder: string) -> s64 {
     spec_path := os.join(folder, "spec.md");
     text := kit.read(spec_path);
@@ -121,73 +118,66 @@ crlf_text :: (s: string) -> string {
     return kit.replace(s, "\n", "\r\n");
 }
 
-check :: (joyc: string, folder: string, ports: string, work_root: string, system: kit.System) -> string, string {
-    name := os.base_name(folder);
-    program := os.join(folder, concat(name, ".joy"));
-    work := os.join(work_root, relative_win(folder, ports));
+// A port and what its commands gave.
+Port :: struct {
+    folder: string;
+    name: string;
+    tests: s64;             // the @test procedures it must have
+    exe: string;
+    first: s64;             // the place of its first command in the first commands
+    out: string;            // what the .exe wrote
+    problem: string;
+}
+
+// A command of a port. A port needs less than a second: one that takes two minutes hangs.
+command :: (words: []string, directory: string) -> os.Command { return kit.task(words, directory, "", 120000); }
+
+// Adds the commands that need no .exe: joyc build, and with_joyc joyc run and joyc test.
+add_commands :: (p: *Port, joyc: string, work: string, system: kit.System, commands: *[..]os.Command) {
+    program := os.join(p.folder, concat(p.name, ".joy"));
     kit.remove_tree(work);
     kit.make_dirs(work);
-    n := tests_wanted(folder);
-    if n > 0 && system == kit.host() {
-        code, out, err := run_cmd(kit.words(joyc, "test", program), work);
-        total_re := kit.regex("(\\d+) tests, (\\d+) passed, (\\d+) failed");
-        m := kit.search(total_re, out);
-        good := false;
-        if m.ok {
-            count, ok1 := str.to_int(kit.group(m, out, 1));
-            passed_n, ok2 := str.to_int(kit.group(m, out, 2));
-            if ok1 && ok2 && count == n && passed_n == n { good = true; }
-        }
-        if code != 0 || !good {
-            msg := fmt.sprint("joyc test: exit %, want % tests passed: %", code, n, decode_tail(concat(out, err), 400));
-            return msg, "";
-        }
-    }
-    exe := os.join(work, concat(name, ".exe"));
-    build := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe);
+    p.exe = os.join(work, concat(p.name, ".exe"));
+    p.first = commands.count;
+    build := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", p.exe);
     if optimize { array_add(*build, "--optimize"); }
     array_add(*build, program);
-    code, out, err := run_cmd(build, work);
-    if code != 0 {
-        msg := fmt.sprint("joyc build: exit %: %", code, decode_head(concat(out, err), 400));
-        return msg, "";
-    }
-    run := kit.program(exe, system);
-    if kit.only_built(system) { run = kit.words(joyc, "run", program); }    // the program must write the same
-    built_code, built, built_err := run_cmd(run, folder);
-    if system != .WINDOWS { kit.list_output(exe, built_code, built); }
-    code = built_code;
-    err = built_err;
-    if code != 0 {
-        msg := fmt.sprint("%: exit %: %", concat(name, ".exe"), code, decode_head(err, 400));
-        return msg, built;
-    }
-    leak := kit.leak_report(err);
-    if leak.count > 0 {
-        msg := fmt.sprint("%: leaks: %", concat(name, ".exe"), decode_head(leak, 400));
-        return msg, built;
-    }
-    ran_code := 0;
-    ran := built;
-    ran_err := "";
-    if !kit.only_built(system) { ran_code, ran, ran_err = run_cmd(kit.words(joyc, "run", program), folder); }
-    code = ran_code;
-    err = ran_err;
-    if code != 0 {
-        msg := fmt.sprint("joyc run: exit %: %", code, decode_head(err, 400));
-        return msg, built;
-    }
-    if !str.equal(ran, built) {
-        return "joyc run and the .exe wrote different output", built;
-    }
-    expected := os.join(folder, "expected.txt");
-    if os.exists(expected) {
-        want, ok := os.read_file(expected);
-        if !ok || !str.equal(built, want) {
-            return "the output differs from expected.txt", built;
+    array_add(commands, command(build, work));
+    if with_joyc { array_add(commands, command(kit.words(joyc, "run", program), p.folder)); }
+    if with_joyc && p.tests > 0 { array_add(commands, command(kit.words(joyc, "test", program), work)); }
+}
+
+// What is wrong with the results of add_commands, from place p.first on, or "".
+check_commands :: (p: *Port, results: []os.ProcessResult) -> string {
+    if with_joyc && p.tests > 0 {
+        r := results[p.first + 2];
+        want := fmt.sprint("% tests, % passed, 0 failed", p.tests, p.tests);
+        if r.exit_code != 0 || !str.contains(r.output, want) {
+            return fmt.sprint("joyc test: exit %, want % tests passed: %", r.exit_code, p.tests, decode_tail(concat(r.output, r.errors), 400));
         }
     }
-    return "", built;
+    build := results[p.first];
+    if build.exit_code != 0 { return fmt.sprint("joyc build: exit %: %", build.exit_code, decode_head(concat(build.output, build.errors), 400)); }
+    if !with_joyc { return ""; }
+    ran := results[p.first + 1];
+    if ran.exit_code != 0 { return fmt.sprint("joyc run: exit %: %", ran.exit_code, decode_head(ran.errors, 400)); }
+    return check_output(p, "joyc run", ran.output);
+}
+
+// What is wrong with the output of the program, run by what, or "".
+check_output :: (p: *Port, what: string, output: string) -> string {
+    expected := os.join(p.folder, "expected.txt");
+    if !os.exists(expected) { return "the port has no expected.txt"; }
+    if !str.equal(output, kit.read(expected)) { return fmt.sprint("the output of % differs from expected.txt", what); }
+    return "";
+}
+
+// What is wrong with the run of the .exe, or "".
+check_run :: (p: *Port, built: os.ProcessResult) -> string {
+    if built.exit_code != 0 { return fmt.sprint("%.exe: exit %: %", p.name, built.exit_code, decode_head(built.errors, 400)); }
+    leak := kit.leak_report(built.errors);
+    if leak.count > 0 { return fmt.sprint("%.exe: leaks: %", p.name, decode_head(leak, 400)); }
+    return check_output(p, "the .exe", built.output);
 }
 
 matches_names :: (rel: string, names: []string) -> bool {
@@ -204,6 +194,7 @@ main :: () -> s64 {
     show := kit.flag(*o, "--show");
     system := kit.target_option(*o);
     optimize = kit.flag(*o, "--optimize");
+    with_joyc = kit.flag(*o, "--all") || (system == kit.host() && !optimize);
     names := kit.rest(*o);
     ports := kit.path(kit.root(), "tests", "ports");
     work_root := kit.path(kit.root(), "tests", "work", concat("ports", kit.target_suffix(system)));
@@ -219,24 +210,47 @@ main :: () -> s64 {
         }
     }
     sort.sort(folders, folder_before);
-    failed := 0;
+    list: [..]Port;
+    commands: [..]os.Command;
     for folder in folders {
-        problem, out := check(joyc, folder, ports, work_root, system);
-        label := relative_posix(folder, ports);
-        if problem.count > 0 {
-            print("FAIL %: %\n", label, crlf_text(problem));
+        p: Port;
+        p.folder = folder;
+        p.name = os.base_name(folder);
+        p.tests = tests_wanted(folder);
+        add_commands(*p, joyc, os.join(work_root, relative_win(folder, ports)), system, *commands);
+        array_add(*list, p);
+    }
+    results := kit.run_many(commands);
+    programs: [..]os.Command;
+    for *p in list {
+        p.problem = check_commands(p, results);
+        if p.problem.count == 0 && !kit.only_built(system) { array_add(*programs, command(kit.program(p.exe, system), p.folder)); }
+    }
+    outputs := kit.run_many(programs);
+    failed := 0;
+    next := 0;
+    for *p in list {
+        if p.problem.count == 0 && !kit.only_built(system) {
+            p.problem = check_run(p, outputs[next]);
+            p.out = outputs[next].output;
+            next += 1;
+        }
+        label := relative_posix(p.folder, ports);
+        if p.problem.count > 0 {
+            print("FAIL %: %\n", label, crlf_text(p.problem));
             failed += 1;
         } else {
             print("PASS %\n", label);
         }
-        if show && out.count > 0 {
-            decoded := utf8_replace(out);
+        if show && p.out.count > 0 {
+            decoded := utf8_replace(p.out);
             text := concat("    ", kit.replace(decoded, "\n", "\n    "));
             text = concat(py_rstrip(text), "\n");
             print("%", text);
         }
     }
-    print("% ports, % passed, % failed\n", folders.count, folders.count - failed, failed);
+    print("% ports, % passed, % failed", folders.count, folders.count - failed, failed);
+    if with_joyc { print("\n"); } else { print("; joyc run and joyc test not run here: run_ports runs them\n"); }
     if failed > 0 { return 1; }
     return 0;
 }

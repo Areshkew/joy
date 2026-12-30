@@ -19,6 +19,47 @@ os :: #import "std/os";
 str :: #import "std/str";
 fmt :: #import "std/fmt";
 
+Test :: struct {
+    name: string;
+    stem: string;
+    lines: [..]string;
+    by_joyc: bool;      // a "joyc test" one
+}
+
+// The words that build test t, with the options of its second line.
+build_words :: (joyc: string, t: Test, system: kit.System) -> [..]string {
+    w := kit.words(joyc, "build", "-o", fmt.sprint("%.exe", t.stem), "--target", kit.target_name(system));
+    if t.lines.count > 1 && str.starts_with(t.lines[1], "// build: ") {
+        for x in str.split(str.trim(t.lines[1][10..<t.lines[1].count]), " ") { array_add(*w, x); }
+    }
+    array_add(*w, t.name);
+    return w;
+}
+
+// What is wrong with the run r of test t, or "".
+check :: (t: Test, r: os.ProcessResult, here: string, system: kit.System) -> string {
+    head := t.lines[0];
+    want_exit, exit_ok := str.to_int(str.trim(head[str.find(head, ":") + 1..<head.count]));
+    want_out := "";
+    if t.by_joyc { want_out = kit.unix_lines(kit.read(kit.path(here, fmt.sprint("%.out", t.stem)))); }
+    errors := kit.unix_lines(r.errors);
+    output := kit.unix_lines(r.output);
+    want := kit.unix_lines(kit.read(kit.path(here, fmt.sprint("%.err", t.stem))));
+    guard := t.lines.count > 1 && str.starts_with(t.lines[1], "// build: ") && str.contains(t.lines[1], "--guard");
+    if system == .MACOS && guard && want_exit == 0xC0000005 {
+        // A guard page is mapped with no access: SIGBUS, 7 in WSL.
+        want = kit.replace(want, "(exception 0xC0000005)", "(signal 10)");
+        want_exit = 138;
+        if kit.on_windows() { want_exit = 7; } else if kit.loader(system).count > 0 { want_exit = 128 + 7; }
+    }
+    want = kit.target_text(want, system);
+    want_exit = kit.target_code(want_exit, system);
+    if !exit_ok || r.exit_code != want_exit { return fmt.sprint("exit %, want %; stdout: %; stderr: %", r.exit_code, want_exit, output, errors); }
+    if !str.equal(output, want_out) { return fmt.sprint("stdout:\n%want:\n%", output, want_out); }
+    if !str.equal(errors, want) { return fmt.sprint("stderr:\n%want:\n%", errors, want); }
+    return "";
+}
+
 main :: () -> s64 {
     root := kit.root();
     o := kit.options();
@@ -27,64 +68,46 @@ main :: () -> s64 {
     here := kit.path(root, "tests", "mem");
     work := kit.path(root, "tests", "work", fmt.sprint("mem%", kit.target_suffix(system)));
     kit.make_dirs(work);
-    total := 0;
-    failed := 0;
+    list: [..]Test;
+    first: [..]os.Command;
     for name in kit.names(here, ".joy") {
         text := kit.read(kit.path(here, name));
-        lines := kit.lines(text);
-        test := str.starts_with(text, "// joyc test: ");
-        if !test && !str.starts_with(text, "// exit: ") { continue; }
-        if test && system != kit.host() || system != .WINDOWS && str.contains(text, "\n// target: windows-x64") { continue; }
-        total += 1;
-        head := lines[0];
-        want_exit, exit_ok := str.to_int(str.trim(head[str.find(head, ":") + 1..<head.count]));
-        stem := name[0..<name.count - 4];
+        t: Test;
+        t.name = name;
+        t.stem = name[0..<name.count - 4];
+        t.lines = kit.lines(text);
+        t.by_joyc = str.starts_with(text, "// joyc test: ");
+        if !t.by_joyc && !str.starts_with(text, "// exit: ") { continue; }
+        if t.by_joyc && system != kit.host() || system != .WINDOWS && str.contains(text, "\n// target: windows-x64") { continue; }
         kit.write(kit.path(work, name), text);
+        c := kit.words(joyc, "test", name);
+        if !t.by_joyc { c = build_words(joyc, t, system); }
+        array_add(*first, kit.task(c, work, "", 120000));
+        array_add(*list, t);
+    }
+    // The results of joyc test, and of the builds; then those of the programs.
+    made := kit.run_many(first);
+    programs: [..]os.Command;
+    for t, i in list {
+        if !t.by_joyc && made[i].exit_code == 0 && !kit.only_built(system) { array_add(*programs, kit.task(kit.program(kit.path(work, fmt.sprint("%.exe", t.stem)), system), work, "", 120000)); }
+    }
+    runs := kit.run_many(programs);
+    total := list.count;
+    failed := 0;
+    next := 0;
+    for t, i in list {
         problem := "";
-        r: os.ProcessResult;
-        want_out := "";
-        guard := lines.count > 1 && str.starts_with(lines[1], "// build: ") && str.contains(lines[1], "--guard");
-        if test {
-            r = kit.run(kit.words(joyc, "test", name), work);
-            want_out = kit.read(kit.path(here, fmt.sprint("%.out", stem)));
-        } else {
-            exe := fmt.sprint("%.exe", stem);
-            w := kit.words(joyc, "build", "-o", exe);
-            array_add(*w, "--target");
-            array_add(*w, kit.target_name(system));
-            if lines.count > 1 && str.starts_with(lines[1], "// build: ") {
-                for x in str.split(str.trim(lines[1][10..<lines[1].count]), " ") { array_add(*w, x); }
-            }
-            array_add(*w, name);
-            b := kit.run(w, work);
-            if b.exit_code != 0 { problem = fmt.sprint("joyc build exit %: %", b.exit_code, str.trim(b.errors)); }
-            if problem.count == 0 && kit.only_built(system) { continue; }
-            r = kit.run(kit.program(kit.path(work, exe), system), work);
-        }
-        if problem.count == 0 {
-            errors := kit.replace(r.errors, "\r\n", "\n");
-            output := kit.replace(r.output, "\r\n", "\n");
-            want := kit.replace(kit.read(kit.path(here, fmt.sprint("%.err", stem))), "\r\n", "\n");
-            want_out = kit.replace(want_out, "\r\n", "\n");
-            if system == .MACOS && guard && want_exit == 0xC0000005 {
-                // A guard page is mapped with no access: SIGBUS, 7 in WSL.
-                want = kit.replace(want, "(exception 0xC0000005)", "(signal 10)");
-                want_exit = 138;
-                if kit.on_windows() { want_exit = 7; } else if kit.loader(system).count > 0 { want_exit = 128 + 7; }
-            }
-            want = kit.target_text(want, system);
-            want_exit = kit.target_code(want_exit, system);
-            if r.exit_code != want_exit {
-                problem = fmt.sprint("exit %, want %; stdout: %; stderr: %", r.exit_code, want_exit, output, errors);
-            } else if !str.equal(output, want_out) {
-                problem = fmt.sprint("stdout:\n%want:\n%", output, want_out);
-            } else if !str.equal(errors, want) {
-                problem = fmt.sprint("stderr:\n%want:\n%", errors, want);
-            }
+        if t.by_joyc {
+            problem = check(t, made[i], here, system);
+        } else if made[i].exit_code != 0 {
+            problem = fmt.sprint("joyc build exit %: %", made[i].exit_code, str.trim(made[i].errors));
+        } else if !kit.only_built(system) {
+            problem = check(t, runs[next], here, system);
+            next += 1;
         }
         if problem.count > 0 {
             failed += 1;
-            print("FAIL %: %\n", name, problem);
+            print("FAIL %: %\n", t.name, problem);
         }
     }
     print("run_mem: % tests, % failed\n", total, failed);
