@@ -15,7 +15,9 @@
 // The options, which run_all gives:
 //
 //   --cache <file>   the cache of this runner. Only a runner that calls cache_start uses it
-//   --reads <file>   joyc processes write to this file what they read; <cache>.reads by default
+//   --salt <text>    a part of every key: the tools and variables that this runner depends on
+//   --reads <file>   joyc processes write to this file what they read. By default a file
+//                    next to the cache for this run alone
 //
 // The cache is one file for each runner. save_cache writes it anew, with the entries that this
 // run used or made, so old ones go with the next run, and a run that is killed changes nothing.
@@ -81,8 +83,10 @@ Seen :: struct {
 }
 
 own_cache: Cache;
+cache_salt: string;         // --salt
 caching: bool;              // cache_start, with --cache
 reads_file: string;         // --reads, or ""
+reads_mine: bool;           // no option named reads_file: save_cache deletes it
 reads_at: s64;              // where read_sections goes on
 cache_began: s64;
 seen: map.Map(string, Seen);
@@ -98,14 +102,20 @@ oldest_ns: s64;                     // when the oldest cached case ran
 take_cache_options :: (o: *Options) {
     cache_began = time.now_ns();
     own_cache.file = option(o, "--cache");
+    cache_salt = option(o, "--salt");
     reads_file = option(o, "--reads");
     if own_cache.file.count == 0 && reads_file.count == 0 { return; }
     if own_cache.file.count > 0 { own_cache.file = absolute(own_cache.file); }
+    if reads_file.count == 0 {
+        reads_file = fmt.sprint("%.%.reads", own_cache.file, cache_began);
+        reads_mine = true;
+    }
     for w, i in o.words {
         if !str.equal(w, "--piece") || i + 1 == o.words.count { continue; }
-        own_cache.file = fmt.sprint("%.%", own_cache.file, replace(o.words[i + 1], "/", "-"));
+        piece := replace(o.words[i + 1], "/", "-");
+        own_cache.file = fmt.sprint("%.%", own_cache.file, piece);
+        reads_file = fmt.sprint("%.%", reads_file, piece);
     }
-    if own_cache.file.count > 0 { reads_file = fmt.sprint("%.reads", own_cache.file); }
     start_reads(absolute(reads_file));
 }
 
@@ -459,7 +469,7 @@ command_key :: (c: os.Command) -> string {
     b: str.Builder;
     str.append(*b, command_folder(c));
     for w in c.words { str.append(*b, fmt.sprint("\n% %", w.count, w)); }
-    str.append(*b, fmt.sprint("\n\n%", c.input));
+    str.append(*b, fmt.sprint("\n\n%\n%", cache_salt, c.input));
     return sha256_text(str.to_string(*b));
 }
 
@@ -684,8 +694,9 @@ save_cache :: () {
         }
     }
     str.append(*b, fmt.sprint("0\tN\t% % %\n", cases_ran, cases_cached, oldest_ns));
-    if !os.append_file(reads_file, str.to_string(*b)) { return; }
+    if reads_mine { os.remove_file(reads_file); } else if !os.append_file(reads_file, str.to_string(*b)) { return; }
     write_cache(*own_cache);
+    if cases_cached > 0 { print("% cases ran now, % are cached\n", cases_ran, cases_cached); }
 }
 
 // --- Cases with more than one command ---
@@ -694,10 +705,13 @@ save_cache :: () {
 // case_find says whether it passed with the inputs that it has now, and case_keep, after it
 // ran, whether it passed and which inputs those are. The runner itself is one of them (own_inputs).
 
+// The key of the case with this name.
+case_key :: (name: string) -> string { return sha256_text(fmt.sprint("%\n%", cache_salt, name)); }
+
 // Did the case with this name pass before, with all its inputs as they are now?
 case_find :: (name: string) -> bool {
     if !caching { return false; }
-    e := find_entry(*own_cache, sha256_text(name));
+    e := find_entry(*own_cache, case_key(name));
     if e == null { return false; }
     e.used = true;
     cases_cached += e.cases;
@@ -709,7 +723,7 @@ case_find :: (name: string) -> bool {
 case_keep :: (name: string, passed: bool, inputs: []Input, count: s64 = 1) {
     if !caching { return; }
     cases_ran += count;
-    if passed { keep_entry(*own_cache, Entry{key = sha256_text(name), cases = count}, inputs); }
+    if passed { keep_entry(*own_cache, Entry{key = case_key(name), cases = count}, inputs); }
 }
 
 // The files of this runner, and joyc.

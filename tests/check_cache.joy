@@ -1,0 +1,195 @@
+// check_cache: the cache of run_all --affected (kit/cache.joy) in bad conditions. A small project
+// in tests/work/check_cache with a runner of two tests goes through changes, and each time
+// the runner must say what is true now, and run what the change can affect.
+//
+// Usage: joyc run tests/check_cache.joy [-- --joyc build/joyc/joyc.exe]
+
+kit :: #import "kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+
+// The runner of the small project. "first" imports a module of its own, "second" one of joyc.
+RUNNER :: #string END
+kit :: #import "kit";
+os :: #import "std/os";
+str :: #import "std/str";
+time :: #import "std/time";
+
+main :: () -> s64 {
+    o := kit.options();
+    joyc := kit.option(*o, "--joyc");
+    work := kit.path(kit.root(), "tests", "work", kit.option(*o, "--name", "run"));
+    wait := kit.int_option(*o, "--wait", 0);
+    kit.cache_start();
+    cases := kit.path(kit.root(), "tests", "cases");
+    failed := 0;
+    for n in kit.names(cases, ".joy") {
+        stem := n[0..<n.count - 4];
+        folder := os.join(work, stem);
+        kit.fresh_folder(folder);
+        exe := os.join(folder, kit.exe_name(stem));
+        r := kit.run(kit.words(joyc, "build", "-o", exe, os.join(cases, n)), folder);
+        if r.exit_code == 0 { r = kit.run(kit.words(exe), folder); }
+        good := r.exit_code == 0 && str.equal(kit.unix_lines(r.output), kit.unix_lines(kit.read(kit.path(cases, kit.join(kit.words(stem, ".out"), "")))));
+        if !good { failed += 1; }
+        kit.end_case(good, folder);
+        time.sleep_ms(wait);
+    }
+    kit.save_cache();
+    print("ran %, cached %, failed %\n", kit.cases_ran, kit.cases_cached, failed);
+    return cast(s64) (failed > 0);
+}
+END;
+
+JOYC: string;
+HERE: string;           // the small project
+CASES: string;
+CACHE: string;          // its cache
+checks: s64;
+problems: s64;
+
+// Counts a check and writes what is wrong.
+expect :: (good: bool, what: string, r: os.ProcessResult) {
+    checks += 1;
+    if good { return; }
+    problems += 1;
+    print("FAIL %: exit %\n%\n%\n", what, r.exit_code, r.output, r.errors);
+}
+
+runner_words :: (name: string, wait: s64) -> [..]string {
+    return kit.words(JOYC, "run", kit.path(HERE, "tests", "run.joy"), "--", "--joyc", JOYC, "--cache", CACHE, "--name", name, "--wait", str.from_int(wait));
+}
+
+// Runs the runner: so many tests must run, come from the cache and fail.
+run :: (what: string, ran: s64, cached: s64, failed: s64) {
+    r := kit.run(runner_words("run", 0));
+    want := fmt.sprint("ran %, cached %, failed %\n", ran, cached, failed);
+    expect(str.ends_with(kit.unix_lines(r.output), want) && r.exit_code == cast(s64) (failed > 0), fmt.sprint("% (want %)", what, str.trim(want)), r);
+}
+
+// Writes a file of the tests of the small project.
+put :: (name: string, text: string) {
+    p := kit.path(CASES, name);
+    kit.make_dirs(os.dir_name(p));
+    kit.write(p, text);
+}
+
+make_project :: () {
+    HERE = kit.path(kit.root(), "tests", "work", "check_cache");
+    CASES = kit.path(HERE, "tests", "cases");
+    CACHE = kit.path(HERE, "tests", "work", "cache", "run");
+    kit.remove_tree(HERE);
+    kit.make_dirs(kit.path(HERE, "src", "joyc"));       // kit.root looks for it
+    kit.copy_tree(kit.path(kit.root(), "tests", "kit"), kit.path(HERE, "tests", "kit"));
+    kit.write(kit.path(HERE, "tests", "run.joy"), RUNNER);
+    put("first.joy", "m :: #import \"m\";\nmain :: () -> s64 { print(\"%\\n\", m.value()); return 0; }\n");
+    put("first.out", "7\n");
+    put("m/m.joy", "value :: () -> s64 { return 7; }\n");
+    put("second.joy", "str :: #import \"std/str\";\nmain :: () -> s64 { print(\"%\\n\", str.trim(\" x \")); return 0; }\n");
+    put("second.out", "x\n");
+}
+
+// Changes of the files of the tests.
+check_changes :: () {
+    run("a cold cache", 2, 0, 0);
+    run("nothing changed", 0, 2, 0);
+    put("m/m.joy", "value :: () -> s64 { return 8; }\n");
+    run("an imported file changed", 1, 1, 1);
+    run("a failure runs again", 1, 1, 1);
+    put("m/m.joy", "value :: () -> s64 { return 7; }\n");
+    run("the change went back", 1, 1, 0);
+    put("m/n.joy", "value :: () -> s64 { return 9; }\n");
+    run("a file came into the folder of a module", 1, 1, 1);
+    os.remove_file(kit.path(CASES, "m", "n.joy"));
+    run("the file is gone", 1, 1, 0);
+    put("std/str/str.joy", "trim :: (s: string) -> string { return \"y\"; }\n");
+    run("a folder came that an import finds before that of joyc", 1, 1, 1);
+    kit.remove_tree(kit.path(CASES, "std"));
+    run("the folder is gone", 1, 1, 0);
+    renamed := os.rename(kit.path(CASES, "second.joy"), kit.path(CASES, "third.joy"));
+    if !os.rename(kit.path(CASES, "second.out"), kit.path(CASES, "third.out")) { renamed = false; }
+    run("a renamed test", 1, 1, 0);
+    if !renamed { problems += 1; }
+    put("third.out", "z\n");
+    r := kit.run(runner_words("run", 0));
+    expect(r.exit_code == 1, "the expected output changed", r);
+    put("third.out", "x\n");
+    r = kit.run(runner_words("run", 0));
+    expect(r.exit_code == 0, "the expected output went back", r);
+}
+
+// A cache file that is damaged: each entry counts only when it is whole.
+check_damage :: () {
+    whole := kit.read(CACHE);
+    kit.write(CACHE, "");
+    run("an empty cache", 2, 0, 0);
+    want := "failed 0\n";
+    for i in 0..<12 {
+        kit.write(CACHE, whole[0..<whole.count * i / 12]);
+        r := kit.run(runner_words("run", 0));
+        expect(r.exit_code == 0 && str.ends_with(kit.unix_lines(r.output), want), fmt.sprint("a cache cut at % of 12", i), r);
+        changed := str.copy(whole);
+        changed[(whole.count - 6) * i / 12 + 5] = changed[(whole.count - 6) * i / 12 + 5] ^ 1;
+        kit.write(CACHE, changed);
+        r = kit.run(runner_words("run", 0));
+        expect(r.exit_code == 0 && str.ends_with(kit.unix_lines(r.output), want), fmt.sprint("a cache with another byte at % of 12", i), r);
+    }
+    // The output of the program of "first" is in the file: with another one there the program must run.
+    for text in kit.words("7\n", "x\n") {
+        at := str.find_last(whole, kit.join(kit.words("\n", text), ""));
+        changed := str.copy(whole);
+        if at >= 0 { changed[at + 1] = #char "5"; }
+        kit.write(CACHE, changed);
+        r := kit.run(runner_words("run", 0));
+        expect(at >= 0 && r.exit_code == 0 && !str.contains(r.output, "cached 2"), "a changed output in the cache", r);
+    }
+    kit.write(CACHE, whole);
+    run("the cache as it was", 0, 2, 0);
+}
+
+// Runs that are killed, at the same time, or without their cache folder.
+check_runs :: () {
+    os.remove_file(CACHE);
+    for i in 1..8 { kit.run(runner_words("run", 100), "", "", cast(s64) i * 60); }
+    r := kit.run(runner_words("run", 0));
+    expect(r.exit_code == 0 && str.contains(r.output, "failed 0"), "after runs that were killed", r);
+    run("after that", 0, 2, 0);
+
+    os.remove_file(CACHE);
+    commands: [..]os.Command;
+    for name in kit.words("run", "other", "more", "last") { array_add(*commands, kit.task(runner_words(name, 50))); }
+    for x in kit.run_many(commands) { expect(x.exit_code == 0 && str.contains(x.output, "failed 0"), "four runs at the same time", x); }
+    r = kit.run(runner_words("run", 0));
+    expect(r.exit_code == 0 && str.contains(r.output, "failed 0"), "after four runs", r);
+    put("m/m.joy", "value :: () -> s64 { return 8; }\n");
+    for x in kit.run_many(commands) { expect(x.exit_code == 1 && str.contains(x.output, "failed 1"), "four runs with a failure", x); }
+    put("m/m.joy", "value :: () -> s64 { return 7; }\n");
+    r = kit.run(runner_words("run", 0));
+    expect(r.exit_code == 0, "after the failure", r);
+
+    os.remove_file(CACHE);
+    running := os.start_running(runner_words("run", 700), "", "", -1, context.allocator, false);
+    for i in 0..<40 {
+        kit.remove_tree(os.dir_name(CACHE));
+        kit.run(kit.words(JOYC, "version"));
+    }
+    while running.out_open || running.err_open { if !os.poll_running(*running) { os.wait_any(*running, 1); } }
+    r = os.result_of(*running);
+    expect(r.exit_code == 0 && str.contains(r.output, "failed 0"), "the cache folder was deleted during a run", r);
+    r = kit.run(runner_words("run", 0));
+    expect(r.exit_code == 0 && str.contains(r.output, "failed 0"), "after that", r);
+    run("and once more", 0, 2, 0);
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    JOYC = kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
+    kit.rest(*o);
+    make_project();
+    check_changes();
+    check_damage();
+    check_runs();
+    print("check_cache: % checks, % failed\n", checks, problems);
+    return cast(s64) (problems > 0);
+}

@@ -1,0 +1,366 @@
+// run_all --affected: a suite that passed with the inputs that it has now does not run
+// again. run_all.joy loads this file; tests/kit/cache.joy has the cache and says how it works.
+//
+// The inputs of a suite are what the joyc processes in it read, its runner's too, which
+// joyc says itself, the joyc under test, and what READS says: the files that the runner, or
+// a tool other than joyc, reads. A suite that is not in READS has the whole project there, so
+// any change runs it.
+//
+// A runner with a cache of its own (cache_start) that must run still takes the cases that
+// nothing changed from there.
+//
+// What no input says, so only a run without --affected finds it: the clock, the network of
+// this computer, the load, other settings of the system, and tools that change without
+// a new size or change time.
+
+// For each runner: folders and files from the project folder on, and with "@" a tool.
+READS :: #string END
+tests/joyc/selfhost.joy src lib bootstrap build.joy build/joy1.exe @fasm
+tests/joyc/run_joy2.joy tests/joy2
+tests/joyc/run_steps.joy tests/joy2 tests/joy1 tests/joy0 tests/bench/run
+tests/joyc/run_suites.joy tests/joy0 tests/joy1
+tests/joyc/shuffle.joy tests/joy0 tests/joy1 tests/joy2
+tests/ports/run_ports.joy tests/ports
+tests/std/run_std.joy tests/std @python @zone
+tests/std/check_names.joy lib tests/std/names.txt
+tests/abi/run_abi.joy tests/abi tests/wasm @python @msvc @llvm @wasmtime
+tests/abi/check_so.joy tests/abi/joylib tests/macos @llvm
+tests/abi/check_dll.joy tests/abi/joylib @msvc
+tests/abi/check_obj.joy tests/abi/joylib @msvc @llvm
+tests/link/run_link.joy tests/link tests/wasm tests/macos @msvc @llvm @wasmtime
+tests/bind/run_bind.joy tests/bind tests/macos tests/wasm @llvm @msvc
+tests/dbg/run_dbg.joy tests/dbg @llvm @msvc @cdb
+tests/mem/run_mem.joy tests/mem
+tests/real/check_real.joy ../joy-tools/bench-src/real
+tests/check_mem1.joy tests/joy2/ctx
+tests/check_cache.joy
+tests/check_spec.joy docs/language tests lib src
+tests/joyc/check_steps.joy
+tests/joyc/check_c.joy tests/macos @llvm
+tests/joyc/check_loops.joy
+tests/joyc/check_vectors.joy
+tests/joyc/check_opt.joy tests/joyc/opt
+tests/joyc/check_overflow.joy tests/joyc/overflow
+tests/joyc/meta_fuzz.joy tests/joy2/meta
+tests/joyc/check_build.joy tests/joy2/build
+tests/joyc/check_ct_c.joy
+tests/joyc/check_ct_links.joy
+tests/joyc/check_unwind.joy tests/bench/run @llvm
+tests/joyc/check_asm.joy docs/assembly.md src/joyc @msvc @llvm
+tests/joyc/run_recovery.joy tests/joyc/recovery tests/joy1 src/joyc build/joy1.exe @fasm
+tests/joyc/check_packages.joy lib @git
+tests/cli/check_cli.joy tests/cli
+tests/cli/check_names.joy
+tests/wasm/run_wasm.joy tests/wasm tests/joy2 tests/std tests/ports tests/mem @python @node @wabt @wasmtime
+tests/joyc/check_wsl.joy
+tests/joyc/check_threads.joy build.joy src/joyc tests/joy2/lang tests/joy2/reject
+tests/joyc/compare_trees.joy src tests/joy0 tests/joy1 tests/joyc/joy1_tree.joy build/joy1.exe ../joy-tools/bench-src @fasm
+tests/joyc/ir_check.joy src tests/joy0 tests/joy1 tests/joy2 build/joy1.exe ../joy-tools/bench-src/big100k @fasm
+tests/joyc/cg_check.joy src tests/joy0 tests/joy1 build/joy1.exe ../joy-tools/bench-src/big100k @fasm
+tests/joyc/check_encoder.joy src/joyc bootstrap/threads.joy tests/joyc build/joy1.exe @fasm @llvm
+tests/joyc/check_arm64.joy src/joyc @llvm
+tests/joyc/check_repro.joy build.joy src/joyc lib tests/dbg tests/abi/joylib
+tests/joyc/check_chain.joy src lib bootstrap build.joy tests/joy0 tests/joy1 tests/run_joy0_tests.py tests/joy0_build_run.py @fasm @python
+tests/check_error_pages.joy docs/errors src/joyc build/joy1.exe @fasm
+END;
+
+// Files that are another when a tool is; a name with no folder is looked for in PATH.
+TOOLS :: #string END
+@llvm C:\Program Files\LLVM\bin\clang.exe
+@msvc C:\ProgramData\Microsoft\VisualStudio\Packages\_Instances
+@python py.exe
+@python python.exe
+@python python3
+@git git.exe
+@git ssh-keygen.exe
+@fasm ../joy-tools/fasm/FASM.EXE
+@node node.exe
+@wabt ../joy-tools/wabt
+@wasmtime ../joy-tools/wasmtime
+@cdb cdbX64.exe
+@zone C:\Windows\System32\tzres.dll
+END;
+
+// The variables of the environment that a tool or a test may read. Not PATH, which each
+// terminal has in another way: a tool counts by the file that PATH leads to.
+VARIABLES :: "INCLUDE LIB CL _CL_ LINK TZ LANG LC_ALL JOY_STORE HOME USERPROFILE PYTHONPATH PYTHONHOME PYTHONUTF8 PYTHONIOENCODING NODE_OPTIONS PROCESSOR_IDENTIFIER GIT_CONFIG_GLOBAL";
+
+// What is in the project folder and not the result of a build.
+PROJECT :: ".gitattributes .github LICENSE SECURITY.md src lib tests docs examples site editors bootstrap build.joy";
+
+suite_cache: kit.Cache;
+reads_folder: string;       // for what the joyc processes of this run read
+
+cache_folder :: () -> string { return kit.path(ROOT, "tests", "work", "cache"); }
+
+// The file of the cache of suite s, without its ending.
+suite_file :: (name: string) -> string { return kit.path(cache_folder(), kit.replace(name, " ", "-")); }
+
+// The words after a runner's name in list, which has a runner or tool in each line.
+row_of :: (list: string, name: string) -> [..]string {
+    out: [..]string;
+    for line in kit.lines(list) {
+        space := str.find_byte(line, #char " ");
+        if space < 0 { space = line.count; }
+        if str.equal(line[0..<space], name) { array_add(*out, line[space..<line.count]); }
+    }
+    return out;
+}
+
+// Adds a path of READS or TOOLS: the content of what is in the project and in the sources
+// of the benchmarks, and the size and time of a tool.
+add_input :: (inputs: *[..]kit.Input, kind: u8, name: string) {
+    p := name;
+    if !kit.is_absolute(p) { p = kit.absolute(kit.path(ROOT, p)); }
+    k := kind;
+    if k == #char "R" && os.is_directory(p) { k = #char "T"; }
+    array_add(inputs, kit.Input{k, p, ""});
+}
+
+tool_files: map.Map(string, string);        // what add_tool found
+
+// Adds the files of a tool with their sizes and times. For a folder each file in it counts.
+add_tool :: (b: *str.Builder, tool: string) {
+    known, ok := map.get(*tool_files, tool);
+    if ok { str.append(b, known); return; }
+    found: [..]kit.Input;
+    folders, _ := os.get_env("PATH");
+    separator := ":";
+    if kit.on_windows() { separator = ";"; }
+    for row in row_of(TOOLS, tool) {
+        p := str.trim(row);
+        if str.find_byte(p, #char "\\") < 0 && str.find_byte(p, #char "/") < 0 {
+            for f in str.split(folders, separator) {
+                q := os.join(kit.strip_quotes(f), p);
+                if f.count > 0 && os.exists(q) { add_input(*found, #char "S", q); }
+            }
+            continue;
+        }
+        if !kit.is_absolute(p) { p = kit.absolute(kit.path(ROOT, p)); }
+        if !os.is_directory(p) { add_input(*found, #char "S", p); continue; }
+        for q in kit.files_under(p) { add_input(*found, #char "S", q); }
+    }
+    text := sums_of(found);
+    map.put(*tool_files, tool, text);
+    str.append(b, text);
+}
+
+// A line for each input, with its sum.
+sums_of :: (inputs: []kit.Input) -> string {
+    b: str.Builder;
+    for x in inputs { str.append(*b, fmt.sprint("% %\n", x.name, kit.sum_now(x.kind, x.name))); }
+    return str.to_string(*b);
+}
+
+// The path of the runner of s from the project folder on, with "/".
+runner_of :: (s: Suite) -> string { return kit.replace(s.words[2][ROOT.count + 1..<s.words[2].count], "\\", "/"); }
+
+// What READS says that the runner of s reads, or the whole project and all tools.
+reads_row :: (s: Suite) -> string {
+    rows := row_of(READS, runner_of(s));
+    if rows.count > 0 { return rows[0]; }
+    return fmt.sprint("% build/joy1.exe ../joy-tools/bench-src/real @llvm @msvc @python @git @fasm @node @wabt @wasmtime", PROJECT);
+}
+
+// The files that suite s reads by READS.
+known_inputs :: (s: Suite) -> [..]kit.Input {
+    inputs: [..]kit.Input;
+    for w in str.split("tests/kit tests/macos", " ") { add_input(*inputs, #char "R", w); }
+    add_input(*inputs, #char "R", s.words[0]);
+    add_input(*inputs, #char "R", s.words[2]);
+    for w in str.split(reads_row(s), " ") {
+        if w.count > 0 && w[0] != #char "@" { add_input(*inputs, #char "R", w); }
+    }
+    return inputs;
+}
+
+// What suite s depends on besides files of the project: its tools, the system, with WSL, the variables
+// of VARIABLES and the time zone. It is a part of the key of the suite and of its cases.
+salt_of :: (s: Suite) -> string {
+    b: str.Builder;
+    str.append(*b, sums_of(kit.system_inputs(kit.on_windows())));
+    for v in str.split(VARIABLES, " ") { str.append(*b, kit.sum_now(#char "V", v)); }
+    for month in 0..<12 { str.append(*b, time.date_text(time.date_local(month * 2629746 * 1000000000))); }
+    for w in str.split(reads_row(s), " ") { if w.count > 0 && w[0] == #char "@" { add_tool(*b, w); } }
+    return kit.sha256_text(str.to_string(*b));
+}
+
+suite_key :: (s: Suite) -> string { return kit.sha256_text(fmt.sprint("% %", kit.command_key(kit.task(s.words, s.directory)), salt_of(s))); }
+
+// The words of s with the options of the cache. A runner that does not take the options
+// of kit gets none; it is not in READS.
+cached_words :: (s: Suite) -> [..]string {
+    w: [..]string;
+    for x in s.words { array_add(*w, x); }
+    if row_of(READS, runner_of(s)).count == 0 && !str.contains(kit.read(s.words[2]), "kit.options()") { return w; }
+    for x in kit.words("--cache", suite_file(s.name), "--reads", os.join(reads_folder, os.base_name(suite_file(s.name))), "--salt", salt_of(s)) { array_add(*w, x); }
+    return w;
+}
+
+// Adds a suite that passed to the cache, with what joyc said that it read.
+keep_suite :: (s: Suite, runners: []kit.Section) {
+    inputs := known_inputs(s);
+    ran := false;
+    name := kit.section_name(kit.task(cached_words(s), s.directory));
+    for r in runners {
+        if !str.equal(r.command, name) { continue; }
+        ran = true;
+        for x in r.inputs { array_add(*inputs, x); }
+    }
+    if !ran { return; }
+    cases := 0;
+    for file in reads_of(s) {
+        if !kit.add_reads(*inputs, file) { return; }
+        a, b, _ := cases_of(file);
+        cases += a + b;
+    }
+    if cases == 0 { cases = 1; }
+    list: [..]kit.Input;
+    for x, i in inputs {        // what a suite makes itself is no input
+        made := (x.kind == #char "R" || x.kind == #char "L") && kit.is_work(x.name);
+        if !made || str.equal(x.name, s.words[0]) || str.equal(os.base_name(x.name), "joy1.exe") { array_add(*list, x); }
+    }
+    kit.keep_entry(*suite_cache, kit.Entry{key = suite_key(s), cases = cases}, list);
+}
+
+// The files in which the joyc processes of s wrote what they read: one, or one for each part.
+reads_of :: (s: Suite) -> [..]string {
+    out: [..]string;
+    start := os.base_name(suite_file(s.name));
+    for n in kit.names(reads_folder) {
+        if str.equal(n, start) || str.starts_with(n, fmt.sprint("%.", start)) { array_add(*out, os.join(reads_folder, n)); }
+    }
+    return out;
+}
+
+// The last line of a file of reads, from save_cache: the cases that ran, those of the cache, and when
+// the oldest of these ran.
+cases_of :: (file: string) -> s64, s64, s64 {
+    text, ok := os.read_file(file);
+    at := str.find_last(text, "\tN\t");
+    if !ok || at < 0 { return 0, 0, 0; }
+    w := str.split(str.trim(text[at + 3..<text.count]), " ");
+    a, _ := str.to_int(w[0]);
+    b, _ := str.to_int(w[1]);
+    c, _ := str.to_int(w[2]);
+    return a, b, c;
+}
+
+// --- run_all --affected ---
+
+// Builds joyc by itself (tests/joyc/selfhost.joy), and tested with --optimize, unless the cache has
+// that for the same source and the same programs. False when that failed.
+build_joyc :: (work: string, jb: string, tested: string) -> bool {
+    s: Suite;
+    s.name = "selfhost";
+    s.words = kit.words(kit.path(ROOT, "build", "joyc", kit.exe_name("joyc")), "run", kit.path(ROOT, "tests", "joyc", "selfhost.joy"), "--", "--work", work);
+    s.directory = ROOT;
+    key := kit.sha256_text(fmt.sprint("% %", suite_key(s), tested));
+    start := time.monotonic_ns();
+    if kit.find_entry(*suite_cache, key) != null {
+        kit.find_entry(*suite_cache, key).used = true;
+        print("% % %\n", pad("selfhost", 20), pad("cached", 6), right(seconds(time.monotonic_ns() - start), 8));
+        return true;
+    }
+    r := kit.run(s.words, ROOT);
+    print("% % %\n", pad("selfhost", 20), pad(result_text(r.exit_code), 6), right(seconds(r.wall_ns), 8));
+    if r.exit_code == 0 && !str.equal(jb, tested) { r = kit.run(kit.words(jb, "build", "--optimize", "-o", tested), ROOT); }
+    if r.exit_code != 0 {
+        print("%\n%\nrun_all: the self-build failed; no suite was run\n", tail(r.output, 2000), tail(r.errors, 2000));
+        return false;
+    }
+    inputs := known_inputs(s);
+    add_input(*inputs, #char "R", jb);          // so it is there, and it is the one that was made
+    add_input(*inputs, #char "R", tested);
+    kit.keep_entry(*suite_cache, kit.Entry{key = key}, inputs);
+    return true;
+}
+
+// Runs the suites of all that did not pass before with the inputs that they have now.
+run_affected :: (all: []Suite, work: string, jb: string, optimize: bool, jobs: s64) -> s64 {
+    start := time.monotonic_ns();
+    suite_cache.file = suite_file("suites");
+    kit.load_cache(*suite_cache);
+    new_reads_folder();
+    kit.start_reads(os.join(reads_folder, "run_all"));
+    tested := jb;
+    if optimize { tested = kit.path(work, kit.exe_name("joyc-o")); }
+    if !build_joyc(work, jb, tested) { return 1; }
+    left: [..]Suite;
+    cached := 0;
+    kit.cases_cached = 0;
+    for s in all {
+        e := kit.find_entry(*suite_cache, suite_key(s));
+        if e == null { array_add(*left, s); continue; }
+        e.used = true;
+        cached += 1;
+        add_cached(e.cases, e.when);
+    }
+    results := run_suites(left, jobs);
+    runners, at, whole := kit.read_sections(kit.reads_file, 0);
+    failed := 0;
+    for r, i in results {
+        s := left[i];
+        if r.exit_code != 0 { failed += 1; }
+        if r.exit_code == 0 && whole { keep_suite(s, runners); }
+        ran, kept := count_cases(s);
+        note := last_line(r.output, r.errors);
+        if kept > 0 { note = fmt.sprint("% of its % cases ran now, the others are cached; %", ran, ran + kept, note); }
+        print("% % % %\n", pad(s.name, 20), pad(result_text(r.exit_code), 6), right(seconds(r.wall_ns), 8), note);
+    }
+    for r, i in results {
+        if r.exit_code != 0 { print("\n--- % (exit %)\n%\n%\n", left[i].name, r.exit_code, tail(r.output, 3000), tail(r.errors, 2000)); }
+    }
+    kit.write_cache(*suite_cache);
+    kit.remove_tree(reads_folder);
+    print("\nrun_all --affected: % of % suites ran now, % passed and % failed; % are cached\n", left.count, all.count, left.count - failed, failed, cached);
+    print("run_all --affected: % cases ran now, % are cached", kit.cases_ran, kit.cases_cached);
+    if kit.cases_cached > 0 { print(", the oldest from %", time.date_text(time.date_local(kit.oldest_ns))); }
+    print("; % at % at a time\n", seconds(time.monotonic_ns() - start), jobs);
+    return cast(s64) (failed > 0);
+}
+
+// Makes reads_folder, named by the time, for this run alone. Those that killed runs left a day ago go.
+new_reads_folder :: () {
+    now := time.now_ns();
+    for n in kit.names(cache_folder()) {
+        made, ok := str.to_int(n);
+        if ok && now - made > 86400 * 1000000000 { kit.remove_tree(kit.path(cache_folder(), n)); }
+    }
+    reads_folder = kit.path(cache_folder(), str.from_int(now));
+    kit.make_dirs(reads_folder);
+}
+
+// Counts cases that the cache has, which ran at when.
+add_cached :: (cases: s64, when: s64) {
+    kit.cases_cached += cases;
+    if cases > 0 && (kit.oldest_ns == 0 || when < kit.oldest_ns) { kit.oldest_ns = when; }
+}
+
+// The cases of suite s that ran now and those of its cache; a suite that has none counts as one.
+count_cases :: (s: Suite) -> s64, s64 {
+    ran := 0;
+    kept := 0;
+    for file in reads_of(s) {
+        a, b, oldest := cases_of(file);
+        ran += a;
+        kept += b;
+        add_cached(b, oldest);
+    }
+    if ran + kept == 0 { ran = 1; }
+    kit.cases_ran += ran;
+    return ran, kept;
+}
+
+run_suites :: (list: []Suite, jobs: s64) -> []os.ProcessResult {
+    kit.set_background(true);
+    commands: [..]os.Command;
+    for s in list {
+        c: os.Command;
+        c.words = kit.background(cached_words(s));
+        if str.starts_with(s.name, "run_std") { c.words = cached_words(s); }     // it does this for its parts
+        c.directory = s.directory;
+        array_add(*commands, c);
+    }
+    return os.run_processes(commands, jobs);
+}
