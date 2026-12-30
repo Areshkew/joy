@@ -28,30 +28,36 @@ env:
   SUITE_OPTIONS: ${{ inputs.optimize && '--optimize' || '' }}
 
 jobs:
+  # The suites of Windows in shares (tests/shards.joy). They build the programs for the
+  # other systems but do not run them: the jobs of cross do, and compare says whether
+  # both made the same programs. The first share has the suites that need Node and the
+  # WebAssembly tools.
   windows:
     if: ${{ !inputs.macos }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 15
     defaults:
       run:
         shell: bash
+    env:
+      WASM_TOOLS: ${{ matrix.shard == 1 && 'yes' || 'no' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
+        if: ${{ matrix.shard == 1 }}
         with:
           node-version: 26
+      # The cache takes no path with "..".
+      - name: Find the folder of the tools
+        run: echo "TOOLS=$(cd .. && pwd -W)/joy-tools" >> "$GITHUB_ENV"
       - uses: actions/cache@v6
         with:
-          path: ../joy-tools/downloads
-          key: windows-${{ hashFiles('bootstrap/fasm.sha256', 'tests/wasm/tools.sha256') }}
-
-      # The suites with "linux", "arm64" or "macos" in the name run their
-      # programs in WSL.
-      - name: Install Ubuntu 24.04 in WSL, with gcc, gdb and qemu
-        run: |
-          wsl --install -d Ubuntu-24.04 --no-launch
-          wsl -d Ubuntu-24.04 -u root -e apt-get update -q
-          wsl -d Ubuntu-24.04 -u root -e apt-get install -y -q gcc gdb qemu-user gcc-aarch64-linux-gnu
+          path: ${{ env.TOOLS }}/downloads
+          key: windows-wasm-${{ env.WASM_TOOLS }}-${{ hashFiles('bootstrap/fasm.sha256', 'tests/wasm/tools.sha256') }}
 
       # run_dbg calls cdb by the name that the WinDbg app gives it.
       - name: Put cdbX64.exe on PATH
@@ -62,8 +68,104 @@ jobs:
 
       - name: Build joyc from the seed
         run: bash .github/setup.sh
-      - name: Run every suite
-        run: build/joyc/joyc.exe run tests/run_all.joy -- $SUITE_OPTIONS
+      - name: Run a share of the suites
+        run: build/joyc/joyc.exe run tests/run_all.joy -- $SUITE_OPTIONS --set windows --shard ${{ matrix.shard }}/${{ strategy.job-total }} --lists tests/work/lists
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: lists-windows-${{ matrix.shard }}
+          path: tests/work/lists
+          overwrite: true
+
+  # The suites that link C libraries of gcc, and the programs that have the system of joyc in
+  # them: they need Windows and Linux in one job.
+  windows-wsl:
+    if: ${{ !inputs.macos }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      WASM_TOOLS: 'no'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Find the folder of the tools
+        run: echo "TOOLS=$(cd .. && pwd -W)/joy-tools" >> "$GITHUB_ENV"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.TOOLS }}/downloads
+          key: windows-wasm-no-${{ hashFiles('bootstrap/fasm.sha256', 'tests/wasm/tools.sha256') }}
+      - name: Install Ubuntu 24.04 in WSL, with gcc and qemu, and build joyc from the seed
+        run: |
+          bash .github/setup.sh > setup.txt 2>&1 & seed=$!
+          wsl --install -d Ubuntu-24.04 --no-launch
+          wsl -d Ubuntu-24.04 -u root -e apt-get update -q
+          wsl -d Ubuntu-24.04 -u root -e apt-get install -y -q --no-install-recommends gcc libc6-dev qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          wait $seed || { cat setup.txt; exit 1; }
+      - name: Run the suites
+        run: build/joyc/joyc.exe run tests/run_all.joy -- $SUITE_OPTIONS --set wsl --lists tests/work/lists
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: lists-wsl
+          path: tests/work/lists
+          overwrite: true
+
+  # The suites with "linux", "arm64" or "macos" in the name, as Windows runs them in WSL: the
+  # same options, qemu and loader of tests/macos.
+  cross:
+    if: ${{ !inputs.macos }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Find the folder of the tools
+        run: echo "TOOLS=$(cd .. && pwd)/joy-tools" >> "$GITHUB_ENV"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.TOOLS }}/downloads
+          key: linux-${{ hashFiles('bootstrap/fasm.sha256') }}
+      - name: Install gdb, qemu, gcc for arm64 and LLVM
+        run: sudo apt-get update -q && sudo apt-get install -y -q gdb qemu-user gcc-aarch64-linux-gnu clang-18 lld-18 llvm-18
+      - name: Build joyc from the seed
+        run: bash .github/setup.sh
+      - name: Run a share of the suites
+        run: build/joyc/joyc run tests/run_all.joy -- $SUITE_OPTIONS --set cross --shard ${{ matrix.shard }}/${{ strategy.job-total }} --lists tests/work/lists
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: lists-cross-${{ matrix.shard }}
+          path: tests/work/lists
+          overwrite: true
+
+  # Fails unless each suite and part ran once and passed, and joyc on Windows and on Linux
+  # made the same programs.
+  compare:
+    if: ${{ !cancelled() && !inputs.macos }}
+    needs: [windows, windows-wsl, cross]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Find the folder of the tools
+        run: echo "TOOLS=$(cd .. && pwd)/joy-tools" >> "$GITHUB_ENV"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.TOOLS }}/downloads
+          key: linux-${{ hashFiles('bootstrap/fasm.sha256') }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: lists-*
+          path: lists
+      - name: Build joyc from the seed
+        run: bash .github/setup.sh
+      - name: Compare the lists of all jobs
+        run: build/joyc/joyc run tests/run_all.joy -- --compare lists
 
   linux:
     if: ${{ !inputs.macos }}
@@ -74,9 +176,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+      - name: Find the folder of the tools
+        run: echo "TOOLS=$(cd .. && pwd)/joy-tools" >> "$GITHUB_ENV"
       - uses: actions/cache@v6
         with:
-          path: ../joy-tools/downloads
+          path: ${{ env.TOOLS }}/downloads
           key: linux-${{ hashFiles('bootstrap/fasm.sha256') }}
       - name: Install gdb
         run: sudo apt-get update -q && sudo apt-get install -y -q gdb
@@ -95,12 +199,14 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+      - name: Find the folder of the tools
+        run: echo "TOOLS=$(cd .. && pwd -W)/joy-tools" >> "$GITHUB_ENV"
       - uses: actions/cache@v6
         with:
-          path: ../joy-tools/downloads
-          key: windows-${{ hashFiles('bootstrap/fasm.sha256', 'tests/wasm/tools.sha256') }}
+          path: ${{ env.TOOLS }}/downloads
+          key: windows-wasm-no-${{ hashFiles('bootstrap/fasm.sha256', 'tests/wasm/tools.sha256') }}
       - name: Build joyc from the seed
-        run: bash .github/setup.sh
+        run: WASM_TOOLS=no bash .github/setup.sh
       - name: Build joyc for macOS and Linux arm64
         run: |
           mkdir build/macos build/arm64

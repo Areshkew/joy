@@ -8,6 +8,9 @@
 # pinned SHA-256: bootstrap/fasm.sha256 and tests/wasm/tools.sha256. A tool
 # that is there already is kept.
 #
+# With WASM_TOOLS=no it leaves out the WebAssembly tools, for a job without a suite
+# of WASM_SUITES in tests/shards.joy.
+#
 # Usage: bash .github/setup.sh    (from any folder)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -57,7 +60,7 @@ if [ -z "$exe" ]; then name=fasm.x64; fi
 check "$(awk -v n="$name" '$2 == n { print $1 }' bootstrap/fasm.sha256)" "$fasm"
 
 # The WebAssembly tools: run_wasm runs on Windows only.
-if [ -n "$exe" ]; then
+if [ -n "$exe" ] && [ "${WASM_TOOLS:-yes}" = yes ]; then
     tr -d '\r' < tests/wasm/tools.sha256 | while read -r sha file url; do
         folder=$tools/${file%%-[0-9vw]*}
         if [ -d "$folder" ]; then continue; fi

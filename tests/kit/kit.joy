@@ -15,23 +15,32 @@ thread :: #import "std/thread";
 fmt :: #import "std/fmt";
 
 // The systems that runners run on, and that joyc builds their programs for.
-System :: enum { WINDOWS; LINUX; MACOS; WASI; }
+System :: enum { WINDOWS; LINUX; MACOS; WASI; NONE; }
 
-// The system the runner runs on: joyc run builds it for its host.
+// The system the runner runs on: joyc run builds it for its host. With --cross
+// (lists.joy) it is none, so all programs are those of another system.
 host :: () -> System {
+    if cross { return .NONE; }
     if TARGET_OS == .LINUX { return .LINUX; }
     if TARGET_OS == .MACOS { return .MACOS; }
     return .WINDOWS;
 }
 
 // Says whether the host system is Windows.
-on_windows :: () -> bool { return host() == .WINDOWS; }
+on_windows :: () -> bool { return TARGET_OS == .WINDOWS; }
 // Says whether the host system is Linux.
-on_linux :: () -> bool { return host() == .LINUX; }
+on_linux :: () -> bool { return TARGET_OS == .LINUX; }
 
 // The file name of the program name on the host: with ".exe" on Windows.
 exe_name :: (name: string) -> string {
     if !on_windows() { return name; }
+    return fmt.sprint("%.exe", name);
+}
+
+// The file name of the program name of a system. The signature of a program for
+// macOS has it, so it does not depend on the host.
+program_name :: (name: string, system: System) -> string {
+    if system != .WINDOWS { return name; }
     return fmt.sprint("%.exe", name);
 }
 
@@ -109,6 +118,7 @@ options :: () -> Options {
     o: Options;
     all := os.args();
     for i in 1..<all.count { array_add(*o.words, all[i]); }
+    take_list_options(*o);
     return o;
 }
 
@@ -472,6 +482,7 @@ run :: (w: []string, directory: string = "", input: string = "", timeout_ms: s64
         r.exit_code = -1;
         r.errors = fmt.sprint("% did not end after % s\n%", w[0], timeout_ms / 1000, r.errors);
     }
+    list_build(w, directory, r.exit_code);
     return r;
 }
 
@@ -553,13 +564,16 @@ target_option :: (o: *Options) -> System {
 }
 
 // "" for a target of Windows, else "-linux", "-arm64", "-macos" or "-wasm", for the
-// name of the folder with the work files.
+// name of the folder with the work files. Each part of a suite (--part) has a folder of
+// its own, as parts run at the same time.
 target_suffix :: (system: System) -> string {
-    if system == .LINUX && linux_arm { return "-arm64"; }
-    if system == .LINUX { return "-linux"; }
-    if system == .MACOS { return "-macos"; }
-    if system == .WASI { return "-wasm"; }
-    return "";
+    part := "";
+    if part_count > 1 { part = fmt.sprint("-part%", part_number + 1); }
+    if system == .LINUX && linux_arm { return fmt.sprint("-arm64%", part); }
+    if system == .LINUX { return fmt.sprint("-linux%", part); }
+    if system == .MACOS { return fmt.sprint("-macos%", part); }
+    if system == .WASI { return fmt.sprint("-wasm%", part); }
+    return part;
 }
 
 // "F:\a\b" as WSL names it: "/mnt/f/a/b".
@@ -581,11 +595,12 @@ program :: (exe: string, system: System) -> [..]string {
     return wsl(line);
 }
 
-// The words before a program of a system in WSL: on Windows, the loader for
+// The words before a program of a system in WSL or on Linux x64: the loader for
 // one of macOS and qemu for one of Linux arm64.
 loader :: (system: System) -> [..]string {
-    if system == .LINUX && linux_arm && on_windows() { return words("qemu-aarch64", "-L", ARM_ROOT); }
-    if system == .MACOS && on_windows() { return words("bash", linux_path(path(root(), "tests", "macos", "run.sh"))); }
+    x64 := TARGET_ARCH == .X64;
+    if system == .LINUX && linux_arm && x64 { return words("qemu-aarch64", "-L", ARM_ROOT); }
+    if system == .MACOS && x64 { return words("bash", linux_path(path(root(), "tests", "macos", "run.sh"))); }
     none: [..]string;
     return none;
 }
@@ -601,23 +616,29 @@ wsl :: (command: []string) -> [..]string {
 
 // The words that start a program of GNU binutils for Linux, such as "nm".
 binutil :: (name: string) -> [..]string {
-    if linux_arm && on_windows() { return wsl(words(fmt.sprint("aarch64-linux-gnu-%", name))); }
+    if linux_arm && TARGET_ARCH == .X64 { return wsl(words(fmt.sprint("aarch64-linux-gnu-%", name))); }
     return wsl(words(name));
 }
 
+// The path of a tool of LLVM, such as "clang"; on Linux its name in Ubuntu 24.04.
+llvm :: (name: string) -> string {
+    if on_windows() { return fmt.sprint("C:\\Program Files\\LLVM\\bin\\%.exe", name); }
+    return fmt.sprint("%-18", name);
+}
+
 // The words that start the C compiler for a system but Windows: gcc, or
-// Apple's clang; for WebAssembly LLVM's, without a C library (tests/wasm/libc.c has a small one). On Windows, LLVM's clang with the headers of tests/macos
+// Apple's clang; for WebAssembly LLVM's, without a C library (tests/wasm/libc.c has a small one). On Windows and Linux, LLVM's clang with the headers of tests/macos
 // makes what the loader runs.
 c_compiler :: (system: System) -> [..]string {
-    if system == .LINUX && linux_arm && on_windows() { return wsl(words("aarch64-linux-gnu-gcc")); }
+    if system == .LINUX && linux_arm && TARGET_ARCH == .X64 { return wsl(words("aarch64-linux-gnu-gcc")); }
     if system == .LINUX { return wsl(words("gcc")); }
     if system == .WASI {
         return words("C:\\Program Files\\LLVM\\bin\\clang.exe", "--target=wasm32-wasip1", "-ffreestanding", "-nostdlibinc", "-isystem",
             path(root(), "tests", "wasm", "include"), "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=false");
     }
-    if !on_windows() { return words("cc"); }
+    if TARGET_ARCH != .X64 { return words("cc"); }
     here := path(root(), "tests", "macos");
-    return words("C:\\Program Files\\LLVM\\bin\\clang.exe", "--target=arm64-apple-macos11", "-ffreestanding", "-fno-stack-protector", "-fuse-ld=lld",
+    return words(llvm("clang"), "--target=arm64-apple-macos11", "-ffreestanding", "-fno-stack-protector", "-fuse-ld=lld",
         "-nostdlib", "-Wl,-undefined,dynamic_lookup", path(here, "libSystem.tbd"), "-isystem", path(here, "include"));
 }
 

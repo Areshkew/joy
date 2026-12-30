@@ -1,0 +1,366 @@
+// The shards of run_all: which suite, or part of one, each job of tests.yml runs, and
+// the comparison of what the jobs wrote. run_all.joy loads this file.
+//
+// There are three sets of suites (--set). "windows" has all but those of WSL_SUITES. With
+// --lists it only builds the programs for the other systems, and needs no WSL. "cross" has
+// the suites for the other systems, and runs on Linux x64 with what WSL has on Windows: the
+// same runners, options, seeds, qemu and loader. "wsl" has those of WSL_SUITES.
+//
+// --shard k/n runs share k of n of a set. The shares come from tests/times.txt, so they are
+// the same in every job. A line of it, such as
+//
+//     windows run_std: 90 71 80
+//
+// says that the suite has three parts (--part of tests/kit/lists.joy), and how many seconds
+// each takes on GitHub's runners. A suite that is not there has one part of 5 s. A suite of
+// "cross" needs as many parts in "windows", as the folder of a part is in the rows.
+
+// What these link are C libraries of the compiler in WSL, which Windows alone cannot make.
+WSL_SUITES :: "run_link linux,run_link macos,run_link arm64";
+SETS :: "windows,wsl,cross";
+
+// They need Node or the WebAssembly tools, so all are in the first shard, the only one
+// that gets these in tests.yml.
+WASM_SUITES :: "run_wasm,run_wasm release,run_wasm optimize,run_abi wasm,run_abi optimize wasm,run_link wasm,check_grammar,check_editor";
+
+// The programs that have the system of joyc in them (build.host), so their bytes are not
+// the same on Windows and Linux. "wsl" runs those that Windows makes: host_suites.
+HOST_PROGRAMS :: "029_build_host,030_lib_import";
+HOST_RUNNERS :: "run_joy2 linux,run_joy2 macos,run_joy2 arm64,run_debugger linux,run_debugger macos,run_debugger arm64,run_steps each linux,run_steps macos,run_steps arm64";
+
+// A suite, or a part of one.
+Unit :: struct {
+    suite: Suite;
+    part: s64;          // from 0
+    parts: s64;
+    seconds: s64;
+    shard: s64;         // from 0
+}
+
+// What the file of a unit says (--lists).
+Listed :: struct {
+    set: string;
+    name: string;
+    part: string;       // "2/3"
+    result: string;     // "ok" or "FAIL", or "" when the suite did not end
+    rows: [..][]string;
+    used: bool;
+}
+
+problems: s64;
+
+// Does a list with commas have name?
+in_list :: (list: string, name: string) -> bool {
+    for w in str.split(list, ",") { if str.equal(w, name) { return true; } }
+    return false;
+}
+
+// The target of a suite for another system, or "".
+cross_target :: (name: string) -> string {
+    if in_list(WSL_SUITES, name) { return ""; }
+    if str.ends_with(name, " linux") { return "linux-x64"; }
+    if str.ends_with(name, " arm64") { return "linux-arm64"; }
+    if str.ends_with(name, " macos") { return "macos-arm64"; }
+    return "";
+}
+
+// The suites of HOST_RUNNERS again, with HOST_PROGRAMS only.
+host_suites :: (all: []Suite) -> [..]Suite {
+    out: [..]Suite;
+    for s in all {
+        if !in_list(HOST_RUNNERS, s.name) { continue; }
+        x: Suite;
+        x.name = fmt.sprint("% (host)", s.name);
+        x.directory = s.directory;
+        for w in s.words { array_add(*x.words, w); }
+        for name in str.split(HOST_PROGRAMS, ",") {
+            if str.starts_with(s.name, "run_steps") { array_add(*x.words, name); } else { array_add(*x.words, fmt.sprint("tests/joy2/meta/%.joy", name)); }
+        }
+        array_add(*out, x);
+    }
+    return out;
+}
+
+// Is name, or for a suite of host_suites the suite that it repeats, in list?
+has_suite :: (list: []Suite, name: string) -> bool {
+    for s in list { if str.equal(s.name, name) || str.equal(fmt.sprint("% (host)", s.name), name) { return true; } }
+    return false;
+}
+
+// Is key the row of one of HOST_PROGRAMS?
+host_program :: (key: string) -> bool {
+    for name in str.split(HOST_PROGRAMS, ",") { if str.contains(key, name) { return true; } }
+    return false;
+}
+
+// Has a set the suite name? check_build has one program for Linux.
+in_set :: (set: string, name: string) -> bool {
+    if str.equal(set, "cross") { return cross_target(name).count > 0 || str.equal(name, "check_build"); }
+    return str.equal(set, "wsl") == in_list(WSL_SUITES, name);
+}
+
+// The seconds of each part of a suite, from the lines of times.txt.
+part_seconds :: (times: []string, set: string, name: string) -> [..]s64 {
+    out: [..]s64;
+    start := fmt.sprint("% %: ", set, name);
+    for line in times {
+        if !str.starts_with(line, start) { continue; }
+        for w in str.split(line[start.count..<line.count], " ") {
+            n, ok := str.to_int(w);
+            assert(ok, line);
+            array_add(*out, n);
+        }
+    }
+    if out.count == 0 { array_add(*out, 5); }
+    return out;
+}
+
+// The units of a set in shards, the longest first: each goes to the shard that has
+// the least to do.
+units :: (all: []Suite, set: string, shards: s64) -> [..]Unit {
+    times := kit.lines(kit.read(kit.path(ROOT, "tests", "times.txt")));
+    list: [..]Unit;
+    members: [..]Suite;
+    for s in all { if in_set(set, s.name) && !str.equal(s.name, "check_same_output") { array_add(*members, s); } }
+    if str.equal(set, "wsl") { for s in host_suites(all) { array_add(*members, s); } }
+    for s in members {
+        each := part_seconds(times, set, s.name);
+        for n, i in each { array_add(*list, Unit{s, i, each.count, n, 0}); }
+    }
+    for i in 1..<list.count {           // stable, so that all jobs have the same order
+        u := list[i];
+        k := i;
+        while k > 0 && list[k - 1].seconds < u.seconds {
+            list[k] = list[k - 1];
+            k -= 1;
+        }
+        list[k] = u;
+    }
+    loads: [..]s64;
+    for i in 0..<shards { array_add(*loads, 0); }
+    for u in list { if in_list(WASM_SUITES, u.suite.name) { loads[0] += u.seconds; } }
+    for *u in list {
+        if in_list(WASM_SUITES, u.suite.name) { continue; }
+        for load, i in loads { if load < loads[u.shard] { u.shard = i; } }
+        loads[u.shard] += u.seconds;
+    }
+    return list;
+}
+
+// The name of a unit, such as "run_std 2/3".
+unit_name :: (u: Unit) -> string {
+    if u.parts == 1 { return u.suite.name; }
+    return fmt.sprint("% %/%", u.suite.name, u.part + 1, u.parts);
+}
+
+// The file of a unit in folder lists.
+unit_file :: (lists: string, set: string, u: Unit) -> string {
+    return kit.path(lists, fmt.sprint("%-%-%.tsv", set, kit.replace(u.suite.name, " ", "_"), u.part + 1));
+}
+
+// The suite that runs unit u and, when lists is a folder, writes its file there.
+unit_suite :: (u: Unit, set: string, lists: string) -> Suite {
+    s := u.suite;
+    s.name = unit_name(u);
+    words: [..]string;
+    for w in u.suite.words { array_add(*words, w); }
+    if u.parts > 1 { for w in kit.words("--part", fmt.sprint("%/%", u.part + 1, u.parts)) { array_add(*words, w); } }
+    target := cross_target(u.suite.name);
+    if target.count > 0 && str.equal(set, "cross") { array_add(*words, "--cross"); }
+    if lists.count > 0 {
+        file := unit_file(lists, set, u);
+        kit.write(file, fmt.sprint("unit\t%\t%/%\t%\n", u.suite.name, u.part + 1, u.parts, set));
+        if only_builds(u, set, lists) { array_add(*words, "--build-only"); }
+        if in_set("cross", u.suite.name) || u.parts > 1 { for w in kit.words("--list", file) { array_add(*words, w); } }
+    }
+    s.words = words;
+    return s;
+}
+
+// Does unit u only build the programs for another system?
+only_builds :: (u: Unit, set: string, lists: string) -> bool {
+    return lists.count > 0 && str.equal(set, "windows") && in_set("cross", u.suite.name);
+}
+
+// Adds to the file of unit u how its suite ended, and its first lines with FAIL.
+end_list :: (lists: string, set: string, u: Unit, r: os.ProcessResult) {
+    b: str.Builder;
+    shown := 0;
+    for line in kit.lines(r.output) {
+        if !str.starts_with(line, "FAIL") || shown == 20 { continue; }
+        str.append(*b, fmt.sprint("fail\t%\n", kit.replace(line, "\t", " ")));
+        shown += 1;
+    }
+    str.append(*b, fmt.sprint("result\t%\n", result_text(r.exit_code)));
+    file := unit_file(lists, set, u);
+    if !os.append_file(file, str.to_string(*b)) {
+        print("run_all: cannot write %\n", file);
+        os.exit(2);
+    }
+}
+
+// Prints the shards of a set.
+print_plan :: (list: []Unit, shards: s64) {
+    for i in 0..<shards {
+        sum := 0;
+        longest := 0;
+        names: [..]string;
+        for u in list {
+            if u.shard != i { continue; }
+            sum += u.seconds;
+            if u.seconds > longest { longest = u.seconds; }
+            array_add(*names, fmt.sprint("% (%)", unit_name(u), u.seconds));
+        }
+        print("%/%: % s in all, the longest % s: %\n", i + 1, shards, sum, longest, kit.join(names, ", "));
+    }
+}
+
+// --- The comparison ---
+
+problem :: (text: string) {
+    problems += 1;
+    print("FAIL %\n", text);
+}
+
+// Reads the files that the jobs wrote.
+read_lists :: (folder: string) -> [..]Listed {
+    all: [..]Listed;
+    for file in kit.files_under(folder, ".tsv") {
+        x: Listed;
+        for line in kit.lines(kit.read(file)) {
+            f := str.split(line, "\t");
+            if str.equal(f[0], "unit") && f.count == 4 {
+                x.name = f[1];
+                x.part = f[2];
+                x.set = f[3];
+            } else if str.equal(f[0], "result") && f.count == 2 {
+                x.result = f[1];
+            } else if (str.equal(f[0], "fail") && f.count == 2) || f.count == 3 {
+                array_add(*x.rows, f);
+            } else {
+                problem(fmt.sprint("%: a damaged line '%'", file, line));
+            }
+        }
+        array_add(*all, x);
+    }
+    return all;
+}
+
+// Each unit of a set must be there once and have passed.
+check_units :: (all: []Unit, set: string, listed: []Listed) {
+    for u in all {
+        part := fmt.sprint("%/%", u.part + 1, u.parts);
+        found := 0;
+        for *x in listed {
+            if !str.equal(x.set, set) || !str.equal(x.name, u.suite.name) || !str.equal(x.part, part) { continue; }
+            found += 1;
+            x.used = true;
+            if str.equal(x.result, "ok") { continue; }
+            text := fmt.sprint("%, % (set %): the suite did not pass", unit_name(u), target_text(u.suite.name), set);
+            for row in x.rows { if str.equal(row[0], "fail") { text = fmt.sprint("%\n  %", text, row[1]); } }
+            problem(text);
+        }
+        if found != 1 { problem(fmt.sprint("%, % (set %): % jobs ran it, not 1", unit_name(u), target_text(u.suite.name), set, found)); }
+    }
+}
+
+// The target of a suite, for a message.
+target_text :: (name: string) -> string {
+    if str.contains(name, " linux") || str.equal(name, "check_build") { return "linux-x64"; }
+    if str.contains(name, " arm64") { return "linux-arm64"; }
+    if str.contains(name, " macos") { return "macos-arm64"; }
+    return "windows-x64";
+}
+
+// The parts of a suite must have the same cases in the same order, and one of them
+// must run each.
+check_parts :: (name: string, set: string, parts: s64, listed: []Listed) {
+    cases: [..]string;
+    runs: [..]s64;
+    first := true;
+    for x in listed {
+        if !str.equal(x.set, set) || !str.equal(x.name, name) { continue; }
+        n := 0;
+        for row in x.rows {
+            if !str.equal(row[0], "case") { continue; }
+            if first {
+                array_add(*cases, row[1]);
+                array_add(*runs, 0);
+            }
+            if n >= cases.count || !str.equal(cases[n], row[1]) {
+                problem(fmt.sprint("%, % (set %): part % has another case % than the first part: %", name, target_text(name), set, x.part, n + 1, row[1]));
+                return;
+            }
+            runs[n] += cast(s64) str.equal(row[2], "1");
+            n += 1;
+        }
+        if n != cases.count { problem(fmt.sprint("%, % (set %): part % has % cases, and the first part %", name, target_text(name), set, x.part, n, cases.count)); }
+        first = false;
+    }
+    if cases.count < parts { problem(fmt.sprint("%, % (set %): % cases for % parts", name, target_text(name), set, cases.count, parts)); }
+    for c, i in cases {
+        if runs[i] != 1 { problem(fmt.sprint("%, % (set %): % parts ran case %, not 1", name, target_text(name), set, runs[i], c)); }
+    }
+}
+
+// The rows of a suite about its programs, on one side.
+program_rows :: (name: string, set: string, listed: []Listed) -> map.Map(string, string) {
+    rows: map.Map(string, string);
+    for x in listed {
+        if !str.equal(x.set, set) || !str.equal(x.name, name) { continue; }
+        for row in x.rows {
+            if !str.equal(row[0], "built") && !str.equal(row[0], "gave") { continue; }
+            key := fmt.sprint("% %", row[0], row[1]);
+            if map.has(*rows, key) { problem(fmt.sprint("%, % (set %): two rows for '%'", name, target_text(name), set, key)); }
+            map.put(*rows, key, row[2]);
+        }
+    }
+    return rows;
+}
+
+// joyc on Windows and on Linux must have made the same programs for a suite. Gives their number.
+check_programs :: (name: string, listed: []Listed) -> s64 {
+    here := program_rows(name, "windows", listed);
+    there := program_rows(name, "cross", listed);
+    where := fmt.sprint("%, %", name, target_text(name));
+    if here.keys.count == 0 || there.keys.count == 0 {
+        problem(fmt.sprint("%: % rows from Windows and % from Linux", where, here.keys.count, there.keys.count));
+        return 0;
+    }
+    for key, i in here.keys {
+        other, ok := map.get(*there, key);
+        if !ok {
+            problem(fmt.sprint("%: only Windows has '%'", where, key));
+        } else if !str.equal(other, here.values[i]) && !host_program(key) {
+            problem(fmt.sprint("%: not the same on Windows and Linux: '%'\n  Windows %\n  Linux   %", where, key, here.values[i], other));
+        }
+    }
+    for key in there.keys { if !map.has(*here, key) { problem(fmt.sprint("%: only Linux has '%'", where, key)); } }
+    return here.keys.count;
+}
+
+// Compares the files of all jobs in folder. With names, only those of these suites.
+compare_lists :: (all: []Suite, folder: string, names: []string) -> s64 {
+    listed := read_lists(folder);
+    suites_done := 0;
+    rows := 0;
+    for set in str.split(SETS, ",") {
+        chosen: [..]Unit;
+        for u in units(all, set, 1) {
+            take := names.count == 0;
+            for n in names { if str.equal(n, u.suite.name) { take = true; } }
+            if take { array_add(*chosen, u); }
+        }
+        check_units(chosen, set, listed);
+        for u in chosen {
+            if u.part > 0 { continue; }
+            suites_done += 1;
+            if u.parts > 1 { check_parts(u.suite.name, set, u.parts, listed); }
+            if str.equal(set, "cross") { rows += check_programs(u.suite.name, listed); }
+        }
+    }
+    for x in listed { if !x.used && names.count == 0 { problem(fmt.sprint("%, part % (set %) is not in the list of suites", x.name, x.part, x.set)); } }
+    print("run_all: % suites in % files, % programs and outputs compared, % problems\n", suites_done, listed.count, rows, problems);
+    if problems > 0 { return 1; }
+    return 0;
+}

@@ -31,13 +31,22 @@
 // runs them one after another. --optimize runs the suites with a joyc that is
 // built with --optimize, as the one in the downloads is.
 //
-// Usage: joyc run tests/run_all.joy [-- --quick] [--refactor] [--code] [--optimize] [--jobs N] [suite ...]
+// The jobs of tests.yml share the suites (shards.joy says how). --set <name> takes
+// a set of suites, --shard k/n one of its n shares, and --lists <folder> writes there what
+// ran and the SHA-256 of the programs for other systems. --compare <folder> runs nothing: it compares the files of
+// all jobs. --plan prints the shares.
+//
+// Usage: joyc run tests/run_all.joy [-- --quick] [--refactor] [--code] [--optimize] [--jobs N]
+//        [--set windows|wsl|cross] [--shard k/n] [--lists <folder> | --compare <folder> | --plan] [suite ...]
 
 kit :: #import "kit";
 os :: #import "std/os";
 str :: #import "std/str";
 time :: #import "std/time";
 fmt :: #import "std/fmt";
+map :: #import "std/map";
+
+#load "shards.joy";
 
 ROOT: string;
 
@@ -66,14 +75,33 @@ main :: () -> s64 {
     code := kit.flag(*o, "--code");
     optimize := kit.flag(*o, "--optimize");
     jobs := kit.int_option(*o, "--jobs", 4);
+    set := kit.option(*o, "--set");
+    shard := kit.option(*o, "--shard");
+    lists := kit.option(*o, "--lists");
+    if lists.count > 0 { lists = kit.absolute(lists); }
+    compared := kit.option(*o, "--compare");
+    plan := kit.flag(*o, "--plan");
     named := kit.rest(*o);
+    if set.count == 0 && (shard.count > 0 || lists.count > 0) { set = "windows"; }
+    if set.count > 0 && !in_list(SETS, set) {
+        print("run_all: --set takes one of %, not %\n", SETS, set);
+        return 2;
+    }
+    shard_number := 0;
+    shard_count := 1;
+    if shard.count > 0 { shard_number, shard_count = kit.part_of("--shard", shard); }
 
     work := kit.path(ROOT, "build", "selfhost");
     jb := kit.path(work, kit.exe_name("joyc-b"));
     tested := jb;
     if optimize { tested = kit.path(work, kit.exe_name("joyc-o")); }
     all := suites(tested, work);
-    if !kit.on_windows() { all = unix_suites(all); }
+    if compared.count > 0 { return compare_lists(all, kit.absolute(compared), named); }
+    if plan {
+        print_plan(units(all, set, shard_count), shard_count);
+        return 0;
+    }
+    if !kit.on_windows() && set.count == 0 { all = unix_suites(all); }
 
     chosen: [..]Suite;
     for s in all {
@@ -91,6 +119,18 @@ main :: () -> s64 {
             print("run_all: no suite named %; the suites are:\n", n);
             for s in all { print("  %\n", s.name); }
             return 1;
+        }
+    }
+
+    share: [..]Unit;
+    if set.count > 0 {
+        whole := chosen;
+        none: [..]Suite;
+        chosen = none;
+        for u in units(all, set, shard_count) {
+            if u.shard != shard_number || !has_suite(whole, u.suite.name) { continue; }
+            array_add(*share, u);
+            array_add(*chosen, unit_suite(u, set, lists));
         }
     }
 
@@ -120,11 +160,18 @@ main :: () -> s64 {
     results := os.run_processes(commands, jobs);
 
     failed := 0;
+    only_built := 0;
     sum := sh.wall_ns;
     for r, i in results {
         sum += r.wall_ns;
         if r.exit_code != 0 { failed += 1; }
-        print("% % % %\n", pad(chosen[i].name, 20), pad(result_text(r.exit_code), 6), right(seconds(r.wall_ns), 8), last_line(r.output, r.errors));
+        if lists.count > 0 { end_list(lists, set, share[i], r); }
+        result := result_text(r.exit_code);
+        if r.exit_code == 0 && share.count > 0 && only_builds(share[i], set, lists) {
+            only_built += 1;
+            result = "built";       // the job with the set cross runs its programs
+        }
+        print("% % % %\n", pad(chosen[i].name, 20), pad(result, 6), right(seconds(r.wall_ns), 8), last_line(r.output, r.errors));
     }
     for r, i in results {
         if r.exit_code == 0 { continue; }
@@ -133,6 +180,7 @@ main :: () -> s64 {
     wall := time.monotonic_ns() - start;
     print("\nrun_all: % of % suites passed, with the self-build; % at % at a time (the suites' times add up to %)\n",
         results.count - failed, results.count, seconds(wall), jobs, seconds(sum));
+    if only_built > 0 { print("run_all: % of them only built the programs that Linux runs (--set cross); --compare checks that they are the same\n", only_built); }
     if failed == 0 && !str.equal(kit.read(jb), kit.read(kit.path(ROOT, "build", "joyc", kit.exe_name("joyc")))) {
         name := kit.exe_name("joyc");
         print("run_all: build/joyc/% is not %; copy build/selfhost/b/% there to use the new compiler\n", name, kit.exe_name("joyc-b"), name);

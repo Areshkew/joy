@@ -1,0 +1,121 @@
+// The lists of tests/run_all.joy with --lists: which programs a runner built, and
+// which of its cases it ran.
+//
+// joyc on Windows and joyc on Linux make the same bytes from the same source. So
+// with --build-only a runner on Windows builds the programs for the other systems
+// and writes their SHA-256, and the same runner on Linux with --cross builds them
+// too, writes the same list and runs them. run_all --compare compares the lists.
+//
+// Every runner takes these options (options() takes them out of the words):
+//
+//   --list <file>    add the rows to this file
+//   --build-only     do not run the programs for another system
+//   --cross          run all programs as those of another system: in qemu or the
+//                    loader of tests/macos where they need it, and without what a
+//                    runner does only for its own system, such as joyc run
+//   --part <k>/<n>   run the cases k, k + n, k + 2n and so on only
+//
+// The rows, with a tab between their fields:
+//
+//   built  <the words of the build>  <SHA-256 of the program>
+//   gave   <program and arguments>   <exit code> <SHA-256 of its output>
+//   case   <name>                    <1 when this part runs it, else 0>
+
+list_file: string;          // --list, or ""
+build_only: bool;           // --build-only
+cross: bool;                // --cross
+part_number: s64;           // --part: from 0
+part_count: s64 = 1;
+cases_seen: s64;
+
+// Takes the options above out of o.
+take_list_options :: (o: *Options) {
+    list_file = option(o, "--list");
+    build_only = flag(o, "--build-only");
+    cross = flag(o, "--cross");
+    part := option(o, "--part");
+    if part.count > 0 { part_number, part_count = part_of("--part", part); }
+}
+
+// text as "<k>/<n>", with k from 0; another text stops the runner.
+part_of :: (name: string, text: string) -> s64, s64 {
+    slash := str.find_byte(text, #char "/");
+    if slash > 0 {
+        k, k_ok := str.to_int(text[0..<slash]);
+        n, n_ok := str.to_int(text[slash + 1..<text.count]);
+        if k_ok && n_ok && k >= 1 && k <= n { return k - 1, n; }
+    }
+    print("% needs a part such as 2/3, not %\n", name, text);
+    os.exit(2);
+    return 0, 1;
+}
+
+// Are the programs of system only built here?
+only_built :: (system: System) -> bool { return build_only && system != host(); }
+
+// Does this part run the next case, name? A runner asks once for each of its cases,
+// always in the same order.
+mine :: (name: string) -> bool {
+    yes := cases_seen % part_count == part_number;
+    cases_seen += 1;
+    if part_count > 1 { list_row("case", name, str.from_int(cast(s64) yes)); }
+    return yes;
+}
+
+// Adds a row to the list.
+list_row :: (kind: string, key: string, value: string) {
+    if list_file.count == 0 { return; }
+    if !os.append_file(list_file, fmt.sprint("%\t%\t%\n", kind, key, value)) {
+        print("cannot write %\n", list_file);
+        os.exit(2);
+    }
+}
+
+// Adds the program that command made in directory, if it is a joyc build with
+// -o that ended well. Only for the suites that both sides build.
+list_build :: (command: []string, directory: string, exit_code: s64) {
+    if (!build_only && !cross) || exit_code != 0 || command.count < 2 || !str.equal(command[1], "build") { return; }
+    key: [..]string;
+    out := "";
+    for i in 2..<command.count {
+        array_add(*key, list_name(command[i]));
+        if str.equal(command[i - 1], "-o") { out = command[i]; }
+    }
+    if out.count == 0 { return; }
+    if !is_absolute(out) && directory.count > 0 { out = os.join(directory, out); }
+    list_program(join(key, " "), out);
+}
+
+// Adds the program in file, which key names.
+list_program :: (key: string, file: string) { if list_file.count > 0 { list_row("built", key, sha256_file(file)); } }
+
+// list_build for commands that ran at the same time.
+list_builds :: (commands: []os.Command, results: []os.ProcessResult) {
+    for c, i in commands { list_build(c.words, c.directory, results[i].exit_code); }
+}
+
+// Adds what the program that key names must write, on the side that only builds it, or what it wrote.
+list_output :: (key: string, exit_code: s64, output: string) {
+    if list_file.count == 0 { return; }
+    list_row("gave", list_name(key), fmt.sprint("% %", exit_code, hash.sha256_hex(hash.sha256(unix_lines(output)))));
+}
+
+// A word of a command as both systems write it: a path from the project folder, or from
+// the folder that has it and joy-tools, with "/" between its parts.
+list_name :: (word: string) -> string {
+    if !is_absolute(word) { return replace(word, "\\", "/"); }
+    base := root();
+    above := os.dir_name(base);
+    rest_of := word;
+    if is_below(word, base) {
+        rest_of = word[base.count + 1..<word.count];
+    } else if is_below(word, above) {
+        rest_of = join(words("..", word[above.count..<word.count]), "");
+    }
+    return replace(rest_of, "\\", "/");
+}
+
+// Is path p below folder?
+is_below :: (p: string, folder: string) -> bool {
+    return p.count > folder.count && str.starts_with(p, folder) && (p[folder.count] == #char "/" || p[folder.count] == #char "\\");
+}
