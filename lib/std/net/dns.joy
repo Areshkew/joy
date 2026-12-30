@@ -15,8 +15,8 @@ NameServers :: struct {
     search: [DNS_SEARCH]string;     // domains that a short name may be in: parts of the text
     search_count: s64;
     dots: s64;                      // a name with this many dots is first tried as it is
-    timeout_ms: s64;                // for one server
-    tries: s64;                     // of all servers
+    timeout_ms: s64;                // for one turn of a server
+    tries: s64;                     // how many turns each server has
 }
 
 // Reads text, that of /etc/resolv.conf (man page resolv.conf(5)). With no server in
@@ -105,6 +105,15 @@ same_name :: (a: string, b: string) -> bool {
     return true;
 }
 
+// Is there a way to address a? A connect for packets finds it and sends nothing.
+has_way :: (a: Address) -> bool {
+    b := a;
+    b.port = 53;
+    s := open_to(b);
+    close(s);
+    return s.open;
+}
+
 // Takes the next line from text, without a comment.
 take_line :: (text: *string) -> string {
     s := text.*;
@@ -132,6 +141,8 @@ take_word :: (text: *string) -> string {
 #private
 
 DNS_PART_END :: 266;        // the 0 after a name of the longest kind goes here
+DNS_EARLY_MS :: 300;        // how long a question has no answer before the next server gets it too
+DNS_V6_MS :: 500;           // how long the IPv4 addresses wait for those of IPv6
 
 // The question for one kind of address, as a message.
 Question :: struct {
@@ -139,6 +150,8 @@ Question :: struct {
     size: s64;
     kind: s64;
     done: bool;             // there is an answer
+    none: bool;             // a server that was asked before its turn has no such address
+    server: s64;            // which one said so, or gave the answer
 }
 
 // The server on this computer, and that it is one.
@@ -178,19 +191,83 @@ number_at :: (s: string, at: s64) -> s64 { return cast(s64) s[at] << 8 | cast(s6
 
 // Adds the addresses of name in domain. The first server that knows it, or knows
 // that it does not exist, is right.
+//
+// The servers take turns, each as long as the time limit of a server. In its turn a
+// server is asked, and it stays asked after it. A lost packet or a server that is not
+// there would cost a whole turn, so each server is also asked once before its turn.
 ask_servers :: (c: *NameServers, name: string, domain: string, port: u16, end: s64, list: *[..]Address) -> Error #must_use {
     q: [2]Question;
     if !make_question(*q[0], name, domain, DNS_A) || !make_question(*q[1], name, domain, DNS_AAAA) { return .NO_NAME; }
-    for try in 0..<c.tries {
-        for k in 0..<c.count {
-            server_end := end_of(c.timeout_ms);
-            if end != 0 && end < server_end { server_end = end; }
-            ask_server(c.servers[k], *q[0], port, server_end, list);
-            if q[0].done && q[1].done {
+    sockets: [3]Socket;
+    defer close_all(sockets);
+    turn := -1;
+    turn_end := 0;              // a time of 0 is over
+    last := 0;                  // the last one asked, counted as the turns are
+    early := c.count;           // how many more are asked before their turn
+    early_at := 0;              // and when the next one is
+    pause := DNS_EARLY_MS;
+    list_end := 0;              // when the addresses in list are enough, or 0
+    while true {
+        if ms_left(end) == 0 { return .TIMED_OUT; }
+        if ms_left(list_end) == 0 { break; }
+        now := time.monotonic_ns();
+        k := 0;
+        ok := false;
+        if now >= turn_end || (early > 0 && now >= early_at) {
+            if now >= turn_end {
+                turn += 1;
+                if turn == c.tries * c.count { break; }
+                turn_end = end_of(c.timeout_ms);
+                last = turn;
+            } else {
+                early -= 1;
+                last += 1;
+                pause *= 2;
+            }
+            early_at = end_of(pause);
+            k = last % c.count;
+            if !sockets[k].open { sockets[k] = open_to(c.servers[k]); }
+            ok = send_questions(sockets[k], *q[0]);
+        } else {
+            handles: [3]s64;
+            servers: [3]s64;
+            count := 0;
+            for s, i in sockets {
+                if !s.open { continue; }
+                handles[count] = s.handle;
+                servers[count] = i;
+                count += 1;
+            }
+            until := turn_end;
+            if early > 0 && early_at < until { until = early_at; }
+            if list_end != 0 && list_end < until { until = list_end; }
+            if end != 0 && end < until { until = end; }
+            ready := system_wait(handles[0..<count], false, ms_left(until));
+            if ready == CANNOT_WAIT { break; }
+            if ready < 0 { continue; }
+            k = servers[ready];
+            before := list.count;
+            ok = take_answer(sockets[k], c, k, *q[0], k > turn, port, end, list);
+            if has_both(*q[0]) {
                 if list.count == 0 { return .NO_NAME; }
                 return .NONE;
             }
-            if ms_left(end) == 0 { return .TIMED_OUT; }
+            // Some servers never answer for IPv6, so IPv4 addresses are soon enough, when
+            // this computer has a way to one.
+            if list_end == 0 {
+                for i in before..<list.count {
+                    if !list.*[i].v6 && has_way(list.*[i]) {
+                        list_end = end_of(DNS_V6_MS);
+                        break;
+                    }
+                }
+            }
+        }
+        if !ok {
+            // It is not there, or it cannot tell: no need to wait for it.
+            close(sockets[k]);
+            sockets[k].open = false;
+            if k == turn % c.count { turn_end = 0; } else { early_at = 0; }
         }
     }
     // A server that knows one kind of address and fails for the other is enough.
@@ -233,35 +310,66 @@ put_name :: (q: *Question, name: string) -> bool {
     return true;
 }
 
-// Asks server the two questions at q that are not done, until the time end.
-ask_server :: (server: Address, q: *Question, port: u16, end: s64, list: *[..]Address) {
+// A socket for packets to address a, or one that is not open. Connected: only packets
+// from there come, and an error when nobody is there.
+open_to :: (a: Address) -> Socket {
     s: Socket;
-    s.handle = system_open(server.v6, false);
-    if s.handle < 0 { return; }
-    s.open = true;
-    defer close(s);
-    // Connected: only this server's packets come, and an error when it is not there.
+    s.handle = system_open(a.v6, false);
+    if s.handle < 0 { return s; }
     place: [ADDRESS_SIZE]u8;
-    size := pack_address(*place[0], server);
-    if system_connect(s.handle, *place[0], size, false) < 0 { return; }
+    size := pack_address(*place[0], a);
+    s.open = system_connect(s.handle, *place[0], size, false) >= 0;
+    if !s.open { system_close(s.handle); }
+    return s;
+}
+
+// Closes those of list that are open.
+close_all :: (list: []Socket) {
+    for s in list { close(s); }
+}
+
+// Sends those of the two questions at q that are not done.
+send_questions :: (s: Socket, q: *Question) -> bool {
     for k in 0..<2 {
-        if !q[k].done && send(s, string{*q[k].bytes[0], q[k].size}) != .NONE { return; }
+        if !q[k].done && send(s, string{*q[k].bytes[0], q[k].size}) != .NONE { return false; }
     }
+    return true;
+}
+
+// Takes a packet from s, the socket of server k of c, which was asked the two questions
+// at q. early is for a server that has not had its turn. False when the server cannot
+// answer.
+take_answer :: (s: Socket, c: *NameServers, k: s64, q: *Question, early: bool, port: u16, end: s64, list: *[..]Address) -> bool {
     reply: [1500]u8;
-    while !q[0].done || !q[1].done {
-        s.timeout_ms = ms_left(end);
-        if s.timeout_ms == 0 { return; }
-        n, error := receive(s, reply);
-        if error != .NONE { return; }
-        answer := string{*reply[0], n};
-        k := 0;
-        while k < 2 && (q[k].done || !is_answer(answer, *q[k])) { k += 1; }
-        if k == 2 { continue; }
-        if (answer[2] & 2) != 0 {
-            // It did not fit in a packet.
-            if !ask_long(server, *q[k], port, end, list) { return; }
-        } else if !read_answer(answer, *q[k], port, list) { return; }
-    }
+    now := s;
+    now.time_end = NO_WAIT;
+    n, error := receive(now, reply);
+    if error == .TIMED_OUT { return true; }     // a packet with a wrong checksum
+    if error != .NONE { return false; }
+    answer := string{*reply[0], n};
+    i := 0;
+    while i < 2 && (q[i].done || !is_answer(answer, *q[i])) { i += 1; }
+    if i == 2 { return true; }
+    before := list.count;
+    if (answer[2] & 2) != 0 {
+        // It did not fit in a packet.
+        long_end := end_of(c.timeout_ms);
+        if end != 0 && end < long_end { long_end = end; }
+        if !ask_long(c.servers[k], *q[i], port, long_end, list) { return false; }
+    } else if !read_answer(answer, *q[i], port, list) { return false; }
+    q[i].none = early && list.count == before;
+    if q[i].none { q[i].done = false; }
+    q[i].server = k;
+    return true;
+}
+
+// Are the two questions at q answered? A server before this one may know a name that
+// this one does not, so "no address" from a server that has not had its turn counts only
+// next to an address from the same server.
+has_both :: (q: *Question) -> bool {
+    if q[0].done && q[1].done { return true; }
+    if !q[0].done && !q[1].done { return false; }
+    return (q[0].none || q[1].none) && q[0].server == q[1].server;
 }
 
 // Asks server the question q over a connection.

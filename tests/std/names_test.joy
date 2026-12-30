@@ -12,8 +12,10 @@ Server :: struct {
     packets: net.Socket;
     connections: net.Socket;
     bad: bool;              // it can answer nothing
+    none: bool;             // it knows no name
     stop: bool;
     lost: [2]s64;           // how often it was asked for the addresses of lost.test
+    late: [2]net.Address;   // where the first questions for late.test came from
 }
 
 // A message that the server makes.
@@ -84,6 +86,7 @@ answer :: (v: *Server, question: string, r: *Reply, long: bool) -> bool {
     r.bytes[2] = 0x81;
     code: u8 = 0;
     if v.bad { code = 2; }
+    else if v.none { code = 3; }
     else if str.equal(name, "one.test") || str.equal(name, "short.corp.test") { add_answer(r, kind, address); }
     else if str.equal(name, "alias.test") {
         add_answer(r, 5, "\x04real\xC0\x12");   // real.test, with "test" from the question
@@ -95,6 +98,11 @@ answer :: (v: *Server, question: string, r: *Reply, long: bool) -> bool {
         v.lost[k] += 1;
         if v.lost[k] == 1 { return false; }
         add_answer(r, kind, address);
+    }
+    else if str.equal(name, "late.test") { add_answer(r, kind, address); }
+    else if str.equal(name, "quiet.test") {
+        if v6 { return false; }
+        add_answer(r, kind, "\x7F\x00\x00\x01");
     }
     else if str.equal(name, "long.test") {
         if long {
@@ -152,6 +160,15 @@ serve :: (v: *Server) {
         asked := string{*question[0], n};
         if !answer(v, asked, *r, false) { continue; }
         text := string{*r.bytes[0], r.size};
+        if str.contains(asked, "\x04late") {
+            // The second question brings the answer to the first one.
+            k := cast(s64) (question[n - 3] == 28);
+            if v.late[k].port == 0 {
+                v.late[k] = from;
+                continue;
+            }
+            from = v.late[k];
+        }
         if str.contains(asked, "\x04evil") {
             // Answers to other questions, and pieces, come before the right one.
             flip(*r.bytes[0]);
@@ -209,6 +226,30 @@ check_name :: (c: *net.NameServers, name: string, count: s64, want: net.Error) {
     array_free(*list);
 }
 
+// A second server knows no name. That counts only when the first one, which good is,
+// had its time.
+test_second_server :: (names: net.NameServers, good: *Server) {
+    c := names;
+    none := Server{none = true};
+    t := start_server(*none);
+    c.servers[1] = net.local_address(none.packets);
+    c.count = 2;
+    good.lost[0] = 0;
+    good.lost[1] = 0;
+    check_name(*c, "lost.test", 2, .NONE);
+    a, ok := net.parse_ip("127.0.0.1");
+    silent, error := net.open_udp(a);
+    assert(ok && error == .NONE, net.error_text(error));
+    c.servers[0] = net.local_address(silent);
+    c.timeout_ms = 500;
+    check_name(*c, "one.test", 0, .NO_NAME);
+    // But the addresses of the second one do.
+    c.servers[1] = net.local_address(good.packets);
+    check_name(*c, "one.test", 2, .NONE);
+    net.close(silent);
+    stop_server(*none, t);
+}
+
 test_name_server :: () @test {
     good: Server;
     bad := Server{bad = true};
@@ -230,6 +271,11 @@ test_name_server :: () @test {
     check_name(*c, "half.test", 1, .NONE);
     c.timeout_ms = 300;
     check_name(*c, "lost.test", 2, .NONE);
+    check_name(*c, "late.test", 2, .NONE);
+    c.timeout_ms = 5000;
+    check_name(*c, "quiet.test", 1, .NONE);     // no answer for IPv6
+    test_second_server(c, *good);
+    c.timeout_ms = 300;
     // The first server fails, and then the second one is asked.
     c.servers[1] = c.servers[0];
     c.count = 2;
