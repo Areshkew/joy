@@ -1,7 +1,7 @@
 // Tests of the std library.
 //
 // For each tests/std/<name>_test.joy: "joyc test" must pass all its @test
-// procedures, and both "joyc run" and the .exe of "joyc build" must write
+// procedures, and "joyc run", "joyc run --interpret" and the .exe of "joyc build" must write
 // what tests/std/model.py gives (the same work done by Python). model.py
 // also says what each program gets (arguments, environment variables,
 // standard input, input files) and what else it must do (exit code,
@@ -156,6 +156,7 @@ run_program :: (words: []string, cwd: string, input: string) -> s64, string, str
 
 run_mode :: (joyc: string, test_path: string, exe_path: string, name: string, mode: string, work: string, system: kit.System) -> string {
     model_mode := mode;
+    if str.starts_with(mode, "run") { model_mode = "run"; }
     if system != .WINDOWS { model_mode = "linux"; }
     s := load_setup(name, model_mode);
     want := model_expected(name, model_mode);
@@ -180,9 +181,10 @@ run_mode :: (joyc: string, test_path: string, exe_path: string, name: string, mo
             array_add(*cmd, fmt.sprint("JOY_TEST_NOW=%", now));
         }
     }
-    if str.equal(mode, "run") {
+    if str.starts_with(mode, "run") {
         array_add(*cmd, joyc);
         array_add(*cmd, "run");
+        if str.equal(mode, "run --interpret") { array_add(*cmd, "--interpret"); }
         array_add(*cmd, test_path);
         array_add(*cmd, "--");
     } else if str.equal(mode, "linux") {
@@ -249,6 +251,7 @@ run_unix :: (joyc: string, test_file: string, test_path: string, work: string, s
     }
     if system == kit.host() {
         problem := run_mode(joyc, test_path, exe, name, "run", work, system);
+        if problem.count == 0 { problem = run_mode(joyc, test_path, exe, name, "run --interpret", work, system); }
         if problem.count > 0 { return problem; }
     }
     return run_mode(joyc, test_path, exe, name, "linux", work, system);
@@ -267,6 +270,7 @@ run_case :: (joyc: string, test_file: string, test_path: string, work: string, s
         return fmt.sprint("joyc build exit %: %", code, chars_head(err, 300));
     }
     problem := run_mode(joyc, test_path, exe, name, "run", work, system);
+    if problem.count == 0 { problem = run_mode(joyc, test_path, exe, name, "run --interpret", work, system); }
     if problem.count > 0 { return problem; }
     problem = run_mode(joyc, test_path, exe, name, "exe", work, system);
     return problem;
@@ -289,13 +293,15 @@ test_stop :: (joyc: string, work: string, system: kit.System) -> string {
     how[2] = "plain";
     ended := kit.target_code(0xC000013A, system);
     if system == .WINDOWS { ended = 99; }
-    for mode in 0..<2 {
-        if mode == 1 && system != kit.host() { break; }
+    for mode in 0..<3 {
+        if mode > 0 && system != kit.host() { break; }
         for word, i in how {
             cmd: [..]string;
             if system == .WINDOWS { cmd = kit.words(kit.python(), "-c", OWN_CONSOLE); }
             if mode == 1 {
                 for w in kit.words(joyc, "run", source, "--") { array_add(*cmd, w); }
+            } else if mode == 2 {
+                for w in kit.words(joyc, "run", "--interpret", source, "--") { array_add(*cmd, w); }
             } else {
                 for w in kit.program(exe, system) { array_add(*cmd, w); }
             }
@@ -315,14 +321,15 @@ test_stop :: (joyc: string, work: string, system: kit.System) -> string {
 
 // Threads that stop the program (std/thread, crash.joy): the message, and the
 // line of the thread that did it. For Linux also with threads of the C library,
-// and at last under joyc run, which has another limit for deep calls.
+// and at last under joyc run, whose interpreter, the only way on arm64, has another limit
+// for deep calls.
 test_crash :: (joyc: string, work: string, system: kit.System) -> string {
     source := kit.path(kit.root(), "tests", "std", "crash.joy");
     with_c := os.join(work, "crash_c.joy");
     kit.write(with_c, str.replace(kit.read(source), "C_LIBRARY :: 0;", "C_LIBRARY :: 1;"));
-    for build in 0..<4 {
+    for build in 0..<5 {
         if build == 2 && system != .LINUX { continue; }
-        if build == 3 && system != kit.host() { break; }
+        if build >= 3 && system != kit.host() { break; }
         exe := os.join(work, kit.exe_name(fmt.sprint("crash%", build)));
         cmd := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe);
         if build == 1 { array_add(*cmd, "--guard"); }
@@ -333,9 +340,10 @@ test_crash :: (joyc: string, work: string, system: kit.System) -> string {
         }
         for word in str.split("work deep bad freed", " ") {
             if build != 1 && str.equal(word, "freed") { break; }
-            if build == 3 && str.equal(word, "deep") { continue; }
+            if str.equal(word, "deep") && (build == 4 || (build == 3 && TARGET_ARCH != .X64)) { continue; }
             run := kit.program(exe, system);
             if build == 3 { run = kit.words(joyc, "run", source, "--"); }
+            if build == 4 { run = kit.words(joyc, "run", "--interpret", source, "--"); }
             array_add(*run, word);
             r := kit.run(run, work, "", 60000);     // qemu writes a core file in this folder
             want := "access violation";
@@ -418,6 +426,8 @@ test_peer :: (joyc: string, work: string, system: kit.System, name: string) -> s
     if system != kit.host() || (system == .MACOS && str.equal(name, "secure")) { return ""; }
     r = kit.run(kit.words(kit.python(), script, joyc, "run", source, "--"), "", "", 120000);
     if r.exit_code != 0 { return fmt.sprint("joyc run: % %", r.output, chars_tail(r.errors, 600)); }
+    r = kit.run(kit.words(kit.python(), script, joyc, "run", "--interpret", source, "--"), "", "", 120000);
+    if r.exit_code != 0 { return fmt.sprint("joyc run --interpret: % %", r.output, chars_tail(r.errors, 600)); }
     return "";
 }
 

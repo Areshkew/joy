@@ -1,6 +1,7 @@
 // link_run.joy: static libraries in joyc run (ir_run.joy). link.joy links the C
 // code that the program can call, as for a program of its own, and here it
-// goes into memory, where the interpreter calls it.
+// goes into memory, where the interpreter calls it. The whole program goes there
+// when joyc run makes machine code (native.joy).
 
 LNR_PAGE :: 0x10000;    // the largest page of a system
 
@@ -25,23 +26,41 @@ lnr_note :: (x: s64) {
 
 // Links the procedures noted and puts them into memory. False after an error.
 lnr_load :: () -> bool {
-    w := cast(*Work) context.user_data;
     if !lnr_on { return true; }
     if !ln_link() { return false; }
     // What the program gets from the system when it starts.
     imports := cast(*ObjImport) obj_import_arena.base;
+    for i in 0..<obj_import_count { lnr_import(i, lnr_system(imports[i].lib, imports[i].name)); }
+    if !lnr_place() { return false; }
+    ln_fill_room(*lnr_memory[lnr_at[SECT_DATA] + ln_thread_pos]);
+    return true;
+}
+
+// Makes the slot of import i, with address p in it.
+lnr_import :: (i: s64, p: *u8) {
     obj_align(SECT_DATA, 8);
-    for i in 0..<obj_import_count {
-        l := *obj_labels()[imports[i].label];
-        l.sect = SECT_DATA;
-        l.pos = obj_data.used;
-        obj_int(SECT_DATA, cast(s64) lnr_system(imports[i].lib, imports[i].name), 8);
-    }
+    l := *obj_labels()[(cast(*ObjImport) obj_import_arena.base)[i].label];
+    l.sect = SECT_DATA;
+    l.pos = obj_data.used;
+    obj_int(SECT_DATA, cast(s64) p, 8);
+}
+
+// Puts the code and the data into memory, ready to run. False after an error.
+lnr_place :: () -> bool {
+    w := cast(*Work) context.user_data;
     lnr_at[SECT_RDATA] = obj_align_up(w.obj_code.used, LNR_PAGE);
+    unwind: Arena;
+    arena_init(*unwind);
+    if target_os == TARGET_WINDOWS {
+        pe_write_unwind(0, lnr_at[SECT_RDATA], *unwind);
+        lnc_write_unwind(0, lnr_at[SECT_RDATA], *unwind);
+    }
     lnr_at[SECT_DATA] = obj_align_up(lnr_at[SECT_RDATA] + obj_rdata.used, LNR_PAGE);
     lnr_at[SECT_BSS] = obj_align_up(lnr_at[SECT_DATA] + obj_data.used, LNR_PAGE);
     lnr_size = obj_align_up(lnr_at[SECT_BSS] + obj_bss_size + 1, LNR_PAGE);
-    lnr_memory = VirtualAlloc(null, lnr_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    // An exception filter of the program is called only in memory that was reserved to run.
+    lnr_memory = VirtualAlloc(null, lnr_size, MEM_RESERVE, PAGE_EXECUTE_READ);
+    if lnr_memory != null { lnr_memory = VirtualAlloc(lnr_memory, lnr_size, MEM_COMMIT, PAGE_READWRITE); }
     if lnr_memory == null { out_of_memory(); }
     if !obj_relocate("run", *lnr_at[0], cast(s64) lnr_memory) { return false; }
     RtlMoveMemory(lnr_memory, w.obj_code.base, w.obj_code.used);
@@ -52,8 +71,8 @@ lnr_load :: () -> bool {
         place := lnr_at[SECT_BSS] + obj_labels()[copies[i].label].pos;
         RtlMoveMemory(*lnr_memory[place], lnr_system(copies[i].lib, copies[i].name), copies[i].size);
     }
-    ir_host_seal(lnr_memory, w.obj_code.used);
-    ln_fill_room(*lnr_memory[lnr_at[SECT_DATA] + ln_thread_pos]);
+    ir_host_seal(lnr_memory, w.obj_code.used, *unwind);
+    if run_native { ir_host_read_only(*lnr_memory[lnr_at[SECT_RDATA]], obj_rdata.used); }
     return true;
 }
 
