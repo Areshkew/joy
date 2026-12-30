@@ -16,6 +16,7 @@ import time
 import warnings
 
 from certs import CLIENT, Certificate
+from ports import hold
 
 BYTES = 300000
 warnings.simplefilter("ignore", DeprecationWarning)     # for the old versions of TLS
@@ -48,9 +49,10 @@ class Server:
         self.name = None
         if x:
             x.sni_callback = lambda c, name, _: setattr(c, "asked", name)
-        self.socket = socket.socket(family)
-        self.socket.bind(("::1" if family == socket.AF_INET6 else "127.0.0.1", 0))
-        self.socket.listen(20)
+        if family == socket.AF_INET:
+            self.socket, self.held = hold(lambda port: socket.create_server(("127.0.0.1", port), backlog=20))
+        else:
+            self.socket = socket.create_server(("::1", 0), family=family, backlog=20)
         self.port = self.socket.getsockname()[1]
         threading.Thread(target=self.serve, daemon=True).start()
 

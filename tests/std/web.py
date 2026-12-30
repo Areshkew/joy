@@ -21,6 +21,8 @@ import threading
 import time
 import zlib
 
+from ports import hold
+
 problems = []
 
 
@@ -427,7 +429,7 @@ def test_client(words):
     s.shutdown()
 
     # The server of Python.
-    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Files)
+    s, held = hold(lambda port: http.server.ThreadingHTTPServer(("127.0.0.1", port), Files))
     threading.Thread(target=s.serve_forever, daemon=True).start()
     url = "http://localhost:%d" % s.server_address[1]
     out = fetch(words, 10000, [("GET", "%s/%d" % (url, k * 7000), "") for k in range(50)])
