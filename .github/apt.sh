@@ -21,7 +21,8 @@ if ! ls "$folder"/*.deb > /dev/null 2>&1; then
         sed -i '/azure/d' /etc/apt/apt-mirrors.txt 2> /dev/null || true
         get "$new" "$@"
     fi
-    mkdir -p "$folder"
+    # setup.sh, which does not run as root, writes next to it.
+    sudo -u "${SUDO_USER:-root}" mkdir -p "$folder"
     cp "$new"/*.deb "$folder"
 fi
 dpkg --install --force-confold "$folder"/*.deb > /dev/null
