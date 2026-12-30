@@ -211,7 +211,7 @@ main :: () -> s64 {
 }
 ```
 
-The library does this too: SHA-256 and CRC-32 of `std/hash` use the instructions for them where the processor has any.
+The library does this too: SHA-256, SHA-1 and CRC-32 of `std/hash` use the instructions for them where the processor has any.
 
 ## Assembly
 
