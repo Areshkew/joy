@@ -11,6 +11,10 @@ ir_SetConsoleCtrlHandler :: (handler: (u32) -> s32, add: s32) -> s32 #foreign ke
 ir_Sleep :: (ms: u32) #foreign kernel32 "Sleep";
 ir_GetModuleHandleExA :: (flags: u32, name: *u8, module: **u8) -> s32 #foreign kernel32 "GetModuleHandleExA";
 ir_GetModuleHandleExW :: (flags: u32, name: *u8, module: **u8) -> s32 #foreign kernel32 "GetModuleHandleExW";
+ir_RtlCaptureStackBackTrace :: (skip: u32, n: u32, frames: *u64, hash: *u32) -> u16 #foreign kernel32 "RtlCaptureStackBackTrace";
+ir_RtlCaptureContext :: (registers: *u8) #foreign kernel32 "RtlCaptureContext";
+ir_RtlLookupFunctionEntry :: (pc: u64, base: *u64, history: *u8) -> *u8 #foreign kernel32 "RtlLookupFunctionEntry";
+ir_RtlVirtualUnwind :: (kind: u32, base: u64, pc: u64, entry: *u8, registers: *u8, data: **u8, frame: *u64, pointers: *u8) -> *u8 #foreign kernel32 "RtlVirtualUnwind";
 
 IR_CRASH_ACCESS :: 0xC0000005;  // the exception codes of faults (ir_crash)
 IR_CRASH_DIVIDE :: 0xC0000094;
@@ -18,6 +22,10 @@ IR_HOST_THREAD :: 2;            // the kinds of ir_host_kind
 IR_HOST_COMMAND_LINE :: 4;
 IR_HOST_COMMAND_LINE_W :: 5;
 IR_HOST_CTRL :: 6;
+IR_HOST_HEAP :: 7;              // the heap: joyc calls it with the turn, as it waits for no thread of the program
+IR_HOST_HEAP_ALLOC :: 8;
+IR_HOST_HEAP_REALLOC :: 9;
+IR_HOST_HEAP_FREE :: 10;
 
 // The kind of foreign procedure d, fname of dll: 1 for one to find and
 // call, or one that ir_host_call does.
@@ -26,6 +34,11 @@ ir_host_kind :: (d: u32, dll: *u8, fname: *u8) -> u8 {
     if same_cstr(fname, "GetCommandLineA") { return IR_HOST_COMMAND_LINE; }
     if same_cstr(fname, "GetCommandLineW") { return IR_HOST_COMMAND_LINE_W; }
     if same_cstr(fname, "SetConsoleCtrlHandler") { return IR_HOST_CTRL; }
+    if !ir_dll_exact(dll, "kernel32") { return 1; }
+    if same_cstr(fname, "GetProcessHeap") { return IR_HOST_HEAP; }
+    if same_cstr(fname, "HeapAlloc") { return IR_HOST_HEAP_ALLOC; }
+    if same_cstr(fname, "HeapReAlloc") { return IR_HOST_HEAP_REALLOC; }
+    if same_cstr(fname, "HeapFree") { return IR_HOST_HEAP_FREE; }
     return 1;
 }
 
@@ -34,7 +47,13 @@ ir_host_call :: (d: u32, v: *u64) -> u64 {
     if ir_fkind[d] == IR_HOST_THREAD { return ir_host_thread(v); }
     if ir_fkind[d] == IR_HOST_COMMAND_LINE { return cast(u64) cast(s64) ir_cmdline; }
     if ir_fkind[d] == IR_HOST_COMMAND_LINE_W { return cast(u64) cast(s64) to_wide(ir_cmdline); }
-    return ir_host_ctrl(v[0], cast(s32) v[1]);
+    if ir_fkind[d] == IR_HOST_CTRL { return ir_host_ctrl(v[0], cast(s32) v[1]); }
+    if ir_fkind[d] == IR_HOST_HEAP { return cast(u64) cast(s64) GetProcessHeap(); }
+    heap := cast(*u8) cast(s64) v[0];
+    flags := cast(u32) v[1];
+    if ir_fkind[d] == IR_HOST_HEAP_ALLOC { return cast(u64) cast(s64) HeapAlloc(heap, flags, v[2]); }
+    if ir_fkind[d] == IR_HOST_HEAP_FREE { return cast(u64) HeapFree(heap, flags, cast(*u8) cast(s64) v[2]); }
+    return cast(u64) cast(s64) HeapReAlloc(heap, flags, cast(*u8) cast(s64) v[2], v[3]);
 }
 
 // --- Threads (ir_thread.joy) ---
@@ -110,6 +129,10 @@ ir_host_symbol :: (dll: *u8, fname: *u8) -> *u8 {
     if h == null { return null; }
     p := ir_GetProcAddress(h, fname);
     if p == null { return null; }
+    if warm_on && !same_cstr(fname, "GetCommandLineA") && !same_cstr(fname, "GetCommandLineW") && !same_cstr(fname, "GetModuleHandleExA") &&
+            !same_cstr(fname, "GetModuleHandleExW") && !same_cstr(fname, "RtlCaptureStackBackTrace") {
+        return warm_symbol(fname, p);
+    }
     if run_native && same_cstr(fname, "GetCommandLineA") {
         call := GetProcessHeap;
         call = ir_line_a;
@@ -119,6 +142,11 @@ ir_host_symbol :: (dll: *u8, fname: *u8) -> *u8 {
         ir_cmdline_wide = cast(*u8) to_wide(ir_cmdline);
         call := GetProcessHeap;
         call = ir_line_w;
+        return (cast(**u8) *call).*;
+    }
+    if run_native && same_cstr(fname, "RtlCaptureStackBackTrace") {
+        call := ir_RtlCaptureStackBackTrace;
+        call = ir_stack_trace;
         return (cast(**u8) *call).*;
     }
     if same_cstr(fname, "GetModuleHandleExA") {
@@ -140,6 +168,36 @@ ir_cmdline_wide: *u8;
 ir_line_a :: () -> *u8 { return ir_cmdline; }
 // The same in UTF-16.
 ir_line_w :: () -> *u8 { return ir_cmdline_wide; }
+
+// RtlCaptureStackBackTrace for machine code: that of Windows stops at code whose unwind data
+// came with RtlAddFunctionTable. The leak report needs it. hash is not used.
+ir_stack_trace :: (skip: u32, n: u32, frames: *u64, hash: *u32) -> u16 {
+    room: [1248]u8;                 // a CONTEXT, at a multiple of 16
+    c := cast(*u8) ((cast(s64) *room[0] + 15) & ~15);
+    ir_RtlCaptureContext(c);
+    rsp := cast(*u64) *c[0x98];
+    rip := cast(*u64) *c[0xF8];
+    // The first pc is in this procedure, the next in the one that calls it: frame 0.
+    found: u32 = 0;
+    for k in 0..<cast(s64) (skip + n) + 1 {
+        if rip.* == 0 { break; }
+        if k > cast(s64) skip {
+            frames[found] = rip.*;
+            found += 1;
+        }
+        base: u64 = 0;
+        entry := ir_RtlLookupFunctionEntry(rip.*, *base, null);
+        if entry == null {
+            rip.* = (cast(*u64) cast(s64) rsp.*).*;
+            rsp.* += 8;
+        } else {
+            data: *u8 = null;
+            frame: u64 = 0;
+            ir_RtlVirtualUnwind(0, base, rip.*, entry, c, *data, *frame, null);
+        }
+    }
+    return cast(u16) found;
+}
 
 // GetModuleHandleExA for the program and its C code.
 ir_module_a :: (flags: u32, name: *u8, module: **u8) -> s32 {

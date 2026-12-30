@@ -4,6 +4,12 @@ ntpath, datetime, subprocess's list2cmdline rules), and what
 tests/std/run_std.joy gives each program (setup).
 
 Usage: py tests/std/model.py <name> [run|exe|linux|wasm]
+       py tests/std/model.py setup <name> [run|exe|linux|wasm]
+       py tests/std/model.py all <folder> <name> <mode> [<name> <mode> ...]
+
+"all" answers many questions with one Python: for each name and mode it writes
+<folder>/<name>-<mode>.json, the setup, then <name>-<mode>.out, the output, and
+then a line, so that a runner that waits for the file wakes up.
 
 The mode wasm is for tests/wasm/run_wasm.joy: paths and line ends as for
 linux, files only in the program's folder, and no child processes.
@@ -1351,14 +1357,37 @@ def expected(name, mode):
     return "".join(line + "\n" for line in out).encode()
 
 
+def setup_json_text(name, mode):
+    s = setup(name, mode)
+    return json.dumps({"args": s["args"], "env": s["env"], "stdin": s["stdin"].hex(),
+                       "files": {k: v.hex() for k, v in s["files"].items()}, "copy": s["copy"],
+                       "now": s["now"], "exit": s["exit"],
+                       "stderr": None if s["stderr"] is None else s["stderr"].hex()})
+
+
+def write_all(folder, words):
+    """Does the work of "all"; a name that fails does not stop the others."""
+    os.makedirs(folder, exist_ok=True)
+    problems = 0
+    for name, mode in zip(words[::2], words[1::2]):
+        path = os.path.join(folder, name + "-" + mode)
+        try:
+            for end, data in ((".json", setup_json_text(name, mode).encode()), (".out", expected(name, mode))):
+                with open(path + ".new", "wb") as f:
+                    f.write(data)
+                os.replace(path + ".new", path + end)       # so that a file with this name is complete
+        except (Exception, SystemExit) as e:
+            problems += 1
+            sys.stderr.write("%s %s: %r\n" % (name, mode, e))
+        print(name, mode, flush=True)
+    return problems
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "all":
+        sys.exit(1 if write_all(sys.argv[2], sys.argv[3:]) else 0)
     if len(sys.argv) > 1 and sys.argv[1] == "setup":
-        s = setup(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "exe")
-        out = {"args": s["args"], "env": s["env"], "stdin": s["stdin"].hex(),
-               "files": {k: v.hex() for k, v in s["files"].items()}, "copy": s["copy"],
-               "now": s["now"], "exit": s["exit"],
-               "stderr": None if s["stderr"] is None else s["stderr"].hex()}
-        sys.stdout.write(json.dumps(out))
+        sys.stdout.write(setup_json_text(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "exe"))
         return
     sys.stdout.buffer.write(expected(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "exe"))
 

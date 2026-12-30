@@ -1,0 +1,414 @@
+// wsl_windows.joy: programs in WSL, through one wsl.exe for a whole runner. A start of
+// wsl.exe takes 100 ms and more, and a start of a program inside WSL 1 to 3 ms. So the
+// first command of wsl() starts an agent there (wsl_agent.sh, wsl_agent.c), which stays,
+// starts the programs and sends back what they gave. Each runner has its own.
+
+win :: #import "std/windows";
+
+// The numbers of wsl_agent.c.
+AGENT_REQUEST :: 0x51594F4A;
+AGENT_REPLY :: 0x52594F4A;
+AGENT_HELLO :: 0;
+AGENT_OUT :: 1;
+AGENT_ERR :: 2;
+AGENT_END :: 3;
+AGENT_HEAD :: 16;           // the bytes of a reply before its own
+
+// How long a start of the agent may take: WSL may have to start first, and gcc to run.
+AGENT_START_MS :: 180000;
+// How long after the time limit of a program the agent may be silent before it counts as dead.
+AGENT_SILENT_MS :: 30000;
+
+PIPE_ACCESS_OUTBOUND :: 2;
+
+// The agent of this runner, while it runs.
+Agent :: struct {
+    process: *u8;           // wsl.exe; null when there is no agent
+    job: *u8;
+    input: *u8;             // the pipe to its standard input
+    queue: str.Builder;     // requests to write there
+    writing: str.Builder;   // those that a write has now
+    write: *win.Overlapped; // that write
+    out: *u8;
+    err: *u8;
+    out_open: bool;
+    err_open: bool;
+    event: *u8;             // set when a read of out or err, or the write, is done
+    reads: *os.PipeRead;    // of out and of err
+    got: str.Builder;       // replies that are not complete yet
+    errors: str.Builder;    // its standard error: what it, WSL or gcc says
+}
+
+agent: Agent;
+agent_failed: bool;         // it did not start: each program gets its own wsl.exe
+agent_why: string;          // why the last one was ended
+agent_lock: thread.Mutex;
+
+// Where a command for the agent is.
+SendState :: enum { WAITING; SENT; DONE; }
+
+// One command for the agent and what came of it.
+Sent :: struct {
+    command: os.Command;
+    state: SendState;
+    output: str.Builder;
+    errors: str.Builder;
+    result: os.ProcessResult;
+}
+
+// The commands of run_commands that run on Windows, for a thread.
+NearWork :: struct {
+    commands: [..]os.Command;
+    jobs: s64;
+    results: []os.ProcessResult;
+}
+
+// Runs the commands as os.run_processes does, but those that wsl() made through the
+// agent. With both kinds in the list, jobs of each run at a time.
+run_commands :: (commands: []os.Command, jobs: s64) -> []os.ProcessResult {
+    near: NearWork;
+    near.jobs = jobs;
+    far: [..]Sent;
+    for c in commands {
+        if is_wsl(c.words) { array_add(*far, Sent{command = c}); } else { array_add(*near.commands, c); }
+    }
+    // A thread that finds the agent in use starts wsl.exe itself.
+    if far.count == 0 || !thread.try_lock(*agent_lock) { return os.run_processes(commands, jobs); }
+    defer thread.unlock(*agent_lock);
+    t: *thread.Thread;
+    apart := false;
+    if near.commands.count > 0 { t, apart = thread.start(run_near, *near); }
+    run_far(far, jobs);
+    if apart { thread.join(t); } else { run_near(*near); }
+    results: [..]os.ProcessResult;
+    a := 0;
+    b := 0;
+    for c in commands {
+        if is_wsl(c.words) {
+            array_add(*results, far[a].result);
+            a += 1;
+        } else {
+            array_add(*results, near.results[b]);
+            b += 1;
+        }
+    }
+    return results;
+}
+
+// Runs the commands of near on Windows.
+run_near :: (near: *NearWork) { near.results = os.run_processes(near.commands, near.jobs); }
+
+// Did wsl() make these words?
+is_wsl :: (w: []string) -> bool {
+    start := wsl(words());
+    if w.count <= start.count { return false; }
+    for x, i in start { if !str.equal(w[i], x) { return false; } }
+    return true;
+}
+
+// Runs the commands of list, jobs at a time. When the agent dies, a new one runs those
+// that had not ended again, one by one, to find the one that ends it.
+run_far :: (list: []Sent, jobs: s64) {
+    most := jobs;
+    if most < 1 { most = cpu_count(); }
+    while true {
+        if !start_agent(WSL_NAME) {
+            run_without_agent(list);
+            return;
+        }
+        if run_sent(list, most) { return; }
+        again := 0;
+        for one in list { if one.state == .SENT { again += 1; } }
+        print("note: the agent in WSL % while % programs ran; they run again one by one\n%", agent_why, again, agent_words());
+        for one, i in list {
+            if one.state != .SENT { continue; }
+            list[i] = Sent{command = one.command};
+            if !start_agent(WSL_NAME) { break; }
+            if run_sent(list[i..<i + 1], 1) { continue; }
+            message := fmt.sprint("% ended the agent in WSL that ran it (tests/kit/wsl_agent.c), or WSL itself\n%", join(one.command.words, " "), agent_words());
+            print("note: %", message);
+            list[i].state = .DONE;
+            list[i].result = os.ProcessResult{exit_code = -1, started = true, errors = message};
+        }
+    }
+}
+
+// Runs what is left of list with a wsl.exe for each.
+run_without_agent :: (list: []Sent) {
+    commands: [..]os.Command;
+    for one in list { if one.state != .DONE { array_add(*commands, one.command); } }
+    results := os.run_processes(commands);
+    next := 0;
+    for one, i in list {
+        if one.state == .DONE { continue; }
+        list[i].result = results[next];
+        next += 1;
+    }
+}
+
+// Sends the waiting commands of list to the agent, most at a time, and takes the replies.
+// Gives false when the agent dies first; those that had not ended then stay SENT.
+run_sent :: (list: []Sent, most: s64) -> bool {
+    next := 0;
+    running := 0;
+    limit := 0;             // the longest time limit of those sent; -1 when one has none
+    heard := win.GetTickCount64();
+    while true {
+        while next < list.count && running < most {
+            if list[next].state == .WAITING {
+                send(list[next].command, next);
+                list[next].state = .SENT;
+                running += 1;
+                t := list[next].command.timeout_ms;
+                if t <= 0 || limit < 0 { limit = -1; } else if t > limit { limit = t; }
+            }
+            next += 1;
+        }
+        if running == 0 { return next == list.count; }
+        ended, moved, fine := take_replies(list);
+        running -= ended;
+        agent_why = "sent a damaged reply";
+        if !fine { break; }
+        if moved { heard = win.GetTickCount64(); }
+        agent_why = "ended";
+        if !moved && !agent_wait(1000) { break; }
+        agent_why = "was silent for too long";
+        if limit >= 0 && cast(s64) (win.GetTickCount64() - heard) > limit + AGENT_SILENT_MS { break; }
+    }
+    end_agent();
+    return false;
+}
+
+// Puts one command in the queue for the agent.
+send :: (c: os.Command, id: s64) {
+    skip := wsl(words()).count;
+    directory := c.directory;
+    if directory.count == 0 { directory = os.current_directory(); }
+    b: str.Builder;
+    put_u32(*b, id);
+    put_u32(*b, c.words.count - skip);
+    timeout := c.timeout_ms;
+    if timeout < 0 { timeout = 0; }
+    put_u32(*b, timeout & 0xFFFFFFFF);
+    put_u32(*b, timeout >> 32);
+    for i in skip..<c.words.count { put_text(*b, c.words[i]); }
+    put_text(*b, linux_path(directory));
+    put_text(*b, c.input);
+    put_u32(*agent.queue, AGENT_REQUEST);
+    put_u32(*agent.queue, b.bytes.count);
+    str.append(*agent.queue, str.to_string(*b));
+}
+
+// Appends the low 32 bits of n, the lowest byte first.
+put_u32 :: (b: *str.Builder, n: s64) {
+    for i in 0..<4 { str.append_byte(b, cast(u8) ((n >> (i * 8)) & 0xFF)); }
+}
+
+// Appends the length of text, its bytes and a zero.
+put_text :: (b: *str.Builder, text: string) {
+    put_u32(b, text.count);
+    str.append(b, text);
+    str.append_byte(b, 0);
+}
+
+// The number that put_u32 wrote at the start of text.
+get_u32 :: (text: string) -> s64 {
+    n := 0;
+    for i in 0..<4 { n |= cast(s64) text[i] << (i * 8); }
+    return n;
+}
+
+// Reads what the agent wrote and gives it to the commands of list. Gives how many of them
+// ended, whether there was anything, and false when a reply is not as it must be.
+take_replies :: (list: []Sent) -> s64, bool, bool {
+    agent_write();
+    moved := agent_read();
+    ended := 0;
+    all := str.to_string(*agent.got);
+    at := 0;
+    while all.count - at >= AGENT_HEAD {
+        head := all[at..<at + AGENT_HEAD];
+        id := get_u32(head[4..<8]);
+        kind := get_u32(head[8..<12]);
+        count := get_u32(head[12..<16]);
+        if get_u32(head) != AGENT_REPLY || kind > AGENT_END { return ended, moved, false; }
+        if all.count - at < AGENT_HEAD + count { break; }
+        data := all[at + AGENT_HEAD..<at + AGENT_HEAD + count];
+        at += AGENT_HEAD + count;
+        if kind == AGENT_HELLO { continue; }
+        if id >= list.count || list[id].state != .SENT { return ended, moved, false; }
+        if kind == AGENT_OUT { str.append(*list[id].output, data); }
+        if kind == AGENT_ERR { str.append(*list[id].errors, data); }
+        if kind == AGENT_END {
+            if !take_end(*list[id], data) { return ended, moved, false; }
+            ended += 1;
+        }
+    }
+    // What is left is the start of a reply.
+    left := all.count - at;
+    if at > 0 {
+        for i in 0..<left { agent.got.bytes.data[i] = all[at + i]; }
+        agent.got.bytes.count = left;
+    }
+    return ended, moved, true;
+}
+
+// Takes the end of a program: the struct end of wsl_agent.c. Gives false when some of
+// its output did not arrive.
+take_end :: (one: *Sent, data: string) -> bool {
+    n: [7]s64;
+    if data.count != size_of([7]s64) { return false; }
+    for i in 0..<7 { n[i] = get_u32(data[i * 8..<i * 8 + 4]) | get_u32(data[i * 8 + 4..<i * 8 + 8]) << 32; }
+    if n[5] != one.output.bytes.count || n[6] != one.errors.bytes.count { return false; }
+    one.state = .DONE;
+    one.result = os.ProcessResult{exit_code = n[0], timed_out = n[1] != 0, wall_ns = n[2], cpu_ns = n[3], peak_memory = n[4], peak_working_set = n[4],
+        started = true, output = str.to_string(*one.output), errors = str.to_string(*one.errors)};
+    return true;
+}
+
+// Starts the agent in a distribution of WSL, unless it runs. When it cannot, says why,
+// once, and gives false.
+start_agent :: (distribution: string) -> bool {
+    if agent.process != null { return true; }
+    if agent_failed { return false; }
+    script := linux_path(path(root(), "tests", "kit", "wsl_agent.sh"));
+    why := "wsl.exe did not start: is WSL installed?\n";
+    line := words("wsl", "-d", distribution, "-e");
+    if !goes_first { for w in words("nice", "-n", "10") { array_add(*line, w); } }
+    for w in words("bash", script) { array_add(*line, w); }
+    if open_agent(line) {
+        start := win.GetTickCount64();
+        while cast(s64) (win.GetTickCount64() - start) < AGENT_START_MS {
+            if agent.got.bytes.count >= AGENT_HEAD && get_u32(str.to_string(*agent.got)) == AGENT_REPLY { return true; }
+            if !agent_read() && !agent_wait(1000) { break; }
+        }
+        why = agent_words();
+        if why.count == 0 { why = "it said nothing\n"; }
+        end_agent();
+    }
+    agent_failed = true;
+    print("note: no agent in WSL (%), so each program there starts with its own wsl.exe, which is slow: %", distribution, why);
+    return false;
+}
+
+GetCurrentProcess :: () -> *u8 #foreign kernel32;
+JOB_OBJECT_LIMIT_PRIORITY_CLASS :: 0x20;
+ABOVE_NORMAL_PRIORITY :: 0x8000;
+
+goes_first: bool;           // go_first was called
+
+// Gives this process, and all that it starts, the higher priority. Those would not have it from
+// SetPriorityClass, but they have it from a job.
+go_first :: () {
+    goes_first = true;
+    limits: win.JobExtendedLimits;
+    limits.basic.flags = JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+    limits.basic.priority_class = ABOVE_NORMAL_PRIORITY;
+    job := win.CreateJobObjectW(null, null);        // it stays as long as its processes
+    win.SetInformationJobObject(job, win.JOB_EXTENDED_LIMITS, cast(*u8) *limits, size_of(win.JobExtendedLimits));
+    win.AssignProcessToJobObject(job, GetCurrentProcess());
+}
+
+// Starts line, the command of the agent, with pipes; false when it does not start.
+open_agent :: (line: []string) -> bool {
+    a: Agent;
+    security: win.SecurityAttributes;
+    security.length = size_of(win.SecurityAttributes);
+    security.inherit = 1;
+    in_read := input_pipe(*a, *security);
+    out_write: *u8;
+    err_write: *u8;
+    a.event = win.CreateEventW(null, 0, 0, null);
+    a.out, out_write = os.output_pipe(*security);
+    a.err, err_write = os.output_pipe(*security);
+    a.job = os.new_job();
+    startup: win.StartupInfoEx;
+    startup.info = os.startup_info(in_read, out_write, err_write, "", false);
+    info: win.ProcessInformation;
+    started := os.create_process(line, "", *startup, *a.job, *info);
+    win.CloseHandle(in_read);
+    os.close_pipe(out_write);
+    os.close_pipe(err_write);
+    if !started {
+        win.CloseHandle(a.job);
+        return false;
+    }
+    win.CloseHandle(info.thread);
+    a.process = info.process;
+    a.out_open = true;
+    a.err_open = true;
+    a.reads = cast(*os.PipeRead) alloc(2 * size_of(os.PipeRead));
+    a.reads[0].overlapped.event = a.event;
+    a.reads[1].overlapped.event = a.event;
+    a.write.event = a.event;
+    agent = a;
+    return true;
+}
+
+// Makes the pipe for the requests, with writes that do not wait: a.input, and the end that
+// it gives, for the agent. wsl.exe stops to read while nobody takes what it writes, so a
+// write that waits would wait for ever.
+input_pipe :: (a: *Agent, security: *win.SecurityAttributes) -> *u8 {
+    now: s64;
+    win.QueryPerformanceCounter(*now);
+    name := os.to_wide(fmt.sprint("\\\\.\\pipe\\joy.in.%.%", cast(s64) win.GetCurrentThreadId(), now));
+    a.input = win.CreateNamedPipeW(name, PIPE_ACCESS_OUTBOUND | win.FILE_FLAG_OVERLAPPED | win.FILE_FLAG_FIRST_PIPE_INSTANCE, win.PIPE_REJECT_REMOTE_CLIENTS, 1,
+        os.PIPE_BUFFER, 0, 0, null);
+    a.write = cast(*win.Overlapped) alloc(size_of(win.Overlapped));
+    return win.CreateFileW(name, win.GENERIC_READ, 0, security, win.OPEN_EXISTING, 0, null);
+}
+
+// Starts a write of the queue when the last write is done.
+agent_write :: () {
+    done: u32;
+    if agent.writing.bytes.count > 0 {
+        // A write that failed ends the agent too, which agent_wait sees.
+        if win.GetOverlappedResult(agent.input, agent.write, *done, 0) == 0 { return; }
+        array_free(*agent.writing.bytes);
+        agent.writing = str.Builder{};
+    }
+    if agent.queue.bytes.count == 0 { return; }
+    agent.writing = agent.queue;
+    agent.queue = str.Builder{};
+    win.WriteFile(agent.input, agent.writing.bytes.data, cast(u32) agent.writing.bytes.count, null, cast(*u8) agent.write);
+}
+
+// Reads what the agent wrote; gives whether there was anything.
+agent_read :: () -> bool {
+    moved := agent.out_open && os.pump(agent.out, *agent.got, *agent.out_open, *agent.reads[0]);
+    if agent.err_open && os.pump(agent.err, *agent.errors, *agent.err_open, *agent.reads[1]) { moved = true; }
+    return moved;
+}
+
+// Waits until the agent writes, at most ms. Gives false when it has ended.
+agent_wait :: (ms: u32) -> bool {
+    handles: [2]*u8;
+    handles[0] = agent.event;
+    handles[1] = agent.process;
+    return agent.out_open && win.WaitForMultipleObjects(2, *handles[0], 0, ms) != 1;
+}
+
+// Ends the agent, and with it wsl.exe and what still runs in WSL for it.
+end_agent :: () {
+    win.TerminateJobObject(agent.job, 1);
+    win.WaitForSingleObject(agent.process, win.INFINITE);
+    while agent_read() { }
+    win.CloseHandle(agent.input);
+    win.CloseHandle(agent.process);
+    win.CloseHandle(agent.job);
+    os.close_pipe(agent.out);
+    os.close_pipe(agent.err);
+    os.close_pipe(agent.event);
+    agent.process = null;
+}
+
+// What the agent, WSL or gcc said on standard error, or on standard output in place of
+// replies, with a line end. wsl.exe writes its own messages in UTF-16.
+agent_words :: () -> string {
+    b: str.Builder;
+    said := str.to_string(*agent.errors);
+    if said.count == 0 && agent.got.bytes.count >= 4 && get_u32(str.to_string(*agent.got)) != AGENT_REPLY { said = str.to_string(*agent.got); }
+    for c in said { if c != 0 && c != #char "\r" { str.append_byte(*b, c); } }
+    if b.bytes.count > 0 && b.bytes[b.bytes.count - 1] != #char "\n" { str.append_byte(*b, #char "\n"); }
+    return str.to_string(*b);
+}

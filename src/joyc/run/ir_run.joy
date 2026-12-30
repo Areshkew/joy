@@ -276,8 +276,8 @@ ir_lower_ins :: (i: u32, frame: s64) -> s64 {
         ir_put_const_code(i, .PTR, ir_window_ptr(cast(u64) x.a));
     } else if op == .STORE {
         ir_put_code(.STORE, w.ir_ins[x.b].ty, 0, 0, x.a, x.b);
-    } else if op == .COPY {
-        ir_put_code(.COPY, .NONE, 0, x.c, x.a, x.b);
+    } else if op == .COPY || op == .EACH {
+        ir_put_code(op, .NONE, 0, x.c, x.a, x.b);
     } else if op == .ZERO {
         ir_put_code(.ZERO, .NONE, 0, x.c, x.a, 0);
     } else if op == .CONST {
@@ -628,8 +628,9 @@ ir_call_value :: (f: u64, v: *u64, c: *IrCode) -> u64 {
     return ir_exec(d, v);
 }
 
-// Runs procedure d with arguments v. Returns its value.
-ir_exec :: (d: u32, v: *u64) -> u64 {
+// Makes room for a call of procedure d on the interpreter's stack. Gives its slots and its
+// frame objects.
+ir_exec_enter :: (d: u32) -> *u64, u64 {
     if ir_fns[d].code == 0 { ir_ct_prepare(d); }
     fi := *ir_fns[d];
     ir_depth += 1;
@@ -640,50 +641,65 @@ ir_exec :: (d: u32, v: *u64) -> u64 {
     ir_frame_fns[ir_depth] = d;
     if top > ir_istack.committed { arena_commit(*ir_istack, top); }
     ir_top = top;
-    slots := cast(*u64) *ir_istack.base[base];
-    frame := cast(u64) cast(s64) *ir_istack.base[frame_at];
-    pc := cast(s64) fi.code;
-    // The most common instructions are here; the others in ir_exec_rest.
+    return cast(*u64) *ir_istack.base[base], cast(u64) cast(s64) *ir_istack.base[frame_at];
+}
+
+// Runs procedure d with arguments v. Returns its value. The most common instructions and
+// types are here, without a call; the others are in ir_exec_rest. It is a switch, as the code
+// of a long else-if chain copies pc once for each arm on the way back to the loop.
+ir_exec :: (d: u32, v: *u64) -> u64 {
+    base := ir_top;
+    slots, frame := ir_exec_enter(d);
+    pc := cast(s64) ir_fns[d].code;
     while true {
         c := *ir_code[pc];
         pc += 1;
         ir_steps_left -= 1;
         if ir_steps_left < 0 { ir_steps_end(); }
         op := c.op;
-        if op == .LOAD {
+        if op > .ADD && op < .LOAD {        // arithmetic, compares and conversions
+            ir_exec_rest(c, slots, pc);
+            continue;
+        }
+        switch op {
+        case .ADD:
+            sum := slots[c.a] + slots[c.b];
+            if c.ty < .I64 { sum = ir_trunc_bits(sum, c.ty); }
+            slots[c.d] = sum;
+        case .LOAD:
             ir_fault_pc = pc;
-            if ir_ct_mode { ir_ct_access(slots[c.a], ir_size_of_ty(c.ty), false); }
-            slots[c.d] = ir_peek(slots[c.a], c.ty);
-        } else if op == .MOV {
-            slots[c.d] = slots[c.a];
-        } else if op == .ADD {
-            slots[c.d] = ir_trunc_bits(slots[c.a] + slots[c.b], c.ty);
-        } else if op == .BR {
-            if slots[c.a] != 0 { pc = cast(s64) c.b; } else { pc = cast(s64) c.d; }
-        } else if op == .JMP {
-            pc = cast(s64) c.b;
-        } else if op == .CONST {
-            slots[c.d] = cast(u64) c.b << 32 | cast(u64) c.a;
-        } else if op == .STORE {
+            place := slots[c.a];
+            if ir_ct_mode { ir_ct_access(place, ir_size_of_ty(c.ty), false); }
+            if c.ty == .I8 {
+                slots[c.d] = cast(u64) (cast(*u8) cast(s64) place).*;
+            } else if c.ty == .I64 || c.ty == .PTR {
+                slots[c.d] = (cast(*u64) cast(s64) place).*;
+            } else {
+                slots[c.d] = ir_peek(place, c.ty);
+            }
+        case .MOV: slots[c.d] = slots[c.a];
+        case .BR: if slots[c.a] != 0 { pc = cast(s64) c.b; } else { pc = cast(s64) c.d; }
+        case .JMP: pc = cast(s64) c.b;
+        case .CONST: slots[c.d] = cast(u64) c.b << 32 | cast(u64) c.a;
+        case .STORE:
             ir_fault_pc = pc;
             if ir_ct_mode { ir_ct_access(slots[c.a], ir_size_of_ty(c.ty), true); }
             ir_poke(slots[c.a], slots[c.b], c.ty);
-        } else if op == .CALL || op == .CALLI {
-            slots[c.d] = ir_exec_call(c, slots, pc);
-        } else if op >= .ADDO {
-            ir_exec_over(c, slots, ir_code[pc].a);
-            pc += 1;
-        } else if op == .ALLOC {
-            slots[c.d] = frame + cast(u64) c.a;
-        } else if op == .PARAM {
-            slots[c.d] = v[c.a];
-        } else if op == .RET {
+        case .PARAM: slots[c.d] = v[c.a];
+        case .ALLOC: slots[c.d] = frame + cast(u64) c.a;
+        case .CALL, .CALLI: slots[c.d] = ir_exec_call(c, slots, pc);
+        case .RET:
             ir_top = base;
             ir_depth -= 1;
             if c.aux != 0 { return slots[c.a]; }
             return 0;
-        } else {
-            ir_exec_rest(c, slots, pc);
+        case:
+            if c.op >= .ADDO {
+                ir_exec_over(c, slots, ir_code[pc].a);
+                pc += 1;
+            } else {
+                ir_exec_rest(c, slots, pc);
+            }
         }
     }
     return 0;
@@ -732,7 +748,7 @@ ir_exec_call :: (c: *IrCode, slots: *u64, pc: s64) -> u64 {
 ir_exec_rest :: (c: *IrCode, slots: *u64, pc: s64) {
     op := c.op;
     if op == .EQ || op == .NE || (op >= .LTS && op <= .GEU) {
-        slots[c.d] = cast(u64) ir_exec_compare(c, slots);
+        slots[c.d] = cast(u64) ir_exec_compare(op, cast(IrTy) c.aux, slots[c.a], slots[c.b]);
     } else if op == .SUB {
         slots[c.d] = ir_trunc_bits(slots[c.a] - slots[c.b], c.ty);
     } else if op == .MUL {
@@ -755,15 +771,10 @@ ir_exec_rest :: (c: *IrCode, slots: *u64, pc: s64) {
         slots[c.d] = ir_trunc_bits(cast(u64) ir_sx(slots[c.a], cast(IrTy) c.aux), c.ty);
     } else if op == .TRUNC || op == .BITS {     // BITS can cut an integer to a 4-byte pointer
         slots[c.d] = ir_trunc_bits(slots[c.a], c.ty);
-    } else if op == .COPY {
-        ir_fault_pc = pc;
-        if ir_ct_mode { ir_ct_access(slots[c.b], cast(s64) c.d, false); }
-        if ir_ct_mode { ir_ct_access(slots[c.a], cast(s64) c.d, true); }
-        ir_copy_bytes(slots[c.a], slots[c.b], cast(s64) c.d);
-    } else if op == .ZERO {
-        ir_fault_pc = pc;
-        if ir_ct_mode { ir_ct_access(slots[c.a], cast(s64) c.d, true); }
-        ir_zero_bytes(slots[c.a], cast(s64) c.d);
+    } else if op == .EACH {
+        ir_exec_each(c, slots, pc);
+    } else if op == .COPY || op == .ZERO {
+        ir_exec_bytes(c, slots, pc);
     } else if op >= .DIVS && op <= .REMU {
         ir_exec_divide(c, slots, pc);
     } else if op == .NEG {
@@ -789,22 +800,76 @@ ir_exec_rest :: (c: *IrCode, slots: *u64, pc: s64) {
     }
 }
 
-// EQ, NE and the integer compares: signed (LTS to GES, of type aux) and
+// COPY and ZERO at pc.
+ir_exec_bytes :: (c: *IrCode, slots: *u64, pc: s64) {
+    size := cast(s64) c.d;
+    ir_fault_pc = pc;
+    if ir_ct_mode {
+        if c.op == .COPY { ir_ct_access(slots[c.b], size, false); }
+        ir_ct_access(slots[c.a], size, true);
+    }
+    if c.op == .COPY { ir_copy_bytes(slots[c.a], slots[c.b], size); } else { ir_zero_bytes(slots[c.a], size); }
+}
+
+// EACH at pc (vec_each): c.d has the operation, the type of the elements and the bytes of the
+// vector. A comparison gives an element with all bits set, or none.
+ir_exec_each :: (c: *IrCode, slots: *u64, pc: s64) {
+    op := cast(IrOp) (c.d & 0xFF);
+    t := cast(IrTy) (c.d >> 8 & 0xFF);
+    size := cast(s64) (c.d >> 16);
+    to := slots[c.a];
+    from := slots[c.b];
+    number := op == .MOV || (op >= .SHL && op <= .SHRU);
+    ir_fault_pc = pc;
+    if ir_ct_mode {
+        ir_ct_access(to, size, true);
+        if !number { ir_ct_access(from, size, false); }
+    }
+    p := cast(*u8) cast(s64) to;
+    q := cast(*u8) cast(s64) from;
+    if op == .EQ && t == .I8 {          // the most common one
+        for k in 0..<size { if p[k] == q[k] { p[k] = 0xFF; } else { p[k] = 0; } }
+        return;
+    }
+    one := IrCode{op = op, ty = t, aux = cast(u16) t, d = 2, a = 0, b = 1};
+    if number { one.ty = .I64; }        // a count can be more than the bits of an element
+    v: [3]u64;
+    v[1] = from;
+    k: u64 = 0;
+    while k < cast(u64) size {
+        v[0] = ir_peek(to + k, t);
+        if op == .SHRS { v[0] = cast(u64) ir_sx(v[0], t); }
+        if !number { v[1] = ir_peek(from + k, t); }
+        if op == .ADD {
+            v[2] = v[0] + v[1];
+        } else if op == .MOV {
+            v[2] = v[1];
+        } else {
+            ir_exec_rest(*one, *v[0], pc);
+        }
+        if op >= .EQ && op <= .FGE { v[2] = -v[2]; }
+        ir_poke(to + k, v[2], t);
+        k += cast(u64) ir_size_of_ty(t);
+    }
+}
+
+// EQ, NE and the integer compares of ux and uy of type t: signed (LTS to GES) and
 // unsigned (LTU to GEU).
-ir_exec_compare :: (c: *IrCode, slots: *u64) -> bool {
-    op := c.op;
-    if op == .EQ { return slots[c.a] == slots[c.b]; }
-    if op == .NE { return slots[c.a] != slots[c.b]; }
+ir_exec_compare :: (op: IrOp, t: IrTy, ux: u64, uy: u64) -> bool {
+    if op == .EQ { return ux == uy; }
+    if op == .NE { return ux != uy; }
     if op == .LTS || op == .LES || op == .GTS || op == .GES {
-        x := ir_sx(slots[c.a], cast(IrTy) c.aux);
-        y := ir_sx(slots[c.b], cast(IrTy) c.aux);
+        x := cast(s64) ux;
+        y := cast(s64) uy;
+        if t < .I64 {
+            x = ir_sx(ux, t);
+            y = ir_sx(uy, t);
+        }
         if op == .LTS { return x < y; }
         if op == .LES { return x <= y; }
         if op == .GTS { return x > y; }
         return x >= y;
     }
-    ux := slots[c.a];
-    uy := slots[c.b];
     if op == .LTU { return ux < uy; }
     if op == .LEU { return ux <= uy; }
     if op == .GTU { return ux > uy; }
@@ -818,6 +883,10 @@ ir_exec_over :: (c: *IrCode, slots: *u64, pos: u32) {
     x := slots[c.a];
     y := slots[c.b];
     r := x + y;
+    if op == .ADDO && c.ty == .I64 && cast(s64) ((x ^ r) & (y ^ r)) >= 0 {     // the most common one
+        slots[c.d] = r;
+        return;
+    }
     if op == .SUBO || op == .SUBC { r = x - y; }
     if op == .MULO || op == .MULC { r = x * y; }
     r = ir_trunc_bits(r, c.ty);

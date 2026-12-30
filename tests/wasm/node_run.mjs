@@ -1,7 +1,8 @@
-// Runs a batch of wasm32-wasi programs with node:wasi, one child process for each job.
+// Runs a batch of wasm32-wasi programs with node:wasi, in child processes that take one
+// job after another. One that crashes or needs too long is replaced by a new one.
 // Use: node node_run.mjs <jobs.json> <results folder> [--jobs <n>]
 // The other runners import the shared parts from this file.
-import { spawn } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -108,19 +109,20 @@ function addReaddir(imports, directory, memory) {
   };
 }
 
-// In the child process: runs one job and prints its result.
-async function runChild(job, out, err) {
-  const { WASI } = await import("node:wasi");
+// In the child process: runs one job and gives its result.
+async function runChild(WASI, job, out, err) {
   const result = { code: -1, trap: "", timed_out: false };
+  const files = [];
+  const open = (name, flags) => files[files.push(fs.openSync(name, flags)) - 1];
   try {
     const wasi = new WASI({
       version: "preview1",
       args: job.args ?? [],
       env: job.env ?? {},
       preopens: job.directory ? { ".": job.directory } : {},
-      stdin: fs.openSync(job.stdin ?? os.devNull, "r"),
-      stdout: fs.openSync(out, "w"),
-      stderr: fs.openSync(err, "w"),
+      stdin: open(job.stdin ?? os.devNull, "r"),
+      stdout: open(out, "w"),
+      stderr: open(err, "w"),
       returnOnExit: true,
     });
     const module = await WebAssembly.compile(fs.readFileSync(job.wasm));
@@ -132,27 +134,52 @@ async function runChild(job, out, err) {
   } catch (error) {
     result.trap = trapKind(error.message);
   }
-  fs.writeSync(1, JSON.stringify(result));
+  for (const file of files) fs.closeSync(file);
+  return result;
+}
+
+// Runs one job in worker.child, which it starts when there is none.
+function runIn(worker, self, job, out, err) {
+  worker.child ??= fork(self, ["--child"], { execArgv: ["--no-warnings"], windowsHide: true });
+  const child = worker.child;
+  return new Promise(resolve => {
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, job.timeout_ms);
+    const end = result => {
+      clearTimeout(timer);
+      child.removeAllListeners();
+      resolve(result);
+    };
+    child.on("message", end);
+    child.on("error", error => { worker.child = null; end({ code: -1, trap: `node: ${error.message}`, timed_out: false }); });
+    child.on("exit", (code, signal) => {
+      worker.child = null;
+      end({ code: -1, trap: timedOut ? "" : `node ended with status ${code ?? signal}`, timed_out: timedOut });
+    });
+    child.send({ job, out, err });
+  });
 }
 
 async function main() {
   const { jobs, folder, count } = readCommand();
   const self = fileURLToPath(import.meta.url);
+  const idle = [], workers = [];
   const results = await pool(jobs, count, async (job, i) => {
     const out = path.join(folder, `${i}.out`), err = path.join(folder, `${i}.err`);
     fs.writeFileSync(out, "");
     fs.writeFileSync(err, "");
-    const child = await start(process.execPath,
-      ["--no-warnings", self, "--child", JSON.stringify(job), out, err],
-      ["ignore", "pipe", "inherit"], job.timeout_ms);
-    if (child.timedOut) return { code: -1, trap: "", timed_out: true };
-    if (child.output) return JSON.parse(child.output);
-    return { code: -1, trap: `node ended with status ${child.code}`, timed_out: false };
+    const worker = idle.pop() ?? workers[workers.push({ child: null }) - 1];
+    const result = await runIn(worker, self, job, out, err);
+    idle.push(worker);
+    return result;
   });
+  for (const worker of workers) worker.child?.disconnect();
   writeResults(folder, results);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv[2] === "--child") await runChild(JSON.parse(process.argv[3]), process.argv[4], process.argv[5]);
-  else await main();
+  if (process.argv[2] === "--child") {
+    const { WASI } = await import("node:wasi");
+    process.on("message", async ({ job, out, err }) => process.send(await runChild(WASI, job, out, err)));
+  } else await main();
 }

@@ -38,6 +38,7 @@ SrcJob :: struct {
     pieces: *SrcPiece;
     npieces: s64;
     whole: bool;            // no thread makes pieces of it
+    library: bool;          // lex_library reads its tokens
 }
 
 // The bytes from ..< to of a file, and what a thread made of them: the first
@@ -85,6 +86,7 @@ SrcFolder :: struct {
     paths: **u8;
     count: s64;
     plain: bool;            // folder_plain: its files are those of its full path
+    library: bool;          // of the first: lib_find gave it
     first: *SrcFolder;      // the first with the same full path, or itself; only that one has jobs and module
     jobs: *SrcJob;          // of its files, once they are in src_todo
     module: s64;            // its module, or 0
@@ -137,13 +139,15 @@ src_start :: () {
     src_todo = cast(*SrcTodo) src_todo_arena.base;
 }
 
-// Puts the files at count paths in src_todo. Gives back their jobs.
-src_queue :: (paths: **u8, count: s64) -> *SrcJob {
+// Puts the files at count paths in src_todo, those of the library or others. Gives back
+// their jobs.
+src_queue :: (paths: **u8, count: s64, library: bool) -> *SrcJob {
     jobs := cast(*SrcJob) arena_alloc(*misc, count * size_of(SrcJob));
     work_lock();
     for i in 0..<count {
         jobs[i].path = paths[i];
         jobs[i].copy = query_copy(paths[i]);
+        jobs[i].library = library;
         src_add_todo(*jobs[i], null);
     }
     src_wake(count);
@@ -337,6 +341,7 @@ src_folder :: (dir: *u8) -> *SrcFolder {
             f.first = g;
         } else {
             f.full_next = list.*;
+            if warm_on { warm_note_list(list); }
             list.* = f;
         }
     }
@@ -349,6 +354,7 @@ src_folder :: (dir: *u8) -> *SrcFolder {
         f.paths, f.count = list_joy_files(dir);
     }
     f.dir_next = src_dir_lists[f.dir_hash % SRC_FOLDER_LISTS];
+    if warm_on { warm_note_list(*src_dir_lists[f.dir_hash % SRC_FOLDER_LISTS]); }
     src_dir_lists[f.dir_hash % SRC_FOLDER_LISTS] = f;
     return f;
 }
@@ -365,7 +371,7 @@ src_find_folder :: (dir: *u8) -> *SrcFolder {
 // another name of the folder.
 src_queue_folder :: (f: *SrcFolder) {
     if f.first.jobs != null || f.count <= 0 { return; }
-    f.first.jobs = src_queue(f.paths, f.count);
+    f.first.jobs = src_queue(f.paths, f.count, f.first.library);
 }
 
 // Puts the files of the modules that module m imports in src_todo. Those of a
@@ -407,7 +413,7 @@ src_queue_loads :: (f: *SrcFile) -> *SrcJob {
         }
         d = nodes[d].next;
     }
-    return src_queue(paths, n);
+    return src_queue(paths, n, false);
 }
 
 // --- A thread reads a file ---
@@ -419,7 +425,8 @@ src_read :: (job: *SrcJob) {
     w := cast(*Work) context.user_data;
     t0 := tm_now();
     job.text, job.len = file_read(job.copy);
-    if job.text != null {
+    job.whole = job.library;
+    if job.text != null && !job.library {
         most := job.len / SRC_PIECE + 1;
         if src_max_threads == 1 { most = 1; }
         job.pieces = cast(*SrcPiece) arena_alloc(misc_here(), most * size_of(SrcPiece));
@@ -552,6 +559,8 @@ src_take_tokens :: (f: *SrcFile, index: s64, job: *SrcJob) {
         for k in 0..<n { src_add_tokens(*job.pieces[k], k + 1 == n); }
         f.token_count = w.tk_count - 3 - f.first_token;
         f.job = job;
+    } else if job.library {
+        lex_library(index);
     } else {
         lex_file(index);
     }

@@ -1,0 +1,286 @@
+// warm.joy: many joyc commands in few processes, by joyc warm (src/joyc/run/warm_windows.joy).
+//
+// Most of the time of a small joyc check, build or run is the start of the process and the runtime,
+// which it reads again each time. run_warm gives up to WARM_LIST commands to one process. What has no
+// result there runs in a process of its own: a command that crashed or hung, or a program that did
+// what only the end of a process undoes.
+//
+// A runner that uses it starts its tests with with_warm:
+//
+//     main :: () -> s64 { return kit.with_warm(run_tests); }
+//
+// So a test that fails runs once more, with a process for each command, and only that counts. The
+// option --warm-seed <n>, which each runner has, runs all these commands both ways, joyc warm in the
+// random order of n, and stops the runner when a result, or a program that was built, differs.
+//
+// Only Windows has joyc warm. Elsewhere each command has its own process.
+
+WARM_LIST :: 16;            // the commands of one process
+WARM_NEXT :: 77;            // the process ended because of its last command; the rest needs a new one
+
+warm_seed: s64 = -1;        // --warm-seed, or -1
+warm_off: bool;             // each command gets a process of its own
+warm_used: bool;            // joyc warm gave a result
+failed_names: [..]string;   // of tests (warm_failed)
+
+// Runs the tests, and those that failed again without joyc warm. Gives the exit code of the runner.
+with_warm :: (tests: () -> s64) -> s64 {
+    code := tests();
+    if code == 0 || !warm_used { return code; }
+    print("\nThe tests that failed run again, each joyc command in a process of its own. Only this counts:\n");
+    warm_off = true;
+    cases_seen = 0;
+    code = tests();
+    // The last line, which run_all shows.
+    if code == 0 { print("PASSED ONLY THE SECOND TIME, without joyc warm: % %\n", failed_names.count, join(failed_names, " ")); }
+    return code;
+}
+
+// Notes that test name failed.
+warm_failed :: (name: string) { if !warm_off { array_add(*failed_names, name); } }
+
+// Is test name to run: is it the first time, or did it fail then?
+warm_wanted :: (name: string) -> bool {
+    if !warm_off || failed_names.count == 0 { return true; }
+    for x in failed_names { if str.equal(x, name) { return true; } }
+    return false;
+}
+
+// Runs commands as os.run_processes does, those that fit by joyc warm.
+run_warm :: (commands: []os.Command, jobs: s64 = 0) -> []os.ProcessResult {
+    // joyc warm cannot say which command read which file.
+    if caching { return run_cached(commands, jobs); }
+    if !on_windows() || warm_off || commands.count == 0 { return os.run_processes(commands, jobs); }
+    order: [..]s64;
+    for i in 0..<commands.count { array_add(*order, i); }
+    if warm_seed >= 0 {
+        r := random.make(warm_seed);
+        random.shuffle(*r, order);
+    }
+    mixed: [..]os.Command;
+    others: [..]os.Command;     // those that joyc warm does not take, which run at the same time
+    for i in order {
+        array_add(*mixed, commands[i]);
+        kind, fits := warm_kind(commands[i]);
+        if !fits { array_add(*others, commands[i]); }
+    }
+    warm, alone := warm_only(mixed, others, jobs);
+    done := 0;
+    results := no_results(commands.count);
+    files: [..]string;          // the programs that joyc warm built
+    rest_of: [..]s64;
+    rest_commands: [..]os.Command;
+    for i, k in order {
+        results[i] = warm[k];
+        if warm[k].started { warm_used = true; }
+        kind, fits := warm_kind(commands[i]);
+        if !fits {
+            results[i] = alone[done];
+            done += 1;
+            continue;
+        }
+        if warm[k].started && warm_seed < 0 { continue; }
+        array_add(*rest_of, k);
+        array_add(*rest_commands, mixed[k]);
+        if warm_seed >= 0 { array_add(*files, warm_built(mixed[k])); }
+    }
+    differ := 0;
+    for r, j in os.run_processes(rest_commands, jobs) {
+        k := rest_of[j];
+        results[order[k]] = r;
+        if !warm[k].started { continue; }
+        text := warm_difference(warm[k], r);
+        if text.count == 0 && !str.equal(files[j], warm_built(mixed[k])) { text = "another program"; }
+        if text.count == 0 { continue; }
+        differ += 1;
+        print("FAIL joyc warm (--warm-seed %) with %: %\n", warm_seed, join(mixed[k].words, " "), text);
+    }
+    if warm_seed >= 0 { print("joyc warm: % of % commands had a result, % differ\n", warm_count(warm), commands.count, differ); }
+    if differ > 0 { os.exit(1); }
+    return results;
+}
+
+// n results that say nothing.
+no_results :: (n: s64) -> []os.ProcessResult {
+    list: [..]os.ProcessResult;
+    none: os.ProcessResult;
+    for i in 0..<n { array_add(*list, none); }
+    return list;
+}
+
+// How many of the results are of joyc warm.
+warm_count :: (warm: []os.ProcessResult) -> s64 {
+    n := 0;
+    for r in warm { if r.started { n += 1; } }
+    return n;
+}
+
+// The bytes of the program that command c built, or "".
+warm_built :: (c: os.Command) -> string {
+    if !str.equal(c.words[1], "build") { return ""; }
+    for w, i in c.words {
+        if !str.equal(w, "-o") { continue; }
+        text, ok := os.read_file(absolute_in(c.directory, c.words[i + 1]));
+        if ok { return text; }
+    }
+    return "";
+}
+
+// Path p, which counts from folder.
+absolute_in :: (folder: string, p: string) -> string {
+    if folder.count == 0 || is_absolute(p) { return p; }
+    return os.join(folder, p);
+}
+
+// What differs between result w of joyc warm and c of a process of its own, or "".
+warm_difference :: (w: os.ProcessResult, c: os.ProcessResult) -> string {
+    if w.exit_code == c.exit_code && str.equal(w.output, c.output) && str.equal(w.errors, c.errors) { return ""; }
+    return fmt.sprint("exit %, alone %; stdout %, alone %; stderr %, alone %", w.exit_code, c.exit_code, warm_start_of(w.output), warm_start_of(c.output),
+        warm_start_of(w.errors), warm_start_of(c.errors));
+}
+
+// The first bytes of text, in quotes.
+warm_start_of :: (text: string) -> string {
+    if text.count > 300 { return quoted_bytes(text[0..<300]); }
+    return quoted_bytes(text);
+}
+
+// What joyc warm needs to have in common for the commands of one process: "" for joyc check and build
+// of files, and for joyc run its options. False for a command that it does not take.
+warm_kind :: (c: os.Command) -> string, bool {
+    n := c.words.count;
+    if n < 3 || n > 50 || !str.starts_with(os.base_name(c.words[0]), "joyc") || !str.ends_with(c.words[n - 1], ".joy") { return "", false; }
+    for w in c.words { if str.equal(w, "wasm32-wasi") { return "", false; } }      // joyc has memory at a fixed place for it
+    if str.equal(c.words[1], "check") || str.equal(c.words[1], "build") { return "", true; }
+    if !str.equal(c.words[1], "run") { return "", false; }
+    for w in c.words { if str.equal(w, "--interpret") || str.equal(w, "--") { return "", false; } }
+    return join(c.words[1..<n - 1], " "), true;
+}
+
+// Runs commands by joyc warm, and others in processes of their own. Gives the results of both. One of
+// commands whose started is false says nothing: it hung or crashed joyc, or needs a process of its own.
+warm_only :: (commands: []os.Command, others: []os.Command, jobs: s64 = 0, timeout_ms: s64 = 20000) -> []os.ProcessResult, []os.ProcessResult {
+    results := no_results(commands.count);
+    lists := warm_lists(commands);
+    folder := path(root(), "tests", "work", "warm", fmt.sprint("%", time.monotonic_ns()));
+    alone: []os.ProcessResult;
+    if lists.count == 0 { alone = os.run_processes(others, jobs); }
+    round := 0;
+    while lists.count > 0 {
+        round += 1;
+        processes: [..]os.Command;
+        for list, k in lists {
+            name := path(folder, fmt.sprint("%-%", round, k));
+            text: str.Builder;
+            for i in list { warm_line(*text, commands[i], fmt.sprint("%-%.in", name, i)); }
+            write(fmt.sprint("%.txt", name), str.to_string(*text));
+            w := words(commands[list[0]].words[0], "warm", fmt.sprint("%.txt", name), fmt.sprint("%.results", name));
+            array_add(*processes, task(w, "", "", timeout_ms));
+        }
+        if round == 1 { for c in others { array_add(*processes, c); } }
+        ends := os.run_processes(processes, jobs);
+        if round == 1 { alone = ends[lists.count..<ends.count]; }
+        rest_of: [..][]s64;
+        for list, k in lists {
+            n := warm_results(processes[k].words[3], list, results);
+            os.remove_file(processes[k].words[3]);      // it has 64 MB
+            // The first command without a result is the one that ended the process.
+            if n == 0 || ends[k].exit_code != WARM_NEXT || ends[k].timed_out { n += 1; }
+            if n < list.count { array_add(*rest_of, list[n..<list.count]); }
+        }
+        lists = rest_of;
+    }
+    remove_tree(folder);
+    return results, alone;
+}
+
+// The commands that joyc warm takes, as the lists of its processes. Neighbours are in different lists: often
+// all of them take long, or end their process.
+warm_lists :: (commands: []os.Command) -> [..][]s64 {
+    kinds: [..]string;
+    members: [..][..]s64;       // the commands of each kind
+    none: [..]s64;
+    for c, i in commands {
+        kind, fits := warm_kind(c);
+        if !fits { continue; }
+        k := 0;
+        while k < kinds.count && !str.equal(kinds[k], kind) { k += 1; }
+        if k == kinds.count {
+            array_add(*kinds, kind);
+            array_add(*members, none);
+        }
+        array_add(*members[k], i);
+    }
+    lists: [..][]s64;
+    for all in members {
+        n := (all.count + WARM_LIST - 1) / WARM_LIST;
+        for first in 0..<n {
+            list: [..]s64;
+            i := first;
+            while i < all.count {
+                array_add(*list, all[i]);
+                i += n;
+            }
+            array_add(*lists, list);
+        }
+    }
+    return lists;
+}
+
+// Adds the line of command c to a list. The bytes of its input go to a file.
+warm_line :: (text: *str.Builder, c: os.Command, input: string) {
+    folder := c.directory;
+    if folder.count == 0 { folder = os.current_directory(); }
+    str.append(text, folder);
+    str.append(text, "|");
+    if c.input.count > 0 {
+        write(input, c.input);
+        str.append(text, input);
+    }
+    for i in 1..<c.words.count {
+        str.append(text, "|");
+        str.append(text, c.words[i]);
+    }
+    str.append(text, "\n");
+}
+
+// Reads the results of the commands of list from the file at p into results. The number of
+// commands that have one.
+warm_results :: (p: string, list: []s64, results: []os.ProcessResult) -> s64 {
+    data := warm_bytes(p);
+    at := 0;
+    for i, n in list {
+        if data.count - at < 24 { return n; }
+        head := cast(*s64) *data[at];       // the exit code, and the bytes of the output and of the errors
+        at += 24;
+        left := data.count - at;
+        if head[1] < 0 || head[1] > left || head[2] < 0 || head[2] > left - head[1] { return n; }
+        errors := at + head[1];
+        end := errors + head[2];
+        if head[0] >= 0 {
+            results[i].exit_code = head[0];
+            results[i].output = data[at..<errors];
+            results[i].errors = data[errors..<end];
+            results[i].started = true;
+        }
+        at = end;
+    }
+    return list.count;
+}
+
+// The bytes of the results in the file at p: its first 8 bytes say how many there are.
+warm_bytes :: (p: string) -> string {
+    file, ok := os.open_file(p);
+    if !ok { return ""; }
+    defer os.close_file(file);
+    size := 0;
+    if os.read_handle(file, []u8{cast(*u8) *size, 8}) != 8 || size < 0 || size > 0x4000000 { return ""; }
+    data := string{alloc(size), size};
+    got := 0;
+    while got < size {
+        n := os.read_handle(file, data[got..<size]);
+        if n <= 0 { return ""; }
+        got += n;
+    }
+    return data;
+}

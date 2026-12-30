@@ -30,8 +30,17 @@ Case :: struct {
     fits: bool;
 }
 
+// What a process was given.
+Asked :: struct {
+    what: string;
+    cases: []Case;
+    stops: bool;        // its one case must stop
+}
+
 fits: [..]Case;
 stops: [..]Case;
+commands: [..]os.Command;
+asked: [..]Asked;       // for each of commands
 failures := 0;
 
 fail :: (what: string, detail: string) {
@@ -60,31 +69,33 @@ main :: () -> s64 {
     checked := kit.path(work, kit.exe_name("checked"));
     plain := kit.path(work, kit.exe_name("plain"));
     off := kit.path(work, kit.exe_name("off"));
-    build(kit.words(joyc, "build", "--verify", "-o", checked, program), root);
-    build(kit.words(joyc, "build", "--verify", "--no-debug", "-o", plain, program), root);
-    build(kit.words(joyc, "build", "--verify", "--no-check", "overflow", "-o", off, program), root);
+    interpreter := kit.words(joyc, "run", "--interpret", program);
+    array_add(*commands, kit.task(kit.words(joyc, "build", "--verify", "-o", checked, program), root));
+    array_add(*commands, kit.task(kit.words(joyc, "build", "--verify", "--no-debug", "-o", plain, program), root));
+    array_add(*commands, kit.task(kit.words(joyc, "build", "--verify", "--no-check", "overflow", "-o", off, program), root));
+    for r in kit.run_many(commands) { if r.exit_code != 0 { fail("build", r.errors); } }
+    commands.count = 0;
 
     all: [..]Case;
     for c in fits { array_add(*all, c); }
     for c in stops { array_add(*all, c); }
-    check_results("a debug build", kit.words(checked), fits);
-    check_results("joyc run --interpret", kit.words(joyc, "run", "--interpret", program), fits);
-    check_results("--no-debug", kit.words(plain), all);
-    check_results("--no-check overflow", kit.words(off), all);
-    check_results("joyc run --interpret --no-check overflow", kit.words(joyc, "run", "--interpret", "--no-check", "overflow", program), all);
-    check_stops("a debug build", kit.words(checked), stops);
     some: [..]Case;
     for c, i in stops { if i % 5 == 0 { array_add(*some, c); } }
-    check_stops("joyc run --interpret", kit.words(joyc, "run", "--interpret", program), some);
+    // Five processes with many cases, then one for each case that stops.
+    add_all("a debug build", kit.words(checked), fits);
+    add_all("joyc run --interpret", interpreter, fits);
+    add_all("--no-debug", kit.words(plain), all);
+    add_all("--no-check overflow", kit.words(off), all);
+    add_all("joyc run --interpret --no-check overflow", kit.words(joyc, "run", "--interpret", "--no-check", "overflow", program), all);
+    for c in stops { add_stop("a debug build", kit.words(checked), c); }
+    for c in some { add_stop("joyc run --interpret", interpreter, c); }
+    for r, i in kit.run_many(commands) {
+        if asked[i].stops { check_stop(asked[i], r); } else { check_results(asked[i], r); }
+    }
 
     print("% results that fit, % that do not, % failures\n", fits.count, stops.count, failures);
     if failures > 0 { return 1; }
     return 0;
-}
-
-build :: (command: []string, directory: string) {
-    r := kit.run(command, directory);
-    if r.exit_code != 0 { fail("build", r.errors); }
 }
 
 // The cases of the type of least, its smallest value, with bits bits.
@@ -157,32 +168,33 @@ make_case :: (name: string, op: string, x: $T, y: T, bits: s64) -> Case {
     return c;
 }
 
-// One process with all cases, which must give each result.
-check_results :: (what: string, command: []string, cases: []Case) {
+// Adds one process with all cases, which must give each result.
+add_all :: (what: string, words: []string, cases: []Case) {
     b: str.Builder;
     for c in cases { str.append(*b, c.line); }
-    r := kit.run(command, "", str.to_string(*b));
-    if r.exit_code != 0 { fail(what, fmt.sprint("exit code %: %", r.exit_code, r.errors)); }
+    array_add(*commands, kit.task(words, "", str.to_string(*b)));
+    array_add(*asked, Asked{what, cases, false});
+}
+
+check_results :: (a: Asked, r: os.ProcessResult) {
+    if r.exit_code != 0 { fail(a.what, fmt.sprint("exit code %: %", r.exit_code, r.errors)); }
     results := kit.lines(kit.unix_lines(r.output));
-    for c, i in cases {
+    for c, i in a.cases {
         if i >= results.count { return; }
-        if !str.equal(results[i], c.result) { fail(what, fmt.sprint("% gave %, not %", c.line, results[i], c.result)); }
+        if !str.equal(results[i], c.result) { fail(a.what, fmt.sprint("% gave %, not %", c.line, results[i], c.result)); }
     }
 }
 
-// One process for each case, which must stop.
-check_stops :: (what: string, command: []string, cases: []Case) {
-    commands: [..]os.Command;
-    for c in cases {
-        one: os.Command;
-        one.words = command;
-        one.input = c.line;
-        one.timeout_ms = 60000;
-        array_add(*commands, one);
-    }
-    for r, i in os.run_processes(commands, kit.cpu_count()) {
-        if r.exit_code != 124 || r.output.count != 0 || str.find(r.errors, ": integer overflow") < 0 {
-            fail(what, fmt.sprint("% did not stop: exit code %, % %", cases[i].line, r.exit_code, r.output, r.errors));
-        }
+// Adds one process for case c, which must stop.
+add_stop :: (what: string, words: []string, c: Case) {
+    one: [..]Case;
+    array_add(*one, c);
+    array_add(*commands, kit.task(words, "", c.line, 60000));
+    array_add(*asked, Asked{what, one, true});
+}
+
+check_stop :: (a: Asked, r: os.ProcessResult) {
+    if r.exit_code != 124 || r.output.count != 0 || str.find(r.errors, ": integer overflow") < 0 {
+        fail(a.what, fmt.sprint("% did not stop: exit code %, % %", a.cases[0].line, r.exit_code, r.output, r.errors));
     }
 }

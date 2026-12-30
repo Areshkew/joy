@@ -165,6 +165,8 @@ ce_used_codes :: () -> st.Set(string) {
     for path in kit.files_under(dir, ".joy") {
         text := ce_read_text(path);
         for line in kit.lines(text) {
+            // Most lines have no such call, and this is faster than the expression.
+            if !str.contains(line, "err") && !str.contains(line, "fail") && !str.contains(line, "begin") { continue; }
             code_line := str.split(line, "//")[0];
             search_at := 0;
             call_end := -1;
@@ -228,7 +230,8 @@ ce_parse_page :: (text: string) -> [..]CeBlock {
     return blocks;
 }
 
-ce_run_example :: (jc: string, folder: string, files: []string, texts: []string) -> s64, string, string {
+// Writes an example to folder, and adds its joyc check to ce_commands.
+ce_add_example :: (jc: string, folder: string, files: []string, texts: []string) {
     if os.exists(folder) { kit.remove_tree(folder); }
     for p, i in files {
         fp := os.join(folder, p);
@@ -245,12 +248,24 @@ ce_run_example :: (jc: string, folder: string, files: []string, texts: []string)
         array_add(*args, p);
     }
     array_add(*args, "main.joy");
-    r := kit.run(args, folder);
-    return r.exit_code, ce_decode_utf8(r.output), ce_decode_utf8(r.errors);
+    array_add(*ce_commands, kit.task(args, folder));
 }
 
-ce_check_page :: (jc: string, work: string, code: string, text: string) -> [..]string {
+// A page, what is wrong with it, and where the results of its two examples are.
+CePage :: struct {
+    code: string;
     problems: [..]string;
+    wrong: CeBlock;
+    first: s64;             // the place in ce_commands, or -1
+}
+
+ce_commands: [..]os.Command;
+
+// Reads the page of code and adds its examples.
+ce_read_page :: (jc: string, work: string, code: string, text: string) -> CePage {
+    page: CePage;
+    page.code = code;
+    page.first = -1;
     blocks := ce_parse_page(text);
     helper_files: [..]string;
     helper_texts: [..]string;
@@ -268,17 +283,17 @@ ce_check_page :: (jc: string, work: string, code: string, text: string) -> [..]s
     }
     if str.starts_with(code, "E1") {
         if !str.starts_with(text, ce_cat3("# ", code, ": ")) || !str.contains(text, "\n```text\n") {
-            array_add(*problems, "needs a title and a block with the message");
+            array_add(*page.problems, "needs a title and a block with the message");
         }
-        return problems;
+        return page;
     }
     if wrong_blocks.count != 1 || fixed_blocks.count != 1 || !wrong_blocks[0].has_line {
-        array_add(*problems, "needs one 'joy wrong line=N' block and one 'joy fixed' block");
-        return problems;
+        array_add(*page.problems, "needs one 'joy wrong line=N' block and one 'joy fixed' block");
+        return page;
     }
     if !str.starts_with(text, ce_cat3("# ", code, ": ")) {
-        array_add(*problems, ce_cat3("the first line must be '# ", code, ": <title>'"));
-        return problems;
+        array_add(*page.problems, ce_cat3("the first line must be '# ", code, ": <title>'"));
+        return page;
     }
     wb := wrong_blocks[0];
     wfiles: [..]string;
@@ -287,8 +302,29 @@ ce_check_page :: (jc: string, work: string, code: string, text: string) -> [..]s
     for t in helper_texts { array_add(*wtexts, t); }
     array_add(*wfiles, wb.path);
     array_add(*wtexts, wb.text);
-    wfolder := os.join(os.join(work, code), "wrong");
-    wexit, wstdout, werr := ce_run_example(jc, wfolder, wfiles, wtexts);
+    fb := fixed_blocks[0];
+    ffiles: [..]string;
+    ftexts: [..]string;
+    for f in helper_files { array_add(*ffiles, f); }
+    for t in helper_texts { array_add(*ftexts, t); }
+    array_add(*ffiles, fb.path);
+    array_add(*ftexts, fb.text);
+    page.wrong = wb;
+    page.first = ce_commands.count;
+    ce_add_example(jc, os.join(os.join(work, code), "wrong"), wfiles, wtexts);
+    ce_add_example(jc, os.join(os.join(work, code), "fixed"), ffiles, ftexts);
+    return page;
+}
+
+// Checks what joyc said about the two examples of page.
+ce_check_page :: (page: CePage, results: []os.ProcessResult) -> [..]string {
+    problems := page.problems;
+    if page.first < 0 { return problems; }
+    code := page.code;
+    wb := page.wrong;
+    wexit := results[page.first].exit_code;
+    wstdout := ce_decode_utf8(results[page.first].output);
+    werr := ce_decode_utf8(results[page.first].errors);
     err_re := kit.regex("^(.*?):(\\d+):(\\d+): error (E\\d{4}): ");
     err_lines := kit.lines(werr);
     any_bad := false;
@@ -328,16 +364,8 @@ ce_check_page :: (jc: string, work: string, code: string, text: string) -> [..]s
             array_add(*problems, fmt.sprint("wrong: expected the first error at % line %\n%", wb.path, wb.line, werr));
         }
     }
-    fb := fixed_blocks[0];
-    ffiles: [..]string;
-    ftexts: [..]string;
-    for f in helper_files { array_add(*ffiles, f); }
-    for t in helper_texts { array_add(*ftexts, t); }
-    array_add(*ffiles, fb.path);
-    array_add(*ftexts, fb.text);
-    ffolder := os.join(os.join(work, code), "fixed");
-    fexit, fstdout, ferr := ce_run_example(jc, ffolder, ffiles, ftexts);
-    fall := ce_cat(fstdout, ferr);
+    fexit := results[page.first + 1].exit_code;
+    fall := ce_decode_utf8(ce_cat(results[page.first + 1].output, results[page.first + 1].errors));
     if fexit != 0 || fall.count > 0 {
         array_add(*problems, fmt.sprint("fixed: expected exit 0 and no output, got exit %\n%", fexit, fall));
     }
@@ -405,14 +433,13 @@ main :: () -> s64 {
             array_add(*failed, ce_cat(p, ": has a page but is not used in src/joyc"));
         }
     }
+    read: [..]CePage;
     for c in ce_sorted_set(codes.items) {
-        if st.has(*pages, c) {
-            page_text := ce_read_text(os.join(pdir, ce_cat(c, ".md")));
-            problems := ce_check_page(jc, work, c, page_text);
-            for pr in problems {
-                array_add(*failed, fmt.sprint("%: %", c, pr));
-            }
-        }
+        if st.has(*pages, c) { array_add(*read, ce_read_page(jc, work, c, ce_read_text(os.join(pdir, ce_cat(c, ".md"))))); }
+    }
+    results := kit.run_many(ce_commands);
+    for page in read {
+        for pr in ce_check_page(page, results) { array_add(*failed, fmt.sprint("%: %", page.code, pr)); }
     }
     for x in failed { print("%\n", x); }
     print("% codes, % pages, % problems\n", codes.items.count, pages.items.count, failed.count);

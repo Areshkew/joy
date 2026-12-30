@@ -9,6 +9,10 @@
 // - with --optimize, all steps;
 // - and with --each, also with each step off by itself.
 //
+// On Windows joyc warm does many builds in one process (kit/warm.joy). The programs run in the
+// memory of joyc (kit.in_memory) there, but with --optimize
+// they are .exe files: for tests/joy0 and tests/joy1 no other suite starts the .exe of each test.
+//
 // The exit code, the standard output and the standard error must be the same.
 // They have no stack traces: a call in place is not in one.
 //
@@ -19,6 +23,7 @@ kit :: #import "../kit";
 os :: #import "std/os";
 str :: #import "std/str";
 fmt :: #import "std/fmt";
+map :: #import "std/map";
 json :: #import "std/json";
 
 #load "../kit/joy2/tests.joy";
@@ -39,7 +44,9 @@ Result :: struct {
     err: string;
 }
 
-main :: () -> s64 {
+main :: () -> s64 { return kit.with_warm(run_tests); }
+
+run_tests :: () -> s64 {
     o := kit.options();
     joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
     jobs := kit.int_option(*o, "--jobs", kit.cpu_count());
@@ -47,6 +54,7 @@ main :: () -> s64 {
     system := kit.target_option(*o);
     parts := kit.rest(*o);
     work := kit.path(kit.root(), "tests", "work", fmt.sprint("steps%", kit.target_suffix(system)));
+    kit.cache_start();
     programs := find_programs(work, system, parts);
     if programs.count == 0 {
         print("run_steps: no program\n");
@@ -59,6 +67,8 @@ main :: () -> s64 {
         for k in 0..<STEPS { array_add(*ways, kit.words("--optimize", "--verify", "--no-opt", step_name(k))); }
     }
     failed := 0;
+    bad: [..]bool;          // of each program
+    for p in programs { array_add(*bad, false); }
     want: []Result;
     for way, i in ways {
         got := results(joyc, programs, way, system, jobs);
@@ -67,6 +77,8 @@ main :: () -> s64 {
             for p, k in programs {
                 if !str.starts_with(got[k].err, "build: ") { continue; }
                 failed += 1;
+                kit.warm_failed(p.path);
+                bad[k] = true;
                 print("FAIL % does not build: %\n", p.name, shown(got[k].err));
             }
             continue;
@@ -79,10 +91,14 @@ main :: () -> s64 {
             if kit.cut_off(system, want[k].code, want[k].out, got[k].out) { want[k] = results(joyc, programs[k..<k + 1], ways[0], system, 1)[0]; }
             if got[k].code == want[k].code && str.equal(got[k].out, want[k].out) && str.equal(got[k].err, want[k].err) { continue; }
             failed += 1;
+            kit.warm_failed(p.path);
+            bad[k] = true;
             print("FAIL % with %:\n  exit % % %\n  not  % % %\n", p.name, kit.join(way, " "),
                 got[k].code, shown(got[k].out), shown(got[k].err), want[k].code, shown(want[k].out), shown(want[k].err));
         }
     }
+    for p, k in programs { kit.end_case(!bad[k], p.folder); }
+    kit.save_cache();
     print("run_steps: % programs in % ways, % failed\n", programs.count, ways.count, failed);
     if failed > 0 { return 1; }
     return 0;
@@ -114,10 +130,12 @@ find_programs :: (work: string, system: kit.System, parts: []string) -> [..]Prog
     for file in j2_find_tests(folders) {
         head := j2_header(file);
         if str.equal(head.kind, "error") || head.build_only || !j2_for_target(head, kit.target_name(system)) { continue; }
+        if !kit.mine(file) || !kit.warm_wanted(file) { continue; }
         t := j2_load(file, kit.path(work, j2_work_name(file)), ".exe");
         add(*list, Program{file, t.name, t.work, t.stdin_s}, parts);
     }
     for file in kit.files_under(kit.path(kit.root(), "tests", "bench", "run"), ".joy") {
+        if !kit.mine(file) || !kit.warm_wanted(file) { continue; }
         name := fmt.sprint("bench/%", os.base_name(file));
         add(*list, Program{file, name, kit.path(work, "bench", os.base_name(file)), ""}, parts);
     }
@@ -130,6 +148,11 @@ add :: (list: *[..]Program, p: Program, parts: []string) {
     if chosen { array_add(list, p); }
 }
 
+// Do programs built with the options way run in the memory of joyc?
+in_memory :: (way: []string, system: kit.System) -> bool {
+    return kit.in_memory(system) && !str.equal(way[0], "--optimize");
+}
+
 // Builds each program with the options way and runs it.
 results :: (joyc: string, programs: []Program, way: []string, system: kit.System, jobs: s64) -> []Result {
     builds: [..]os.Command;
@@ -139,6 +162,12 @@ results :: (joyc: string, programs: []Program, way: []string, system: kit.System
         w := kit.words(joyc, "build", "--no-trace", "--target", kit.target_name(system), "-o", kit.path(p.folder, "t.exe"));
         for option in way { array_add(*w, option); }
         array_add(*w, p.path);
+        if in_memory(way, system) {
+            options := kit.words("--no-trace");
+            for option in way { array_add(*options, option); }
+            w = kit.run_built(joyc, p.path, options);
+            c.input = p.input;
+        }
         c.words = w;
         c.directory = p.folder;
         c.timeout_ms = 60000;
@@ -146,9 +175,15 @@ results :: (joyc: string, programs: []Program, way: []string, system: kit.System
     }
     list: [..]Result;
     runs: [..]os.Command;
-    for r, i in os.run_processes(builds, jobs) {
+    which: [..]s64;         // the program of each
+    memory := in_memory(way, system);
+    built := kit.run_warm(builds, jobs);
+    kit.list_builds(builds, built);
+    for r, i in built {
         array_add(*list, Result{r.exit_code, "", ""});
-        if r.exit_code != 0 { list[i].err = fmt.sprint("build: %", r.errors); }
+        if memory { list[i] = Result{r.exit_code, r.output, r.errors}; }
+        if r.exit_code != 0 && (!memory || kit.not_built(r)) { list[i].err = fmt.sprint("build: %", r.errors); }
+        if memory { continue; }
         c: os.Command;
         c.words = kit.program(kit.path(programs[i].folder, "t.exe"), system);
         if r.exit_code != 0 { c.words = kit.words(joyc, "help"); }
@@ -156,9 +191,11 @@ results :: (joyc: string, programs: []Program, way: []string, system: kit.System
         c.directory = programs[i].folder;
         c.timeout_ms = 60000;
         array_add(*runs, c);
+        array_add(*which, i);
     }
-    for r, i in os.run_processes(runs, jobs) {
-        if list[i].code == 0 { list[i] = Result{r.exit_code, r.output, r.errors}; }
+    if kit.only_built(system) { return list; }
+    for r, k in kit.run_many(runs, jobs) {
+        if list[which[k]].code == 0 { list[which[k]] = Result{r.exit_code, r.output, r.errors}; }
     }
     return list;
 }

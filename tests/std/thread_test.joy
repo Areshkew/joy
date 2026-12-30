@@ -244,8 +244,12 @@ pass_blocks :: (j: *Job) {
     }
 }
 
-test_shared_blocks :: () @test {
-    for round in 0..<4 {
+test_shared_blocks :: () @test { shared_blocks(0, 5); }
+
+// The rounds first..<end of test_shared_blocks: 0 to 3 with threads, and 4 with a parallel loop.
+shared_blocks :: (first: s64, end: s64) {
+    for round in first..<end {
+        if round == 4 { break; }
         jobs: [THREADS]Job;
         for *j, k in jobs { j.* = Job{cast(u64) (round * 100 + k) * 100000, 6000, 0, 0, false}; }
         run_jobs(jobs[0..<THREADS - 1], pass_blocks);
@@ -253,10 +257,12 @@ test_shared_blocks :: () @test {
         for j in jobs { assert(j.temp_ok, "a block that another thread has too"); }
     }
     // The threads of a parallel loop have the context of the loop, but not its free blocks.
-    jobs: [THREADS]Job;
-    for *j, k in jobs { j.* = Job{cast(u64) k * 100000, 6000, 0, 0, false}; }
-    #parallel for k in 0..<THREADS { pass_blocks(*jobs[k]); }
-    for j in jobs { assert(j.temp_ok, "a block that another thread of a loop has too"); }
+    if end == 5 {
+        jobs: [THREADS]Job;
+        for *j, k in jobs { j.* = Job{cast(u64) k * 100000, 6000, 0, 0, false}; }
+        #parallel for k in 0..<THREADS { pass_blocks(*jobs[k]); }
+        for j in jobs { assert(j.temp_ok, "a block that another thread of a loop has too"); }
+    }
     for *s in slots {
         free(cast(*u8) s.*);
         s.* = 0;
@@ -312,17 +318,34 @@ test_large_blocks :: () @test {
         free(q);
     }
 
-    // The bytes of the addresses that the program has in use.
+    // The bytes of the addresses that the program has in use. Each line of the file starts with
+    // two addresses, as in "7f0000000000-7f0000021000 rw-p". In qemu the file has only those of
+    // the program; /proc/self/statm has those of qemu too, which takes 64 MB for some threads.
     address_bytes :: () -> s64 {
-        text, ok := os.read_file("/proc/self/statm");
-        assert(ok, "no /proc/self/statm");
+        text, ok := os.read_file("/proc/self/maps");
+        assert(ok, "no /proc/self/maps");
         defer free(text.data);
-        pages := 0;
+        bytes := 0;
+        address: u64 = 0;       // the kernel has a page at ffffffffff600000
+        first: u64 = 0;
+        in_addresses := true;
         for c in text {
-            if c == #char " " { break; }
-            pages = pages * 10 + cast(s64) (c - #char "0");
+            if c == #char "\n" {
+                in_addresses = true;
+                address = 0;
+            } else if in_addresses && c == #char "-" {
+                first = address;
+                address = 0;
+            } else if in_addresses && c == #char " " {
+                bytes += cast(s64) (address - first);
+                in_addresses = false;
+            } else if in_addresses {
+                digit := cast(u64) (c - #char "0");
+                if c >= #char "a" { digit = cast(u64) (c - #char "a") + 10; }
+                address = address * 16 + digit;
+            }
         }
-        return pages * 4096;
+        return bytes;
     }
 
     // A thread that ended keeps nothing. Not for --guard, which never gives an address again.
@@ -644,11 +667,21 @@ test_parallel :: () @test {
     for j in jobs { assert(j.count == 0, "#parallel for on several threads"); }
 }
 
+// With words the program does a piece of the work, for PIECES of run_std.joy: "blocks 0 2" is
+// rounds 0 and 1 of test_shared_blocks, and "others" is all but test_shared_blocks.
 main :: () -> s64 {
+    words := os.args();
+    if words.count == 4 && str.equal(words[1], "blocks") {
+        first, ok1 := str.to_int(words[2]);
+        end, ok2 := str.to_int(words[3]);
+        assert(ok1 && ok2, "the numbers of rounds");
+        shared_blocks(first, end);
+        return 0;
+    }
     test_index();
     test_context();
     test_memory();
-    test_shared_blocks();
+    if words.count == 1 { test_shared_blocks(); }
     test_large_blocks();
     #if TARGET_OS == .LINUX { test_large_end(); }
     test_deep();

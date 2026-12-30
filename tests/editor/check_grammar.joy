@@ -14,8 +14,8 @@
 //   K if, while, ...  T struct, enum ... U using, with_context
 //   O cast, size_of.. L true false null  t built-in type   . anything else
 //
-// A file that joyc check stops on with a lexer error (E01xx) is left out:
-// its tokens are not defined. Exits with 1 when a byte differs.
+// A file with a lexer error (E01xx) is left out: its tokens are not defined.
+// Exits with 1 when a byte differs.
 //
 // Usage: joyc run tests/editor/check_grammar.joy [-- --joyc build/joyc/joyc.exe] [--show 20]
 //            [--grammar editors/vscode/syntaxes/joy.tmLanguage.json]
@@ -34,6 +34,7 @@ main :: () -> s64 {
     show := kit.int_option(*o, "--show", 20);
     grammar := kit.option(*o, "--grammar", kit.path(ROOT, "editors", "vscode", "syntaxes", "joy.tmLanguage.json"));
     kit.rest(*o);
+    kit.cache_start();
 
     files := source_files();
     good, skipped := without_lex_errors(joyc, files);
@@ -67,6 +68,7 @@ main :: () -> s64 {
             }
         }
     }
+    kit.save_commands(differ == 0);
     print("check_grammar: % files (% left out with lexer errors), % lines; bytes: % comment, % string, % escape, % #string text, % number, % keyword, % directive, % note, % type; % lines differ\n",
         good.count, skipped, lines, counts[#char "c"], counts[#char "s"], counts[#char "e"], counts[#char "h"], counts[#char "n"],
         counts[#char "K"] + counts[#char "T"] + counts[#char "U"] + counts[#char "O"] + counts[#char "L"],
@@ -113,30 +115,38 @@ source_files :: () -> [..]string {
     return out;
 }
 
-// The files that joyc check does not stop on with a lexer error (E01xx),
-// and the number of the others. The files of tests/editor/typing/ stay
+// How many files one joyc fmt reads.
+GROUP :: 16;
+
+// The files in which joyc fmt --check, which only reads them, finds no lexer error
+// (E01xx), and the number of the others. The files of tests/editor/typing/ stay
 // in: they are code while it is typed (a string, comment or #string not
 // closed yet, a bad escape), whose colors the reference lexer defines.
 without_lex_errors :: (joyc: string, files: []string) -> [..]string, s64 {
-    commands: [..]os.Command;
-    for f in files {
-        c: os.Command;
-        c.words = kit.words(joyc, "check", f);
-        c.timeout_ms = 60000;
-        array_add(*commands, c);
+    groups: [..]os.Command;
+    for i in 0..<(files.count + GROUP - 1) / GROUP {
+        words := kit.words(joyc, "fmt", "--check");
+        for f in files[i * GROUP..<smaller((i + 1) * GROUP, files.count)] { array_add(*words, f); }
+        array_add(*groups, kit.task(words, ROOT, "", 60000));
     }
-    results := os.run_processes(commands, kit.cpu_count());
-    good: [..]string;
-    skipped := 0;
-    for r, i in results {
-        typing := str.contains(files[i], kit.path("tests", "editor", "typing"));
-        if !typing && (str.contains(r.output, ": error E01") || str.contains(r.errors, ": error E01")) {
-            skipped += 1;
-        } else {
-            array_add(*good, files[i]);
+    // A group with an error is read again file by file: joyc stops after 100 errors.
+    alone: [..]os.Command;
+    numbers: [..]s64;
+    for r, g in os.run_processes(groups, kit.cpu_count()) {
+        if (r.exit_code == 0 || r.exit_code == 1) && r.errors.count == 0 { continue; }
+        for i in g * GROUP..<smaller((g + 1) * GROUP, files.count) {
+            array_add(*alone, kit.task(kit.words(joyc, "fmt", "--check", files[i]), ROOT, "", 60000));
+            array_add(*numbers, i);
         }
     }
-    return good, skipped;
+    bad: [..]bool;
+    for f in files { array_add(*bad, false); }
+    for r, k in os.run_processes(alone, kit.cpu_count()) { bad[numbers[k]] = str.contains(r.errors, ": error E01"); }
+    good: [..]string;
+    for f, i in files {
+        if !bad[i] || str.contains(f, kit.path("tests", "editor", "typing")) { array_add(*good, f); }
+    }
+    return good, files.count - good.count;
 }
 
 // Runs scopes.mjs on the files: installs the npm packages into

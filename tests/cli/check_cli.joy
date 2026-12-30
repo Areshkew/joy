@@ -158,6 +158,12 @@ make_cases :: () -> [..]Case {
     add_case(*cases, "run no-check", kit.words("run", "--no-check", "overflow", "--no-check", "bounds", "wrap.joy"), 4, .EXACT, "", .EXACT, "", 0);
     add_case(*cases, "run no-check bad group", kit.words("run", "--no-check", "speed", "wrap.joy"), 2, .EXACT, "",
              .EXACT, "joyc: error: --no-check takes bounds, casts, memory, escapes or overflow\n", 0);
+    add_case(*cases, "run guard no-debug", kit.words("run", "--guard", "--no-debug", "wrap.joy"), 2, .EXACT, "",
+             .EXACT, "joyc run: error: --guard needs a debug build; it cannot go with --no-debug\n", 0);
+    add_case(*cases, "run cpu bad name", kit.words("run", "--cpu", "avx2", "wrap.joy"), 2, .EXACT, "",
+             .EXACT, "joyc run: error: --cpu takes x86-64 or x86-64-v3\n", 0);
+    add_case(*cases, "run as-built interpret", kit.words("run", "--as-built", "--interpret", "wrap.joy"), 2, .EXACT, "",
+             .EXACT, "joyc run: error: --interpret cannot go with --as-built or an option of joyc build\n", 0);
     add_case(*cases, "run compile error", kit.words("run", "error.joy"), 1, .EXACT, "",
              .PATTERN, "\\Aerror\\.joy:3:10: error E0401: ", 0);
     add_case(*cases, "run missing file", kit.words("run", "missing.joy"), 2, .EXACT, "",
@@ -173,9 +179,20 @@ add_run_cases :: (cases: *[..]Case) {
     if TARGET_ARCH == .X64 {
         crash := kit.target_code(0xC0000005, kit.host());
         overflow := kit.target_code(0xC00000FD, kit.host());
+        // On Windows --as-built gives the stack of an .exe, 1 MB.
+        as_built := overflow;
+        deep_out := "deep\n";
+        deep_err := "\\Astack overflow \\(.*\\)\n  run_limits\\.joy:[0-9]+: deep\n";
+        if !kit.on_windows() {
+            as_built = 0;
+            deep_out = "deep\n150000\n";
+            deep_err = "\\A\\Z";
+        }
         add_case(cases, "run deep", kit.words("run", "run_limits.joy", "--", "deep"), 0, .EXACT, "deep\n150000\n", .EXACT, "", 0);
         add_case(cases, "run too deep", kit.words("run", "run_limits.joy", "--", "over"), overflow, .EXACT, "over\n",
                  .PATTERN, "\\Astack overflow \\(.*\\)\n  run_limits\\.joy:[0-9]+: deep\n", 0);
+        add_case(cases, "run as-built too deep", kit.words("run", "--as-built", "run_limits.joy", "--", "deep"), as_built, .EXACT, deep_out,
+                 .PATTERN, deep_err, 0);
         add_case(cases, "run constant", kit.words("run", "run_limits.joy", "--", "constant"), crash, .EXACT, "constant\n",
                  .PATTERN, "\\Aaccess violation \\(.*\\)\n  run_limits\\.joy:23: main\n\\Z", 0);
         add_case(cases, "bind too deep", kit.words("bind", "deep.h"), overflow, .EXACT, "", .PATTERN, "\\Astack overflow ", 0);
@@ -216,7 +233,41 @@ same :: (kind: Kind, want: string, got: string) -> bool {
     return kit.search(re, got).ok;
 }
 
-run_case :: (joyc: string, work: string, c: Case) -> bool, [..]string {
+// When a case runs: those of one step run at the same time. joyc check has a step of its
+// own, in which no file may appear. A case that writes the file of another one, or runs
+// the program of another one, is in a later step.
+LAST_STEP :: 3;
+step_of :: (c: Case) -> s64 {
+    if c.args.count > 0 && str.equal(c.args[0], "check") { return 0; }
+    if c.special > 0 || str.equal(c.name, "interpret args") || str.equal(c.name, "build target macos") { return 2; }
+    if str.equal(c.name, "run args with spaces") { return 3; }
+    return 1;
+}
+
+// Runs the cases, and gives their results in the order of the cases, and the files that
+// joyc check wrote.
+run_cases :: (joyc: string, work: string, cases: []Case) -> [..]os.ProcessResult, [..]string {
+    wrote: [..]string;
+    before := fmt.sprint("\n%\n", kit.join(kit.names(work), "\n"));
+    results: [..]os.ProcessResult;
+    none: os.ProcessResult;
+    for c in cases { array_add(*results, none); }
+    for step in 0..LAST_STEP {
+        commands: [..]os.Command;
+        places: [..]s64;
+        for c, i in cases {
+            if step_of(c) != step { continue; }
+            array_add(*commands, kit.task(command_of(joyc, work, c), work, "", 120000));
+            array_add(*places, i);
+        }
+        for r, k in kit.run_many(commands) { results[places[k]] = r; }
+        if step > 0 { continue; }
+        for name in kit.names(work) { if !str.contains(before, fmt.sprint("\n%\n", name)) { array_add(*wrote, name); } }
+    }
+    return results, wrote;
+}
+
+command_of :: (joyc: string, work: string, c: Case) -> [..]string {
     cmd: [..]string;
     if c.special == 1 {
         array_add(*cmd, os.join(work, kit.exe_name("pass_fail.test")));
@@ -227,8 +278,11 @@ run_case :: (joyc: string, work: string, c: Case) -> bool, [..]string {
         array_add(*cmd, joyc);
         for w in c.args { array_add(*cmd, w); }
     }
-    before := kit.join(kit.names(work), "\n");
-    p := kit.run(cmd, work, "", 120000);
+    return cmd;
+}
+
+// What is wrong with p, the result of case c.
+check_case :: (work: string, c: Case, p: os.ProcessResult) -> [..]string {
     got_out := decode_text(p.output);
     got_err := decode_text(p.errors);
     bad: [..]string;
@@ -241,9 +295,6 @@ run_case :: (joyc: string, work: string, c: Case) -> bool, [..]string {
     if !same(c.err_kind, c.err_text, got_err) {
         array_add(*bad, fmt.sprint("standard error:\n%", got_err));
     }
-    if c.args.count > 0 && str.equal(c.args[0], "check") && !str.equal(before, kit.join(kit.names(work), "\n")) {
-        array_add(*bad, "joyc check wrote a file");
-    }
     if str.equal(c.name, "run args") && (!os.exists(os.join(work, "args.txt")) || os.exists(os.join(work, kit.exe_name("args")))) {
         array_add(*bad, "joyc run did not write args.txt, or wrote args.exe");
     }
@@ -253,7 +304,7 @@ run_case :: (joyc: string, work: string, c: Case) -> bool, [..]string {
             array_add(*bad, "an error without file, line, column and code");
         }
     }
-    return bad.count == 0, bad;
+    return bad;
 }
 
 // A program for x86-64-v3 (39.12) runs, and its start code ends one with a changed list
@@ -391,9 +442,14 @@ main :: () -> s64 {
     for i in 0..<100000 { str.append(*deep, "("); }
     kit.write(os.join(work, "deep.h"), str.to_string(*deep));
     cases := make_cases();
+    results, wrote := run_cases(joyc, work, cases);
     failed := 0;
-    for c in cases {
-        _, bad := run_case(joyc, work, c);
+    if wrote.count > 0 {
+        failed += 1;
+        print("FAIL joyc check wrote files: %\n", kit.join(wrote, ", "));
+    }
+    for c, i in cases {
+        bad := check_case(work, c, results[i]);
         if bad.count == 0 {
             print("ok   %\n", c.name);
         } else {

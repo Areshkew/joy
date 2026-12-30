@@ -149,7 +149,7 @@ CkDecl :: struct {
     kind: Dk;
     state: u8;          // 0 not started, 1 in progress, 2 done, 3 failed
     neg: bool;          // CONST: the value
-    body: u8;           // PROC: 0 body not checked yet, 1 checked, 2 failed
+    body: u8;           // PROC: 0 body not checked yet, 1 checked, 2 failed; or LIB_WAITS, LIB_NEEDED
     node: u32;
     name: u32;
     module: u32;
@@ -1972,6 +1972,7 @@ ck_add_top_decl :: (n: u32) {
     name := ck_nm(n);
     d := ck_new_decl(kind, name, n, w.ck_module);
     node_ref[n] = d;
+    if kind == .PROC { lib_add_wait(d); }
     if kind == .MODULE { ck_decls[d].target = nodes[n].c - 1; }
     if kind == .GLOBAL && ck_flag(n, F_FOREIGN) { ck_new_decl(.FOREIGN, name, n, w.ck_module); }
     w.ck_cur = d;
@@ -2019,7 +2020,38 @@ ck_scope_grow :: () {
 // Checks the whole program: the tables, the top-level declarations of
 // every module, #if and #insert, the bodies, #run and the instances.
 check_program :: () {
-    w := cast(*Work) context.user_data;
+    ck_start();
+    ck_check_modules();
+}
+
+ck_first_module: s64 = 1;   // the modules from 1 up to this one are checked already (warm)
+
+// The module after m that is not checked yet.
+ck_next_module :: (m: s64) -> s64 {
+    if m == 0 { return ck_first_module; }
+    return m + 1;
+}
+
+// Calls body for each module that is not checked yet.
+ck_each_module :: (body: (u32)) {
+    m := 0;
+    while m < module_count {
+        body(cast(u32) m);
+        m = ck_next_module(m);
+    }
+}
+
+// Calls body for each top-level declaration of these modules.
+ck_each_new_decl :: (body: (u32)) {
+    m := 0;
+    while m < module_count {
+        ck_each_decl(m, body);
+        m = ck_next_module(m);
+    }
+}
+
+// Makes the tables of the checker.
+ck_start :: () {
     types_init();
     arena_init(*ck_node_type_arena);
     arena_init(*ck_node_ref_arena);
@@ -2047,22 +2079,29 @@ check_program :: () {
     ck_scope_keys = cast(*u64) arena_alloc(*misc, size * 8);
     ck_scope_vals = cast(*u32) arena_alloc(*misc, size * 4);
     ck_scope_used = 0;
+}
 
-    for m in 0..<module_count {
+// Checks the modules that are not checked yet.
+ck_check_modules :: () {
+    w := cast(*Work) context.user_data;
+    m := 0;
+    while m < module_count {
         w.ck_module = cast(u32) m;
         ck_each_decl(m, ck_add_top_decl);
+        m = ck_next_module(m);
     }
     ck_find_runtime();
     // #if and #insert at top level, in source order (check_dir.joy).
     ck_dirs_ready = true;
-    for m in 0..<module_count { ck_decide_module(cast(u32) m); }
-    for m in 0..<module_count { ck_each_decl(m, ck_check_declaration); }
+    ck_each_module(ck_decide_module);
+    ck_each_new_decl(ck_check_declaration);
     ck_check_bodies();
+    if !lib_no_code && !bld_mode { lib_need_start(); }
     ck_check_exports();
     ck_check_instances();
     // Top-level #run statements, in source order (ct.joy).
     if error_count == 0 && !query_on {
-        for m in 0..<module_count { ck_each_decl(m, ck_run_top); }
+        ck_each_new_decl(ck_run_top);
     }
     // Instances that only compile-time code made (check_poly.joy).
     ck_check_instances();
@@ -2093,7 +2132,7 @@ ck_check_bodies :: () {
     files := ck_check_ahead();
     while files != src_count {
         files = src_count;
-        for m in 0..<module_count { ck_each_decl(m, ck_check_body); }
+        ck_each_new_decl(ck_check_body);
     }
 }
 
@@ -2134,7 +2173,7 @@ ck_nexports: s64;
 ck_check_exports :: () {
     ck_exports = cast(*u32) arena_alloc(*misc, (ck_decl_count + 1) * 4);
     ck_nexports = 0;
-    for m in 0..<module_count { ck_each_decl(m, ck_check_export); }
+    ck_each_new_decl(ck_check_export);
 }
 
 // Adds declaration node n to ck_exports if it is an #export procedure.
@@ -2201,7 +2240,7 @@ ck_check_declaration :: (n: u32) {
     } else if k == .GLOBAL {
         // A global may have been checked already, when used as a type.
         if ck_decls[d].state == 0 { ck_check_global(d); }
-    } else if k == .PROC || k == .FOREIGN {
+    } else if (k == .PROC && ck_decls[d].body != LIB_WAITS) || k == .FOREIGN {
         ck_signature(d);
     } else if k == .MODULE {
         ck_check_settings(n);
@@ -2215,9 +2254,9 @@ ck_check_main :: () {
     w.ck_silent = false;
     d := ck_lookup_in(0, ck_name_main);
     // build.joy needs no main (bld.joy), and a .dll or .obj none either.
-    if d == 0 && (bld_mode || out_kind != OUT_EXE) { return; }
+    if d == 0 && (warm_prelude || bld_mode || out_kind != OUT_EXE) { return; }
     if d == 0 {
-        err_begin_offset(0, 0, 414);
+        err_begin_offset(src_main, 0, 414);
         err_text("the program has no 'main :: () -> s64'");
         err_finish();
         return;
@@ -2305,6 +2344,7 @@ ck_foreign_library :: (n: u32) -> bool {
 // Parameter types, return types and the library of a foreign procedure,
 // worked out once. False if they failed.
 ck_signature :: (d: u32) -> bool {
+    lib_need(d);
     if ck_decls[d].state == 2 { return true; }
     if ck_decls[d].state == 3 {
         ck_failed();

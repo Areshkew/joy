@@ -15,23 +15,32 @@ thread :: #import "std/thread";
 fmt :: #import "std/fmt";
 
 // The systems that runners run on, and that joyc builds their programs for.
-System :: enum { WINDOWS; LINUX; MACOS; WASI; }
+System :: enum { WINDOWS; LINUX; MACOS; WASI; NONE; }
 
-// The system the runner runs on: joyc run builds it for its host.
+// The system the runner runs on: joyc run builds it for its host. With --cross
+// (lists.joy) it is none, so all programs are those of another system.
 host :: () -> System {
+    if cross { return .NONE; }
     if TARGET_OS == .LINUX { return .LINUX; }
     if TARGET_OS == .MACOS { return .MACOS; }
     return .WINDOWS;
 }
 
 // Says whether the host system is Windows.
-on_windows :: () -> bool { return host() == .WINDOWS; }
+on_windows :: () -> bool { return TARGET_OS == .WINDOWS; }
 // Says whether the host system is Linux.
-on_linux :: () -> bool { return host() == .LINUX; }
+on_linux :: () -> bool { return TARGET_OS == .LINUX; }
 
 // The file name of the program name on the host: with ".exe" on Windows.
 exe_name :: (name: string) -> string {
     if !on_windows() { return name; }
+    return fmt.sprint("%.exe", name);
+}
+
+// The file name of the program name of a system. The signature of a program for
+// macOS has it, so it does not depend on the host.
+program_name :: (name: string, system: System) -> string {
+    if system != .WINDOWS { return name; }
     return fmt.sprint("%.exe", name);
 }
 
@@ -46,11 +55,15 @@ python :: () -> string {
 // The project's folder: the first folder, from the runner's own up, that
 // holds src/joyc and tests. A runner started from elsewhere still finds it.
 root :: () -> string {
+    if root_found.count > 0 { return root_found; }
     start := os.args()[0];
     if !is_absolute(start) { start = os.join(os.current_directory(), start); }
     dir := os.dir_name(start);
     while dir.count > 0 {
-        if os.is_directory(path(dir, "src", "joyc")) && os.is_directory(os.join(dir, "tests")) { return dir; }
+        if os.is_directory(path(dir, "src", "joyc")) && os.is_directory(os.join(dir, "tests")) {
+            root_found = dir;
+            return dir;
+        }
         up := os.dir_name(dir);
         if up.count == dir.count { break; }
         dir = up;
@@ -59,6 +72,8 @@ root :: () -> string {
     os.exit(2);
     return "";
 }
+
+root_found: string;         // what root gave
 
 // The path of root's parts joined: path(root(), "tests", "work").
 path :: (parts: ..string) -> string {
@@ -109,6 +124,9 @@ options :: () -> Options {
     o: Options;
     all := os.args();
     for i in 1..<all.count { array_add(*o.words, all[i]); }
+    take_list_options(*o);
+    warm_seed = int_option(*o, "--warm-seed", -1);
+    take_cache_options(*o);
     return o;
 }
 
@@ -276,6 +294,7 @@ files_under :: (p: string, suffix: string = "") -> [..]string {
 collect :: (p: string, suffix: string, out: *[..]string) {
     for n in list_folder(p) {
         q := os.join(p, n);
+        if str.equal(n, "work") && is_work(os.join(q, "x")) && !is_work(q) { continue; }     // other suites change it
         if os.is_directory(q) {
             collect(q, suffix, out);
         } else if str.ends_with(n, suffix) {
@@ -460,11 +479,17 @@ words :: (w: ..string) -> [..]string {
     return out;
 }
 
-// Runs a program (os.run_process); a program that cannot start, or that
+// Runs a program (run_many); a program that cannot start, or that
 // does not end in time, gives exit code -1 and a message in errors.
 run :: (w: []string, directory: string = "", input: string = "", timeout_ms: s64 = 600000) -> os.ProcessResult {
-    r, started := os.run_process(w, input, timeout_ms, directory);
-    if !started {
+    one: [1]os.Command;
+    one[0] = task(w, directory, input, timeout_ms);
+    return run_many(one, 1)[0];
+}
+
+// Gives r, the result of the command w, exit code -1 and a message when it did not start or end.
+say_ending :: (r: *os.ProcessResult, w: []string, timeout_ms: s64) {
+    if !r.started {
         r.exit_code = -1;
         r.errors = fmt.sprint("cannot start %", w[0]);
     }
@@ -472,14 +497,40 @@ run :: (w: []string, directory: string = "", input: string = "", timeout_ms: s64
         r.exit_code = -1;
         r.errors = fmt.sprint("% did not end after % s\n%", w[0], timeout_ms / 1000, r.errors);
     }
-    return r;
+}
+
+// A command for run_many, with the words and options of run.
+task :: (w: []string, directory: string = "", input: string = "", timeout_ms: s64 = 600000) -> os.Command {
+    c: os.Command;
+    c.words = w;
+    c.directory = directory;
+    c.input = input;
+    c.timeout_ms = timeout_ms;
+    return c;
+}
+
+// Runs commands at the same time, jobs at a time (0: as many as there are processors), and
+// gives their results as run gives them. On Windows those that wsl() made run through an
+// agent in WSL, which is much faster (wsl_windows.joy). With warm those that fit run by joyc warm (warm.joy).
+run_many :: (commands: []os.Command, jobs: s64 = 0, warm: bool = false) -> []os.ProcessResult {
+    results: []os.ProcessResult;
+    if warm || caching { results = run_warm(commands, jobs); } else { results = run_commands(commands, jobs); }
+    for *r, i in results { say_ending(r, commands[i].words, commands[i].timeout_ms); }
+    list_builds(commands, results);
+    return results;
+}
+
+#if TARGET_OS != .WINDOWS {
+    run_commands :: (commands: []os.Command, jobs: s64) -> []os.ProcessResult { return os.run_processes(commands, jobs); }
 }
 
 // Is output only the start of want, though the program ended as it should (code 0) in WSL? WSL gave the
 // output of a program without its end twice in some 100,000 runs, and the reason is not
-// known. The program then has to run once more. On Linux itself this is a fault.
+// known. The program then has to run once more. On Linux itself this is a fault. The agent
+// (wsl_windows.joy) finds a cut output itself: this is for a program with its own wsl.exe.
 cut_off :: (system: System, code: s64, output: string, want: string) -> bool {
     if !on_windows() || system == .WINDOWS || code != 0 || output.count >= want.count || !str.starts_with(want, output) { return false; }
+    cut = true;
     print("note: WSL gave % of % bytes of an output; the program runs once more\n", output.count, want.count);
     return true;
 }
@@ -493,6 +544,34 @@ leak_report :: (errors: string) -> string {
         if errors[i] == 10 && str.starts_with(errors[i + 1..<errors.count], "leak: ") { return errors[i + 1..<errors.count]; }
     }
     return "";
+}
+
+// --- Programs in memory ---
+//
+// Windows takes long to start a new .exe: the virus scanner reads it first, nearly one at a
+// time. So a test that needs a program only once runs it in the memory of joyc, which makes
+// the same code as joyc build (docs/language/spec.md, 33.9). run_joy2 and others start real
+// .exe files, which test the linker too.
+
+// Whether the programs of a runner for system run in memory.
+in_memory :: (system: System) -> bool { return on_windows() && system == .WINDOWS; }
+
+// The words that run source as the .exe of joyc build with the options wanted.
+run_built :: (joyc: string, source: string, wanted: []string) -> [..]string {
+    w := words(joyc, "run", "--as-built");
+    for x in wanted { array_add(*w, x); }
+    array_add(*w, source);
+    return w;
+}
+
+// Is r the result of a joyc run that did not get to the program? It had a compile error or
+// another message of joyc, or joyc itself crashed.
+not_built :: (r: os.ProcessResult) -> bool {
+    if r.exit_code == 0 { return false; }
+    for text in words(": error E", ": error: cannot read", "joyc: ", "joyc run: ", "src\\joyc\\", "src/joyc/") {
+        if str.contains(r.errors, text) { return true; }
+    }
+    return false;
 }
 
 // --- Programs for Linux and macOS ---
@@ -553,13 +632,16 @@ target_option :: (o: *Options) -> System {
 }
 
 // "" for a target of Windows, else "-linux", "-arm64", "-macos" or "-wasm", for the
-// name of the folder with the work files.
+// name of the folder with the work files. Each part of a suite (--part) has a folder of
+// its own, as parts run at the same time.
 target_suffix :: (system: System) -> string {
-    if system == .LINUX && linux_arm { return "-arm64"; }
-    if system == .LINUX { return "-linux"; }
-    if system == .MACOS { return "-macos"; }
-    if system == .WASI { return "-wasm"; }
-    return "";
+    part := "";
+    if part_count > 1 { part = fmt.sprint("-part%", part_number + 1); }
+    if system == .LINUX && linux_arm { return fmt.sprint("-arm64%", part); }
+    if system == .LINUX { return fmt.sprint("-linux%", part); }
+    if system == .MACOS { return fmt.sprint("-macos%", part); }
+    if system == .WASI { return fmt.sprint("-wasm%", part); }
+    return part;
 }
 
 // "F:\a\b" as WSL names it: "/mnt/f/a/b".
@@ -581,11 +663,12 @@ program :: (exe: string, system: System) -> [..]string {
     return wsl(line);
 }
 
-// The words before a program of a system in WSL: on Windows, the loader for
+// The words before a program of a system in WSL or on Linux x64: the loader for
 // one of macOS and qemu for one of Linux arm64.
 loader :: (system: System) -> [..]string {
-    if system == .LINUX && linux_arm && on_windows() { return words("qemu-aarch64", "-L", ARM_ROOT); }
-    if system == .MACOS && on_windows() { return words("bash", linux_path(path(root(), "tests", "macos", "run.sh"))); }
+    x64 := TARGET_ARCH == .X64;
+    if system == .LINUX && linux_arm && x64 { return words("qemu-aarch64", "-L", ARM_ROOT); }
+    if system == .MACOS && x64 { return words("bash", linux_path(path(root(), "tests", "macos", "run.sh"))); }
     none: [..]string;
     return none;
 }
@@ -601,23 +684,29 @@ wsl :: (command: []string) -> [..]string {
 
 // The words that start a program of GNU binutils for Linux, such as "nm".
 binutil :: (name: string) -> [..]string {
-    if linux_arm && on_windows() { return wsl(words(fmt.sprint("aarch64-linux-gnu-%", name))); }
+    if linux_arm && TARGET_ARCH == .X64 { return wsl(words(fmt.sprint("aarch64-linux-gnu-%", name))); }
     return wsl(words(name));
 }
 
+// The path of a tool of LLVM, such as "clang"; on Linux its name in Ubuntu 24.04.
+llvm :: (name: string) -> string {
+    if on_windows() { return fmt.sprint("C:\\Program Files\\LLVM\\bin\\%.exe", name); }
+    return fmt.sprint("%-18", name);
+}
+
 // The words that start the C compiler for a system but Windows: gcc, or
-// Apple's clang; for WebAssembly LLVM's, without a C library (tests/wasm/libc.c has a small one). On Windows, LLVM's clang with the headers of tests/macos
+// Apple's clang; for WebAssembly LLVM's, without a C library (tests/wasm/libc.c has a small one). On Windows and Linux, LLVM's clang with the headers of tests/macos
 // makes what the loader runs.
 c_compiler :: (system: System) -> [..]string {
-    if system == .LINUX && linux_arm && on_windows() { return wsl(words("aarch64-linux-gnu-gcc")); }
+    if system == .LINUX && linux_arm && TARGET_ARCH == .X64 { return wsl(words("aarch64-linux-gnu-gcc")); }
     if system == .LINUX { return wsl(words("gcc")); }
     if system == .WASI {
         return words("C:\\Program Files\\LLVM\\bin\\clang.exe", "--target=wasm32-wasip1", "-ffreestanding", "-nostdlibinc", "-isystem",
             path(root(), "tests", "wasm", "include"), "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=false");
     }
-    if !on_windows() { return words("cc"); }
+    if TARGET_ARCH != .X64 { return words("cc"); }
     here := path(root(), "tests", "macos");
-    return words("C:\\Program Files\\LLVM\\bin\\clang.exe", "--target=arm64-apple-macos11", "-ffreestanding", "-fno-stack-protector", "-fuse-ld=lld",
+    return words(llvm("clang"), "--target=arm64-apple-macos11", "-ffreestanding", "-fno-stack-protector", "-fuse-ld=lld",
         "-nostdlib", "-Wl,-undefined,dynamic_lookup", path(here, "libSystem.tbd"), "-isystem", path(here, "include"));
 }
 
@@ -656,6 +745,23 @@ divide_signal :: (system: System) -> s64 {
     if system == .MACOS || linux_arm { return 5; }
     return 8;
 }
+
+// --- Priority ---
+//
+// The tests with time limits fail when they wait too long for a processor. So they
+// get one first, and run_all.joy may use all processors. On Windows they have a higher priority
+// (go_first). On other systems, and in WSL, only an administrator can give one, so there all
+// others have a lower one.
+
+// The command w of a runner or a test with no time limits.
+background :: (w: []string) -> [..]string {
+    out: [..]string;
+    if !on_windows() { for x in words("nice", "-n", "10") { array_add(*out, x); } }
+    for x in w { array_add(*out, x); }
+    return out;
+}
+
+#if TARGET_OS != .WINDOWS { go_first :: () { } }
 
 // The number of logical processors.
 cpu_count :: () -> s64 { return thread.processors(); }

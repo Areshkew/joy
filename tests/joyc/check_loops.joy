@@ -27,7 +27,7 @@ fmt :: #import "std/fmt";
 random :: #import "std/random";
 
 PROCEDURES :: 40;
-CALLS :: 40;        // of each procedure
+CALLS :: 40;        // of each procedure, at most 64 (kept)
 SHORT :: 40;        // the calls with slices that are too short, of a program
 FEWEST :: 20;       // the loops of a program that must have vectors, and few are of std
 
@@ -217,13 +217,19 @@ before_wall :: (n: s64) -> *u8 {
     for i in 1..1024 { wall[-i] = cast(u8) (i * 13 & 63); }
     return *wall[-n];
 }
-// Bytes of small numbers, so that no float is far from the others.
+// Bytes of small numbers, so that no float is far from the others. Those of each k are
+// made once, as the interpreter takes long for them and all procedures need the same ones.
+kept: [64]Room;
 fill :: (k: s64) #wrap {
-    v: u64 = cast(u64) k * 77 + 1;
-    for i in 0..<4096 {
-        v = v * 6364136223846793005 + 1442695040888963407;
-        room.bytes[i] = cast(u8) ((v >> 33) & 0xFF);
+    if kept[k].align == 0 {
+        v: u64 = cast(u64) k * 77 + 1;
+        for i in 0..<4096 {
+            v = v * 6364136223846793005 + 1442695040888963407;
+            kept[k].bytes[i] = cast(u8) ((v >> 33) & 0xFF);
+        }
+        kept[k].align = 1;
     }
+    room.bytes = kept[k].bytes;
 }
 lengths :: (k: s64) -> s64 {
     if k < 20 { return k; }
@@ -238,9 +244,15 @@ place :: (k: s64, j: s64) -> s64 {
     if way == 4 { return 40 + (k * j) % 19; }
     return 40 - (k + j) % 23;
 }
+// Prints a number made of the room, 8 bytes at a time, and of s. Each step gives different
+// numbers for different h, so one wrong word in the room always changes the number.
 show :: (n: s64, k: s64, s: *$T, size: s64) #wrap {
     h: u64 = 14695981039346656037;
-    for i in 0..<4096 { h = (h ^ cast(u64) room.bytes[i]) * 1099511628211; }
+    words := cast(*u64) *room.bytes[0];
+    for i in 0..<512 {
+        h = (h ^ words[i]) * 1099511628211;
+        h = h ^ (h >> 32);
+    }
     p := cast(*u8) s;
     for i in 0..<size { h = (h ^ cast(u64) p[i]) * 1099511628211; }
     print("% % %\n", n, k, h);
@@ -300,11 +312,12 @@ main :: () -> s64 {
             shorts[k * 3 + 2] = fmt.sprint("%", 1 + below(pick_most(k)));
         }
         for k in 0..<ways {
-            exe := kit.path(folder, kit.exe_name(fmt.sprint("k%", k)));
+            exe := kit.path(folder, kit.program_name(fmt.sprint("k%", k), system));
             w := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe);
             for option in way(k) { array_add(*w, option); }
             array_add(*w, source);
             array_add(*builds, os.Command{words = w, timeout_ms = 60000});
+            if kit.only_built(system) { continue; }
             array_add(*runs, os.Command{words = kit.program(exe, system), timeout_ms = 60000});
             for j in 0..<SHORT {
                 run := kit.program(exe, system);
@@ -317,7 +330,9 @@ main :: () -> s64 {
     failed := 0;
     seen := 0;
     made := 0;
-    for one, i in os.run_processes(builds) {
+    built := os.run_processes(builds);
+    kit.list_builds(builds, built);
+    for one, i in built {
         if one.exit_code != 0 {
             failed += 1;
             print("FAIL % does not build with %: %\n", builds[i].words[builds[i].words.count - 1], kit.join(way(i % ways), " "), one.errors[0..<smaller(one.errors.count, 600)]);
@@ -333,8 +348,9 @@ main :: () -> s64 {
         }
     }
     if failed > 0 { return 1; }
-    results := os.run_processes(runs);
+    results := kit.run_many(runs);
     each := ways * (SHORT + 1) + 1;
+    if kit.only_built(system) { each = 1; }     // only the interpreter ran
     stopped := 0;
     for first, i in results {
         one := first;
@@ -346,6 +362,7 @@ main :: () -> s64 {
             what = fmt.sprint("% %", kit.join(way(k / (SHORT + 1)), " "), kit.join(runs[i].words, " "));
             if k % (SHORT + 1) != 0 && k < SHORT + 1 && one.exit_code != 0 { stopped += 1; }
         }
+        if k == 0 { kit.list_output(fmt.sprint("s%/k0", seed + i / each), one.exit_code, one.output); }
         want := results[other];
         // WSL can lose the end of what a program writes, also of one that is stopped as it should.
         code := one.exit_code - want.exit_code;
@@ -365,7 +382,7 @@ main :: () -> s64 {
         kit.write(kit.path(work, fmt.sprint("s%", seed + i / each), fmt.sprint("k%.txt", k % (SHORT + 1))), want.output);
     }
     print("check_loops: % random programs, % of their % loops have vectors, % short calls stopped, % failed\n", count, made, seen, stopped, failed);
-    if made < count * FEWEST || stopped == 0 {
+    if made < count * FEWEST || stopped == 0 && !kit.only_built(system) {
         print("check_loops: too few of the loops say something\n");
         return 1;
     }

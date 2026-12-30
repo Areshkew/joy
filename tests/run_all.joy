@@ -27,17 +27,32 @@
 // that changes how the compiler is written but not what it does. --code
 // adds check_same_output --code: for a step that changes the code joyc
 // makes but not what the programs do.
-// --jobs N runs at most N suites at a time (4 when not given); --jobs 1
-// runs them one after another. --optimize runs the suites with a joyc that is
-// built with --optimize, as the one in the downloads is.
+// --jobs N runs at most N suites at a time (when not given, half as many
+// as there are processors, but at least 4); --jobs 1 runs them one after another.
+// --optimize runs the suites with a joyc that is built with --optimize, as the one
+// in the downloads is.
 //
-// Usage: joyc run tests/run_all.joy [-- --quick] [--refactor] [--code] [--optimize] [--jobs N] [suite ...]
+// --affected is for the end of a small change: it runs what the change can affect. All else
+// passed before with the same inputs, and is reported as cached, never as passed now
+// (affected.joy). The cache is in tests/work/cache; without the option nothing reads or writes it.
+//
+// The jobs of tests.yml share the suites (shards.joy says how). --set <name> takes
+// a set of suites, --shard k/n one of its n shares, and --lists <folder> writes there what
+// ran and the SHA-256 of the programs for other systems. --compare <folder> runs nothing: it compares the files of
+// all jobs. --plan prints the shares.
+//
+// Usage: joyc run tests/run_all.joy [-- --quick] [--refactor] [--code] [--optimize] [--affected] [--jobs N]
+//        [--set windows|wsl|cross|linux|arm64|macos] [--shard k/n] [--lists <folder> | --compare <folder> | --plan] [suite ...]
 
 kit :: #import "kit";
 os :: #import "std/os";
 str :: #import "std/str";
 time :: #import "std/time";
 fmt :: #import "std/fmt";
+map :: #import "std/map";
+
+#load "shards.joy";
+#load "affected.joy";
 
 ROOT: string;
 
@@ -45,7 +60,7 @@ ROOT: string;
 // they check the files that joyc writes for Windows. check_encoder checks
 // bytes that do not depend on the system, and so does check_arm64. The suites with cpu
 // need a processor with AVX2.
-WINDOWS_SUITES :: "check_encoder,check_arm64,check_asm,cg_check,Joy-0 suite,Joy-1 suite,check_unwind,check_dll,check_obj,run_wasm,run_wasm release,run_wasm optimize,run_abi wasm,run_abi optimize wasm,run_link wasm,run_lang cpu,run_std cpu,check_ct_links";
+WINDOWS_SUITES :: "check_encoder,check_arm64,check_asm,cg_check,Joy-0 suite,Joy-1 suite,check_unwind,check_dll,check_obj,run_wasm,run_wasm release,run_wasm optimize,run_abi wasm,run_link wasm,run_lang cpu,run_std cpu,check_ct_links,check_wsl,check_warm";
 
 // The suites that start from the seed or run joy1, which only Windows and
 // Linux on x64 have.
@@ -65,15 +80,49 @@ main :: () -> s64 {
     refactor := kit.flag(*o, "--refactor");
     code := kit.flag(*o, "--code");
     optimize := kit.flag(*o, "--optimize");
-    jobs := kit.int_option(*o, "--jobs", 4);
+    affected := kit.flag(*o, "--affected");
+    half := kit.cpu_count() / 2;
+    if half < 4 { half = 4; }
+    jobs := kit.int_option(*o, "--jobs", half);
+    set := kit.option(*o, "--set");
+    shard := kit.option(*o, "--shard");
+    lists := kit.option(*o, "--lists");
+    if lists.count > 0 { lists = kit.absolute(lists); }
+    compared := kit.option(*o, "--compare");
+    plan := kit.flag(*o, "--plan");
     named := kit.rest(*o);
+    if set.count == 0 && (shard.count > 0 || lists.count > 0) { set = "windows"; }
+    if affected && set.count > 0 {
+        print("run_all: --affected does not go with --set, --shard and --lists\n");
+        return 2;
+    }
+    if set.count > 0 && !in_list(SETS, set) {
+        print("run_all: --set takes one of %, not %\n", SETS, set);
+        return 2;
+    }
+    shard_number := 0;
+    shard_count := 1;
+    if shard.count > 0 { shard_number, shard_count = kit.part_of("--shard", shard); }
 
     work := kit.path(ROOT, "build", "selfhost");
     jb := kit.path(work, kit.exe_name("joyc-b"));
     tested := jb;
     if optimize { tested = kit.path(work, kit.exe_name("joyc-o")); }
     all := suites(tested, work);
-    if !kit.on_windows() { all = unix_suites(all); }
+    if compared.count > 0 { return compare_lists(all, kit.absolute(compared), named); }
+    own := own_name();
+    if in_list(UNIX_SETS, set) {
+        if !plan && !str.equal(set, own) {
+            print("run_all: --set % runs only on that system\n", set);
+            return 2;
+        }
+        own = set;
+    }
+    if in_list(UNIX_SETS, set) || (!kit.on_windows() && set.count == 0) { all = unix_suites(all, own); }
+    if plan {
+        print_plan(units(all, set, shard_count), shard_count);
+        return 0;
+    }
 
     chosen: [..]Suite;
     for s in all {
@@ -94,7 +143,21 @@ main :: () -> s64 {
         }
     }
 
+    if set.count > 0 && named.count == 0 { std_builds_only(all); } else { std_builds_only(chosen); }
+    share: [..]Unit;
+    if set.count > 0 {
+        whole := chosen;
+        none: [..]Suite;
+        chosen = none;
+        for u in units(all, set, shard_count) {
+            if u.shard != shard_number || !has_suite(whole, u.suite.name) { continue; }
+            array_add(*share, u);
+            array_add(*chosen, unit_suite(u, set, lists));
+        }
+    }
+
     start := time.monotonic_ns();
+    if affected { return run_affected(chosen, work, jb, optimize, jobs); }
     sh := kit.run(kit.words(kit.path(ROOT, "build", "joyc", kit.exe_name("joyc")), "run", kit.path(ROOT, "tests", "joyc", "selfhost.joy"), "--", "--work", work), ROOT);
     print("% % %\n", pad("selfhost", 20), pad(result_text(sh.exit_code), 6), right(seconds(sh.wall_ns), 8));
     if sh.exit_code != 0 {
@@ -113,18 +176,26 @@ main :: () -> s64 {
     commands: [..]os.Command;
     for s in chosen {
         c: os.Command;
-        c.words = s.words;
+        c.words = kit.background(s.words);
+        if str.starts_with(s.name, "run_std") { c.words = s.words; }     // it does this for its parts
         c.directory = s.directory;
         array_add(*commands, c);
     }
     results := os.run_processes(commands, jobs);
 
     failed := 0;
+    only_built := 0;
     sum := sh.wall_ns;
     for r, i in results {
         sum += r.wall_ns;
         if r.exit_code != 0 { failed += 1; }
-        print("% % % %\n", pad(chosen[i].name, 20), pad(result_text(r.exit_code), 6), right(seconds(r.wall_ns), 8), last_line(r.output, r.errors));
+        if lists.count > 0 { end_list(lists, set, share[i], r); }
+        result := result_text(r.exit_code);
+        if r.exit_code == 0 && share.count > 0 && only_builds(share[i], set, lists) {
+            only_built += 1;
+            result = "built";       // the job with the set cross runs its programs
+        }
+        print("% % % %\n", pad(chosen[i].name, 20), pad(result, 6), right(seconds(r.wall_ns), 8), last_line(r.output, r.errors));
     }
     for r, i in results {
         if r.exit_code == 0 { continue; }
@@ -133,12 +204,25 @@ main :: () -> s64 {
     wall := time.monotonic_ns() - start;
     print("\nrun_all: % of % suites passed, with the self-build; % at % at a time (the suites' times add up to %)\n",
         results.count - failed, results.count, seconds(wall), jobs, seconds(sum));
+    if only_built > 0 { print("run_all: % of them only built the programs that Linux runs (--set cross); --compare checks that they are the same\n", only_built); }
     if failed == 0 && !str.equal(kit.read(jb), kit.read(kit.path(ROOT, "build", "joyc", kit.exe_name("joyc")))) {
         name := kit.exe_name("joyc");
         print("run_all: build/joyc/% is not %; copy build/selfhost/b/% there to use the new compiler\n", name, kit.exe_name("joyc-b"), name);
     }
     if failed > 0 { return 1; }
     return 0;
+}
+
+// Most of run_std does not depend on --optimize and --cpu. A run_std suite with one of
+// them leaves that to the suite without them, when that runs too.
+std_builds_only :: (chosen: []Suite) {
+    for *s in chosen {
+        plain := kit.replace(kit.replace(s.name, " optimize", ""), " cpu", "");
+        if !str.starts_with(s.name, "run_std") || str.equal(s.name, plain) { continue; }
+        for x in chosen {
+            if str.equal(x.name, plain) { array_add(*s.words, "--builds-only"); }
+        }
+    }
 }
 
 // All suites, the longest first (by their times in 2.8), so that the
@@ -190,6 +274,7 @@ suites :: (jb: string, work: string) -> [..]Suite {
     add(*s, "check_encoder", jb, work, kit.words("tests", "joyc", "check_encoder.joy"), kit.words());
     add(*s, "check_arm64", jb, ROOT, kit.words("tests", "joyc", "check_arm64.joy"), kit.words());
     add(*s, "check_asm", jb, ROOT, kit.words("tests", "joyc", "check_asm.joy"), kit.words("--joyc", jb));
+    add(*s, "check_wsl", jb, ROOT, kit.words("tests", "joyc", "check_wsl.joy"), kit.words("--joyc", jb));
     add(*s, "check_repro", jb, ROOT, kit.words("tests", "joyc", "check_repro.joy"), kit.words("--joyc", jb));
     add(*s, "check_threads", jb, ROOT, kit.words("tests", "joyc", "check_threads.joy"), kit.words("--joyc", jb));
     add(*s, "ir_check", jb, work, kit.words("tests", "joyc", "ir_check.joy"), kit.words("--joyc", jb, "--work", kit.path(work, "ir_check")));
@@ -217,6 +302,7 @@ suites :: (jb: string, work: string) -> [..]Suite {
     add(*s, "run_ports optimize", jb, ROOT, kit.words("tests", "ports", "run_ports.joy"), kit.words("--joyc", jb, "--optimize"));
     add(*s, "check_ct_c", jb, ROOT, kit.words("tests", "joyc", "check_ct_c.joy"), kit.words("--joyc", jb));
     add(*s, "check_ct_links", jb, ROOT, kit.words("tests", "joyc", "check_ct_links.joy"), kit.words("--joyc", jb));
+    add(*s, "check_warm", jb, ROOT, kit.words("tests", "joyc", "check_warm.joy"), kit.words("--joyc", jb));
     add(*s, "run_std cpu", jb, ROOT, kit.words("tests", "std", "run_std.joy"), kit.words("--joyc", jb, "--cpu", "x86-64-v3", "--optimize"));
     add(*s, "run_trace", jb, ROOT, kit.words("tests", "joyc", "run_joy2.joy"), kit.words("--joyc", jb, "--no-debug", "tests/joy2/trace"));
     add(*s, "run_trace linux", jb, ROOT, kit.words("tests", "joyc", "run_joy2.joy"), kit.words("--joyc", jb, "--no-debug", "--target", "linux-x64", "tests/joy2/trace"));
@@ -226,12 +312,7 @@ suites :: (jb: string, work: string) -> [..]Suite {
     add(*s, "run_debugger linux", jb, ROOT, kit.words("tests", "joyc", "run_joy2.joy"), kit.words("--joyc", jb, "--debugger", "--target", "linux-x64"));
     add(*s, "run_debugger macos", jb, ROOT, kit.words("tests", "joyc", "run_joy2.joy"), kit.words("--joyc", jb, "--debugger", "--target", "macos-arm64"));
     add(*s, "run_debugger arm64", jb, ROOT, kit.words("tests", "joyc", "run_joy2.joy"), kit.words("--joyc", jb, "--debugger", "--target", "linux-arm64"));
-    add(*s, "run_abi optimize", jb, ROOT, kit.words("tests", "abi", "run_abi.joy"), kit.words("--joyc", jb, "--optimize"));
-    add(*s, "run_abi optimize linux", jb, ROOT, kit.words("tests", "abi", "run_abi.joy"), kit.words("--joyc", jb, "--optimize", "--target", "linux-x64"));
-    add(*s, "run_abi optimize macos", jb, ROOT, kit.words("tests", "abi", "run_abi.joy"), kit.words("--joyc", jb, "--optimize", "--target", "macos-arm64"));
     add(*s, "run_abi wasm", jb, ROOT, kit.words("tests", "abi", "run_abi.joy"), kit.words("--joyc", jb, "--target", "wasm32-wasi"));
-    add(*s, "run_abi optimize wasm", jb, ROOT, kit.words("tests", "abi", "run_abi.joy"), kit.words("--joyc", jb, "--optimize", "--target", "wasm32-wasi"));
-    add(*s, "run_abi optimize arm64", jb, ROOT, kit.words("tests", "abi", "run_abi.joy"), kit.words("--joyc", jb, "--optimize", "--target", "linux-arm64"));
     add(*s, "run_trace optimize", jb, ROOT, kit.words("tests", "joyc", "run_joy2.joy"), kit.words("--joyc", jb, "--optimize", "tests/joy2/trace"));
     add(*s, "run_trace optimize linux", jb, ROOT, kit.words("tests", "joyc", "run_joy2.joy"), kit.words("--joyc", jb, "--optimize", "--target", "linux-x64", "tests/joy2/trace"));
     add(*s, "run_trace optimize macos", jb, ROOT, kit.words("tests", "joyc", "run_joy2.joy"), kit.words("--joyc", jb, "--optimize", "--target", "macos-arm64", "tests/joy2/trace"));
@@ -261,6 +342,7 @@ suites :: (jb: string, work: string) -> [..]Suite {
     add(*s, "run_link wasm", jb, ROOT, kit.words("tests", "link", "run_link.joy"), kit.words("--joyc", jb, "--target", "wasm32-wasi"));
     add(*s, "run_link arm64", jb, ROOT, kit.words("tests", "link", "run_link.joy"), kit.words("--joyc", jb, "--target", "linux-arm64"));
     add(*s, "check_mem1", jb, ROOT, kit.words("tests", "check_mem1.joy"), kit.words("--joyc", jb));
+    add(*s, "check_cache", jb, ROOT, kit.words("tests", "check_cache.joy"), kit.words("--joyc", jb));
     add(*s, "run_mem", jb, ROOT, kit.words("tests", "mem", "run_mem.joy"), kit.words("--joyc", jb));
     add(*s, "run_dbg linux", jb, ROOT, kit.words("tests", "dbg", "run_dbg.joy"), kit.words("--joyc", jb, "--target", "linux-x64"));
     add(*s, "run_mem linux", jb, ROOT, kit.words("tests", "mem", "run_mem.joy"), kit.words("--joyc", jb, "--target", "linux-x64"));
@@ -276,10 +358,16 @@ suites :: (jb: string, work: string) -> [..]Suite {
     return s;
 }
 
-// The suites of all that run on Linux or macOS.
-unix_suites :: (all: []Suite) -> [..]Suite {
-    own := "linux";
-    if !kit.on_linux() { own = "macos"; } else if kit.linux_arm { own = "arm64"; }
+// The name in UNIX_SETS of this system, or "" on Windows.
+own_name :: () -> string {
+    if kit.on_windows() { return ""; }
+    if !kit.on_linux() { return "macos"; }
+    if TARGET_ARCH == .X64 { return "linux"; }
+    return "arm64";
+}
+
+// The suites of all that run on Linux or macOS: own is one of UNIX_SETS.
+unix_suites :: (all: []Suite, own: string) -> [..]Suite {
     s: [..]Suite;
     for x in all {
         keep := true;

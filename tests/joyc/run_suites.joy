@@ -1,8 +1,9 @@
 // run_suites: runs the Joy-0 or Joy-1 test suite against joyc, without a
 // Python adapter: in mode build each test is built with "joyc build" and
-// the .exe is run, and in mode run each test is run by "joyc run --interpret" (the
-// work of the Python adapters build_run.py and run_ir.py, removed in
-// 2.6.9). A compile error is passed on with "error E0123:" written as
+// the .exe is run (on Windows it runs in the memory of joyc, kit.in_memory;
+// run_steps has the .exe), and in mode run each test is run by
+// "joyc run --interpret" (the work of the Python adapters build_run.py and
+// run_ir.py, removed in 2.6.9). A compile error is passed on with "error E0123:" written as
 // "error: E0123:", the form the test runner looks for. The first line of a
 // test for one, "// error: <line> E0123", names both. The checks for
 // overflow are off: in these languages arithmetic wraps. Each test runs in
@@ -41,6 +42,7 @@ SimpleResult :: struct {
     errors: string;
     timed_out: bool;
     started: bool;
+    not_built: bool;    // joyc did not get to the program
 }
 
 absolute_path :: (p: string) -> string {
@@ -154,6 +156,9 @@ evaluate :: (info: TestInfo, proc: SimpleResult, timeout_s: s64) -> bool, string
         }
         return true, "";
     }
+    if proc.not_built {
+        return false, fmt.sprint("it does not build, exit %; stderr: %", proc.code, first_line(proc.errors));
+    }
     if proc.code != info.value {
         return false, fmt.sprint("exit %, want %; stderr: %", proc.code, info.value, first_line(proc.errors));
     }
@@ -163,7 +168,9 @@ evaluate :: (info: TestInfo, proc: SimpleResult, timeout_s: s64) -> bool, string
     return true, "";
 }
 
-main :: () -> s64 {
+main :: () -> s64 { return kit.with_warm(run_tests); }
+
+run_tests :: () -> s64 {
     ERROR_LINE = kit.regex(":(\\d+):(\\d+): error: (E\\d+)");
     ERROR_FIX = kit.regex(": error (E\\d+):");
     HEADER_RE = kit.regex("// (exit|error): (\\d+)( E\\d+)?");
@@ -195,13 +202,13 @@ main :: () -> s64 {
         }
     }
     kit.make_dirs(work_base);
+    kit.cache_start();
     infos: [..]TestInfo;
     for entry_name in selected_names {
         test_path := kit.path(test_dir, entry_name);
         stem := entry_name[0..<entry_name.count - 4];
         test_work := kit.path(work_base, stem);
-        kit.remove_tree(test_work);
-        kit.make_dirs(test_work);
+        kit.fresh_folder(test_work);
         kind_name, expected, code := read_header(test_path);
         base_path := without_extension(test_path);
         info: TestInfo;
@@ -223,12 +230,13 @@ main :: () -> s64 {
         for info in infos {
             cmd: os.Command;
             cmd.words = kit.words(joyc, "build", "--no-check", "overflow", "-o", info.exe, info.path);
+            if kit.in_memory(kit.host()) { cmd.words = kit.run_built(joyc, info.path, kit.words("--no-check", "overflow")); }
             cmd.input = info.input;
             cmd.directory = info.work;
             cmd.timeout_ms = timeout_ms;
             array_add(*build_cmds, cmd);
         }
-        build_results := os.run_processes(build_cmds, kit.cpu_count());
+        build_results := kit.run_warm(build_cmds, kit.cpu_count());
         exe_cmds: [..]os.Command;
         exe_which: [..]s64;
         for br, idx in build_results {
@@ -238,7 +246,9 @@ main :: () -> s64 {
             simple.errors = kit.replace_all(ERROR_FIX, br.errors, ": error: \\1:");
             simple.timed_out = br.timed_out;
             simple.started = br.started;
+            simple.not_built = kit.not_built(br);
             array_add(*procs, simple);
+            if kit.in_memory(kit.host()) { continue; }
             if br.started && !br.timed_out && br.exit_code == 0 {
                 exe_cmd: os.Command;
                 exe_cmd.words = kit.words(infos[idx].exe);
@@ -249,7 +259,7 @@ main :: () -> s64 {
                 array_add(*exe_which, idx);
             }
         }
-        exe_results := os.run_processes(exe_cmds, kit.cpu_count());
+        exe_results := kit.run_many(exe_cmds, kit.cpu_count());
         for er, eidx in exe_results {
             target := exe_which[eidx];
             if !er.started {
@@ -272,7 +282,7 @@ main :: () -> s64 {
             cmd.timeout_ms = timeout_ms;
             array_add(*run_cmds, cmd);
         }
-        run_results := os.run_processes(run_cmds, kit.cpu_count());
+        run_results := kit.run_many(run_cmds, kit.cpu_count());
         for rr in run_results {
             simple: SimpleResult;
             simple.code = rr.exit_code;
@@ -290,6 +300,7 @@ main :: () -> s64 {
     failed_count := 0;
     for info, i in infos {
         verdict, reason := evaluate(info, procs[i], timeout_s);
+        kit.end_case(verdict, info.work);
         if verdict {
             print("PASS %\n", info.name);
         } else {
@@ -297,6 +308,7 @@ main :: () -> s64 {
             failed_count += 1;
         }
     }
+    kit.save_cache();
     passed_count := infos.count - failed_count;
     total_count := infos.count + skipped_names.count;
     print("% passed, % failed, % skipped, % total\n", passed_count, failed_count, skipped_names.count, total_count);

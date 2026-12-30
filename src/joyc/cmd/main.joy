@@ -42,10 +42,12 @@
 //
 // Every program gets the runtime module, lib/runtime, found from the
 // folder of joyc.exe up (load.joy, load_runtime).
-//     joyc run [--interpret] <input.joy> ... [-- <argument> ...]
+//     joyc run [--interpret | --as-built] [<option> ...] <input.joy> ... [-- <argument> ...]
 //         check the program and run main as machine code in the memory of
 //         joyc (native.joy), or in the IR interpreter (ir_run.joy) where
-//         that cannot be, and with --interpret; the exit code is main's result
+//         that cannot be, and with --interpret; the exit code is main's result.
+//         With --as-built, or an option of joyc build (main_run_option), the
+//         program is that of joyc build with the same options
 //     joyc get | update [--accept] [--min-age <days>] [<package> ...] | audit | vendor
 //         the packages of joy.pkg and joy.lock: lib/pkg, run as joyc run
 //         --interpret does (main_tool)
@@ -86,6 +88,7 @@ main :: () -> s64 {
 joyc_main :: () -> s64 {
     arena_init(*misc);
     args_split();
+    reads_begin();
     if arg_count < 2 { return main_no_words(); }
     word := arg_words[1];
     if arg_count == 2 && (same_cstr(word, "help") || main_asks_help(word)) { return main_help(null); }
@@ -95,6 +98,7 @@ joyc_main :: () -> s64 {
     if same_cstr(word, "lsp") { return main_lsp(); }
     if same_cstr(word, "build") { return main_build(); }
     if same_cstr(word, "run") { return main_run(); }
+    if same_cstr(word, "warm") { return main_warm(); }
     if same_cstr(word, "test") { return main_test(); }
     if same_cstr(word, "get") || same_cstr(word, "update") || same_cstr(word, "audit") || same_cstr(word, "vendor") { return main_tool("pkg"); }
     if same_cstr(word, "bind") { return main_tool("bind"); }
@@ -237,6 +241,8 @@ main_check :: () -> s64 {
         first += n;
     }
     if main_file_count == 0 { return bld_check(); }
+    lib_no_code = true;
+    lib_off = query_on || lint_on || rules_path != null;
     lexer_init();
     parser_init();
     load_program(main_files, main_file_count);
@@ -295,7 +301,9 @@ check_option :: (i: s64) -> s64 {
 }
 
 // Loads, lexes, parses and checks the files. Returns 0, or the exit code of the errors.
-main_load_check :: () -> s64 {
+// With whole, all of the library, also what the program does not need.
+main_load_check :: (whole: bool) -> s64 {
+    lib_off = whole || rules_path != null;
     lexer_init();
     parser_init();
     load_program(main_files, main_file_count);
@@ -311,20 +319,28 @@ main_load_check :: () -> s64 {
 // options? Else writes why not.
 options_fit :: () -> bool {
     if dbg_debugger && (!dbg_on || out_kind == OUT_OBJ || target_arch == TARGET_WASM32) {
-        write_error("joyc build: error: --debugger needs debug information; it cannot go with --no-debug, --obj or --target wasm32-wasi\n");
+        write_option_error("--debugger needs debug information; it cannot go with --no-debug, --obj or --target wasm32-wasi\n");
         return false;
     }
     if x64_for_v3 && target_arch != TARGET_X64 {
-        write_error("joyc build: error: --cpu x86-64-v3 needs --target windows-x64 or linux-x64\n");
+        write_option_error("--cpu x86-64-v3 needs --target windows-x64 or linux-x64\n");
         return false;
     }
     if cg_guard && !debug_option_fits("--guard") { return false; }
     if race_on && !debug_option_fits("--race") { return false; }
     if target_arch == TARGET_WASM32 && (cg_guard || race_on || out_kind != OUT_EXE) {
-        write_error("joyc build: error: --dll, --obj, --guard and --race cannot go with --target wasm32-wasi\n");
+        write_option_error("--dll, --obj, --guard and --race cannot go with --target wasm32-wasi\n");
         return false;
     }
     return true;
+}
+
+// Writes text, which is about an option, as an error of this command.
+write_option_error :: (text: *u8) {
+    write_error("joyc ");
+    write_error(arg_words[1]);
+    write_error(": error: ");
+    write_error(text);
 }
 
 // Does option, --guard or --race, go with the other options? Else writes why not.
@@ -334,8 +350,7 @@ debug_option_fits :: (option: *u8) -> bool {
     if (ir_checks_off & IR_CHECK_MEMORY) != 0 { why = " needs the memory checks; it cannot go with --no-check memory\n"; }
     if !dbg_on { why = " needs a debug build; it cannot go with --no-debug\n"; }
     if why == null { return true; }
-    write_error("joyc build: error: ");
-    write_error(option);
+    write_option_error(option);
     write_error(why);
     return false;
 }
@@ -408,7 +423,7 @@ main_build_option :: (first: s64) -> s64 {
     }
     if same_cstr(arg_words[first], "--no-opt") {
         if opt_named(next) == 0 {
-            write_error("joyc build: error: --no-opt takes checks, inline, registers, scalars, values, loops, instructions or vectors\n");
+            write_option_error("--no-opt takes checks, inline, registers, scalars, values, loops, instructions or vectors\n");
             exit(EXIT_FILE_ERROR);
         }
         opt_off |= opt_named(next);
@@ -476,7 +491,7 @@ main_build :: () -> s64 {
     if !options_fit() { return EXIT_FILE_ERROR; }
     if main_file_count == 0 { return bld_main(out, want_ir, want_verify, map_path); }
     t_start := tm_now();
-    code := main_load_check();
+    code := main_load_check(want_ir || want_verify);
     if code != 0 { return code; }
     if out == null && !want_ir && !want_verify { out = main_exe_name(main_files[0]); }
     code = cg_build_program(out, want_ir, want_verify, map_path);
@@ -539,19 +554,16 @@ main_allow_c :: (i: s64) -> bool {
     return true;
 }
 
-// joyc run [--allow-c] [--interpret] [--no-check <group>] <input.joy> ... [-- <argument> ...]
+// joyc run [--allow-c] [--interpret | --as-built] [<option> ...] <input.joy> ... [-- <argument> ...]
 main_run :: () -> s64 {
+    dbg_on = true;
     stop := 2;
     while stop < arg_count && !same_cstr(arg_words[stop], "--") {
-        if same_cstr(arg_words[stop], "--no-check") && stop + 1 < arg_count {
-            stop += 1;
-            if !main_no_check(stop) { return EXIT_FILE_ERROR; }
-        } else if same_cstr(arg_words[stop], "--interpret") {
-            run_interpret = true;
-        } else if !main_take_file(stop) && !main_allow_c(stop) {
-            return main_wrong_option(stop);
-        }
-        stop += 1;
+        taken := 1;
+        if !main_take_file(stop) { taken = main_run_option(stop); }
+        if taken < 0 { return EXIT_FILE_ERROR; }
+        if taken == 0 { return main_wrong_option(stop); }
+        stop += taken;
     }
     if main_file_count == 0 { return main_no_file(); }
     for i in 1..<main_file_count {
@@ -562,10 +574,51 @@ main_run :: () -> s64 {
             return EXIT_FILE_ERROR;
         }
     }
-    code := main_load_check();
+    if run_built && run_interpret {
+        write_option_error("--interpret cannot go with --as-built or an option of joyc build\n");
+        return EXIT_FILE_ERROR;
+    }
+    if !options_fit() { return EXIT_FILE_ERROR; }
+    if !run_built { dbg_on = false; }
+    code := main_load_check(run_verify);
     if code != 0 { return code; }
     if native_fits() { return native_run(stop); }
+    if run_built {
+        write_option_error("--as-built cannot run this program: it has C code of a static library or more than 1 GB of global variables, or this system runs no code in memory; use joyc build\n");
+        return EXIT_FILE_ERROR;
+    }
     return ir_run_program(stop);
+}
+
+// Takes the option of joyc run at word i, if there is one. Returns how many
+// words it has, 0 for another or a wrong one, or -1 after a message.
+main_run_option :: (i: s64) -> s64 {
+    word := arg_words[i];
+    if main_allow_c(i) { return 1; }
+    if same_cstr(word, "--interpret") {
+        run_interpret = true;
+        return 1;
+    }
+    if same_cstr(word, "--no-check") && i + 1 < arg_count {
+        if !main_no_check(i + 1) { return -1; }
+        return 2;
+    }
+    taken := 1;
+    if same_cstr(word, "--no-debug") {
+        dbg_on = false;
+    } else if same_cstr(word, "--debugger") {
+        dbg_debugger = true;
+    } else if same_cstr(word, "--guard") {
+        cg_guard = true;
+    } else if same_cstr(word, "--verify") {
+        run_verify = true;
+    } else if same_cstr(word, "--optimize") || same_cstr(word, "--no-trace") || same_cstr(word, "--cpu") || same_cstr(word, "--no-opt") {
+        taken = main_build_option(i);
+    } else if !same_cstr(word, "--as-built") {
+        return 0;
+    }
+    run_built = true;
+    return taken;
 }
 
 // joyc get, joyc update [...], joyc audit, joyc vendor, joyc bind, joyc lint and joyc lsp: the

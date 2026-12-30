@@ -41,8 +41,8 @@ cg_proc_label :: (d: s64) -> s64 {
 }
 
 // Builds every procedure in cg_queue, which grows as they name others.
-cg_build_queue :: () {
-    k := 0;
+cg_build_queue :: (first: s64) {
+    k := first;
     while k < cg_nqueue {
         d := cast(s64) cg_queue[k];
         k += 1;
@@ -54,7 +54,7 @@ cg_build_queue :: () {
             cg_add_part(cg_get_part(d, k));
         }
     }
-    if target_arch != TARGET_WASM32 { cg_end_parts(); }
+    if target_arch != TARGET_WASM32 && !warm_prelude { cg_end_parts(); }
 }
 
 // The zero-terminated string s as a string value without the zero.
@@ -104,7 +104,7 @@ cg_path_label :: (f: s64) -> s64 {
     w := cast(*Work) context.user_data;
     if w.part { return LABEL_PATH + f; }
     if src_files[f].path_label == 0 {
-        if cg_has_trace() {
+        if cg_has_trace() && !warm_kept {
             src_files[f].path_label = obj_label() + 1;
             return src_files[f].path_label - 1;
         }
@@ -131,8 +131,8 @@ cg_fail_label :: (f: s64) -> s64 {
 
 // Places every global: runtime tables get a label only, default values
 // and initial values go to .data, others to the zero tail of .data.
-cg_globals :: () {
-    for i in 1..<ck_decl_count {
+cg_globals :: (first: s64) {
+    for i in first..<ck_decl_count {
         dd := *ck_decls[i];
         if dd.kind == .GLOBAL && !ck_flag(dd.node, F_FOREIGN) {
             t := dd.ty;
@@ -257,7 +257,7 @@ cg_build_program :: (out: *u8, want_print: bool, want_verify: bool, map_path: *u
     w.cg_ti_used = false;
     ti_mark_start();
     ti_marking = true;
-    cg_globals();
+    cg_globals(1);
     tg_routines();
     if target_arch != TARGET_WASM32 { cg_start_parts(); }
     for i in 0..<ck_nexports {
@@ -266,7 +266,7 @@ cg_build_program :: (out: *u8, want_print: bool, want_verify: bool, map_path: *u
         obj_export([]u8{nm.text, cast(s64) nm.len}, cg_proc_label(d));
     }
     t0 := tm_now();
-    cg_build_queue();
+    cg_build_queue(0);
     cg_build_time(t0);
     if !ln_link() || (!run_native && !pkg_report_bad()) { return EXIT_COMPILE_ERROR; }
     if target_os == TARGET_LINUX { sysv64_threads(); }
@@ -322,15 +322,21 @@ cg_write :: (out: *u8) -> bool {
     return pe_write(out, cg_start_label);
 }
 
+// A table with size bytes of zeros for each declaration.
+cg_decl_table :: (size: s64) -> *u8 {
+    if warm_kept { return warm_table(size); }
+    return arena_alloc(*misc, (ck_decl_count + 1) * size);
+}
+
 // The label tables of procedures, imports, globals and strings, all 0
 // (no label yet), and the empty queue of procedures to build.
 cg_init_labels :: () {
-    cg_proc_labels = cast(*s64) arena_alloc(*misc, (ck_decl_count + 1) * 8);
-    cg_import_labels = cast(*s64) arena_alloc(*misc, (ck_decl_count + 1) * 8);
-    cg_global_labels = cast(*s64) arena_alloc(*misc, (ck_decl_count + 1) * 8);
+    cg_proc_labels = cast(*s64) cg_decl_table(8);
+    cg_import_labels = cast(*s64) cg_decl_table(8);
+    cg_global_labels = cast(*s64) cg_decl_table(8);
     arena_init(*cg_str_arena);
     cg_str_labels = cast(*s64) cg_str_arena.base;
-    cg_queue = cast(*u32) arena_alloc(*misc, (ck_decl_count + 1) * 4);
+    cg_queue = cast(*u32) cg_decl_table(4);
     cg_nqueue = 0;
     for i in 0..<ck_decl_count + 1 {
         cg_proc_labels[i] = 0;
@@ -388,7 +394,9 @@ cg_type_infos :: () {
 // would be all that most programs have there, and cost a page of the file.
 cg_global_at :: (l: s64, target: s64) {
     lb := *obj_labels()[l];
-    if target >= 0 {
+    if warm_kept {
+        if target >= 0 { obj_reloc(SECT_DATA, lb.pos, RELOC_ABS64, target, 0); }
+    } else if target >= 0 {
         obj_align(SECT_RDATA, 8);
         lb.sect = SECT_RDATA;
         lb.pos = obj_rdata.used;

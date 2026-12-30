@@ -555,12 +555,15 @@ runtime_temp_check_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_m
 RT_TRACK_FRAMES :: 8;
 RT_TRACK_SHOWN :: 10;           // blocks the leak report shows
 
+// The return addresses of a call of the allocator, from its caller; 0 for none.
+RtTrackStack :: struct { frames: [8]u64; }
+
 RtTrackBlock :: struct {
     p: *u8;                     // null: empty; 1: dropped
     size: s64;
     order: s64;                 // the allocation's number, from 1; negative: in quarantine
-    frames: [8]u64;             // return addresses of the allocation, from the caller of the allocator
-    free_frames: [8]u64;        // of the free, in quarantine
+    frames: RtTrackStack;       // of the allocation
+    free_frames: RtTrackStack;  // of the free, in quarantine
 }
 
 rt_track_table: *RtTrackBlock;
@@ -603,72 +606,73 @@ runtime_guard_setup :: () #c_abi {
 // The tracking allocator: the heap allocator, with the table, which one
 // thread at a time uses.
 runtime_track_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_memory: *u8, data: *u8) -> *u8 {
+    if mode == .FREE_ALL || (old_memory == null && mode == .FREE) { return null; }
+    return rt_track_locked(mode, size, old_memory);
+}
+
+// Takes the stack and the new block before the lock, as that is most of the work, and does
+// the rest with it.
+rt_track_locked :: (mode: AllocatorMode, size: s64, old_memory: *u8) -> *u8 {
+    frames: RtTrackStack = ---;
+    rt_track_stack(cast(*u64) *frames);
+    p: *u8 = null;
+    if mode != .FREE { p = rt_track_get(size); }
     rt_lock(*rt_track_lock);
-    p := rt_track_do(mode, size, old_memory);
+    if old_memory != null { rt_track_end(old_memory, p, size, mode == .FREE, *frames); }
+    if p != null { rt_track_add(p, size, *frames); }
     rt_unlock(*rt_track_lock);
+    #if RACE_CHECKS == 1 { rt_race_new(p, size); }
     return p;
 }
 
-// The work of runtime_track_proc, with the lock held. A bad free ends the
-// process without giving the lock back.
-rt_track_do :: (mode: AllocatorMode, size: s64, old_memory: *u8) -> *u8 #wrap {
-    if mode == .FREE_ALL || (old_memory == null && mode == .FREE) { return null; }
-    b: *RtTrackBlock = null;
-    if old_memory != null {
-        b = rt_track_find(old_memory);
-        if b == null {
-            runtime_write_text("free of memory that is not allocated (not from this allocator)\n");
-            runtime_trace_print();
-            rt_exit(125);
-        }
-        if b.order < 0 {
-            runtime_write_text("double free\n");
-            runtime_trace_print();
-            runtime_write_text("freed before at\n");
-            rt_track_frames(cast(*u64) *b.free_frames);
-            rt_exit(125);
-        }
-        rt_track_fences(b);
+// Puts block old, which the program frees or resizes, in quarantine, with the lock held. p is
+// the block of size bytes that a resize copies it to: when that is null, there was no memory, and
+// old stays as it is. A bad free ends the process without giving the lock back.
+rt_track_end :: (old: *u8, p: *u8, size: s64, frees: bool, frames: *RtTrackStack) #wrap {
+    b := rt_track_find(old);
+    if b == null {
+        runtime_write_text("free of memory that is not allocated (not from this allocator)\n");
+        runtime_trace_print();
+        rt_exit(125);
     }
-    p: *u8 = null;
-    if mode != .FREE {
-        p = rt_track_get(size);
-        if p == null { return null; }
+    if b.order < 0 {
+        runtime_write_text("double free\n");
+        runtime_trace_print();
+        runtime_write_text("freed before at\n");
+        rt_track_frames(cast(*u64) *b.free_frames);
+        rt_exit(125);
     }
-    if b != null {
-        n := b.size;
-        #if RACE_CHECKS == 1 { rt_race(old_memory, n * 2 + 1, "  the free of the block\n"); }
-        if p != null {
-            keep := n;
-            if size < keep { keep = size; }
-            rt_copy(p, old_memory, keep);
-        }
-        rt_fill(old_memory, n, 0xDD);
-        rt_track_stack(cast(*u64) *b.free_frames);
-        b.order = -b.order;
-        rt_track_live -= 1;
-        rt_track_bytes -= n;
-        if rt_track_guard { rt_track_put(old_memory, n); }
-        rt_track_ring[(rt_track_head + rt_track_held) & (RT_TRACK_HELD - 1)] = old_memory;
-        rt_track_held += 1;
-        rt_track_held_bytes += n;
-        // The oldest blocks leave the quarantine: each is checked, given
-        // back to the heap (with --guard, its pages were at its free), and
-        // its entry is dropped. A block over the bytes limit leaves at once.
-        while rt_track_held == RT_TRACK_HELD || rt_track_held_bytes > RT_TRACK_HELD_BYTES {
-            q := rt_track_ring[rt_track_head];
-            e := rt_track_find(q);
-            rt_track_check(e);
-            if !rt_track_guard { rt_track_put(q, e.size); }
-            e.p = cast(*u8) 1;
-            rt_track_head = (rt_track_head + 1) & (RT_TRACK_HELD - 1);
-            rt_track_held -= 1;
-            rt_track_held_bytes -= e.size;
-        }
+    rt_track_fences(b);
+    if p == null && !frees { return; }
+    n := b.size;
+    #if RACE_CHECKS == 1 { rt_race(old, n * 2 + 1, "  the free of the block\n"); }
+    if p != null {
+        keep := n;
+        if size < keep { keep = size; }
+        rt_copy(p, old, keep);
     }
-    if p != null { rt_track_add(p, size); }
-    #if RACE_CHECKS == 1 { rt_race_new(p, size); }
-    return p;
+    rt_fill(old, n, 0xDD);
+    b.free_frames = frames.*;
+    b.order = -b.order;
+    rt_track_live -= 1;
+    rt_track_bytes -= n;
+    if rt_track_guard { rt_track_put(old, n); }
+    rt_track_ring[(rt_track_head + rt_track_held) & (RT_TRACK_HELD - 1)] = old;
+    rt_track_held += 1;
+    rt_track_held_bytes += n;
+    // The oldest blocks leave the quarantine: each is checked, given
+    // back to the heap (with --guard, its pages were at its free), and
+    // its entry is dropped. A block over the bytes limit leaves at once.
+    while rt_track_held == RT_TRACK_HELD || rt_track_held_bytes > RT_TRACK_HELD_BYTES {
+        q := rt_track_ring[rt_track_head];
+        e := rt_track_find(q);
+        rt_track_check(e);
+        if !rt_track_guard { rt_track_put(q, e.size); }
+        e.p = cast(*u8) 1;
+        rt_track_head = (rt_track_head + 1) & (RT_TRACK_HELD - 1);
+        rt_track_held -= 1;
+        rt_track_held_bytes -= e.size;
+    }
 }
 
 // size bytes of zeroed memory, 16-byte aligned, after 16 bytes of 0xFD.
@@ -690,10 +694,8 @@ rt_track_get :: (size: s64) -> *u8 #wrap {
         if p == null { return null; }
         p = *p[16];
     }
-    for i in 0..<16 {
-        p[i - 16] = 0xFD;
-        if !rt_track_guard { p[size + i] = 0xFD; }
-    }
+    rt_fill(*p[-16], 16, 0xFD);
+    if !rt_track_guard { rt_fill(*p[size], 16, 0xFD); }
     return p;
 }
 
@@ -728,7 +730,7 @@ rt_track_slot :: (p: *u8) -> s64 #wrap {
 
 // Puts block p of size bytes in the table, with the stack of the
 // allocation: the frames above runtime_track_proc.
-rt_track_add :: (p: *u8, size: s64) #wrap {
+rt_track_add :: (p: *u8, size: s64, frames: *RtTrackStack) #wrap {
     if (rt_track_used + 1) * 2 > rt_track_cap { rt_track_grow(); }
     i := rt_track_slot(p);
     while cast(s64) rt_track_table[i].p > 1 { i = (i + 1) & (rt_track_cap - 1); }
@@ -738,7 +740,7 @@ rt_track_add :: (p: *u8, size: s64) #wrap {
     b.size = size;
     rt_track_count += 1;
     b.order = rt_track_count;
-    rt_track_stack(cast(*u64) *b.frames);
+    b.frames = frames.*;
     rt_track_live += 1;
     rt_track_bytes += size;
 }
@@ -754,7 +756,9 @@ rt_track_frames :: (frames: *u64) {
 // write after its free, with the stacks of its allocation and its free.
 rt_track_check :: (b: *RtTrackBlock) {
     if rt_track_guard { return; }
-    for i in 0..<b.size {
+    same := 0;
+    while same + 8 <= b.size && (cast(*u64) *b.p[same]).* == 0xDDDDDDDDDDDDDDDD { same += 8; }
+    for i in same..<b.size {
         if b.p[i] != 0xDD {
             rt_track_bad("write after free at byte ", i, b);
             runtime_write_text("freed at\n");
@@ -768,6 +772,10 @@ rt_track_check :: (b: *RtTrackBlock) {
 // changed, nearest the block first: a write before or after it, with the
 // stack of its allocation.
 rt_track_fences :: (b: *RtTrackBlock) #wrap {
+    before := cast(*u64) *b.p[-16];
+    after := before;
+    if !rt_track_guard { after = cast(*u64) *b.p[b.size]; }
+    if (before[0] & before[1] & after[0] & after[1]) == 0xFDFDFDFDFDFDFDFD && (before[0] | before[1] | after[0] | after[1]) == 0xFDFDFDFDFDFDFDFD { return; }
     for i in 0..<16 {
         if b.p[-1 - i] != 0xFD {
             rt_track_bad("write before block at byte -", i + 1, b);
