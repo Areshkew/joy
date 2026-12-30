@@ -9,7 +9,12 @@ sum="$(sha256sum < "$here/wsl_agent.c")"
 bin="$work/agent-${sum:0:16}"
 if [ ! -x "$bin" ]; then
   mkdir -p "$work"
-  TMPDIR="$work" gcc -O2 -Wall -o "$bin.$$" "$here/wsl_agent.c" || exit 125
-  mv -f "$bin.$$" "$bin" || [ -x "$bin" ] || exit 125     # another runner may have made it now
+  # One runner builds it, and the others wait: a program that another one replaces does not start.
+  exec 9> "/tmp/joy-agent-$UID-${sum:0:16}"
+  flock 9
+  if [ ! -x "$bin" ]; then
+    TMPDIR="$work" gcc -O2 -Wall -o "$bin.$$" "$here/wsl_agent.c" && mv "$bin.$$" "$bin" || exit 125
+  fi
+  exec 9>&-
 fi
 exec "$bin"
