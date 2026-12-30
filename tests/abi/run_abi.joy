@@ -31,8 +31,8 @@
 // For WebAssembly, LLVM's clang makes the static library abi_c.a of abi_c.c and tests/wasm/libc.c,
 // in tests/work/abi-wasm/, and wasmtime runs abi. A wasm program has no other way to C.
 //
-// The C side is built once, in the folder c. Then two parts of the runner, at the same
-// time, build and run the Joy side: in the folder normal, and with --optimize in the
+// The C side is built once, in the folder c, and kept in build/abi_c for the next run
+// (kept_key). Then two parts of the runner, at the same time, build and run the Joy side: in the folder normal, and with --optimize in the
 // folder optimize. joyc run and #run are the same in both, so only the first does them.
 //
 // One case in five has vectors (spec 39.10). joyc run passes none to C: it must
@@ -288,9 +288,54 @@ add_build :: (b: *Batch, joyc: string, args: ..string) {
     add_step(b, "joyc build", line);
 }
 
-// The C side. It is the same for the normal and the optimizing builds of the Joy side.
+// What the C side is made from: the generated files, the headers and libraries of the
+// project, the compiler and the commands (this runner and kit).
+kept_key :: (cl_path: string) -> string {
+    folders := kit.words(work_dir(), kit.path(kit.root(), "tests", "kit"));
+    if system == .WASI { array_add(*folders, kit.path(kit.root(), "tests", "wasm")); }
+    if system == .MACOS { array_add(*folders, kit.path(kit.root(), "tests", "macos")); }
+    all: str.Builder;
+    str.append(*all, kit.sha256_file(kit.path(kit.root(), "tests", "abi", "run_abi.joy")));
+    for folder in folders {
+        for file in kit.files_under(folder) { str.append(*all, fmt.sprint("\n% %", file, kit.sha256_file(file))); }
+    }
+    if system == .WINDOWS {
+        // Both have the version in their paths.
+        headers, _ := os.get_env("INCLUDE");
+        str.append(*all, fmt.sprint("\n% %", cl_path, headers));
+    } else {
+        line := kit.c_compiler(system);
+        array_add(*line, "--version");
+        r := kit.run(line);
+        str.append(*all, fmt.sprint("\n% %", r.exit_code, r.output));
+    }
+    return str.to_string(*all);
+}
+
+// Makes the C side, or takes the one that an earlier run made from the same files with the
+// same compiler: a C compiler needs more time for it than all the rest.
+make_c :: () {
+    env: kit.Env;
+    if system == .WINDOWS { env = kit.msvc_env(); kit.apply_env(env); }
+    kept := kit.path(kit.root(), "build", concat("abi_c", kit.target_suffix(system)));
+    key_file := concat(kept, ".key");
+    key := kept_key(kit.tool(env, "cl"));
+    if os.exists(key_file) && str.equal(kit.read(key_file), key) {
+        kit.copy_tree(kept, work_dir());
+        print("the C side was not compiled now: it is that of an earlier run, from the same files (build/abi_c)\n");
+        return;
+    }
+    if system == .WINDOWS { build_c_windows(env); } else { build_c(); }
+    // The key is written last, so that a run that stops here leaves nothing to take.
+    os.remove_file(key_file);
+    kit.remove_tree(kept);
+    kit.copy_tree(work_dir(), kept);
+    kit.write(key_file, key);
+}
+
+// The C side for a system but Windows. It is the same for the normal and the optimizing
+// builds of the Joy side.
 build_c :: () {
-    if system == .WINDOWS { build_c_windows(); return; }
     first: Batch;
     if system == .WASI {
         add_cc(*first, "clang abi_c.c", "-msimd128", "-c", "abi_c.c", "-o", "abi_c.o");
@@ -314,9 +359,7 @@ build_c :: () {
     run_batch(*first);
 }
 
-build_c_windows :: () {
-    env := kit.msvc_env();
-    kit.apply_env(env);
+build_c_windows :: (env: kit.Env) {
     cl_path := kit.tool(env, "cl");
     steps: Batch;
     add_step(*steps, "cl abi_c.c", kit.words(cl_path, "/nologo", "/O1", "/LD", "abi_c.c", "/Fe:abi_c.dll"));
@@ -410,7 +453,7 @@ main :: () -> s64 {
         read_counts(printed);
         kit.write(kit.path(work, "counts.txt"), printed);
         print("run_abi: % signatures, % varargs calls, seed %\n", count, varargs, seed);
-        if !kit.only_built(system) { build_c(); }
+        if !kit.only_built(system) { make_c(); }
         sums := kit.run_parts(joyc, 2);     // the normal builds, and those with --optimize
         print("run_abi: % problems\n", sums[0]);
         if sums[0] > 0 { return 1; }

@@ -27,7 +27,8 @@ const results = await pool(jobs, count, async (job, i) => {
   const out = path.join(folder, `${i}.out`), err = path.join(folder, `${i}.err`);
   const fds = [fs.openSync(job.stdin ?? os.devNull, "r"), fs.openSync(out, "w"), fs.openSync(err, "w")];
   const [program = "prog", ...rest] = job.args ?? [];
-  const args = ["run", "-C", "cache=n", "--argv0", program];
+  // A program runs for a few milliseconds: to optimize it, on many threads, costs more than its run.
+  const args = ["run", "-C", "cache=n", "-C", "parallel-compilation=n", "-O", "opt-level=0", "--argv0", program];
   if (job.directory) args.push("--dir", `${job.directory}::.`);
   for (const [name, value] of Object.entries(job.env ?? {})) args.push("--env", `${name}=${value}`);
   const child = await start(wasmtime, [...args, job.wasm, ...rest], fds, job.timeout_ms);

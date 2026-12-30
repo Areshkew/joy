@@ -1,6 +1,7 @@
 // Runs a batch of wasm32-wasi programs in headless Chrome through lib/wasm/joy.js.
 // Use: node browser_run.mjs <jobs.json> <results folder> [--jobs <n>] [--browser <exe>]
-// A page takes the jobs from this server and runs each in its own Web Worker. `directory` is ignored.
+// A page takes the jobs from this server and runs them in Web Workers, which take one job after another.
+// One whose program crashes or needs too long is replaced by a new one. `directory` is ignored.
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -17,17 +18,21 @@ const { jobs, folder, count } = readCommand(argv);
 const PAGE = `<!doctype html><meta charset="utf-8"><title>jobs</title><script type="module">
 // Takes jobs until there are none left.
 async function lane() {
+  let worker;
   for (;;) {
     const answer = await fetch("/job");
     if (answer.status === 204) return;
-    await runJob(await answer.json());
+    worker ??= new Worker("/worker.js", { type: "module" });
+    if (!await runJob(worker, await answer.json())) {
+      worker.terminate();
+      worker = null;
+    }
   }
 }
 
-// Runs one job in a new worker and posts its output and its result.
-async function runJob(job) {
+// Runs one job in worker and posts its output and its result. Can the worker take another job?
+async function runJob(worker, job) {
   const chunks = { 1: [], 2: [] };
-  const worker = new Worker("/worker.js", { type: "module" });
   const result = await new Promise(resolve => {
     const fail = message => resolve({ code: -1, trap: message, timed_out: false });
     let timer;
@@ -39,10 +44,10 @@ async function runJob(job) {
     };
     worker.postMessage(job);
   });
-  worker.terminate();
   await fetch("/out/" + job.id, { method: "POST", body: new Blob(chunks[1]) });
   await fetch("/err/" + job.id, { method: "POST", body: new Blob(chunks[2]) });
   await fetch("/result/" + job.id, { method: "POST", body: JSON.stringify(result) });
+  return !result.trap && !result.timed_out;
 }
 
 for (let i = 0; i < ${count}; i++) lane();
