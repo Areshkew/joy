@@ -1,0 +1,738 @@
+// cache.joy: a cache of what commands gave, for run_all --affected. A command does not run
+// again when all that its result depends on has the content that it had: its words, its
+// folder, its input and its inputs, which are the files that it read. Nothing guesses what a
+// change affects.
+//
+// - joyc itself says which files it read, looked for or listed (JOYC_READS, src/joyc/cmd/sys.joy).
+//   This is the depfile of a C compiler, and as in ccache the key of a command has the inputs
+//   of its last run, which are compared before it runs.
+// - A program of joyc has its own bytes as an input, not those of joyc. So a change of joyc
+//   that does not change a program does not run it again (as the actions of Bazel).
+// - Tools and systems count by the size and change time of a file (ccache: compiler_check = mtime).
+// - A file that changed after the runner started is in no entry (ccache: "include_file_mtime").
+// - Only what passed stays (Go's test cache): end_case drops the commands of a case that failed.
+//
+// The options, which run_all gives:
+//
+//   --cache <file>   the cache of this runner. Only a runner that calls cache_start uses it
+//   --reads <file>   joyc processes write to this file what they read; <cache>.reads by default
+//
+// The cache is one file for each runner. save_cache writes it anew, with the entries that this
+// run used or made, so old ones go with the next run, and a run that is killed changes nothing.
+// Each entry has a SHA-256 of all it says. A wrong one is as none.
+
+map :: #import "std/map";
+
+CACHE_FIRST_LINE :: "joy tests cache 1";
+
+// What a result depends on. The kinds:
+//
+//   R  the content of a file             L  the names in a folder that end in ".joy"
+//   T  all files in and below a folder   S  the size and change time of a file
+//   V  a variable of the environment
+//
+// sum is the SHA-256 of that, or "-" when there is none.
+Input :: struct {
+    kind: u8;
+    name: string;           // of the file, folder or variable
+    sum: string;
+}
+
+// What a command gave.
+Entry :: struct {
+    key: string;            // the SHA-256 of what the command is (command_key)
+    when: s64;              // when it ran, in ns
+    cases: s64;             // for a whole suite: its cases
+    code: s64;
+    made: string;           // the SHA-256 of the file of -o, or ""
+    output: string;
+    errors: string;
+    inputs: [..]s64;        // in inputs of the Cache
+    folder: string;         // where the command ran, in this run
+    used: bool;             // by this run
+}
+
+Cache :: struct {
+    file: string;
+    entries: [..]Entry;
+    places: map.Map(string, s64);           // by key
+    inputs: [..]Input;                      // each once
+    input_places: map.Map(string, s64);
+}
+
+// What a joyc process read.
+Section :: struct {
+    command: string;        // its folder and words, with tabs between them
+    inputs: [..]Input;      // without sums
+    starts: bool;           // it started a program
+}
+
+// A file that a cached build made in an earlier run and that is not on the disk.
+Unmade :: struct {
+    sum: string;
+    command: os.Command;
+}
+
+// The content of a file or folder, and the change time and size that it had then.
+Seen :: struct {
+    sum: string;
+    modified_ns: s64;
+    size: s64;
+}
+
+own_cache: Cache;
+caching: bool;              // cache_start, with --cache
+reads_file: string;         // --reads, or ""
+reads_at: s64;              // where read_sections goes on
+cache_began: s64;
+seen: map.Map(string, Seen);
+unmade: map.Map(string, Unmade);
+fresh: map.Map(string, bool);       // the folders that fresh_folder makes later
+ran_in: map.Map(string, bool);      // the folders of the commands that ran now
+cases_ran: s64;
+cases_cached: s64;
+cut: bool;                          // cut_off found one: from now on all runs again
+oldest_ns: s64;                     // when the oldest cached case ran
+
+// Takes --cache and --reads out of o. A part of a runner (parts.joy) has files of its own.
+take_cache_options :: (o: *Options) {
+    cache_began = time.now_ns();
+    own_cache.file = option(o, "--cache");
+    reads_file = option(o, "--reads");
+    if own_cache.file.count == 0 && reads_file.count == 0 { return; }
+    if own_cache.file.count > 0 { own_cache.file = absolute(own_cache.file); }
+    for w, i in o.words {
+        if !str.equal(w, "--piece") || i + 1 == o.words.count { continue; }
+        own_cache.file = fmt.sprint("%.%", own_cache.file, replace(o.words[i + 1], "/", "-"));
+    }
+    if own_cache.file.count > 0 { reads_file = fmt.sprint("%.reads", own_cache.file); }
+    start_reads(absolute(reads_file));
+}
+
+// All joyc processes that start from now on write to file what they read.
+start_reads :: (file: string) {
+    reads_file = file;
+    reads_at = 0;
+    make_dirs(os.dir_name(file));
+    // The first line says that the file is whole: one that was deleted meanwhile lacks it.
+    if !os.write_file(file, READS_FIRST_LINE) { print("note: cannot write %\n", file); }
+    os.set_env("JOYC_READS", file);
+}
+
+READS_FIRST_LINE :: "reads\n";
+
+// The runner uses its cache, if it has one. Its programs, and those of joyc run and joyc
+// test, must depend only on their bytes, words and input, the files that they write
+// themselves, and the files of the folder where they run.
+cache_start :: () {
+    if own_cache.file.count == 0 { return; }
+    caching = true;
+    load_cache(*own_cache);
+}
+
+// --- What there is now ---
+
+// The SHA-256 of text in hex.
+sha256_text :: (text: string) -> string { return hash.sha256_hex(hash.sha256(text)); }
+
+// Is p below a folder for the results of builds and tests?
+is_work :: (p: string) -> bool {
+    base := root();
+    return is_below(p, os.join(base, "build")) || is_below(p, path(base, "tests", "work"));
+}
+
+// The sum of an input as it is now.
+sum_now :: (kind: u8, p: string) -> string {
+    if kind == #char "V" {
+        value, ok := os.get_env(p);
+        if !ok { return "-"; }
+        return sha256_text(value);
+    }
+    if kind == #char "R" {
+        made, not_there := map.get(*unmade, p);
+        if not_there { return made.sum; }
+    }
+    if map.has(*fresh, os.dir_name(p)) { return "-"; }
+    key := fmt.sprint("% %", cast(s64) kind, p);
+    known, ok := map.get(*seen, key);
+    if ok && is_work(p) {               // the runner may have written it again
+        info, there := os.file_info(p);
+        ok = there && info.modified_ns == known.modified_ns && info.size == known.size;
+    }
+    if !ok {
+        known = sum_of(kind, p);
+        map.put(*seen, key, known);
+    }
+    return known.sum;
+}
+
+// The sum of a file or folder, its change time and its size.
+sum_of :: (kind: u8, p: string) -> Seen {
+    nothing := Seen{"-", 0, 0};
+    info, there := os.file_info(p);
+    if !there { return nothing; }
+    now := Seen{"-", info.modified_ns, info.size};
+    if kind == #char "S" { now.sum = fmt.sprint("%-%", info.size, info.modified_ns); }
+    if kind == #char "R" && !info.is_directory {
+        text, ok := os.read_file(p);
+        if ok { now.sum = sha256_text(text); }
+    }
+    if kind == #char "L" && info.is_directory {
+        all, ok := os.list_directory(p);
+        if !ok { return nothing; }
+        found: [..]string;
+        for n in all { if str.ends_with(n, ".joy") { array_add(*found, n); } }
+        sort.sort(found);
+        now.sum = sha256_text(join(found, "\n"));
+    }
+    if kind == #char "T" {
+        b: str.Builder;
+        add_tree(*b, p, "");
+        now.sum = sha256_text(str.to_string(*b));
+    }
+    return now;
+}
+
+// Adds the names and sums of the files in and below folder p to b, but not those of build
+// and tests/work.
+add_tree :: (b: *str.Builder, p: string, name: string) {
+    all, ok := os.list_directory(p);
+    if !ok {
+        str.append(b, fmt.sprint("% %\n", name, sum_now(#char "R", p)));
+        return;
+    }
+    found: [..]string;
+    for n in all { array_add(*found, n); }
+    sort.sort(found);
+    for n in found {
+        q := os.join(p, n);
+        if is_work(os.join(q, "x")) || str.equal(n, "__pycache__") { continue; }
+        inside := fmt.sprint("%/%", name, n);
+        if os.is_directory(q) { add_tree(b, q, inside); } else { str.append(b, fmt.sprint("% %\n", inside, sum_now(#char "R", q))); }
+    }
+}
+
+// Is an input the same as when the runner first looked at it, and older than the runner?
+// Else nobody knows which content the command saw.
+is_steady :: (kind: u8, p: string) -> bool {
+    if kind == #char "V" || is_work(p) { return true; }
+    known, _ := map.get(*seen, fmt.sprint("% %", cast(s64) kind, p));
+    if kind == #char "T" { return str.equal(sum_of(kind, p).sum, known.sum); }
+    info, there := os.file_info(p);
+    if !there { return str.equal(known.sum, "-"); }
+    return info.modified_ns == known.modified_ns && info.modified_ns < cache_began;
+}
+
+// --- The file ---
+
+// The place of an input in c, which gets it when it is not there.
+input_place :: (c: *Cache, x: Input) -> s64 {
+    line := input_line(x);
+    at, ok := map.get(*c.input_places, line);
+    if ok { return at; }
+    array_add(*c.inputs, x);
+    map.put(*c.input_places, line, c.inputs.count - 1);
+    return c.inputs.count - 1;
+}
+
+// The line of the cache file that says input x.
+input_line :: (x: Input) -> string {
+    kind := x.kind;
+    return fmt.sprint("I % % %\n", string{*kind, 1}, x.sum, x.name);
+}
+
+// The first line of an entry in the file, without its sum. The output and the errors follow it.
+entry_line :: (e: *Entry) -> string {
+    b: str.Builder;
+    made := e.made;
+    if made.count == 0 { made = "-"; }
+    str.append(*b, fmt.sprint("E % % % % % % %", e.key, e.when, e.cases, e.code, made, e.output.count, e.errors.count));
+    for i in e.inputs { str.append(*b, fmt.sprint(" %", i)); }
+    return str.to_string(*b);
+}
+
+// The SHA-256 of all that an entry says, its inputs too.
+entry_sum :: (c: *Cache, e: *Entry, line: string) -> string {
+    h: hash.Sha256;
+    hash.sha256_begin(*h);
+    hash.sha256_add(*h, line);
+    hash.sha256_add(*h, e.output);
+    hash.sha256_add(*h, e.errors);
+    for i in e.inputs {
+        x := c.inputs[i];
+        kind := x.kind;
+        hash.sha256_add(*h, string{*kind, 1});
+        hash.sha256_add(*h, x.sum);
+        hash.sha256_add(*h, x.name);
+    }
+    return hash.sha256_hex(hash.sha256_end(*h));
+}
+
+// Reads the entries of c.file. It stops at a line that is not as save writes it.
+load_cache :: (c: *Cache) {
+    text, ok := os.read_file(c.file);
+    if !ok { return; }
+    at := 0;
+    first := true;
+    while at < text.count {
+        end := str.find_from(text, "\n", at);
+        if end < 0 { return; }
+        line := text[at..<end];
+        at = end + 1;
+        if first {
+            if !str.equal(line, CACHE_FIRST_LINE) { return; }
+            first = false;
+        } else if str.starts_with(line, "I ") {
+            space := str.find_from(line, " ", 4);
+            if space < 0 { return; }
+            // In its place, also when the line before is wrong and now the same as another.
+            array_add(*c.inputs, Input{line[2], line[space + 1..<line.count], line[4..<space]});
+            map.put(*c.input_places, fmt.sprint("%\n", line), c.inputs.count - 1);
+        } else {
+            at = load_entry(c, text, line, at);
+            if at < 0 { return; }
+        }
+    }
+}
+
+// Reads the entry with this line, whose output is at place at of text. Gives the place
+// after it, or -1 when the line is wrong.
+load_entry :: (c: *Cache, text: string, line: string, at: s64) -> s64 {
+    w := str.split(line, " ");
+    if w.count < 9 || !str.equal(w[0], "E") { return -1; }
+    numbers: [..]s64;
+    for x, i in w {
+        n, ok := str.to_int(x);
+        if i == 0 || i == 1 || i == 5 || i == w.count - 1 { continue; }
+        if !ok || (n < 0 && i != 4) { return -1; }
+        array_add(*numbers, n);
+    }
+    e := Entry{key = w[1], when = numbers[0], cases = numbers[1], code = numbers[2]};
+    out := numbers[3];
+    err := numbers[4];
+    if out > text.count || err > text.count || at + out + err + 1 > text.count { return -1; }
+    if !str.equal(w[5], "-") { e.made = w[5]; }
+    e.output = text[at..<at + out];
+    e.errors = text[at + out..<at + out + err];
+    for i in numbers[5..<numbers.count] {
+        if i >= c.inputs.count { return -1; }
+        array_add(*e.inputs, i);
+    }
+    sum := w[w.count - 1];
+    if str.equal(entry_sum(c, *e, line[0..<line.count - sum.count - 1]), sum) { add_entry(c, e); }
+    return at + out + err + 1;
+}
+
+// Adds e to c, in place of one with the same key.
+add_entry :: (c: *Cache, e: Entry) {
+    at, ok := map.get(*c.places, e.key);
+    if ok {
+        c.entries[at] = e;
+        return;
+    }
+    array_add(*c.entries, e);
+    map.put(*c.places, e.key, c.entries.count - 1);
+}
+
+// Writes the entries of c that this run used or made. A cache that cannot be written is
+// none: the next run does all again.
+write_cache :: (c: *Cache) {
+    new: Cache;
+    b: str.Builder;
+    lines_of: str.Builder;
+    for *e in c.entries {
+        if !e.used { continue; }
+        places: [..]s64;
+        for i in e.inputs {
+            old := new.inputs.count;
+            at := input_place(*new, c.inputs[i]);
+            if new.inputs.count > old { str.append(*lines_of, input_line(c.inputs[i])); }
+            array_add(*places, at);
+        }
+        e.inputs = places;
+        line := entry_line(e);
+        str.append(*b, fmt.sprint("% %\n", line, entry_sum(*new, e, line)));
+        str.append(*b, e.output);
+        str.append(*b, e.errors);
+        str.append(*b, "\n");
+    }
+    // Under another name first: a run at the same time finds the old file or the new one.
+    make_dirs(os.dir_name(c.file));
+    part := fmt.sprint("%.%", c.file, time.monotonic_ns());
+    text := join(words(CACHE_FIRST_LINE, "\n", str.to_string(*lines_of), str.to_string(*b)), "");
+    if !os.write_file(part, text) || !os.rename(part, c.file) { os.remove_file(part); }
+}
+
+// --- Entries ---
+
+// The entry of key when all its inputs are as they were, or null.
+find_entry :: (c: *Cache, key: string) -> *Entry {
+    at, ok := map.get(*c.places, key);
+    if !ok { return null; }
+    e := *c.entries[at];
+    for i in e.inputs {
+        x := c.inputs[i];
+        if !str.equal(sum_now(x.kind, x.name), x.sum) { return null; }
+    }
+    return e;
+}
+
+// Adds what the command of key gave, with the inputs it had. False when one of them
+// changed while the runner ran.
+keep_entry :: (c: *Cache, e: Entry, inputs: []Input) -> bool {
+    n := e;
+    n.used = true;
+    n.when = time.now_ns();
+    n.inputs.count = 0;
+    had: map.Map(string, bool);
+    for x in inputs {
+        name := fmt.sprint("% %", cast(s64) x.kind, x.name);
+        if map.has(*had, name) { continue; }
+        map.put(*had, name, true);
+        y := x;
+        y.sum = sum_now(x.kind, x.name);
+        if !is_steady(x.kind, x.name) { return false; }
+        array_add(*n.inputs, input_place(c, y));
+    }
+    add_entry(c, n);
+    return true;
+}
+
+// Reads what joyc processes added to file since place at. Gives the sections, the new place, and
+// false when the file is not whole.
+read_sections :: (file: string, at: s64) -> [..]Section, s64, bool {
+    sections: [..]Section;
+    of: map.Map(string, s64);           // the section of each process
+    text, ok := os.read_file(file);
+    if !ok || !str.starts_with(text, READS_FIRST_LINE) || at > text.count { return sections, at, false; }
+    from := at;
+    if from == 0 { from = READS_FIRST_LINE.count; }
+    for line in lines(text[from..<text.count]) {
+        tab := str.find_byte(line, #char "\t");
+        if tab < 1 || tab + 3 > line.count { return sections, text.count, false; }
+        id := line[0..<tab];
+        kind := line[tab + 1];
+        rest_of := line[tab + 3..<line.count];
+        if kind == #char "C" {
+            array_add(*sections, Section{command = rest_of});
+            map.put(*of, id, sections.count - 1);
+            continue;
+        }
+        k, known := map.get(*of, id);
+        if !known { return sections, text.count, false; }
+        s := *sections[k];
+        if kind == #char "N" { continue; }
+        if kind == #char "P" { s.starts = true; continue; }
+        p := rest_of;
+        if kind != #char "R" && kind != #char "L" {         // from save_cache
+            array_add(*s.inputs, Input{kind, p, ""});
+            continue;
+        }
+        if !is_absolute(p) {
+            end := str.find_byte(s.command, #char "\t");
+            if end < 0 { end = s.command.count; }
+            p = os.join(s.command[0..<end], p);
+        }
+        array_add(*s.inputs, Input{kind, absolute(p), ""});
+    }
+    return sections, text.count, true;
+}
+
+// The words and folder of a command as joyc writes them in line C.
+section_name :: (c: os.Command) -> string {
+    b: str.Builder;
+    str.append(*b, command_folder(c));
+    for w, i in c.words {
+        if i > 0 { str.append(*b, "\t"); str.append(*b, w); }
+    }
+    return str.to_string(*b);
+}
+
+// The folder in which c runs, as a full path.
+command_folder :: (c: os.Command) -> string {
+    if c.directory.count == 0 { return os.current_directory(); }
+    return absolute(c.directory);
+}
+
+// The key of a command: all that it is, but not the content of files.
+command_key :: (c: os.Command) -> string {
+    b: str.Builder;
+    str.append(*b, command_folder(c));
+    for w in c.words { str.append(*b, fmt.sprint("\n% %", w.count, w)); }
+    str.append(*b, fmt.sprint("\n\n%", c.input));
+    return sha256_text(str.to_string(*b));
+}
+
+// --- Commands of a runner ---
+
+// What a command is to the cache.
+CommandKind :: enum { OTHER; JOYC; JOYC_RUN; PROGRAM; }
+
+// What c is: a joyc, a program that joyc made, or another.
+command_kind :: (c: os.Command) -> CommandKind {
+    name := os.base_name(c.words[0]);
+    if str.starts_with(name, "joyc") && is_absolute(c.words[0]) {
+        if c.words.count < 2 { return .OTHER; }
+        for w in c.words { if str.equal(w, "--allow-c") { return .OTHER; } }
+        if str.equal(c.words[1], "check") || str.equal(c.words[1], "build") { return .JOYC; }
+        if str.equal(c.words[1], "run") || str.equal(c.words[1], "test") { return .JOYC_RUN; }
+        return .OTHER;
+    }
+    if is_wsl_command(c.words) || is_work(c.words[0]) { return .PROGRAM; }
+    return .OTHER;
+}
+
+// Does the command run a program in WSL or, on Linux, as program() makes it?
+is_wsl_command :: (w: []string) -> bool {
+    if on_windows() { return str.equal(w[0], "wsl"); }
+    return str.equal(w[0], "prlimit") || str.equal(w[0], "bash") || str.equal(w[0], "qemu-aarch64");
+}
+
+// A word of a command in WSL as a path of Windows, when it is one: linux_path backwards.
+near_path :: (word: string) -> string {
+    if !on_windows() || !str.starts_with(word, "/mnt/") || word.count < 8 { return word; }
+    return join(words(str.to_upper(word[5..<6]), ":", replace(word[6..<word.count], "/", "\\")), "");
+}
+
+// The inputs of a command that is not joyc check or build: its program and scripts, the
+// folder where it runs, and the system.
+program_inputs :: (c: os.Command, kind: CommandKind) -> [..]Input {
+    out: [..]Input;
+    if kind == .JOYC { return out; }
+    folder := command_folder(c);
+    if !is_work(folder) { array_add(*out, Input{#char "T", folder, ""}); }
+    for name in words("HOME", "USERPROFILE", "TZ") { array_add(*out, Input{#char "V", name, ""}); }
+    for x in system_inputs(kind == .PROGRAM && is_wsl_command(c.words)) { array_add(*out, x); }
+    if kind != .PROGRAM { return out; }
+    for w in c.words {
+        p := near_path(w);
+        if !is_absolute(p) { continue; }
+        array_add(*out, Input{#char "R", p, ""});
+        if str.ends_with(p, ".sh") { array_add(*out, Input{#char "T", os.dir_name(p), ""}); }
+    }
+    return out;
+}
+
+// The files that change when the system of the programs does: Windows, or WSL and what
+// Ubuntu's packages put there.
+system_inputs :: (in_wsl: bool) -> [..]Input {
+    out: [..]Input;
+    list := words("C:\\Windows\\System32\\ntdll.dll");
+    if in_wsl {
+        list = words("C:\\Program Files\\WSL\\wslservice.exe", fmt.sprint("\\\\wsl.localhost\\%\\var\\lib\\dpkg\\status", WSL_NAME));
+        array_add(*out, Input{#char "R", path(root(), "tests", "kit", "wsl_agent.c"), ""});
+        array_add(*out, Input{#char "R", path(root(), "tests", "kit", "wsl_agent.sh"), ""});
+    }
+    if !on_windows() { list = words("/var/lib/dpkg/status", "/System/Library/CoreServices/SystemVersion.plist"); }
+    for p in list { array_add(*out, Input{#char "S", p, ""}); }
+    return out;
+}
+
+// The file that a build makes (-o), as a full path, or "".
+output_of :: (c: os.Command) -> string {
+    for w, i in c.words {
+        if !str.equal(w, "-o") || i + 1 == c.words.count { continue; }
+        if is_absolute(c.words[i + 1]) { return absolute(c.words[i + 1]); }
+        return absolute(os.join(command_folder(c), c.words[i + 1]));
+    }
+    return "";
+}
+
+// run_many with the cache: what it has does not run.
+run_cached :: (commands: []os.Command, jobs: s64) -> []os.ProcessResult {
+    results: [..]os.ProcessResult;
+    left: [..]s64;
+    now: [..]os.Command;
+    for c, i in commands {
+        r: os.ProcessResult;
+        e: *Entry = null;
+        if command_kind(c) != .OTHER && !cut { e = find_entry(*own_cache, command_key(c)); }
+        if e != null {
+            r = os.ProcessResult{exit_code = e.code, output = e.output, errors = e.errors, started = true};
+            use_entry(e, c);
+        } else {
+            array_add(*left, i);
+            array_add(*now, c);
+        }
+        array_add(*results, r);
+    }
+    if now.count == 0 { return results; }
+    make_unmade(now, jobs);
+    for c in now {
+        make_fresh(c);
+        map.put(*ran_in, command_folder(c), true);
+    }
+    ran := run_commands(now, jobs);
+    for i, k in left { results[i] = ran[k]; }
+    keep_results(now, ran);
+    return results;
+}
+
+// This run takes the result of command c from entry e.
+use_entry :: (e: *Entry, c: os.Command) {
+    e.used = true;
+    e.folder = command_folder(c);
+    if e.made.count > 0 { map.put(*unmade, output_of(c), Unmade{e.made, c}); }
+}
+
+// Builds the programs that commands need and that only the cache has.
+make_unmade :: (commands: []os.Command, jobs: s64) {
+    builds: [..]os.Command;
+    for c in commands {
+        map.remove(*unmade, output_of(c));
+        for w in c.words {
+            p := near_path(w);
+            if !is_absolute(p) { continue; }
+            u, ok := map.get(*unmade, absolute(p));
+            if !ok { continue; }
+            map.remove(*unmade, absolute(p));
+            array_add(*builds, u.command);
+            make_fresh(u.command);
+        }
+    }
+    if builds.count == 0 { return; }
+    for r, i in run_commands(builds, jobs) {
+        if r.exit_code != 0 { print("note: a build that the cache has now ends with %: %\n", r.exit_code, join(builds[i].words, " ")); }
+    }
+}
+
+// Adds what the commands gave to the cache.
+keep_results :: (commands: []os.Command, results: []os.ProcessResult) {
+    sections, at, whole := read_sections(reads_file, reads_at);
+    reads_at = at;
+    if !whole { return; }
+    by_name: map.Map(string, s64);
+    for s, i in sections { map.put(*by_name, s.command, i); }
+    for c, i in commands {
+        kind := command_kind(c);
+        if kind == .OTHER || !results[i].started || results[i].timed_out { continue; }
+        inputs := program_inputs(c, kind);
+        if kind == .JOYC || kind == .JOYC_RUN {
+            k, ok := map.get(*by_name, section_name(c));
+            // A program that joyc starts reads what no line says; only that of joyc test is one of the runner's.
+            if !ok || (sections[k].starts && !str.equal(c.words[1], "test")) { continue; }
+            array_add(*inputs, Input{#char "R", c.words[0], ""});
+            array_add(*inputs, Input{#char "V", "JOY_STORE", ""});
+            for x in sections[k].inputs { array_add(*inputs, x); }
+        }
+        e := Entry{key = command_key(c), code = results[i].exit_code, output = results[i].output, errors = results[i].errors, folder = command_folder(c)};
+        out := output_of(c);
+        if out.count > 0 && e.code == 0 {
+            e.made = sum_of(#char "R", out).sum;
+            if str.equal(e.made, "-") { continue; }
+        }
+        keep_entry(*own_cache, e, inputs);
+    }
+}
+
+// --- What a runner calls ---
+
+// Deletes folder p and makes it anew; with the cache not before a command needs it.
+fresh_folder :: (p: string) {
+    if caching {
+        map.put(*fresh, absolute(p), true);
+        return;
+    }
+    remove_tree(p);
+    make_dirs(p);
+}
+
+// Makes the folders of command c that fresh_folder left.
+make_fresh :: (c: os.Command) {
+    for p in words(command_folder(c), os.dir_name(output_of(c))) {
+        if p.count == 0 || !map.has(*fresh, p) { continue; }
+        map.remove(*fresh, p);
+        remove_tree(p);
+        make_dirs(p);
+    }
+}
+
+// The case whose commands ran in folders passed or failed. Those of a failed one run again
+// the next time.
+end_case :: (passed: bool, folders: ..string) {
+    if !caching { return; }
+    ran := false;
+    first := 0;
+    for f in folders {
+        p := absolute(f);
+        if map.has(*ran_in, p) { ran = true; }
+        for *e in own_cache.entries {
+            if !e.used || !str.equal(e.folder, p) { continue; }
+            if !passed { e.used = false; }
+            if first == 0 || e.when < first { first = e.when; }
+        }
+    }
+    if ran || !passed { cases_ran += 1; return; }
+    cases_cached += 1;
+    if oldest_ns == 0 || first < oldest_ns { oldest_ns = first; }
+}
+
+// Writes the cache, after the last end_case, and tells run_all about the cases.
+save_cache :: () {
+    if !caching { return; }
+    b: str.Builder;
+    said: map.Map(s64, bool);
+    str.append(*b, "0\tC\tcache\n");
+    for *e in own_cache.entries {
+        if !e.used { continue; }
+        for i in e.inputs {
+            if map.has(*said, i) { continue; }
+            map.put(*said, i, true);
+            x := own_cache.inputs[i];
+            kind := x.kind;
+            str.append(*b, fmt.sprint("0\t%\t%\n", string{*kind, 1}, x.name));
+        }
+    }
+    str.append(*b, fmt.sprint("0\tN\t% % %\n", cases_ran, cases_cached, oldest_ns));
+    if !os.append_file(reads_file, str.to_string(*b)) { return; }
+    write_cache(*own_cache);
+}
+
+// --- Cases with more than one command ---
+//
+// A case of a runner whose commands are not all of these kinds is in the cache as a whole:
+// case_find says whether it passed with the inputs that it has now, and case_keep, after it
+// ran, whether it passed and which inputs those are. The runner itself is one of them (own_inputs).
+
+// Did the case with this name pass before, with all its inputs as they are now?
+case_find :: (name: string) -> bool {
+    if !caching { return false; }
+    e := find_entry(*own_cache, sha256_text(name));
+    if e == null { return false; }
+    e.used = true;
+    cases_cached += e.cases;
+    if oldest_ns == 0 || e.when < oldest_ns { oldest_ns = e.when; }
+    return true;
+}
+
+// The case with this name ran now with these inputs. count is how many cases it is.
+case_keep :: (name: string, passed: bool, inputs: []Input, count: s64 = 1) {
+    if !caching { return; }
+    cases_ran += count;
+    if passed { keep_entry(*own_cache, Entry{key = sha256_text(name), cases = count}, inputs); }
+}
+
+// The files of this runner, and joyc.
+own_inputs :: (joyc: string) -> [..]Input {
+    out := system_inputs(false);
+    array_add(*out, Input{#char "R", joyc, ""});
+    c: [1]os.Command;
+    c[0] = task(words(joyc, "check", absolute(os.args()[0])));
+    run_commands(c, 1);
+    found := false;
+    sections, at, whole := read_sections(reads_file, 0);
+    for s in sections {
+        if !str.equal(s.command, section_name(c[0])) { continue; }
+        found = true;
+        for x in s.inputs { array_add(*out, x); }
+    }
+    if !whole || !found { caching = false; }        // nothing is safe to keep
+    return out;
+}
+
+// Adds what the joyc processes that wrote file read to inputs. False when the file is not whole.
+add_reads :: (inputs: *[..]Input, file: string) -> bool {
+    sections, at, whole := read_sections(file, 0);
+    for s in sections { for x in s.inputs { array_add(inputs, x); } }
+    return whole;
+}

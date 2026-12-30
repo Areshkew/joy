@@ -28,9 +28,11 @@ random :: #import "std/random";
 fmt :: #import "std/fmt";
 json :: #import "std/json";
 sort :: #import "std/sort";
+map :: #import "std/map";
 
 ROOT_PATH: string;
 WORK_DIR: string;
+SOURCES: [..]string;        // the files that are not in the cache
 JOYC_PATH: string;
 SEEDS_COUNT: s64;
 FIRST_SEED: s64;
@@ -68,6 +70,7 @@ Step :: struct {
 
 Job :: struct {
     copy: string;
+    source: string;
     stem: string;
     work: string;
     kind: s64;      // 0 exit, 1 error
@@ -465,17 +468,70 @@ parse_errors :: (r: os.ProcessResult) -> s64, [..]ErrKey {
     return r.exit_code, out;
 }
 
+case_name :: (source: string) -> string { return fmt.sprint("shuffle % % %", SEEDS_COUNT, FIRST_SEED, source); }
+
+// Puts the tests that passed in the cache of run_all --affected. The inputs of one are the files
+// that joyc read of its copy and of its orders, as files of the original folder.
+keep_cases :: (jobs: []Job) {
+    own := kit.own_inputs(JOYC_PATH);
+    sections, at, whole := kit.read_sections(kit.reads_file, 0);
+    of: map.Map(string, [..]kit.Input);         // by the folder where joyc ran
+    for s in sections {
+        end := str.find_byte(s.command, #char "\t");
+        if end < 0 { continue; }
+        list, _ := map.get(*of, s.command[0..<end]);
+        for x in s.inputs { array_add(*list, x); }
+        map.put(*of, s.command[0..<end], list);
+    }
+    tests: map.Map(string, bool);
+    if !whole { return; }
+    for j in jobs {
+        inputs: [..]kit.Input;
+        for x in own { array_add(*inputs, x); }
+        for ending in kit.words("joy", "in", "out") {
+            array_add(*inputs, kit.Input{#char "R", os.join(os.dir_name(j.source), fmt.sprint("%.%", j.stem, ending)), ""});
+        }
+        folders := kit.words(j.work);
+        for s in j.steps { array_add(*folders, os.join(j.work, s.name)); }
+        for f in folders {
+            list, _ := map.get(*of, f);
+            for x in list {
+                name := x.name;
+                if kit.is_below(name, j.work) { continue; }
+                if kit.is_below(name, WORK_DIR) { name = kit.path(ROOT_PATH, "tests", name[WORK_DIR.count + 1..<name.count]); }
+                if !str.contains(os.base_name(name), "__") { array_add(*inputs, kit.Input{x.kind, name, ""}); }
+            }
+        }
+        kit.case_keep(case_name(j.source), j.fails.count == 0, inputs, cast(s64) j.active);
+        map.put(*tests, j.source, true);
+    }
+    for f in SOURCES {
+        if map.has(*tests, f) { continue; }     // the others are files of tests: only what they are counts
+        inputs: [..]kit.Input;
+        for x in own { array_add(*inputs, x); }
+        array_add(*inputs, kit.Input{#char "R", f, ""});
+        kit.case_keep(case_name(f), true, inputs, 0);
+    }
+}
+
 discover_jobs :: (folders: []string) -> [..]Job {
     jobs: [..]Job;
     for fw in folders {
         folder := kit.absolute(fw);
         suite := os.base_name(folder);
         copy := os.join(WORK_DIR, suite);
+        sources := kit.files_under(folder, ".joy");
+        same: map.Map(string, bool);        // the copies of the files that need no run (kit/cache.joy)
+        for f in sources {
+            if kit.case_find(case_name(f)) { map.put(*same, os.join(copy, f[folder.count + 1..<f.count]), true); } else { array_add(*SOURCES, f); }
+        }
+        if same.keys.count == sources.count { continue; }
         kit.remove_tree(copy);
         kit.copy_tree(folder, copy);
         files := kit.files_under(copy, ".joy");
         sort.sort(files, path_less);
         for f in files {
+            if map.has(*same, f) { continue; }
             data := kit.read(f);
             hm := kit.match(HEADER_RE, data, 0);
             if !hm.ok { continue; }
@@ -494,6 +550,7 @@ discover_jobs :: (folders: []string) -> [..]Job {
             if at >= 0 && !kit.fits_target(kit.lines(data[at + 12..<data.count])[0], kit.target_name(kit.host())) { continue; }
             jb: Job;
             jb.copy = f;
+            jb.source = os.join(folder, f[copy.count + 1..<f.count]);
             jb.stem = path_stem(f);
             jb.wraps = str.equal(suite, "joy0") || str.equal(suite, "joy1");
             kind_name := kit.group(hm, data, 1);
@@ -763,6 +820,7 @@ main :: () -> s64 {
     } else {
         for w in fwords { array_add(*folders, w); }
     }
+    kit.cache_start();
     jobs := discover_jobs(folders);
     phase_work(jobs);
     assemble_fails(jobs);
@@ -783,7 +841,11 @@ main :: () -> s64 {
             print("FAIL %: %\n", rel, fmsg);
         }
     }
+    if kit.caching {
+        keep_cases(jobs);
+        kit.save_cache();
+    }
     print("shuffle: % tests, % reordered files, % failed\n", jobs.count, total, failed);
-    if failed == 0 && total > 0 { return 0; }
+    if failed == 0 && (total > 0 || kit.cases_cached > 0) { return 0; }
     return 1;
 }
