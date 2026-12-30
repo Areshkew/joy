@@ -21,11 +21,11 @@
 //
 // The cache is one file for each runner. save_cache writes it anew, with the entries that this
 // run used or made, so old ones go with the next run, and a run that is killed changes nothing.
-// Each entry has a SHA-256 of all it says. A wrong one is as none.
+// Each entry has a SHA-256 of all it says, and so have the inputs. A wrong one is as none.
 
 map :: #import "std/map";
 
-CACHE_FIRST_LINE :: "joy tests cache 1";
+CACHE_FIRST_LINE :: "joy tests cache 2";
 
 // What a result depends on. The kinds:
 //
@@ -60,6 +60,7 @@ Cache :: struct {
     places: map.Map(string, s64);           // by key
     inputs: [..]Input;                      // each once
     input_places: map.Map(string, s64);
+    changed: bool;                          // it is not as in the file
 }
 
 // What a joyc process read.
@@ -261,20 +262,13 @@ entry_line :: (e: *Entry) -> string {
     return str.to_string(*b);
 }
 
-// The SHA-256 of all that an entry says, its inputs too.
-entry_sum :: (c: *Cache, e: *Entry, line: string) -> string {
+// The SHA-256 of all that an entry says. Its inputs are numbers of lines with a sum of their own.
+entry_sum :: (e: *Entry, line: string) -> string {
     h: hash.Sha256;
     hash.sha256_begin(*h);
     hash.sha256_add(*h, line);
     hash.sha256_add(*h, e.output);
     hash.sha256_add(*h, e.errors);
-    for i in e.inputs {
-        x := c.inputs[i];
-        kind := x.kind;
-        hash.sha256_add(*h, string{*kind, 1});
-        hash.sha256_add(*h, x.sum);
-        hash.sha256_add(*h, x.name);
-    }
     return hash.sha256_hex(hash.sha256_end(*h));
 }
 
@@ -284,6 +278,8 @@ load_cache :: (c: *Cache) {
     if !ok { return; }
     at := 0;
     first := true;
+    inputs_at := 0;
+    good := false;          // the inputs are whole: there are entries only after them
     while at < text.count {
         end := str.find_from(text, "\n", at);
         if end < 0 { return; }
@@ -292,12 +288,15 @@ load_cache :: (c: *Cache) {
         if first {
             if !str.equal(line, CACHE_FIRST_LINE) { return; }
             first = false;
+            inputs_at = at;
         } else if str.starts_with(line, "I ") {
             space := str.find_from(line, " ", 4);
             if space < 0 { return; }
-            // In its place, also when the line before is wrong and now the same as another.
             array_add(*c.inputs, Input{line[2], line[space + 1..<line.count], line[4..<space]});
-            map.put(*c.input_places, fmt.sprint("%\n", line), c.inputs.count - 1);
+            map.put(*c.input_places, text[at - line.count - 1..<at], c.inputs.count - 1);
+        } else if !good {
+            if !str.equal(line, fmt.sprint("S %", sha256_text(text[inputs_at..<at - line.count - 1]))) { return; }
+            good = true;
         } else {
             at = load_entry(c, text, line, at);
             if at < 0 { return; }
@@ -329,7 +328,7 @@ load_entry :: (c: *Cache, text: string, line: string, at: s64) -> s64 {
         array_add(*e.inputs, i);
     }
     sum := w[w.count - 1];
-    if str.equal(entry_sum(c, *e, line[0..<line.count - sum.count - 1]), sum) { add_entry(c, e); }
+    if str.equal(entry_sum(*e, line[0..<line.count - sum.count - 1]), sum) { add_entry(c, e); }
     return at + out + err + 1;
 }
 
@@ -347,6 +346,9 @@ add_entry :: (c: *Cache, e: Entry) {
 // Writes the entries of c that this run used or made. A cache that cannot be written is
 // none: the next run does all again.
 write_cache :: (c: *Cache) {
+    same := !c.changed;
+    for e in c.entries { if !e.used { same = false; } }
+    if same { return; }
     new: Cache;
     b: str.Builder;
     lines_of: str.Builder;
@@ -361,7 +363,7 @@ write_cache :: (c: *Cache) {
         }
         e.inputs = places;
         line := entry_line(e);
-        str.append(*b, fmt.sprint("% %\n", line, entry_sum(*new, e, line)));
+        str.append(*b, fmt.sprint("% %\n", line, entry_sum(e, line)));
         str.append(*b, e.output);
         str.append(*b, e.errors);
         str.append(*b, "\n");
@@ -369,7 +371,8 @@ write_cache :: (c: *Cache) {
     // Under another name first: a run at the same time finds the old file or the new one.
     make_dirs(os.dir_name(c.file));
     part := fmt.sprint("%.%", c.file, time.monotonic_ns());
-    text := join(words(CACHE_FIRST_LINE, "\n", str.to_string(*lines_of), str.to_string(*b)), "");
+    all_inputs := str.to_string(*lines_of);
+    text := join(words(CACHE_FIRST_LINE, "\n", all_inputs, "S ", sha256_text(all_inputs), "\n", str.to_string(*b)), "");
     if !os.write_file(part, text) || !os.rename(part, c.file) { os.remove_file(part); }
 }
 
@@ -405,6 +408,7 @@ keep_entry :: (c: *Cache, e: Entry, inputs: []Input) -> bool {
         array_add(*n.inputs, input_place(c, y));
     }
     add_entry(c, n);
+    c.changed = true;
     return true;
 }
 
@@ -443,7 +447,9 @@ read_sections :: (file: string, at: s64) -> [..]Section, s64, bool {
             if end < 0 { end = s.command.count; }
             p = os.join(s.command[0..<end], p);
         }
-        array_add(*s.inputs, Input{kind, absolute(p), ""});
+        p = absolute(p);
+        if on_windows() && p.count > 2 { p = join(words(str.to_upper(p[0..<1]), p[1..<p.count]), ""); }     // an editor may say "f:"
+        array_add(*s.inputs, Input{kind, p, ""});
     }
     return sections, text.count, true;
 }
