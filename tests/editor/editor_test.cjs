@@ -208,6 +208,14 @@ async function project() {
     const text = s => s.name + ' ' + s.kind + ' ' + (s.range.start.line + 1) + '-' + (s.range.end.line + 1) + (s.children.length ? ' (' + s.children.map(text).join(', ') + ')' : '');
     check('outline', list.map(text).join('; '),
         'Kind 22 1-1 (SQUARE 21 1-1, CIRCLE 21 1-1); Shape 22 4-7 (kind 7 5-5, side 7 6-6); area 11 10-13; biggest 11 15-18; middle 11 21-24');
+    // The ends of lines, in a text that is not saved, has an error, and has no end of line at its end.
+    const saved = shapes.text;
+    shapes.change(saved, 'Pair :: struct {\r\n\ta: s64; b: s64;\r\n}\t// é 𝄞\r\n/* é 𝄞 */ X :: 1; Y :: enum { P;\n\tQ; } // 𝄞\n\nlast :: () {\n    nix(;\n} // é𝄞');
+    const place = p => (p.line + 1) + ':' + (p.character + 1);
+    const ranges = s => s.name + ' ' + place(s.range.start) + '-' + place(s.range.end) + (s.children.length ? ' (' + s.children.map(ranges).join(', ') + ')' : '');
+    check('places of an outline', (await providers.symbols.provideDocumentSymbols(shapes, token)).map(ranges).join('; '),
+        'Pair 1:1-3:10 (a 2:2-2:3, b 2:10-2:11); X 4:12-4:13; Y 4:20-5:12 (P 4:32-4:33, Q 5:2-5:3); last 7:1-9:9');
+    shapes.change(shapes.text, saved);
 
     // Errors, in a text that is not saved, and what can stand in unfinished lines.
     main.change('return biggest(total, 3);', 'return biggest(totl, 3);');
