@@ -263,6 +263,78 @@ test_shared_blocks :: () @test {
     }
 }
 
+// Large blocks are pages of their own, and a thread keeps one of up to 1 MB. With their
+// header of 16 bytes these have 128 KB, 256 KB ... 2 MB, or some bytes less or more.
+large_size :: (v: s64) -> s64 { return (0x20000 << (v % 5)) - 18 + v / 5 % 4; }
+
+pass_large_blocks :: (j: *Job) {
+    j.temp_ok = true;
+    for i in 0..<j.count {
+        v := cast(s64) (mix(j.seed + cast(u64) i) >> 1);
+        size := large_size(v);
+        p: *u8;
+        if i % 5 == 0 { p = c_alloc(size); } else { p = alloc(size); }
+        if !all_bytes(p, 0, size, 0) { j.temp_ok = false; }
+        fill_block(p, size);
+        if i % 3 == 0 {
+            more := large_size(v / 100);
+            p = resize(p, size, more);
+            if more > size && !all_bytes(p, size, more, 0) { j.temp_ok = false; }
+            fill_block(p, more);
+        }
+        old := cast(*u8) atomic.swap(*slots[v / 100000 % 4], cast(s64) p);
+        if old == null { continue; }
+        if !is_block(old) { j.temp_ok = false; }
+        if i % 7 == 0 { c_free(old); } else { free(old); }
+    }
+}
+
+test_large_blocks :: () @test {
+    jobs: [4]Job;
+    for *j, k in jobs { j.* = Job{cast(u64) k * 1000, 40, 0, 0, false}; }
+    run_jobs(jobs[0..<3], pass_large_blocks);
+    pass_large_blocks(*jobs[3]);
+    for j in jobs { assert(j.temp_ok, "a large block that is not zero, or that another thread has too"); }
+    for *s in slots {
+        free(cast(*u8) s.*);
+        s.* = 0;
+    }
+}
+
+#if TARGET_OS == .LINUX {
+    // Gives back two large blocks: the second takes the place of the first.
+    free_large :: (j: *Job) {
+        p := alloc(1000000);
+        q := alloc(500000);
+        p[500000] = 1;          // a thread keeps only blocks that were written
+        q[250000] = 1;
+        free(p);
+        free(q);
+    }
+
+    // The bytes of the addresses that the program has in use.
+    address_bytes :: () -> s64 {
+        text, ok := os.read_file("/proc/self/statm");
+        assert(ok, "no /proc/self/statm");
+        defer free(text.data);
+        pages := 0;
+        for c in text {
+            if c == #char " " { break; }
+            pages = pages * 10 + cast(s64) (c - #char "0");
+        }
+        return pages * 4096;
+    }
+
+    // A thread that ended keeps nothing. Not for --guard, which never gives an address again.
+    test_large_end :: () @test {
+        jobs: [THREADS]Job;
+        run_jobs(jobs[0..<THREADS], free_large);
+        before := address_bytes();
+        for round in 0..<20 { run_jobs(jobs[0..<THREADS], free_large); }
+        assert(address_bytes() - before < 100000000, "large blocks of threads that ended");
+    }
+}
+
 nested :: (j: *Job) {
     inner := Job{j.seed, j.count, 0, 0, false};
     t, ok := thread.start(add_up, *inner);
@@ -533,6 +605,8 @@ main :: () -> s64 {
     test_context();
     test_memory();
     test_shared_blocks();
+    test_large_blocks();
+    #if TARGET_OS == .LINUX { test_large_end(); }
     test_deep();
     test_finished();
     test_mutex();
