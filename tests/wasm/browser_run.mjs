@@ -1,7 +1,8 @@
 // Runs a batch of wasm32-wasi programs in headless Chrome through lib/wasm/joy.js.
 // Use: node browser_run.mjs <jobs.json> <results folder> [--jobs <n>] [--browser <exe>]
 // A page takes the jobs from this server and runs them in Web Workers, which take one job after another.
-// One whose program crashes or needs too long is replaced by a new one. `directory` is ignored.
+// A worker is replaced by a new one after 4 jobs, as Chrome has room for 125 memories of programs and
+// may keep those of old ones, and after a program that crashes or needs too long. `directory` is ignored.
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -19,13 +20,17 @@ const PAGE = `<!doctype html><meta charset="utf-8"><title>jobs</title><script ty
 // Takes jobs until there are none left.
 async function lane() {
   let worker;
+  let done = 0;
   for (;;) {
     const answer = await fetch("/job");
     if (answer.status === 204) return;
     worker ??= new Worker("/worker.js", { type: "module" });
-    if (!await runJob(worker, await answer.json())) {
+    const good = await runJob(worker, await answer.json());
+    done += 1;
+    if (!good || done === 4) {
       worker.terminate();
       worker = null;
+      done = 0;
     }
   }
 }
