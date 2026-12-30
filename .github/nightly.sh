@@ -35,6 +35,8 @@ run tests/link/run_link.joy --seed $seed --damaged 3000
 run tests/libraries/run_libraries.joy
 if [ $part = 4 ]; then
     run tests/joyc/check_asm.joy --seed $seed --count 100000
+    run tests/joyc/run_joy2.joy --seed $seed
+    run tests/joyc/check_warm.joy --seed $seed
     run tests/abi/run_abi.joy --seed $seed --count 5000 --varargs 1000 --target wasm32-wasi
     run tests/link/run_link.joy --seed $seed --damaged 3000 --target wasm32-wasi
     run tests/libraries/run_libraries.joy --target wasm32-wasi
