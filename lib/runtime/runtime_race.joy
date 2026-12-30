@@ -21,6 +21,7 @@ RACE_CHECKS :: 0;
 RT_RACE_THREADS :: 256;         // main and 255 others; of two that share a number only the later one is checked
 RT_RACE_USES :: 4;
 RT_RACE_WORDS :: 0x100000;      // entries of rt_race_words: 88 MB, of which a program touches a part
+RT_RACE_GROUP :: 64;            // entries with one flag in rt_race_used: 512 bytes of memory
 RT_RACE_POINTS :: 4096;         // clocks of addresses; those with one clock only get more order
 
 RtRaceUse :: struct {
@@ -39,6 +40,7 @@ RtRaceWord :: struct {
 }
 
 rt_race_words: *RtRaceWord;     // null until the first use
+rt_race_used: [RT_RACE_WORDS / RT_RACE_GROUP]bool;      // had an entry of the group a use?
 rt_race_clocks: *u32;           // RT_RACE_THREADS numbers for each thread
 rt_race_points: *u32;           // the same for each point
 rt_race_lock: *u8;              // for the points
@@ -180,19 +182,29 @@ rt_race_use :: (me: s64, at: u64, bytes: u64, write: bool, place: *u8) {
 // Entry w has no uses, and is for the word at.
 rt_race_empty :: (w: *RtRaceWord, at: u64) {
     w.at = at;
+    rt_race_used[cast(s64) at / RT_RACE_GROUP & (RT_RACE_WORDS / RT_RACE_GROUP - 1)] = true;
     uses := cast(*RtRaceUse) *w.uses;
     for k in 0..<RT_RACE_USES { uses[k].clock = 0; }
 }
 
 // The memory of a new block: what earlier blocks there had does not count.
+// Most of a large one, such as the stack of a thread, had no use.
 rt_race_new :: (p: *u8, size: s64) {
     if rt_race_words == null || size <= 0 { return; }
     first := cast(u64) cast(s64) p >> 3;
     last := (cast(u64) cast(s64) p + cast(u64) size - 1) >> 3;
     n := cast(s64) (last - first) + 1;
     if n > RT_RACE_WORDS { n = RT_RACE_WORDS; }
-    for k in 0..<n {
-        w := rt_race_word(first + cast(u64) k);
+    k := 0;
+    while k < n {
+        at := cast(s64) first + k;
+        if !rt_race_used[at / RT_RACE_GROUP & (RT_RACE_WORDS / RT_RACE_GROUP - 1)] {
+            k += RT_RACE_GROUP - at % RT_RACE_GROUP;
+            continue;
+        }
+        k += 1;
+        w := rt_race_word(cast(u64) at);
+        if w.at < first || w.at > last { continue; }    // no other thread gives it this memory now
         rt_lock(*w.lock);
         if w.at >= first && w.at <= last { rt_race_empty(w, w.at); }
         rt_unlock(*w.lock);
