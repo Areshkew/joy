@@ -27,16 +27,30 @@ run tests/joyc/check_steps.joy --seed $seed --count $((300 / part))
 run tests/joyc/check_opt.joy --seed $seed --count $((20 / part))
 run tests/joyc/check_loops.joy --seed $seed --count $((200 / part))
 run tests/joyc/check_vectors.joy --seed $seed --count $((400 / part))
-run tests/joyc/meta_fuzz.joy --seed $seed --count $((2000 / part))
-run tests/joyc/shuffle.joy --seed $seed --seeds 10
+run tests/joyc/meta_fuzz.joy --seed $seed --count $((2000 / part)) --warm-seed $seed
+run tests/joyc/shuffle.joy --seed $seed --seeds 10 --warm-seed $seed
 run tests/abi/run_abi.joy --seed $seed --count 5000 --varargs 1000
 run tests/abi/run_abi.joy --seed $seed --count 5000 --varargs 1000 --optimize
 run tests/link/run_link.joy --seed $seed --damaged 3000
 run tests/libraries/run_libraries.joy
 if [ $part = 4 ]; then
     run tests/joyc/check_asm.joy --seed $seed --count 100000
-    run tests/joyc/run_joy2.joy --seed $seed
+    # All that joyc warm does in the suites, also without it: both must give the same (tests/kit/warm.joy).
     run tests/joyc/check_warm.joy --seed $seed
+    run tests/joyc/run_joy2.joy --warm-seed $seed
+    run tests/joyc/run_joy2.joy --warm-seed $seed --debugger
+    run tests/joyc/run_joy2.joy --warm-seed $seed --optimize --cpu x86-64-v3 tests/joy2/lang
+    run tests/joyc/run_steps.joy --warm-seed $seed
+    for target in linux-x64 linux-arm64 macos-arm64; do
+        run tests/joyc/run_joy2.joy --warm-seed $seed --target $target --build-only
+        run tests/joyc/run_joy2.joy --warm-seed $seed --target $target --build-only --debugger
+        run tests/joyc/run_steps.joy --warm-seed $seed --target $target --build-only --each
+    done
+    run tests/joyc/run_suites.joy --warm-seed $seed --joy1
+    run tests/joyc/run_suites.joy --warm-seed $seed --tests tests/joy1
+    run tests/joyc/ir_check.joy --warm-seed $seed
+    run tests/editor/check_problems.joy --warm-seed $seed
+    run tests/editor/check_grammar.joy --warm-seed $seed
     run tests/abi/run_abi.joy --seed $seed --count 5000 --varargs 1000 --target wasm32-wasi
     run tests/link/run_link.joy --seed $seed --damaged 3000 --target wasm32-wasi
     run tests/libraries/run_libraries.joy --target wasm32-wasi

@@ -1,7 +1,7 @@
 // Run Joy-2 tests with joyc, three ways.
 //
 // Usage:
-//     joyc run tests/joyc/run_joy2.joy [--joyc <exe>] [--joy1] [--no-debug | --debugger | --optimize] [--cpu <name>] [--target <name>] [--seed <n>] [<folder or file> ...]
+//     joyc run tests/joyc/run_joy2.joy [--joyc <exe>] [--joy1] [--no-debug | --debugger | --optimize] [--cpu <name>] [--target <name>] [<folder or file> ...]
 //
 // With no folder it runs every test under tests/joy2/. A folder is searched
 // recursively for .joy files whose first line is a test header; files in a
@@ -22,10 +22,8 @@
 //   1. joyc build, then the .exe runs;
 //   2. joyc run runs the whole program;
 //   3. joyc run --interpret (the IR interpreter) runs it too.
-// On Windows joyc warm runs most tests of step 2, many in one process (kit/joy2/warm.joy). A test
-// that does not pass there, or needs a process of its own, is run again by joyc run, whose result counts.
-// With --seed joyc run runs all of them too, joyc warm takes them in the random order of that
-// seed, and both must give the same exit code, output and errors.
+// On Windows joyc warm does joyc build, check and run for many tests in one process, but not
+// joyc run --interpret (kit/warm.joy). A test that does not pass there runs again without it.
 // An error test passes when "joyc check --json" exits with 1 and its first
 // error is on line L, with the code if the header has one.
 //
@@ -54,13 +52,13 @@ str :: #import "std/str";
 os :: #import "std/os";
 json :: #import "std/json";
 fmt :: #import "std/fmt";
-random :: #import "std/random";
 
 // The headers of the tests and the checks of their results.
 #load "../kit/joy2/tests.joy";
-#load "../kit/joy2/warm.joy";
 
-main :: () -> s64 {
+main :: () -> s64 { return kit.with_warm(run_tests); }
+
+run_tests :: () -> s64 {
     opts := kit.options();
     jc_raw := kit.option(*opts, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc")));
     joy1_flag := kit.flag(*opts, "--joy1");
@@ -77,7 +75,6 @@ main :: () -> s64 {
     if cpu.count > 0 { work_folder = fmt.sprint("cpu-%", work_folder); }
     with_joyc := kit.flag(*opts, "--all") || (!no_debug && !optimize && cpu.count == 0);
     timeout := kit.int_option(*opts, "--timeout", 60);
-    seed := kit.int_option(*opts, "--seed", -1);
     jobs := kit.int_option(*opts, "--jobs", kit.cpu_count());
     input_paths := kit.rest(*opts);
     if input_paths.count == 0 {
@@ -102,7 +99,7 @@ main :: () -> s64 {
     skipped := 0;
     for tp in all_tests {
         hd := j2_header(tp);
-        if !kit.mine(tp) { continue; }
+        if !kit.mine(tp) || !kit.warm_wanted(tp) { continue; }
         if (joy1_flag && hd.joy0_only) || ((no_debug || optimize) && hd.debug_only) || !j2_for_target(hd, target) || (debugger && str.equal(hd.kind, "error")) {
             skipped += 1;
             continue;
@@ -141,7 +138,7 @@ main :: () -> s64 {
         array_add(*cmds1, cmd1);
     }
 
-    res1 := os.run_processes(cmds1, jobs);
+    res1 := kit.run_warm(cmds1, jobs);
     kit.list_builds(cmds1, res1);
     for i in 0..<states.count {
         if str.equal(states[i].kind, "error") {
@@ -170,7 +167,7 @@ main :: () -> s64 {
             array_add(*cmds2, cmd2);
         }
     }
-    res2 := kit.run_many(cmds2, jobs);
+    res2 := kit.run_many(cmds2, jobs, memory);
     how_run := "exe";
     if memory { how_run = "joyc run --as-built"; }
     for j in 0..<s2_states.count {
@@ -199,11 +196,7 @@ main :: () -> s64 {
                 array_add(*cmds3, cmd3);
             }
         }
-        if how == 0 && kit.on_windows() {
-            warm_check(states, s3_states, cmds3, kit.path(kit.root(), "tests", "work", work_folder, "warm"), jobs, seed, timeout);
-            continue;
-        }
-        res3 := os.run_processes(cmds3, jobs);
+        res3 := kit.run_warm(cmds3, jobs);
         for j in 0..<s3_states.count {
             idx := s3_states[j];
             states[idx].fail = j2_run_check(*states[idx], res3[j], what, timeout, system);
@@ -214,6 +207,7 @@ main :: () -> s64 {
     for st in states {
         if st.fail.count > 0 {
             failed += 1;
+            kit.warm_failed(st.path);
             print("FAIL %: %\n", st.name, st.fail);
         } else {
             print("PASS %\n", st.name);
@@ -224,39 +218,4 @@ main :: () -> s64 {
     if with_joyc || system != kit.host() { print("\n"); } else { print("; joyc run and --interpret not run here: run_joy2 runs them\n"); }
     if failed == 0 && states.count > 0 { return 0; }
     return 1;
-}
-
-// Checks the joyc run of the tests at, whose commands are commands, with joyc warm first and joyc run for the
-// rest: those that did not pass, or all with a seed.
-warm_check :: (states: []J2Test, at: []s64, commands: []os.Command, folder: string, jobs: s64, seed: s64, timeout: s64) {
-    order: [..]s64;
-    for i in 0..<at.count { array_add(*order, i); }
-    if seed >= 0 {
-        r := random.make(seed);
-        random.shuffle(*r, order);
-    }
-    mixed: [..]os.Command;
-    for i in order { array_add(*mixed, commands[i]); }
-    warm := j2_run_warm(mixed, folder, jobs);
-    again: [..]s64;
-    cold_commands: [..]os.Command;
-    for i, k in order {
-        if warm[k].started && seed < 0 && j2_run_check(*states[at[i]], warm[k], "joyc run", timeout, .WINDOWS).count == 0 { continue; }
-        array_add(*again, k);
-        array_add(*cold_commands, commands[i]);
-    }
-    cold := os.run_processes(cold_commands, jobs);
-    for k, j in again {
-        st := *states[at[order[k]]];
-        st.fail = j2_run_check(st, cold[j], "joyc run", timeout, .WINDOWS);
-        if !warm[k].started || st.fail.count > 0 { continue; }
-        w := warm[k];
-        c := cold[j];
-        if w.exit_code == c.exit_code && str.equal(w.output, c.output) && str.equal(w.errors, c.errors) { continue; }
-        text := fmt.sprint("joyc warm gives another result than joyc run (lists in %): exit % and %, stdout % and %, stderr % and %", folder,
-            w.exit_code, c.exit_code, j2_bytes_repr_prefix(w.output, 80), j2_bytes_repr_prefix(c.output, 80),
-            j2_bytes_repr_prefix(w.errors, 200), j2_bytes_repr_prefix(c.errors, 200));
-        if seed >= 0 { st.fail = text; } else { print("NOTE %: %\n", st.name, text); }
-    }
-    print("joyc warm: % tests, % of them run by joyc run too\n", at.count, again.count);
 }

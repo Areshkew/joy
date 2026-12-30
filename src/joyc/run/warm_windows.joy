@@ -1,9 +1,10 @@
-// warm_windows.joy: joyc warm, a joyc that stays alive for many small programs (tests/kit/joy2/warm.joy).
+// warm_windows.joy: joyc warm, a joyc that stays alive for many small programs (tests/kit/warm.joy).
 //
-// It loads, checks and compiles the runtime once and keeps a copy of all its state: the globals and what the
-// arenas hold. For each program it does the rest of the work, runs it in its own process and puts the state
-// back. A program that does what only the end of the process undoes ends the process, and joyc run has to
-// run it again.
+// It does one joyc command after the other, and puts the state back after each: the globals and what the
+// arenas hold, of which it has a copy. For joyc check and joyc build that is the state at the start. When the
+// commands are joyc run, all with the same options, it first loads, checks and compiles the runtime, and runs
+// each program in its own process. A program that does what only the end of the process undoes ends the
+// process, and joyc run has to run it again.
 
 GetModuleHandleW :: (name: *u16) -> *u8 #foreign kernel32;
 SetStdHandle :: (which: s32, h: *u8) -> s32 #foreign kernel32;
@@ -24,6 +25,7 @@ WARM_BSS_MAX :: 0x20000000;
 WARM_TEXT_MAX :: 0x4000000;     // the most output of a program
 WARM_RESULTS :: 0x4000000;      // the most bytes of results of one process
 WARM_FRESH :: -1;               // in place of an exit code: the program needs a process of its own
+WARM_WORDS :: 64;               // the most words of a command
 WARM_AGAIN :: 77;               // the exit code of joyc warm when the rest of the list needs a new process
 
 // What the copy does not hold: it stays from one program to the next.
@@ -43,11 +45,12 @@ Warm :: struct {
     globals_size: s64;
     globals_copy: *u8;
     save: u64;          // rsp of warm_enter
-    thread: u32;
+    thread: u32;        // that of the program, 0 when none runs
     in_fault: bool;
     dirty: u8;          // the program did what only the end of the process undoes
     out: [2]*u8;        // the handles that stand for the output and the errors
     pipes: [2]*u8;      // their other ends
+    input: *u8;         // the handle of the input
     data: [2]*u8;       // their bytes
     used: [2]s64;
     room: [2]s64;
@@ -65,6 +68,7 @@ Warm :: struct {
 }
 
 warm_on: bool;
+warm_kept: bool;                // the state has the code of the runtime: the commands are joyc run
 warm_prelude: bool;
 warm_tables: [8]Arena;          // those of warm_table
 warm_sizes: [8]s64;
@@ -126,7 +130,7 @@ warm_find_globals :: () {
 warm_keep :: () {
     warm_find_holes();
     // Nothing is in it between two bodies.
-    warm.slices[(cast(s64) work_main.ck_locals - cast(s64) warm.region) / WARM_SLICE].top = 0;
+    if warm_kept { warm.slices[(cast(s64) work_main.ck_locals - cast(s64) warm.region) / WARM_SLICE].top = 0; }
     for i in 0..<warm.now {
         s := *warm.slices[i];
         s.kept = s.top;
@@ -329,7 +333,7 @@ warm_symbol :: (name: *u8, p: *u8) -> *u8 {
         c6 = warm_set_filter;
         return warm_address(cast(**u8) *c6);
     }
-    list: *u8 = " HeapAlloc HeapReAlloc HeapFree HeapSize GetStdHandle GetConsoleMode ReadFile VirtualProtect VirtualQuery RtlCaptureStackBackTrace AcquireSRWLockExclusive ReleaseSRWLockExclusive MultiByteToWideChar WideCharToMultiByte RtlCaptureContext RtlLookupFunctionEntry RtlVirtualUnwind SetThreadStackGuarantee GetCommandLineA GetCommandLineW QueryPerformanceCounter QueryPerformanceFrequency GetTickCount64 GetCurrentThreadId GetCurrentProcessId GetCurrentProcess GetLastError SetLastError RtlMoveMemory RtlZeroMemory GetEnvironmentVariableW GetFileSizeEx GetFullPathNameW GetFileAttributesW GetModuleHandleExA GetModuleHandleExW GetSystemInfo GetSystemTimePreciseAsFileTime Sleep ";
+    list: *u8 = " HeapAlloc HeapReAlloc HeapFree HeapSize GetStdHandle GetConsoleMode ReadFile VirtualProtect VirtualQuery AcquireSRWLockExclusive ReleaseSRWLockExclusive MultiByteToWideChar WideCharToMultiByte RtlCaptureContext RtlLookupFunctionEntry RtlVirtualUnwind SetThreadStackGuarantee GetCommandLineA GetCommandLineW QueryPerformanceCounter QueryPerformanceFrequency GetTickCount64 GetCurrentThreadId GetCurrentProcessId GetCurrentProcess GetLastError SetLastError RtlMoveMemory RtlZeroMemory GetEnvironmentVariableW GetFileSizeEx GetFullPathNameW GetFileAttributesW GetModuleHandleExA GetModuleHandleExW GetSystemInfo GetSystemTimePreciseAsFileTime Sleep ";
     if pkg_in_words(name, list) { return p; }
     // The others set warm.dirty: mov r11, address; mov byte [r11], 1; mov r11, p; jmp r11.
     if warm_ncode + 32 > 0x10000 { out_of_memory(); }
@@ -376,21 +380,43 @@ warm_start :: () {
     warm = cast(*Warm) warm_memory(size_of(Warm));
     warm.region = VirtualAlloc(null, WARM_SLICES * WARM_SLICE, MEM_RESERVE, PAGE_READWRITE);
     if warm.region == null { out_of_memory(); }
-    warm.thread = warm_thread_id();
     for k in 0..<2 {
         CreatePipe(*warm.pipes[k], *warm.out[k], null, 0);
         warm.data[k] = VirtualAlloc(null, WARM_TEXT_MAX, MEM_RESERVE, PAGE_READWRITE);
     }
     warm_find_globals();
     warm_on = true;
+    cg_max_threads = 1;
     warm_make_code();
     arena_init(*misc);
+}
+
+// Takes the options of joyc run: all words but the last, which is the program.
+warm_options :: () {
+    warm_kept = true;
+    dbg_on = true;
+    i := 2;
+    while i < arg_count - 1 {
+        taken := main_run_option(i);
+        if taken <= 0 { ExitProcess(cast(u32) main_wrong_option(i)); }
+        i += taken;
+    }
+    if !options_fit() { ExitProcess(cast(u32) EXIT_FILE_ERROR); }
+    dbg_on = dbg_on && run_built;
+}
+
+// Is the program made as joyc run makes it, or as joyc build does with --as-built?
+warm_kind :: () {
+    run_native = true;
+    run_plain = !run_built;
+    if run_built { return; }
+    dbg_on = true;
+    ir_checks_off |= IR_CHECK_MEMORY | IR_CHECK_ESCAPES;
 }
 
 // Loads, checks and compiles the runtime.
 warm_load_prelude :: () {
     w := cast(*Work) context.user_data;
-    cg_max_threads = 1;
     warm_prelude = true;
     lexer_init();
     parser_init();
@@ -406,13 +432,12 @@ warm_load_prelude :: () {
     if error_count > 0 { ExitProcess(79); }
     ck_first_module = module_count;
 
-    run_native = true;
-    run_plain = true;
-    dbg_on = true;
-    ir_checks_off |= IR_CHECK_MEMORY | IR_CHECK_ESCAPES;
+    warm_kind();
     ir_init_program();
+    cg_verify = run_verify;
     obj_init();
     x64_unwind_init();
+    dbg_vars = dbg_debugger;
     dbg_init();
     arena_init(*w.cg_tmp);
     tg_init_regs();
@@ -519,16 +544,11 @@ warm_put :: (sect: s64, p: *u8, from: s64, size: s64) {
 
 // --- One program ---
 
-// Loads, checks, compiles and runs the program at path. Its exit code.
-warm_one :: (path: *u8) -> s64 {
+// Loads, checks, compiles and runs the program that the last word names. Its exit code.
+warm_one :: () -> s64 {
     w := cast(*Work) context.user_data;
-    words := cast(**u8) arena_alloc(*misc, 4 * 8);
-    words[0] = arg_words[0];
-    words[1] = "run";
-    words[2] = path;
-    arg_words = words;
-    arg_count = 3;
-    main_files = *words[2];
+    path := arg_words[arg_count - 1];
+    main_files = *arg_words[arg_count - 1];
     main_file_count = 1;
     version_check_project();
     src_main = src_count;
@@ -542,13 +562,13 @@ warm_one :: (path: *u8) -> s64 {
     ck_nodes_room();
     ck_check_modules();
     if error_count > 0 { return EXIT_COMPILE_ERROR; }
-    if !native_fits() { return ir_run_program(3); }
+    if !native_fits() {
+        if run_built { return WARM_FRESH; }
+        return ir_run_program(arg_count);
+    }
 
-    run_native = true;
-    run_plain = true;
-    dbg_on = true;
-    ir_checks_off |= IR_CHECK_MEMORY | IR_CHECK_ESCAPES;
-    ir_make_cmdline(3);
+    warm_kind();
+    ir_make_cmdline(arg_count);
     warm_table_room();
     ir_decl_room();
     work_call(*cg_works[0], warm_decl_room, 0);
@@ -567,16 +587,27 @@ warm_one :: (path: *u8) -> s64 {
     unwind: Arena;
     arena_init(*unwind);
     if !warm_link(*unwind) { return EXIT_FILE_ERROR; }
+    if w.ir_verify_errors > 0 { return 3; }
     warm.filter = null;
     SetUnhandledExceptionFilter(warm_fault);
-    call := warm_c7;
-    (cast(**u8) *call).* = warm_code;
-    code := cast(s64) call(*lnr_memory[obj_labels()[cg_start_label].pos], *warm.save);
+    // The .exe has a smaller stack than joyc.
+    code := 0;
+    if run_built { code = run_on_stack(PE_STACK, warm_call); } else { code = warm_call(); }
+    warm.thread = 0;
+    if warm.dirty != 0 { return WARM_FRESH; }   // it can have threads that still run
     if unwind.used > 0 { RtlDeleteFunctionTable(unwind.base); }
     // What the program could write: it starts as zeros for the next one.
     RtlZeroMemory(warm.write[SECT_DATA], (obj_data.used + 4095) & ~4095);
     RtlZeroMemory(warm.write[SECT_BSS], (obj_bss_size + 4095) & ~4095);
     return code;
+}
+
+// Runs the program in this thread.
+warm_call :: () -> s64 {
+    warm.thread = warm_thread_id();
+    call := warm_c7;
+    (cast(**u8) *call).* = warm_code;
+    return cast(s64) call(*lnr_memory[obj_labels()[cg_start_label].pos], *warm.save);
 }
 
 // Does the program change what the runtime's code depends on: the struct Context?
@@ -657,23 +688,55 @@ warm_open_results :: (path: *u8) {
     ExitProcess(cast(u32) EXIT_FILE_ERROR);
 }
 
-// Gives the programs the pipes in place of the console, and an empty input.
-warm_streams :: () {
-    SetStdHandle(STD_OUTPUT, warm.out[0]);
-    SetStdHandle(STD_ERROR, warm.out[1]);
-    empty: *u8;
-    input: *u8;
-    CreatePipe(*input, *empty, null, 0);
-    CloseHandle(empty);
-    SetStdHandle(-10, input);
+// Gives the program a pipe with the bytes of the file at path as its input, or an empty one without a path.
+warm_input :: (path: *u8) {
+    text: *u8;
+    size := 0;
+    if path[0] != 0 { text, size = file_read(path); }
+    if warm.input != null { CloseHandle(warm.input); }
+    end: *u8;
+    done: u32;
+    CreatePipe(*warm.input, *end, null, cast(u32) size);
+    if size > 0 { WriteFile(end, text, cast(u32) size, *done, null); }
+    CloseHandle(end);
+    SetStdHandle(-10, warm.input);
 }
 
-// Runs the program at path in folder dir and writes its result.
-warm_program :: (path: *u8, dir: *u8) {
+// Splits a copy of line, "<folder>|<file with the input>|<word>|<word> ...", and makes joyc and the words those
+// of the command line. Gives the folder and the file.
+warm_split :: (line: *u8) -> *u8, *u8 {
+    size := 0;
+    while line[size] != 10 { size += 1; }
+    copy := arena_alloc(*misc, size + 1);
+    RtlMoveMemory(copy, line, size);
+    fields := cast(**u8) arena_alloc(*misc, WARM_WORDS * 8);
+    fields[0] = copy;
+    n := 1;
+    for i in 0..<size {
+        if copy[i] != #char "|" { continue; }
+        if n == WARM_WORDS { out_of_memory(); }
+        copy[i] = 0;
+        fields[n] = *copy[i + 1];
+        n += 1;
+    }
+    input := fields[1];
+    fields[1] = arg_words[0];
+    arg_words = *fields[1];
+    arg_count = n - 1;
+    return copy, input;
+}
+
+// Does the command of a line of the list and writes its result.
+warm_program :: (line: *u8) {
+    dir, input := warm_split(line);
     SetCurrentDirectoryW(to_wide(dir));
+    warm_input(input);
     warm.used[0] = 0;
     warm.used[1] = 0;
-    code := warm_one(path);
+    code := 0;
+    if warm_kept { code = warm_one(); }
+    else if same_cstr(arg_words[1], "check") { code = main_check(); }
+    else { code = main_build(); }
     if warm_loose() { warm.dirty = 1; }
     if warm.dirty != 0 { warm_stop(WARM_FRESH); }
     warm_result(code);
@@ -686,7 +749,8 @@ warm_program :: (path: *u8, dir: *u8) {
     warm_back();
 }
 
-// joyc warm <list> <results>: each line of the list is "<path>|<folder>".
+// joyc warm <list> <results>: does the commands of the list (warm_split). Those of joyc run are not in a list
+// with others, and have the same options.
 main_warm :: () -> s64 {
     if arg_count != 4 {
         write_error("usage: joyc warm <list> <results>\n");
@@ -696,20 +760,18 @@ main_warm :: () -> s64 {
     if line == null { fail_read(arg_words[2]); }
     warm_start();
     warm_open_results(arg_words[3]);
-    warm_load_prelude();
-    warm_streams();
+    if size > 0 { warm_split(line); }
+    if arg_count > 2 && same_cstr(arg_words[1], "run") {
+        warm_options();
+        warm_load_prelude();
+    }
+    SetStdHandle(STD_OUTPUT, warm.out[0]);
+    SetStdHandle(STD_ERROR, warm.out[1]);
     warm_keep();
     while line[0] != 0 {
-        path := line;
-        i := 0;
-        while path[i] != #char "|" { i += 1; }
-        path[i] = 0;
-        dir := *path[i + 1];
-        i = 0;
-        while dir[i] != 10 { i += 1; }
-        dir[i] = 0;
-        line = *dir[i + 1];
-        warm_program(path, dir);
+        warm_program(line);
+        while line[0] != 10 { line = *line[1]; }
+        line = *line[1];
     }
     return 0;
 }
