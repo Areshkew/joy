@@ -1,0 +1,94 @@
+// Checks that a bad program in joyc warm (kit/joy2/warm.joy) does not change the others.
+//
+// The programs of tests/joyc/warm do what could harm the programs after them in the same process. joyc warm
+// gets them in random orders with good.joy between them. Each must give what joyc run gives, or no result,
+// which sends it to joyc run. One whose first line is "// fresh" must give no result.
+// After frames.joy and wild.joy, which write over the memory of joyc, no program may pass that should not.
+//
+// Usage: joyc run tests/joyc/check_warm.joy [-- --joyc <exe>] [--seed <n>]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+json :: #import "std/json";
+random :: #import "std/random";
+
+#load "../kit/joy2/tests.joy";
+#load "../kit/joy2/warm.joy";
+
+ORDERS :: 6;
+
+main :: () -> s64 {
+    opts := kit.options();
+    joyc := kit.absolute(kit.option(*opts, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
+    seed := kit.int_option(*opts, "--seed", 1);
+    work := kit.path(kit.root(), "tests", "work", "check_warm");
+    kit.remove_tree(work);
+    kit.make_dirs(work);
+    from := kit.path(kit.root(), "tests", "joyc", "warm");
+    names := kit.names(from, ".joy");
+    commands: [..]os.Command;
+    good := 0;
+    for name, i in names {
+        if str.equal(name, "good.joy") { good = i; }
+        c: os.Command;
+        c.words = kit.words(joyc, "run", kit.path(from, name));
+        c.directory = work;
+        c.timeout_ms = 2000;
+        array_add(*commands, c);
+    }
+    cold := os.run_processes(commands, 4);
+    failed := 0;
+    if cold[good].exit_code != 3 {
+        failed += 1;
+        print("FAIL joyc run good.joy: exit %, want 3: %\n", cold[good].exit_code, cold[good].errors);
+    }
+    r := random.make(seed);
+    mixed: [..]os.Command;
+    at: [..]s64;
+    for k in 0..<ORDERS {
+        order: [..]s64;
+        for i in 0..<names.count { if i != good { array_add(*order, i); } }
+        random.shuffle(*r, order);
+        for i in order {
+            array_add(*mixed, commands[i]);
+            array_add(*mixed, commands[good]);
+            array_add(*at, i);
+            array_add(*at, good);
+        }
+    }
+    warm := j2_run_warm(mixed, kit.path(work, "lists"), 4, 2000);
+    none := 0;
+    passed := 0;
+    for w, n in warm {
+        before := "";
+        if n > 0 { before = names[at[n - 1]]; }
+        if !w.started { none += 1; }
+        if at[n] == good && w.started { passed += 1; }
+        text := problem(names[at[n]], kit.read(kit.path(from, names[at[n]])), w, cold[at[n]]);
+        if text.count == 0 { continue; }
+        failed += 1;
+        print("FAIL number % (seed %), % after %: %\n", n, seed, names[at[n]], before, text);
+    }
+    if passed * 4 < warm.count {
+        failed += 1;
+        print("FAIL only % of % good.joy have a result\n", passed, warm.count / 2);
+    }
+    print("% programs in % orders, % without a result, % failed\n", names.count, ORDERS, none, failed);
+    if failed > 0 { return 1; }
+    return 0;
+}
+
+// What is wrong with result w of the program with this name and text, or "". c is that of joyc run.
+problem :: (name: string, text: string, w: os.ProcessResult, c: os.ProcessResult) -> string {
+    if str.starts_with(text, "// fresh") {
+        if w.started { return "a result, but it needs a process of its own"; }
+        return "";
+    }
+    if !w.started { return ""; }
+    if w.exit_code == c.exit_code && str.equal(w.output, c.output) && str.equal(w.errors, c.errors) { return ""; }
+    return fmt.sprint("exit %, joyc run %; stdout %, joyc run %; stderr %, joyc run %", w.exit_code, c.exit_code,
+        j2_bytes_repr_prefix(w.output, 80), j2_bytes_repr_prefix(c.output, 80),
+        j2_bytes_repr_prefix(w.errors, 300), j2_bytes_repr_prefix(c.errors, 300));
+}

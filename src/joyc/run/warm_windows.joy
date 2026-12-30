@@ -1,8 +1,9 @@
-// warm_windows.joy: joyc warm, a joyc that stays alive for many small programs.
+// warm_windows.joy: joyc warm, a joyc that stays alive for many small programs (tests/kit/joy2/warm.joy).
 //
-// It loads, checks and compiles the runtime once and keeps a copy of all its state: the
-// globals and what the arenas hold. For each program it does the rest of the work, runs it in its own memory
-// and puts the state back.
+// It loads, checks and compiles the runtime once and keeps a copy of all its state: the globals and what the
+// arenas hold. For each program it does the rest of the work, runs it in its own process and puts the state
+// back. A program that does what only the end of the process undoes ends the process, and joyc run has to
+// run it again.
 
 GetModuleHandleW :: (name: *u16) -> *u8 #foreign kernel32;
 SetStdHandle :: (which: s32, h: *u8) -> s32 #foreign kernel32;
@@ -22,8 +23,8 @@ WARM_CODE_MAX :: 0x1000000;      // the most bytes of .text, and of .rdata
 WARM_BSS_MAX :: 0x20000000;
 WARM_TEXT_MAX :: 0x4000000;     // the most output of a program
 WARM_RESULTS :: 0x4000000;      // the most bytes of results of one process
-WARM_STEPS :: 9;
-WARM_FRESH :: 0x100000000;      // in place of an exit code: the program needs a process of its own
+WARM_FRESH :: -1;               // in place of an exit code: the program needs a process of its own
+WARM_AGAIN :: 77;               // the exit code of joyc warm when the rest of the list needs a new process
 
 // What the copy does not hold: it stays from one program to the next.
 WarmSlice :: struct {
@@ -36,19 +37,16 @@ WarmSlice :: struct {
 Warm :: struct {
     region: *u8;
     slices: [WARM_SLICES]WarmSlice;
-    kept: s64;          // the bytes in the copies
     nslices: s64;       // those in the copy
     now: s64;           // those in use
     globals: *u8;
     globals_size: s64;
     globals_copy: *u8;
-    save: [4]u64;       // rsp of warm_enter
+    save: u64;          // rsp of warm_enter
     thread: u32;
-    in_program: bool;
     in_fault: bool;
     dirty: u8;          // the program did what only the end of the process undoes
     out: [2]*u8;        // the handles that stand for the output and the errors
-    errors: *u8;        // where joyc warm itself writes errors
     pipes: [2]*u8;      // their other ends
     data: [2]*u8;       // their bytes
     used: [2]s64;
@@ -56,21 +54,14 @@ Warm :: struct {
     heap: *u8;
     memory: [256]*u8;   // from VirtualAlloc of the program
     nmemory: s64;
-    ticks: [WARM_STEPS]s64;
-    result: *u8;        // where the results go
-    index: s64;
-    line: *u8;
-    verify: bool;
-    changed: [WARM_SLICES + 1]s64;
     holes: [5]WarmHole;
-    lists: [1024]**SrcFolder;
+    lists: [1024]**SrcFolder;   // the changed lists of folders, and what they were
     lists_old: [1024]*SrcFolder;
     nlists: s64;
     memory_high: [6]s64;        // the most bytes of each section so far
     write: [6]*u8;              // where joyc writes the sections
-    results: *u8;
-    results_used: s64;
-    filter: *u8;
+    results: *u8;               // the bytes in use, 8 bytes, and the results
+    filter: *u8;                // for faults, from the program
 }
 
 warm_on: bool;
@@ -90,6 +81,7 @@ warm_image: [6]s64;             // the bytes of each section that are the prelud
 
 // --- Arenas ---
 
+// Gives arena a the next slice.
 warm_arena :: (a: *Arena) {
     i := warm.now;
     if i == WARM_SLICES { out_of_memory(); }
@@ -113,6 +105,7 @@ warm_commit :: (a: *Arena, need: s64) {
     a.committed = target;
 }
 
+// New memory of size bytes, all zeros.
 warm_memory :: (size: s64) -> *u8 {
     p := VirtualAlloc(null, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if p == null { out_of_memory(); }
@@ -134,19 +127,16 @@ warm_keep :: () {
     warm_find_holes();
     // Nothing is in it between two bodies.
     warm.slices[(cast(s64) work_main.ck_locals - cast(s64) warm.region) / WARM_SLICE].top = 0;
-    n := 0;
     for i in 0..<warm.now {
         s := *warm.slices[i];
         s.kept = s.top;
         if s.kept > 0 {
             s.copy = warm_memory(s.kept);
             RtlMoveMemory(s.copy, *warm.region[i * WARM_SLICE], s.kept);
-            n += s.kept;
         }
     }
     warm.nslices = warm.now;
     warm.globals_copy = warm_memory(warm.globals_size);
-    warm.kept = n;
     RtlMoveMemory(warm.globals_copy, warm.globals, warm.globals_size);
 }
 
@@ -188,27 +178,6 @@ warm_note_list :: (p: **SrcFolder) {
     warm.nlists += 1;
 }
 
-// Counts the pages of the copies that the program changed.
-warm_count :: () {
-    for i in 0..warm.nslices {
-        p := *warm.region[i * WARM_SLICE];
-        c := warm.slices[i].copy;
-        n := warm.slices[i].kept;
-        if i == warm.nslices {
-            p = warm.globals;
-            c = warm.globals_copy;
-            n = warm.globals_size;
-        }
-        k := 0;
-        while k < n {
-            j := k;
-            while j < n && j < k + 4096 && p[j] == c[j] { j += 1; }
-            if j < n && j < k + 4096 { warm.changed[i] += 1; }
-            k += 4096;
-        }
-    }
-}
-
 // Puts the state back.
 warm_back :: () {
     // The lists, the last change first, and the files.
@@ -217,7 +186,6 @@ warm_back :: () {
         warm.lists[warm.nlists].* = warm.lists_old[warm.nlists];
     }
     for i in src_main..<src_count { src_files[i] = null; }
-    if warm.verify { warm_count(); }
     for i in 0..<warm.now {
         s := *warm.slices[i];
         base := *warm.region[i * WARM_SLICE];
@@ -249,11 +217,11 @@ warm_exit :: (code: u32) {
     if warm.in_fault || warm_thread_id() != warm.thread {
         warm.dirty = 1;
         warm_result(cast(s64) code);
-        ExitProcess(77);
+        ExitProcess(WARM_AGAIN);
     }
     call := warm_c7;
     (cast(**u8) *call).* = *warm_code[48];
-    call(cast(*u8) cast(s64) code, *warm.save[0]);
+    call(cast(*u8) cast(s64) code, *warm.save);
 }
 
 // Puts n bytes for handle h away. False for another handle.
@@ -271,17 +239,20 @@ warm_write :: (h: *u8, bytes: *u8, n: s64) -> bool {
     return true;
 }
 
+// WriteFile of the program.
 warm_write_file :: (h: *u8, bytes: *u8, n: u32, done: *u32, ov: *u8) -> s32 {
     if ov != null || !warm_write(h, bytes, cast(s64) n) { return WriteFile(h, bytes, n, done, ov); }
     if done != null { done.* = n; }
     return 1;
 }
 
+// GetProcessHeap of the program: a heap of its own, which goes away after it.
 warm_process_heap :: () -> *u8 {
     if warm.heap == null { warm.heap = HeapCreate(0, 0, 0); }
     return warm.heap;
 }
 
+// VirtualAlloc of the program, which notes the memory.
 warm_virtual_alloc :: (addr: *u8, size: s64, kind: u32, protect: u32) -> *u8 {
     p := VirtualAlloc(addr, size, kind, protect);
     if p != null && (kind & MEM_RESERVE) != 0 {
@@ -293,6 +264,7 @@ warm_virtual_alloc :: (addr: *u8, size: s64, kind: u32, protect: u32) -> *u8 {
     return p;
 }
 
+// VirtualFree of the program.
 warm_virtual_free :: (addr: *u8, size: s64, kind: u32) -> s32 {
     if kind == 0x8000 {
         for i in 0..<warm.nmemory {
@@ -313,6 +285,7 @@ warm_set_filter :: (filter: *u8) -> *u8 {
     return old;
 }
 
+// Takes a fault of the program: its own filter prints it.
 warm_fault :: (info: *u8) -> s32 {
     warm.in_fault = true;
     if warm.filter == null { return 0; }
@@ -321,6 +294,7 @@ warm_fault :: (info: *u8) -> s32 {
     return cast(s32) cast(s64) c(info);
 }
 
+// The address of the procedure in the variable at p.
 warm_address :: (p: **u8) -> *u8 { return p.*; }
 
 // What the program gets for procedure name of the system, whose address is p.
@@ -355,7 +329,7 @@ warm_symbol :: (name: *u8, p: *u8) -> *u8 {
         c6 = warm_set_filter;
         return warm_address(cast(**u8) *c6);
     }
-    list: *u8 = " HeapAlloc HeapReAlloc HeapFree HeapSize GetStdHandle GetConsoleMode ReadFile VirtualProtect VirtualQuery RtlCaptureStackBackTrace AcquireSRWLockExclusive ReleaseSRWLockExclusive MultiByteToWideChar WideCharToMultiByte RtlCaptureContext RtlLookupFunctionEntry RtlVirtualUnwind SetThreadStackGuarantee GetCommandLineA GetCommandLineW QueryPerformanceCounter QueryPerformanceFrequency GetTickCount64 GetCurrentThreadId GetCurrentProcessId GetCurrentProcess GetLastError SetLastError RtlMoveMemory RtlZeroMemory CloseHandle GetFileSizeEx GetFullPathNameW GetFileAttributesW GetModuleHandleExA GetModuleHandleExW GetSystemInfo GetSystemTimePreciseAsFileTime Sleep ";
+    list: *u8 = " HeapAlloc HeapReAlloc HeapFree HeapSize GetStdHandle GetConsoleMode ReadFile VirtualProtect VirtualQuery RtlCaptureStackBackTrace AcquireSRWLockExclusive ReleaseSRWLockExclusive MultiByteToWideChar WideCharToMultiByte RtlCaptureContext RtlLookupFunctionEntry RtlVirtualUnwind SetThreadStackGuarantee GetCommandLineA GetCommandLineW QueryPerformanceCounter QueryPerformanceFrequency GetTickCount64 GetCurrentThreadId GetCurrentProcessId GetCurrentProcess GetLastError SetLastError RtlMoveMemory RtlZeroMemory GetEnvironmentVariableW GetFileSizeEx GetFullPathNameW GetFileAttributesW GetModuleHandleExA GetModuleHandleExW GetSystemInfo GetSystemTimePreciseAsFileTime Sleep ";
     if pkg_in_words(name, list) { return p; }
     // The others set warm.dirty: mov r11, address; mov byte [r11], 1; mov r11, p; jmp r11.
     if warm_ncode + 32 > 0x10000 { out_of_memory(); }
@@ -397,6 +371,7 @@ warm_make_code :: () {
 
 // --- The prelude ---
 
+// Makes what stays as long as the process.
 warm_start :: () {
     warm = cast(*Warm) warm_memory(size_of(Warm));
     warm.region = VirtualAlloc(null, WARM_SLICES * WARM_SLICE, MEM_RESERVE, PAGE_READWRITE);
@@ -412,14 +387,8 @@ warm_start :: () {
     arena_init(*misc);
 }
 
-warm_import :: (name: *u8) {
-    dir := lib_find(name);
-    if dir == null { out_of_memory(); }
-    if find_module(dir) < 0 { new_module(dir, 0); }
-}
-
-// Loads, checks and compiles the runtime and the modules of the library in words from ..< to.
-warm_load_prelude :: (from: s64, to: s64) {
+// Loads, checks and compiles the runtime.
+warm_load_prelude :: () {
     w := cast(*Work) context.user_data;
     cg_max_threads = 1;
     warm_prelude = true;
@@ -430,7 +399,6 @@ warm_load_prelude :: (from: s64, to: s64) {
     math_module = VEC_NO_MODULE;
     src_start();
     load_runtime();
-    for i in from..<to { warm_import(arg_words[i]); }
     check_program();
     if error_count > 0 { ExitProcess(79); }
     ck_first_module = module_count;
@@ -461,11 +429,6 @@ warm_load_prelude :: (from: s64, to: s64) {
     cg_build_queue(0);
     warm_first_queue = cg_nqueue;
     warm_first_decl = ck_decl_count;
-    // The region of the program: the sections at fixed places.
-    lnr_at[SECT_RDATA] = WARM_DATA_AT;
-    lnr_at[SECT_DATA] = 2 * WARM_DATA_AT;
-    lnr_at[SECT_BSS] = 3 * WARM_DATA_AT;
-    lnr_size = 3 * WARM_DATA_AT + WARM_BSS_MAX;
     warm_map();
     unwind: Arena;
     arena_init(*unwind);
@@ -496,9 +459,6 @@ warm_link :: (unwind: *Arena) -> bool {
     w := cast(*Work) context.user_data;
     if !native_imports(warm_first_import) { return false; }
     pe_write_unwind(warm_first_unwind, 0, lnr_at[SECT_RDATA], unwind);
-    // What comes next starts on a page of its own.
-    while w.obj_code.used % 4096 != 0 { obj_byte(0xCC); }
-    obj_align(SECT_RDATA, 4096);
     if !obj_relocate("run", *lnr_at[0], cast(s64) lnr_memory) { return false; }
     warm_put(SECT_TEXT, w.obj_code.base, warm_image[SECT_TEXT], w.obj_code.used);
     warm_put(SECT_RDATA, obj_rdata.base, warm_image[SECT_RDATA], obj_rdata.used);
@@ -512,6 +472,11 @@ warm_link :: (unwind: *Arena) -> bool {
 // The memory of the program. .text and .rdata are shared memory, which joyc writes at another address, so the
 // program's own pages never change their protection.
 warm_map :: () {
+    // The region of the program: the sections at fixed places.
+    lnr_at[SECT_RDATA] = WARM_DATA_AT;
+    lnr_at[SECT_DATA] = 2 * WARM_DATA_AT;
+    lnr_at[SECT_BSS] = 3 * WARM_DATA_AT;
+    lnr_size = 3 * WARM_DATA_AT + WARM_BSS_MAX;
     // PAGE_EXECUTE_READWRITE; 6 is to read and write.
     text := CreateFileMappingW(cast(*u8) -1, null, 0x40, 0, WARM_CODE_MAX, null);
     rdata := CreateFileMappingW(cast(*u8) -1, null, 0x40, 0, WARM_CODE_MAX, null);
@@ -549,15 +514,6 @@ warm_put :: (sect: s64, p: *u8, from: s64, size: s64) {
 
 // --- One program ---
 
-warm_t: s64;
-
-warm_step :: (k: s64) {
-    t: s64;
-    QueryPerformanceCounter(*t);
-    warm.ticks[k] += t - warm_t;
-    warm_t = t;
-}
-
 // Loads, checks, compiles and runs the program at path. Its exit code.
 warm_one :: (path: *u8) -> s64 {
     w := cast(*Work) context.user_data;
@@ -576,12 +532,10 @@ warm_one :: (path: *u8) -> s64 {
     parse_module(0);
     import_modules(0);
     par_load();
-    warm_step(1);
     if error_count > 0 { return EXIT_COMPILE_ERROR; }
     if warm_changes_prelude() { return WARM_FRESH; }
     ck_nodes_room();
     ck_check_modules();
-    warm_step(2);
     if error_count > 0 { return EXIT_COMPILE_ERROR; }
     if !native_fits() { return ir_run_program(3); }
 
@@ -601,23 +555,17 @@ warm_one :: (path: *u8) -> s64 {
         obj_export([]u8{nm.text, cast(s64) nm.len}, cg_proc_label(d));
     }
     cg_build_queue(warm_first_queue);
-    warm_step(3);
     if !ln_link() { return EXIT_COMPILE_ERROR; }
     cg_type_infos();
     cg_trace();
-    warm_step(4);
     unwind: Arena;
     arena_init(*unwind);
     if !warm_link(*unwind) { return EXIT_FILE_ERROR; }
-    warm_step(5);
     warm.filter = null;
     SetUnhandledExceptionFilter(warm_fault);
     call := warm_c7;
     (cast(**u8) *call).* = warm_code;
-    warm.in_program = true;
-    code := cast(s64) call(*lnr_memory[obj_labels()[cg_start_label].pos], *warm.save[0]);
-    warm.in_program = false;
-    warm_step(6);
+    code := cast(s64) call(*lnr_memory[obj_labels()[cg_start_label].pos], *warm.save);
     if unwind.used > 0 { RtlDeleteFunctionTable(unwind.base); }
     // What the program could write: it starts as zeros for the next one.
     RtlZeroMemory(warm.write[SECT_DATA], (obj_data.used + 4095) & ~4095);
@@ -637,6 +585,7 @@ warm_changes_prelude :: () -> bool {
     return false;
 }
 
+// Makes the tables of a worker as large as the declarations need.
 warm_decl_room :: (unused: s64) {
     w := cast(*Work) context.user_data;
     ir_decl_room();
@@ -653,48 +602,32 @@ warm_table :: (size: s64) -> *u8 {
     return a.base;
 }
 
+// Makes the tables of warm_table so large.
 warm_table_room :: () {
     for i in 0..<warm_ntables { arena_commit(*warm_tables[i], (ck_decl_count + 1) * warm_sizes[i]); }
 }
 
-// Writes the result of the program: "<index> <exit code> <output bytes> <error bytes>", a line end, and the
-// bytes.
+// Writes the result of the program: its exit code, the bytes of its output and of its errors, 8 bytes each,
+// and the bytes.
 warm_result :: (code: s64) {
-    line: [512]u8;
-    n := 0;
-    v: [4 + WARM_STEPS]s64;
-    v[0] = warm.index;
-    v[1] = code;
-    if code != WARM_FRESH { v[1] = code & 0xFFFFFFFF; }
-    v[2] = warm.used[0];
-    v[3] = warm.used[1];
-    for k in 0..<WARM_STEPS { v[4 + k] = warm.ticks[k]; }
-    for k in 0..<4 + WARM_STEPS {
-        digits: [24]u8;
-        i := 0;
-        x := v[k];
-        while true {
-            digits[i] = cast(u8) (x % 10 + 48);
-            i += 1;
-            x /= 10;
-            if x == 0 { break; }
-        }
-        while i > 0 {
-            i -= 1;
-            line[n] = digits[i];
-            n += 1;
-        }
-        line[n] = #char " ";
-        n += 1;
-    }
-    line[n - 1] = #char "\n";
-    if warm.results_used + n + v[2] + v[3] > WARM_RESULTS { ExitProcess(77); }      // the next process has room
-    p := *warm.results[8 + warm.results_used];
-    RtlMoveMemory(p, *line[0], n);
-    RtlMoveMemory(*p[n], warm.data[0], v[2]);
-    RtlMoveMemory(*p[n + v[2]], warm.data[1], v[3]);
-    warm.results_used += n + v[2] + v[3];
-    (cast(*s64) warm.results).* = warm.results_used;
+    used := cast(*s64) warm.results;
+    size := 24 + warm.used[0] + warm.used[1];
+    if used.* + size > WARM_RESULTS { ExitProcess(WARM_AGAIN); }
+    p := *warm.results[8 + used.*];
+    head := cast(*s64) p;
+    head[0] = code;
+    if code != WARM_FRESH { head[0] = code & 0xFFFFFFFF; }
+    head[1] = warm.used[0];
+    head[2] = warm.used[1];
+    RtlMoveMemory(*p[24], warm.data[0], warm.used[0]);
+    RtlMoveMemory(*p[24 + warm.used[0]], warm.data[1], warm.used[1]);
+    used.* += size;
+}
+
+// Ends the process after an error that stops joyc itself.
+warm_stop :: (code: s64) {
+    warm_result(code);
+    ExitProcess(WARM_AGAIN);
 }
 
 // Did something write to the pipes themselves, such as the C library or another process?
@@ -702,28 +635,24 @@ warm_loose :: () -> bool {
     for k in 0..<2 {
         n: u32;
         PeekNamedPipe(warm.pipes[k], null, 0, null, *n, null);
-        if n != 0 {
-            warm.dirty = 1;
-            return true;
-        }
+        if n != 0 { return true; }
     }
     return false;
 }
 
-// joyc warm <list> <results> <first> [module ...]: each line of the list is "<path>|<folder>".
-main_warm :: () -> s64 {
-    t: s64;
-    QueryPerformanceCounter(*t);
-    list, size := file_read(arg_words[2]);
-    if list == null { fail_read(arg_words[2]); }
-    warm_start();
-    warm.verify = same_cstr(arg_words[1], "warm-verify");
-    warm.result = CreateFileW(to_wide(arg_words[3]), PE_GENERIC_WRITE | GENERIC_READ, 1, null, PE_CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null);
-    // Shared memory, so that what is there stays when the process ends in any way.
-    warm.results = MapViewOfFileEx(CreateFileMappingW(warm.result, null, 4, 0, WARM_RESULTS + 8, null), 2, 0, 0, 0, null);
-    if warm.results == null { out_of_memory(); }
-    warm_load_prelude(5, arg_count);
-    warm.errors = GetStdHandle(STD_ERROR);
+// Opens the file of the results as shared memory, so that what is there stays when the process ends in any way.
+warm_open_results :: (path: *u8) {
+    file := CreateFileW(to_wide(path), PE_GENERIC_WRITE | GENERIC_READ, 1, null, PE_CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null);
+    warm.results = MapViewOfFileEx(CreateFileMappingW(file, null, 4, 0, WARM_RESULTS + 8, null), 2, 0, 0, 0, null);
+    if warm.results != null { return; }
+    write_error("joyc: cannot write ");
+    write_error(path);
+    write_error("\n");
+    ExitProcess(cast(u32) EXIT_FILE_ERROR);
+}
+
+// Gives the programs the pipes in place of the console, and an empty input.
+warm_streams :: () {
     SetStdHandle(STD_OUTPUT, warm.out[0]);
     SetStdHandle(STD_ERROR, warm.out[1]);
     empty: *u8;
@@ -731,14 +660,41 @@ main_warm :: () -> s64 {
     CreatePipe(*input, *empty, null, 0);
     CloseHandle(empty);
     SetStdHandle(-10, input);
-    warm_t = t;
-    warm_step(0);
+}
+
+// Runs the program at path in folder dir and writes its result.
+warm_program :: (path: *u8, dir: *u8) {
+    SetCurrentDirectoryW(to_wide(dir));
+    warm.used[0] = 0;
+    warm.used[1] = 0;
+    code := warm_one(path);
+    if warm_loose() { warm.dirty = 1; }
+    if warm.dirty != 0 { warm_stop(WARM_FRESH); }
+    warm_result(code);
+    if warm.heap != null {
+        HeapDestroy(warm.heap);
+        warm.heap = null;
+    }
+    for k in 0..<warm.nmemory { VirtualFree(warm.memory[k], 0, 0x8000); }
+    warm.nmemory = 0;
+    warm_back();
+}
+
+// joyc warm <list> <results>: each line of the list is "<path>|<folder>".
+main_warm :: () -> s64 {
+    if arg_count != 4 {
+        write_error("usage: joyc warm <list> <results>\n");
+        return EXIT_FILE_ERROR;
+    }
+    line, size := file_read(arg_words[2]);
+    if line == null { fail_read(arg_words[2]); }
+    warm_start();
+    warm_open_results(arg_words[3]);
+    warm_load_prelude();
+    warm_streams();
     warm_keep();
-    warm.line = list;
-    first := bld_parse(arg_words[4]);
-    QueryPerformanceCounter(*warm_t);
-    while warm.line[0] != 0 {
-        path := warm.line;
+    while line[0] != 0 {
+        path := line;
         i := 0;
         while path[i] != #char "|" { i += 1; }
         path[i] = 0;
@@ -746,46 +702,8 @@ main_warm :: () -> s64 {
         i = 0;
         while dir[i] != 10 { i += 1; }
         dir[i] = 0;
-        warm.line = *dir[i + 1];
-        if warm.index >= first {
-            SetCurrentDirectoryW(to_wide(dir));
-            warm.used[0] = 0;
-            warm.used[1] = 0;
-            warm_step(7);
-            code := warm_one(path);
-            if warm.dirty != 0 || warm_loose() { code = WARM_FRESH; }
-            warm_result(code);
-            if warm.dirty != 0 { ExitProcess(77); }
-            if warm.heap != null {
-                HeapDestroy(warm.heap);
-                warm.heap = null;
-            }
-            for k in 0..<warm.nmemory { VirtualFree(warm.memory[k], 0, 0x8000); }
-            warm.nmemory = 0;
-            t0 := warm_t;
-            warm_back();
-            warm_t = t0;
-            warm_step(8);
-        }
-        warm.index += 1;
+        line = *dir[i + 1];
+        warm_program(path, dir);
     }
-    // The times in ticks of 0.1 us.
-    warm.used[1] = 0;
-    e: Out;
-    out_init(*e, STD_ERROR);
-    for k in 0..<WARM_STEPS { out_field(*e, " ", warm.ticks[k]); }
-    out_field(*e, " arenas ", warm.nslices);
-    out_field(*e, " bytes ", warm.kept);
-    if warm.verify {
-        for i in 0..warm.nslices {
-            if i < warm.nslices && warm.slices[i].kept == 0 { continue; }
-            out_field(*e, "\nslice ", i);
-            out_field(*e, " bytes ", warm.slices[i].kept);
-            out_field(*e, " changed ", warm.changed[i]);
-        }
-    }
-    out_flush(*e);
-    done: u32;
-    WriteFile(warm.errors, warm.data[1], cast(u32) warm.used[1], *done, null);
     return 0;
 }
