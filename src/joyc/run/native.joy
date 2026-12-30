@@ -1,0 +1,74 @@
+// native.joy: joyc run with machine code, on Windows x64 and Linux x64. It is the code of a
+// debug build (cg_prog.joy) with the promises of joyc run (docs/language/spec.md, 33.1): no
+// memory checks, #parallel in order, and the bodies of procedures with #asm and #cpu. It goes
+// into the memory of this joyc as the C code of a static library does (link_run.joy), and
+// runs there: no file is written, and nothing starts another process.
+//
+// The interpreter (ir_run.joy) runs what native_fits leaves out, the tools of joyc
+// (main_tool) and every program with --interpret.
+
+NATIVE_DATA_MAX :: 0x40000000;  // 1 GB of globals: code reaches 2 GB
+
+run_interpret: bool;            // --interpret, or a tool of joyc
+run_native: bool;               // joyc run makes machine code
+native_stack: *u64;             // Linux: what the program sees as put on the stack by the kernel
+
+// Can the program run as machine code here?
+native_fits :: () -> bool {
+    if run_interpret || !ir_host_runs_code() { return false; }
+    size := 0;
+    for d in 1..<ck_decl_count {
+        dd := *ck_decls[d];
+        // The C code of a static library needs its thread-local variables.
+        if dd.kind == .FOREIGN && ln_is_static(d) { return false; }
+        if dd.kind == .GLOBAL { size += ty_table[dd.ty].size; }
+        if size > NATIVE_DATA_MAX { return false; }
+    }
+    // No vector goes to C by value in joyc run: the interpreter says so.
+    for t in 1..<ty_count {
+        if ty_table[t].kind == .PROC && ir_c_vector(cast(u32) t) { return false; }
+    }
+    return true;
+}
+
+// Builds the program and runs it. Gives the result of main, or the exit code of an error.
+// Its arguments are the first file and the words of joyc's after number stop.
+native_run :: (stop: s64) -> s64 {
+    run_native = true;
+    dbg_on = true;
+    ir_checks_off |= IR_CHECK_MEMORY | IR_CHECK_ESCAPES;
+    ir_host_start(stop);
+    code := cg_build_program("", false, false, null);
+    if code != 0 { return code; }
+    // The start code takes no arguments, so it does not matter that this call has a context.
+    start: () -> s64;
+    (cast(**u8) *start).* = *lnr_memory[obj_labels()[cg_start_label].pos];
+    return start();
+}
+
+// Puts the program into memory. False after an error.
+native_load :: () -> bool {
+    imports := cast(*ObjImport) obj_import_arena.base;
+    libs := cast(*ObjLib) obj_lib_arena.base;
+    for i in 0..<obj_import_count {
+        p := ir_host_symbol(lnr_cstr(libs[imports[i].lib].name), lnr_cstr(imports[i].name));
+        lnr_import(i, p);
+        if p != null { continue; }
+        d := 1;
+        while cg_import_labels[d] != imports[i].label + 1 { d += 1; }
+        if ck_is_variable(d) { native_missing(d); }
+        // It is an error only when the program calls it: the slot gets code that says so.
+        obj_reloc(SECT_DATA, obj_data.used - 8, RELOC_ABS64, obj_label_at(SECT_TEXT, obj_pos()), 0);
+        x64_alu_ri(X64_SUB, 8, X64_RSP, 40);
+        x64_mov_ri(4, cg_int_args[0], d);
+        x64_mov_ri(8, X64_RAX, cast(s64) ir_back_address());
+        x64_call_r(X64_RAX);
+    }
+    return lnr_place();
+}
+
+// Ends joyc: #foreign procedure or variable d is not there.
+native_missing :: (d: s64) {
+    dll, name := ir_foreign_names(cast(u32) d);
+    ir_no_foreign(name, dll, ck_is_variable(d));
+}

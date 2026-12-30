@@ -7,7 +7,8 @@
 
 WINDOW :: 32768;                // a match can start this many bytes ago
 LONGEST :: 258;                 // and has at most this many
-HASH_BITS :: 15;
+LEAST_HASH_BITS :: 12;          // for little data: fewer lose too many matches
+HASH_BITS :: 15;                // for data over 16 KB
 SHORT_BITS :: 12;               // of the hash of three bytes
 SHORT_WINDOW :: 4096;           // a match of three bytes further back saves nothing
 BLOCK_TOKENS :: 16384;
@@ -30,12 +31,13 @@ Deflater :: struct {
     allocator: Allocator;
 
     base: s64;                  // places in the tables count from here
-    head: [32768]s32;
+    head: *s32;                 // 1 << hash_bits
+    before: *s32;               // as many: WINDOW, or fewer if data has no more places
+    hash_bits: u32;
     short: [4096]s32;           // the last place with some three bytes
-    before: [WINDOW]s32;
     distance: s64;              // of the match that find found
 
-    tokens: [BLOCK_TOKENS]u32;  // a byte, or length << 16 | distance
+    tokens: *u32;               // a byte, or length << 16 | distance: BLOCK_TOKENS, or enough for data
     used: s64;
     start: s64;                 // the first byte of data of the block
     literal_counts: [288]u32;   // how often each symbol is in the block
@@ -61,7 +63,21 @@ Deflater :: struct {
 // The content for data: before free bytes, the content, and after free bytes. When ends
 // is false, no block is the last one, and the start of an empty block follows.
 deflate :: (data: string, level: s64, before: s64, after: s64, ends: bool, allocator: Allocator) -> string {
-    s := cast(*Deflater) str.allocate(allocator, size_of(Deflater));
+    // The large tables lie behind the struct, and have the size that data needs: for little
+    // data, to clear them would take longer than all the rest.
+    hash_bits := LEAST_HASH_BITS;
+    while hash_bits < HASH_BITS && 1 << hash_bits < data.count { hash_bits += 1; }
+    places := 1 << hash_bits;
+    tokens := math.min(data.count + 1, BLOCK_TOKENS);      // at most one for each byte, and the end
+    room := 8 * places + 4 * tokens;
+    // The heap of Windows often gives the pages of a smaller block back to the system, and has to
+    // ask for them again the next time; it keeps those of the largest one more often.
+    #if TARGET_OS == .WINDOWS { room = 8 * WINDOW + 4 * BLOCK_TOKENS; }
+    s := cast(*Deflater) str.allocate(allocator, size_of(Deflater) + room);
+    s.head = cast(*s32) *(cast(*u8) s)[size_of(Deflater)];
+    s.before = *s.head[places];
+    s.tokens = cast(*u32) *s.before[places];
+    s.hash_bits = cast(u32) hash_bits;
     s.data = data;
     s.allocator = allocator;
     s.effort = effort_of(level);
@@ -143,8 +159,9 @@ find_tokens :: (s: *Deflater) {
 // four bytes.
 find_tokens_fast :: (s: *Deflater) #wrap {
     d := s.data.data;
-    head := *s.head[0];
-    tokens := *s.tokens[0];
+    head := s.head;
+    shift := 32 - s.hash_bits;
+    tokens := s.tokens;
     counts := *s.literal_counts[0];
     clear_places(s, 0);
     at := 0;
@@ -158,7 +175,7 @@ find_tokens_fast :: (s: *Deflater) #wrap {
         distance := 0;
         while at < last {
             four := (cast(*u32) *d[at]).*;
-            h := four * 0x9E3779B1 >> (32 - HASH_BITS);
+            h := four * 0x9E3779B1 >> shift;
             old := cast(s64) head[h];
             head[h] = cast(s32) (at - base);
             distance = at - base - old;
@@ -183,7 +200,7 @@ find_tokens_fast :: (s: *Deflater) #wrap {
 // Forgets all places; the next ones, from at on, count from s.base.
 clear_places :: (s: *Deflater, at: s64) {
     s.base = at & ~(WINDOW - 1);
-    for k in 0..<32768 { s.head[k] = -WINDOW; }
+    for k in 0..<1 << s.hash_bits { s.head[k] = -WINDOW; }
     for k in 0..<4096 { s.short[k] = -WINDOW; }
 }
 
@@ -191,14 +208,15 @@ clear_places :: (s: *Deflater, at: s64) {
 add_places :: (s: *Deflater, start: s64, end: s64) #wrap {
     d := s.data.data;
     base := s.base;
-    head := *s.head[0];
+    head := s.head;
+    shift := 32 - s.hash_bits;
     short := *s.short[0];
-    before := *s.before[0];
+    before := s.before;
     last := math.min(end, s.data.count - 3);
     at := start;
     while at < last {
         four := (cast(*u32) *d[at]).*;
-        h := four * 0x9E3779B1 >> (32 - HASH_BITS);
+        h := four * 0x9E3779B1 >> shift;
         place := at - base;
         before[place & WINDOW - 1] = head[h];
         head[h] = cast(s32) place;
@@ -216,8 +234,8 @@ find :: (s: *Deflater, at: s64, best: s64) -> s64 #wrap {
     place := at - s.base;
     here := *d[place];
     four := (cast(*u32) here).*;
-    h := four * 0x9E3779B1 >> (32 - HASH_BITS);
-    before := *s.before[0];
+    h := four * 0x9E3779B1 >> (32 - s.hash_bits);
+    before := s.before;
     old := cast(s64) s.head[h];
     s.head[h] = cast(s32) place;
     before[place & WINDOW - 1] = cast(s32) old;
@@ -380,7 +398,7 @@ write_tokens :: (s: *Deflater) {
         }
     }
     s.tokens[s.used] = 256;
-    tokens := *s.tokens[0];
+    tokens := s.tokens;
     literals := *s.literal_codes[0];
     lengths := *s.length_codes[0];
     distances := *s.distance_codes[0];
