@@ -26,7 +26,7 @@ Server :: struct {
     secure: SecureServer;           // of use_https
     peers: []*Peer;                 // the first peer_count are there
     unused: *Peer;                  // the first one without a connection
-    full: bool;                     // the listener waits until a connection ends
+    full: bool;                     // new_peer had no place, and nobody watches the listener
     peer_count: s64;
     open: s64;                      // how many connections there are
     tired: bool;                    // the system gave no connection: the keeper tries again
@@ -107,8 +107,7 @@ Peer :: struct {
     next: *Peer;            // the next one without a connection
     state: s64;             // the number of its last wait times 4, and GOING, WAITS or 0: a thread has it
     time_end: s64;          // when it has taken too long, or 0
-    idle: bool;             // it waits for a request of which nothing has come
-    seen: s64;              // state when the keeper looked the last time
+    idle_since: s64;        // when its wait for a request began, or 0: a part has come, or it waits for something else
 
     from: net.Address;
     stream: Stream;
@@ -168,6 +167,8 @@ keep :: (s: *Server) {
         if now < next { continue; }
         next = now + STOP_MS * 1000000;
         if atomic.swap(*s.tired, false) && watch_listener(s) != .NONE { atomic.store(*s.tired, true); }
+        // Those who wait for a place may get that of a connection that is idle for long enough now.
+        watch_again(s);
         end_old_peers(*w, now);
         reset_temp();
     }
@@ -250,18 +251,14 @@ free_buffers :: (w: *Worker) {
     release(w.room);
 }
 
-// Ends the connections that have taken too long, and when others wait for a place also those
-// that had no request at the last look and have none now.
+// Ends the connections that have taken too long.
 end_old_peers :: (w: *Worker, now: s64) {
     s := w.server;
-    others := is_full(s) && is_ready(s.listener, false);
     for p in s.peers[0..<atomic.load(*s.peer_count)] {
         state := atomic.load(*p.state);
         end := atomic.load(*p.time_end, .RELAXED);
-        idle := atomic.load(*p.idle, .RELAXED);
-        same := state == p.seen;
-        p.seen = state;
-        if state % 4 != WAITS || !((end > 0 && now >= end) || (idle && others && same)) { continue; }
+        idle := atomic.load(*p.idle_since, .RELAXED) > 0;
+        if state % 4 != WAITS || end == 0 || now < end { continue; }
         // With the same state as before, all of this was of the same wait.
         if !atomic.compare_swap(*p.state, state, state - WAITS) { continue; }
         // A request that no thread has seen yet: its event comes again.
@@ -271,6 +268,33 @@ end_old_peers :: (w: *Worker, now: s64) {
         } else {
             work_on(w, p, refuse(w, p, 408));
         }
+    }
+}
+
+// Ends the connection that waits the longest for a request, if one does for STOP_MS or more:
+// the request of a newer one can be on its way.
+end_longest_idle :: (w: *Worker) {
+    s := w.server;
+    while true {
+        longest: *Peer;
+        its_state := 0;
+        first := time.monotonic_ns() - STOP_MS * 1000000;
+        for p in s.peers[0..<atomic.load(*s.peer_count)] {
+            state := atomic.load(*p.state);
+            since := atomic.load(*p.idle_since, .RELAXED);
+            if state % 4 != WAITS || since == 0 || since > first { continue; }
+            longest = p;
+            its_state = state;
+            first = since;
+        }
+        if longest == null { return; }
+        // From here on no other thread can take it. With the same state as before, it was idle all the time.
+        if !atomic.compare_swap(*longest.state, its_state, its_state - WAITS) { continue; }
+        // A request that no thread has seen yet: its event comes again, and another one has to end.
+        // One that comes between this look and the close is lost, as with every server that ends idle connections.
+        if is_ready(longest.stream.own, false) && wait_peer(w, longest, false) { continue; }
+        close_peer(s, longest);
+        return;
     }
 }
 
@@ -315,7 +339,11 @@ take_connections :: (w: *Worker) {
     s := w.server;
     while true {
         p := new_peer(s);
-        if p == null { return; }        // close_peer goes on with the listener
+        if p == null {
+            // Who gets a place back goes on with the listener. With nobody there, its next event comes here again.
+            if is_ready(s.listener, false) { end_longest_idle(w); } else { watch_again(s); }
+            return;
+        }
         socket, from, error := net.accept(s.listener);
         if error != .NONE {
             put_back(s, p);
@@ -371,6 +399,13 @@ put_back :: (s: *Server, p: *Peer) {
     p.next = s.unused;
     s.unused = p;
     atomic.add(*s.open, -1);
+    thread.unlock(*s.m);
+    watch_again(s);
+}
+
+// Watches the listener again, if nobody did since new_peer had no place.
+watch_again :: (s: *Server) {
+    thread.lock(*s.m);
     again := s.full;
     s.full = false;
     thread.unlock(*s.m);
@@ -416,7 +451,9 @@ wait_peer :: (w: *Worker, p: *Peer, write: bool) -> bool {
     s := *p.stream;
     if s.start == s.end && p.step != .BODY && p.step != .SEND { take_buffer(w, s); }
     if s.secure.connection != null && w.room == null { w.room = w.server.secure.take(s.secure.connection); }
-    atomic.store(*p.idle, p.step == .HEAD && !p.begun, .RELAXED);
+    since := 0;
+    if p.step == .HEAD && !p.begun { since = time.monotonic_ns(); }
+    atomic.store(*p.idle_since, since, .RELAXED);
     number := (p.state / 4 + 1) & 0xFFFFFFFF;
     wait := number * 4;
     socket := s.own;
