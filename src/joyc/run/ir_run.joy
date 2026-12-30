@@ -361,6 +361,7 @@ ir_lower_term :: (blk: u32) {
 // value is not sign extended.
 ir_peek :: (addr: u64, t: IrTy) -> u64 {
     p := cast(*u8) cast(s64) addr;
+    if t == .I64 || t == .PTR { return (cast(*u64) p).*; }
     if t == .I8 { return cast(u64) p[0]; }
     if t == .I16 { return cast(u64) (cast(*u16) p).*; }
     if t == .I32 || t == .F32 { return cast(u64) (cast(*u32) p).*; }
@@ -377,7 +378,9 @@ ir_peek_ptr :: (addr: u64) -> u64 {
 // address addr.
 ir_poke :: (addr: u64, v: u64, t: IrTy) {
     p := cast(*u8) cast(s64) addr;
-    if t == .I8 {
+    if t == .I64 || t == .PTR {
+        (cast(*u64) p).* = v;
+    } else if t == .I8 {
         p[0] = cast(u8) v;
     } else if t == .I16 {
         (cast(*u16) p).* = cast(u16) v;
@@ -628,8 +631,9 @@ ir_call_value :: (f: u64, v: *u64, c: *IrCode) -> u64 {
     return ir_exec(d, v);
 }
 
-// Runs procedure d with arguments v. Returns its value.
-ir_exec :: (d: u32, v: *u64) -> u64 {
+// Makes room on the interpreter's stack for a call of procedure d. Gives the places of
+// its slots and of its frame objects in the stack.
+ir_exec_enter :: (d: u32) -> s64, s64 {
     if ir_fns[d].code == 0 { ir_ct_prepare(d); }
     fi := *ir_fns[d];
     ir_depth += 1;
@@ -640,43 +644,59 @@ ir_exec :: (d: u32, v: *u64) -> u64 {
     ir_frame_fns[ir_depth] = d;
     if top > ir_istack.committed { arena_commit(*ir_istack, top); }
     ir_top = top;
+    return base, frame_at;
+}
+
+// Runs procedure d with arguments v. Returns its value.
+ir_exec :: (d: u32, v: *u64) -> u64 {
+    base, frame_at := ir_exec_enter(d);
     slots := cast(*u64) *ir_istack.base[base];
-    frame := cast(u64) cast(s64) *ir_istack.base[frame_at];
-    pc := cast(s64) fi.code;
-    // The most common instructions are here; the others in ir_exec_rest.
+    code := ir_code;
+    pc := cast(s64) ir_fns[d].code;
+    while code[pc].op == .PARAM {
+        slots[code[pc].d] = v[code[pc].a];
+        pc += 1;
+        ir_steps_left -= 1;
+    }
+    // The most common instructions are here, in the order of IrOp so that each needs few
+    // compares; the others are in ir_exec_rest. A compare nearly always has a BR after it,
+    // and a MOV often a JMP: these are done at once.
     while true {
-        c := *ir_code[pc];
+        c := *code[pc];
+        next := *code[pc + 1];
         pc += 1;
         ir_steps_left -= 1;
         if ir_steps_left < 0 { ir_steps_end(); }
         op := c.op;
-        if op == .LOAD {
+        if op < .LOAD {
+            if op == .CONST { slots[c.d] = cast(u64) c.b << 32 | cast(u64) c.a; }
+            else if op >= .EQ && op <= .GEU {
+                slots[c.d] = cast(u64) ir_exec_compare(c, slots);
+                if next.op == .BR { pc = ir_exec_branch(next, slots); }
+            }
+            else if op == .ADD { slots[c.d] = ir_trunc_bits(slots[c.a] + slots[c.b], c.ty); }
+            else if op == .ALLOC { slots[c.d] = cast(u64) cast(s64) *ir_istack.base[frame_at + cast(s64) c.a]; }
+            else if op == .PARAM { slots[c.d] = v[c.a]; }
+            else { ir_exec_rest(c, slots, pc); }
+        } else if op == .LOAD || op == .STORE {
             ir_fault_pc = pc;
-            if ir_ct_mode { ir_ct_access(slots[c.a], ir_size_of_ty(c.ty), false); }
-            slots[c.d] = ir_peek(slots[c.a], c.ty);
-        } else if op == .MOV {
-            slots[c.d] = slots[c.a];
-        } else if op == .ADD {
-            slots[c.d] = ir_trunc_bits(slots[c.a] + slots[c.b], c.ty);
+            if ir_ct_mode { ir_ct_access(slots[c.a], ir_size_of_ty(c.ty), op == .STORE); }
+            if op == .LOAD { slots[c.d] = ir_peek(slots[c.a], c.ty); } else { ir_poke(slots[c.a], slots[c.b], c.ty); }
         } else if op == .BR {
             if slots[c.a] != 0 { pc = cast(s64) c.b; } else { pc = cast(s64) c.d; }
+        } else if op == .MOV {
+            slots[c.d] = slots[c.a];
+            if next.op == .JMP {
+                ir_steps_left -= 1;
+                pc = cast(s64) next.b;
+            }
         } else if op == .JMP {
             pc = cast(s64) c.b;
-        } else if op == .CONST {
-            slots[c.d] = cast(u64) c.b << 32 | cast(u64) c.a;
-        } else if op == .STORE {
-            ir_fault_pc = pc;
-            if ir_ct_mode { ir_ct_access(slots[c.a], ir_size_of_ty(c.ty), true); }
-            ir_poke(slots[c.a], slots[c.b], c.ty);
+        } else if op >= .ADDO {
+            ir_exec_over(c, slots, next.a);
+            pc += 1;
         } else if op == .CALL || op == .CALLI {
             slots[c.d] = ir_exec_call(c, slots, pc);
-        } else if op >= .ADDO {
-            ir_exec_over(c, slots, ir_code[pc].a);
-            pc += 1;
-        } else if op == .ALLOC {
-            slots[c.d] = frame + cast(u64) c.a;
-        } else if op == .PARAM {
-            slots[c.d] = v[c.a];
         } else if op == .RET {
             ir_top = base;
             ir_depth -= 1;
@@ -687,6 +707,13 @@ ir_exec :: (d: u32, v: *u64) -> u64 {
         }
     }
     return 0;
+}
+
+// Does BR c, which is a step of its own. Gives the pc after it.
+ir_exec_branch :: (c: *IrCode, slots: *u64) -> s64 {
+    ir_steps_left -= 1;
+    if slots[c.a] != 0 { return cast(s64) c.b; }
+    return cast(s64) c.d;
 }
 
 // A CALL or CALLI of ir_exec at pc (the next instruction): the arguments
@@ -728,12 +755,10 @@ ir_exec_call :: (c: *IrCode, slots: *u64, pc: s64) -> u64 {
 }
 
 // The instructions of ir_exec other than the most common ones, at pc (the
-// next instruction): compares, arithmetic, copies and floats.
+// next instruction): arithmetic, copies and floats.
 ir_exec_rest :: (c: *IrCode, slots: *u64, pc: s64) {
     op := c.op;
-    if op == .EQ || op == .NE || (op >= .LTS && op <= .GEU) {
-        slots[c.d] = cast(u64) ir_exec_compare(c, slots);
-    } else if op == .SUB {
+    if op == .SUB {
         slots[c.d] = ir_trunc_bits(slots[c.a] - slots[c.b], c.ty);
     } else if op == .MUL {
         slots[c.d] = ir_trunc_bits(slots[c.a] * slots[c.b], c.ty);
@@ -795,9 +820,13 @@ ir_exec_compare :: (c: *IrCode, slots: *u64) -> bool {
     op := c.op;
     if op == .EQ { return slots[c.a] == slots[c.b]; }
     if op == .NE { return slots[c.a] != slots[c.b]; }
-    if op == .LTS || op == .LES || op == .GTS || op == .GES {
-        x := ir_sx(slots[c.a], cast(IrTy) c.aux);
-        y := ir_sx(slots[c.b], cast(IrTy) c.aux);
+    if op <= .GES {
+        x := cast(s64) slots[c.a];
+        y := cast(s64) slots[c.b];
+        if cast(IrTy) c.aux != .I64 {
+            x = ir_sx(slots[c.a], cast(IrTy) c.aux);
+            y = ir_sx(slots[c.b], cast(IrTy) c.aux);
+        }
         if op == .LTS { return x < y; }
         if op == .LES { return x <= y; }
         if op == .GTS { return x > y; }
@@ -818,6 +847,11 @@ ir_exec_over :: (c: *IrCode, slots: *u64, pos: u32) {
     x := slots[c.a];
     y := slots[c.b];
     r := x + y;
+    if op == .ADDO && c.ty == .I64 {        // the most common one
+        if cast(s64) ((x ^ r) & (y ^ r)) < 0 { ir_bounds_fail(cast(u64) pos); }
+        slots[c.d] = r;
+        return;
+    }
     if op == .SUBO || op == .SUBC { r = x - y; }
     if op == .MULO || op == .MULC { r = x * y; }
     r = ir_trunc_bits(r, c.ty);

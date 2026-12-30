@@ -11,7 +11,7 @@
 AT_ONCE :: 8;       // runs of Git at a time
 
 answers: map.Map(string, string);     // what Git said, by the words of its command
-asked: map.Map(string, bool);       // the commands that were run here, also those that failed
+asked: map.Map(string, bool);       // the repositories whose tags were asked for, also when that failed
 
 // Asks Git for each package version that resolve will reach from start.
 ahead :: (project: Manifest, lock: Lock, start: []Require) {
@@ -58,38 +58,99 @@ add_requires :: (text: string, out: *[..]Require) {
 // Asks Git for the joy.pkg of each of wants, and for that of the newest
 // version of its repository, which may retract it. Gives the texts of the
 // first ones, "" for one that is not there. A want with no version asks for
-// the newest one alone.
+// the newest one alone. Git runs twice for a repository, with any number of versions.
 look :: (wants: []Require) -> [..]string {
     update_copies(wants);
-    list: [..]os.Command;
+    repos: [..]string;
     for r in wants {
         repo := copy_of(r.url).repo;
-        if !contains(fetched, repo) { continue; }
-        ask(*list, repo, "tag", "--list");
-        if r.version.count > 0 { ask(*list, repo, ..commit_args(r.version)); }
+        if contains(fetched, repo) && !contains(repos, repo) { array_add(*repos, repo); }
     }
-    run_all(*list);
-    commits: [..]string;
-    newest: [..]string;
+    look_tags(repos);
+    list: [..]os.Command;
+    which: [..]string;          // for each command, its repository
+    asks: [..][..]string;       // and the commits whose joy.pkg it gives
+    for repo in repos {
+        commits: [..]string;
+        for r in wants {
+            if str.equal(copy_of(r.url).repo, repo) { want_manifest(repo, r.version, *commits); }
+        }
+        want_manifest(repo, newest_tag(answer(repo, "tag", "--list")), *commits);
+        if commits.count == 0 { continue; }
+        c: os.Command;
+        c.words = git_words(repo, words_of("cat-file --batch"));
+        c.input = fmt.sprint("%:joy.pkg\n", str.join(commits, ":joy.pkg\n"));
+        array_add(*list, c);
+        array_add(*which, repo);
+        array_add(*asks, commits);
+    }
+    for r, i in os.run_processes(list, AT_ONCE) {
+        if r.exit_code == 0 { keep_manifests(which[i], asks[i], r.output); }
+    }
+    texts: [..]string;
     for r in wants {
         repo := copy_of(r.url).repo;
         commit := str.trim(answer(repo, ..commit_args(r.version)));
-        if commit.count > 0 { ask(*list, repo, ..manifest_args(commit)); }
-        array_add(*commits, commit);
-        v := newest_tag(answer(repo, "tag", "--list"));
-        if v.count > 0 { ask(*list, repo, ..commit_args(v)); }
-        array_add(*newest, v);
+        array_add(*texts, answer(repo, ..manifest_args(commit)));
     }
-    run_all(*list);
-    texts: [..]string;
-    for r, i in wants {
-        repo := copy_of(r.url).repo;
-        commit := str.trim(answer(repo, ..commit_args(newest[i])));
-        if commit.count > 0 { ask(*list, repo, ..manifest_args(commit)); }
-        array_add(*texts, answer(repo, ..manifest_args(commits[i])));
-    }
-    run_all(*list);
     return texts;
+}
+
+// Asks Git for the tags of repos and their commits, and keeps them as the answers to
+// "tag --list" and to commit_args of each version.
+look_tags :: (repos: []string) {
+    list: [..]os.Command;
+    which: [..]string;
+    args := words_of("for-each-ref --format=%(refname:strip=2)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname) refs/tags");
+    for repo in repos {
+        if map.has(*asked, repo) { continue; }
+        map.put(*asked, repo, true);
+        array_add(*list, os.Command{words = git_words(repo, args)});
+        array_add(*which, repo);
+    }
+    for r, i in os.run_processes(list, AT_ONCE) {
+        if r.exit_code != 0 { continue; }
+        tags: str.Builder;
+        for line in str.split(r.output, "\n") {
+            w := str.split(str.trim(line), "\t");
+            if w.count < 3 { continue; }
+            fmt.bprint(*tags, "%\n", w[0]);
+            if !is_version(w[0]) { continue; }
+            // A tag of a tag, or of something that is no commit, is left to commit_of.
+            commit := "";
+            if str.equal(w[1], "commit") { commit = w[2]; }
+            if w.count == 5 && str.equal(w[3], "commit") { commit = w[4]; }
+            if commit.count > 0 { keep(which[i], commit, ..commit_args(w[0])); }
+        }
+        keep(which[i], str.to_string(*tags), "tag", "--list");
+    }
+}
+
+// Adds the commit of version v in repo to commits, when it is known and its joy.pkg is not.
+want_manifest :: (repo: string, v: string, commits: *[..]string) {
+    if v.count == 0 { return; }
+    commit := answer(repo, ..commit_args(v));
+    if commit.count == 0 || contains(commits.*, commit) { return; }
+    if map.has(*answers, answer_key(repo, manifest_args(commit))) { return; }
+    array_add(commits, commit);
+}
+
+// Keeps the joy.pkg of each of commits from output, what "git cat-file --batch" in repo
+// wrote: a line that ends with the size, and the bytes; or a line that ends with "missing".
+keep_manifests :: (repo: string, commits: []string, output: string) {
+    at := 0;
+    for commit in commits {
+        line_end := str.find_from(output, "\n", at);
+        if line_end < 0 { return; }
+        w := words_of(output[at..<line_end]);
+        at = line_end + 1;
+        if w.count == 2 { continue; }       // missing
+        if w.count != 3 || !str.equal(w[1], "blob") { return; }
+        size, ok := str.to_int(w[2]);
+        if !ok || at + size > output.count { return; }
+        keep(repo, output[at..<at + size], ..manifest_args(commit));
+        at += size + 1;
+    }
 }
 
 // The newest version among the tags that Git listed, or "".
@@ -150,26 +211,14 @@ update_copies :: (wants: []Require) {
     if window.count > 0 { os.set_env("GIT_ASKPASS", window); }
 }
 
-// Adds a run of git in repo to list, unless it was asked before.
-ask :: (list: *[..]os.Command, repo: string, args: ..string) {
-    c: os.Command;
-    c.words = git_words(repo, args);
-    key := str.join(c.words, "\n");
-    if map.has(*asked, key) { return; }
-    map.put(*asked, key, true);
-    array_add(list, c);
-}
+// Keeps said as what git with args says in repo.
+keep :: (repo: string, said: string, args: ..string) { map.put(*answers, answer_key(repo, args), said); }
 
-// Runs the commands of list, keeps what those that worked said, and empties list.
-run_all :: (list: *[..]os.Command) {
-    for r, i in os.run_processes(list.*, AT_ONCE) {
-        if r.exit_code == 0 { map.put(*answers, str.join(list.data[i].words, "\n"), r.output); }
-    }
-    list.count = 0;
-}
+// The place in answers of git with args in repo.
+answer_key :: (repo: string, args: []string) -> string { return str.join(git_words(repo, args), "\n"); }
 
 // What git said in repo, or "" when it was not asked or failed.
 answer :: (repo: string, args: ..string) -> string {
-    said, _ := map.get(*answers, str.join(git_words(repo, args), "\n"));
+    said, _ := map.get(*answers, answer_key(repo, args));
     return said;
 }
