@@ -1,0 +1,239 @@
+// library.joy: a program gets only the procedures of joyc's library that it needs.
+//
+// The runtime module and the modules of lib/std have many procedures, and most
+// programs use few of them. So the lexer steps over the body of such a procedure
+// (lex_library), and the parser gives it an empty block. When the code being checked
+// names the procedure (lib_need), the body is read, parsed and checked, after those of
+// the program (lib_check). A procedure that nothing names is never read: an error in it
+// is found when a program uses it, or when joyc checks its file itself.
+//
+// The tokens of such a body come after all tokens that were there before it, so
+// token_file asks lib_file_of for their file.
+
+// ck_decls[d].body of a library procedure whose body is not checked:
+LIB_WAITS :: 3;             // nothing named it yet
+LIB_NEEDED :: 4;            // lib_check checks it
+
+// A body: the lexer stepped over the bytes from ..< to of file, '{' to '}'.
+LibBody :: struct {
+    from: s64;
+    to: s64;
+    file: s64;
+}
+
+// The tokens first ..< end are those of a body in file.
+LibTokens :: struct {
+    first: s64;
+    end: s64;
+    file: s64;
+}
+
+lib_off: bool;              // read all of the library: for an editor and the like
+lib_no_code: bool;          // joyc check: the program gets no code
+lib_body_arena: Arena;
+lib_bodies: *LibBody;       // the val of a '{' is the index of its body; entry 0 is none
+lib_nbodies: s64;
+lib_token_arena: Arena;
+lib_tokens: *LibTokens;     // of the bodies that were read, in the order of their tokens
+lib_ntokens: s64;
+lib_wait_arena: Arena;
+lib_waits: *u32;            // the declarations that had LIB_WAITS, in the order they were made
+lib_nwaits: s64;
+lib_more: bool;             // one of them got LIB_NEEDED
+
+// Makes the tables.
+lib_init :: () {
+    arena_init(*lib_body_arena);
+    lib_bodies = cast(*LibBody) lib_body_arena.base;
+    lib_nbodies = 1;
+    arena_init(*lib_token_arena);
+    lib_tokens = cast(*LibTokens) lib_token_arena.base;
+    arena_init(*lib_wait_arena);
+    lib_waits = cast(*u32) lib_wait_arena.base;
+}
+
+// --- Reading ---
+
+// Reads the tokens of file number index, a file of the library, without those of the
+// bodies of its procedures.
+lex_library :: (index: s64) {
+    w := cast(*Work) context.user_data;
+    f := src_files[index];
+    w.lx_file = index;
+    f.first_token = w.tk_count;
+    from := 0;
+    line := 0;
+    while line < f.len {
+        open := lib_body_start(f.text, line);
+        end := -1;
+        if open >= 0 { end = lib_body_end(f.text, f.len, line, open); }
+        if end >= 0 {
+            lex_text(f.text, f.len, from, open);
+            w.tk_count -= 4;                    // the EOF tokens
+            arena_commit(*lib_body_arena, (lib_nbodies + 1) * size_of(LibBody));
+            lib_bodies[lib_nbodies] = LibBody{open, end, index};
+            lx_add(.LBRACE, open, lib_nbodies);
+            lib_nbodies += 1;
+            from = end;
+            line = end;
+        }
+        line = lib_line_end(f.text, f.len, line) + 1;
+    }
+    lex_text(f.text, f.len, from, f.len);
+    f.token_count = w.tk_count - 3 - f.first_token;
+}
+
+// The '{' of the body of the procedure whose declaration, "name :: (", starts in the line
+// at byte line. -1 when no such line is there, or when its body is to be read now: it has
+// #asm, or it ends in the line where it starts.
+lib_body_start :: (t: *u8, line: s64) -> s64 {
+    i := line;
+    while t[i] == #char " " { i += 1; }
+    if char_class[t[i]] != 1 { return -1; }
+    while char_class[t[i]] != 0 { i += 1; }
+    if t[i] != #char " " || t[i + 1] != #char ":" || t[i + 2] != #char ":" || t[i + 3] != #char " " || t[i + 4] != #char "(" { return -1; }
+    i += 4;
+    depth := 0;
+    while depth > 0 || t[i] != #char "{" {
+        c := t[i];
+        if c == #char "(" || c == #char "[" || c == #char "{" { depth += 1; }
+        else if c == #char ")" || c == #char "]" || c == #char "}" { depth -= 1; }
+        else if c == 0 || c == #char ";" || c == #char "\"" || c == #char "/" || (c == #char "#" && t[i + 1] == #char "a") { return -1; }
+        i += 1;
+    }
+    e := i;
+    while t[e] != 10 && t[e] != 0 { e += 1; }
+    while t[e - 1] == 13 || t[e - 1] == #char " " { e -= 1; }
+    if t[e - 1] == #char "}" { return -1; }
+    return i;
+}
+
+// The end of the body that starts at byte open: after the first '}' that is as far to the
+// right as the declaration in the line at byte line. -1 when more follows in that line.
+lib_body_end :: (t: *u8, len: s64, line: s64, open: s64) -> s64 {
+    indent := 0;
+    while t[line + indent] == #char " " { indent += 1; }
+    i := lib_line_end(t, len, open) + 1;
+    while i < len {
+        k := 0;
+        while k < indent && t[i + k] == #char " " { k += 1; }
+        if k == indent && t[i + k] == #char "}" {
+            c := t[i + k + 1];
+            if c != 10 && c != 13 && c != 0 { return -1; }
+            return i + k + 1;
+        }
+        i = lib_line_end(t, len, i) + 1;
+    }
+    return -1;
+}
+
+// The first line end from byte i on, or len. It looks at 8 bytes at a time.
+lib_line_end :: (t: *u8, len: s64, i: s64) -> s64 {
+    k := i;
+    while k + 8 <= len {
+        x := (cast(*u64) *t[k]).* ^ 0x0A0A0A0A0A0A0A0A;
+        if ((x - 0x0101010101010101) & ~x & 0x8080808080808080) != 0 { break; }
+        k += 8;
+    }
+    while k < len && t[k] != 10 { k += 1; }
+    return k;
+}
+
+// Reads and parses the body of procedure node n, if the lexer stepped over it.
+lib_read_body :: (n: u32) {
+    w := cast(*Work) context.user_data;
+    body := nodes[n].c;
+    t := cast(s64) nodes[body].tok;
+    if tk_kinds[t] != .LBRACE || tokens[t].val == 0 { return; }
+    b := *lib_bodies[tokens[t].val];
+    text := src_files[b.file].text;
+    first := w.tk_count;
+    w.lx_file = b.file;
+    lex_text(text, src_files[b.file].len, b.from, b.to);
+    arena_commit(*lib_token_arena, (lib_ntokens + 1) * size_of(LibTokens));
+    lib_tokens[lib_ntokens] = LibTokens{first, w.tk_count, b.file};
+    lib_ntokens += 1;
+    tokens[t].val = 0;
+    block := parse_block_at(first, text);
+    nodes[body].a = nodes[block].a;
+    nodes[body].b = nodes[block].b;
+    ck_nodes_room();
+    module := w.ck_module;
+    w.ck_module = src_files[b.file].module;
+    ck_add_lifted();
+    w.ck_module = module;
+}
+
+// The file of token t when it is of a body that lib_read_body read, or -1.
+lib_file_of :: (t: s64) -> s64 {
+    if lib_ntokens == 0 || t < lib_tokens[0].first { return -1; }
+    lo := 0;
+    hi := lib_ntokens;
+    while hi - lo > 1 {
+        mid := (lo + hi) / 2;
+        if lib_tokens[mid].first <= t { lo = mid; } else { hi = mid; }
+    }
+    if t >= lib_tokens[lo].end { return -1; }
+    return lib_tokens[lo].file;
+}
+
+// --- Checking ---
+
+// The body of procedure d waits, if d is of the library.
+lib_add_wait :: (d: u32) {
+    if lib_off || !module_library[cast(s64) ck_decls[d].module] { return; }
+    ck_decls[d].body = LIB_WAITS;
+    arena_commit(*lib_wait_arena, (lib_nwaits + 1) * 4);
+    lib_waits[lib_nwaits] = d;
+    lib_nwaits += 1;
+}
+
+// The program needs procedure d. Several threads can say so at the same time.
+lib_need :: (d: u32) {
+    if !module_library[cast(s64) ck_decls[d].module] { return; }
+    w := cast(*Work) context.user_data;
+    if w.ck_ahead { work_lock(); }
+    if ck_decls[d].body == LIB_WAITS {
+        ck_decls[d].body = LIB_NEEDED;
+        lib_more = true;
+    }
+    if w.ck_ahead { work_unlock(); }
+}
+
+// Checks the bodies of the library that the program needs, and those that they need. The
+// order is that of the declarations, whatever the order in which threads named them.
+lib_check :: () {
+    while lib_more {
+        lib_more = false;
+        i := 0;
+        while i < lib_nwaits {
+            d := lib_waits[i];
+            if ck_decls[d].body == LIB_NEEDED && ck_signature(d) { lib_check_body(d); }
+            i += 1;
+        }
+    }
+}
+
+// Checks the body of procedure d now.
+lib_check_body :: (d: u32) {
+    if ck_decls[d].body == LIB_WAITS || ck_decls[d].body == LIB_NEEDED { ck_decls[d].body = 0; }
+    ck_check_body(ck_decls[d].node);
+}
+
+// The program needs what the start code and the code of failed checks call.
+lib_need_start :: () {
+    lib_need(ck_rt_init);
+    lib_need(ck_rt_crash_setup);
+    lib_need(ck_rt_fail);
+    lib_need(ck_rt_host_only);
+    lib_need(ck_rt_trace_print);
+    if race_on { lib_need(ck_rt_race); }
+    if cg_guard { lib_need(ck_rt_guard_setup); }
+    if dbg_on && (ir_checks_off & IR_CHECK_MEMORY) == 0 {
+        lib_need(ck_rt_track_setup);
+        lib_need(ck_rt_track_report);
+    }
+    lib_need(ck_rt_decl("runtime_start_c", .PROC));
+    if target_os == TARGET_LINUX { lib_need(ck_rt_decl("runtime_relocate", .PROC)); }
+    if target_os == TARGET_LINUX || target_os == TARGET_MACOS { lib_need(ck_rt_decl("runtime_library_setup", .PROC)); }
+}
