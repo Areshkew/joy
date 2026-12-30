@@ -10,14 +10,18 @@ CreatePipe :: (read: **u8, write: **u8, sec: *u8, size: u32) -> s32 #foreign ker
 PeekNamedPipe :: (h: *u8, p: *u8, n: u32, got: *u32, all: *u32, left: *u32) -> s32 #foreign kernel32;
 SetCurrentDirectoryW :: (path: *u16) -> s32 #foreign kernel32;
 RtlDeleteFunctionTable :: (table: *u8) -> u8 #foreign kernel32;
+CreateFileMappingW :: (file: *u8, sec: *u8, protect: u32, high: u32, low: u32, name: *u16) -> *u8 #foreign kernel32;
+MapViewOfFileEx :: (h: *u8, access: u32, high: u32, low: u32, size: s64, at: *u8) -> *u8 #foreign kernel32;
 HeapCreate :: (flags: u32, size: s64, most: s64) -> *u8 #foreign kernel32;
 HeapDestroy :: (heap: *u8) -> s32 #foreign kernel32;
 
 WARM_SLICE :: 0x4000000;        // the address space of an arena
 WARM_SLICES :: 512;
 WARM_DATA_AT :: 0x4000000;      // the room of .text, .rdata and .data in the program's memory
+WARM_CODE_MAX :: 0x1000000;      // the most bytes of .text, and of .rdata
 WARM_BSS_MAX :: 0x20000000;
 WARM_TEXT_MAX :: 0x4000000;     // the most output of a program
+WARM_RESULTS :: 0x4000000;      // the most bytes of results of one process
 WARM_STEPS :: 9;
 WARM_FRESH :: 0x100000000;      // in place of an exit code: the program needs a process of its own
 
@@ -57,6 +61,15 @@ Warm :: struct {
     index: s64;
     line: *u8;
     verify: bool;
+    changed: [WARM_SLICES + 1]s64;
+    holes: [5]WarmHole;
+    lists: [1024]**SrcFolder;
+    lists_old: [1024]*SrcFolder;
+    nlists: s64;
+    memory_high: [6]s64;        // the most bytes of each section so far
+    write: [6]*u8;              // where joyc writes the sections
+    results: *u8;
+    results_used: s64;
     filter: *u8;
 }
 
@@ -118,6 +131,9 @@ warm_find_globals :: () {
 
 // Copies the state.
 warm_keep :: () {
+    warm_find_holes();
+    // Nothing is in it between two bodies.
+    warm.slices[(cast(s64) work_main.ck_locals - cast(s64) warm.region) / WARM_SLICE].top = 0;
     n := 0;
     for i in 0..<warm.now {
         s := *warm.slices[i];
@@ -134,8 +150,74 @@ warm_keep :: () {
     RtlMoveMemory(warm.globals_copy, warm.globals, warm.globals_size);
 }
 
+WarmHole :: struct {
+    from: s64;
+    to: s64;
+}
+
+// The large tables among the globals, which the copy leaves out: src_files, the lists of folders, whose
+// changes warm_back undoes, and wide_name, which holds nothing from one use to the next.
+warm_find_holes :: () {
+    base := cast(s64) warm.globals;
+    warm.holes[0].from = cast(s64) *src_files[0] - base;
+    warm.holes[0].to = warm.holes[0].from + MAX_FILES * 8;
+    warm.holes[1].from = cast(s64) *src_dir_lists[0] - base;
+    warm.holes[1].to = warm.holes[1].from + SRC_FOLDER_LISTS * 8;
+    warm.holes[2].from = cast(s64) *src_full_lists[0] - base;
+    warm.holes[2].to = warm.holes[2].from + SRC_FOLDER_LISTS * 8;
+    warm.holes[3].from = cast(s64) *wide_name[0] - base;
+    warm.holes[3].to = warm.holes[3].from + WIDE_MAX * 2;
+    warm.holes[4].from = warm.globals_size;
+    for i in 1..<4 {
+        k := i;
+        while k > 0 && warm.holes[k - 1].from > warm.holes[k].from {
+            h := warm.holes[k];
+            warm.holes[k] = warm.holes[k - 1];
+            warm.holes[k - 1] = h;
+            k -= 1;
+        }
+    }
+}
+
+// The list of folders at p gets a new first folder.
+warm_note_list :: (p: **SrcFolder) {
+    if warm_prelude { return; }
+    if warm.nlists == 1024 { out_of_memory(); }
+    warm.lists[warm.nlists] = p;
+    warm.lists_old[warm.nlists] = p.*;
+    warm.nlists += 1;
+}
+
+// Counts the pages of the copies that the program changed.
+warm_count :: () {
+    for i in 0..warm.nslices {
+        p := *warm.region[i * WARM_SLICE];
+        c := warm.slices[i].copy;
+        n := warm.slices[i].kept;
+        if i == warm.nslices {
+            p = warm.globals;
+            c = warm.globals_copy;
+            n = warm.globals_size;
+        }
+        k := 0;
+        while k < n {
+            j := k;
+            while j < n && j < k + 4096 && p[j] == c[j] { j += 1; }
+            if j < n && j < k + 4096 { warm.changed[i] += 1; }
+            k += 4096;
+        }
+    }
+}
+
 // Puts the state back.
 warm_back :: () {
+    // The lists, the last change first, and the files.
+    while warm.nlists > 0 {
+        warm.nlists -= 1;
+        warm.lists[warm.nlists].* = warm.lists_old[warm.nlists];
+    }
+    for i in src_main..<src_count { src_files[i] = null; }
+    if warm.verify { warm_count(); }
     for i in 0..<warm.now {
         s := *warm.slices[i];
         base := *warm.region[i * WARM_SLICE];
@@ -144,7 +226,11 @@ warm_back :: () {
         s.top = s.kept;
     }
     warm.now = warm.nslices;
-    RtlMoveMemory(warm.globals, warm.globals_copy, warm.globals_size);
+    from := 0;
+    for i in 0..<5 {
+        RtlMoveMemory(*warm.globals[from], *warm.globals_copy[from], warm.holes[i].from - from);
+        from = warm.holes[i].to;
+    }
 }
 
 // --- The program's calls ---
@@ -380,8 +466,7 @@ warm_load_prelude :: (from: s64, to: s64) {
     lnr_at[SECT_DATA] = 2 * WARM_DATA_AT;
     lnr_at[SECT_BSS] = 3 * WARM_DATA_AT;
     lnr_size = 3 * WARM_DATA_AT + WARM_BSS_MAX;
-    lnr_memory = VirtualAlloc(null, lnr_size, MEM_RESERVE, PAGE_EXECUTE_READ);
-    if lnr_memory == null { out_of_memory(); }
+    warm_map();
     unwind: Arena;
     arena_init(*unwind);
     if !warm_link(*unwind) { ExitProcess(80); }
@@ -415,30 +500,51 @@ warm_link :: (unwind: *Arena) -> bool {
     while w.obj_code.used % 4096 != 0 { obj_byte(0xCC); }
     obj_align(SECT_RDATA, 4096);
     if !obj_relocate("run", *lnr_at[0], cast(s64) lnr_memory) { return false; }
-    warm_put(SECT_TEXT, w.obj_code.base, w.obj_code.used, PAGE_EXECUTE_READ);
-    warm_put(SECT_RDATA, obj_rdata.base, obj_rdata.used, 2);
-    warm_put(SECT_DATA, obj_data.base, obj_data.used, 0);
+    warm_put(SECT_TEXT, w.obj_code.base, warm_image[SECT_TEXT], w.obj_code.used);
+    warm_put(SECT_RDATA, obj_rdata.base, warm_image[SECT_RDATA], obj_rdata.used);
+    warm_put(SECT_DATA, obj_data.base, 0, obj_data.used);
     if obj_bss_size > WARM_BSS_MAX { out_of_memory(); }
-    if obj_bss_size > 0 { warm_room(SECT_BSS, 0, obj_bss_size); }
+    warm_room(SECT_BSS, obj_bss_size);
     if unwind.used > 0 { RtlAddFunctionTable(unwind.base, cast(u32) (unwind.used / 12), lnr_memory); }
     return true;
 }
 
-// Memory for bytes from ..< to of section sect.
-warm_room :: (sect: s64, from: s64, to: s64) {
-    if VirtualAlloc(*lnr_memory[lnr_at[sect] + from], to - from, MEM_COMMIT, PAGE_READWRITE) == null { out_of_memory(); }
+// The memory of the program. .text and .rdata are shared memory, which joyc writes at another address, so the
+// program's own pages never change their protection.
+warm_map :: () {
+    // PAGE_EXECUTE_READWRITE; 6 is to read and write.
+    text := CreateFileMappingW(cast(*u8) -1, null, 0x40, 0, WARM_CODE_MAX, null);
+    rdata := CreateFileMappingW(cast(*u8) -1, null, 0x40, 0, WARM_CODE_MAX, null);
+    warm.write[SECT_TEXT] = MapViewOfFileEx(text, 6, 0, 0, 0, null);
+    warm.write[SECT_RDATA] = MapViewOfFileEx(rdata, 6, 0, 0, 0, null);
+    // Finds the room, and then takes its pieces.
+    lnr_memory = VirtualAlloc(null, lnr_size, MEM_RESERVE, PAGE_READWRITE);
+    if lnr_memory == null { out_of_memory(); }
+    VirtualFree(lnr_memory, 0, 0x8000);
+    data := *lnr_memory[lnr_at[SECT_DATA]];
+    if VirtualAlloc(data, WARM_DATA_AT + WARM_BSS_MAX, MEM_RESERVE, PAGE_READWRITE) == null { out_of_memory(); }
+    warm.write[SECT_DATA] = data;
+    warm.write[SECT_BSS] = *data[WARM_DATA_AT];
+    // 0x24 is to read and run, 4 to read.
+    if warm.write[SECT_TEXT] == null || MapViewOfFileEx(text, 0x24, 0, 0, 0, lnr_memory) == null { out_of_memory(); }
+    if warm.write[SECT_RDATA] == null || MapViewOfFileEx(rdata, 4, 0, 0, 0, *lnr_memory[lnr_at[SECT_RDATA]]) == null { out_of_memory(); }
 }
 
-// Copies the bytes of section sect behind those of the prelude.
-warm_put :: (sect: s64, p: *u8, size: s64, protect: u32) {
-    from := warm_image[sect];
-    if protect == 0 { from = 0; }
-    if size == from { return; }
-    warm_room(sect, from, size);
-    to := *lnr_memory[lnr_at[sect] + from];
-    RtlMoveMemory(to, *p[from], size - from);
-    old: u32 = 0;
-    if protect != 0 { VirtualProtect(to, size - from, protect, *old); }
+// Memory for the first size bytes of section sect.
+warm_room :: (sect: s64, size: s64) {
+    if sect == SECT_TEXT || sect == SECT_RDATA {
+        if size > WARM_CODE_MAX { out_of_memory(); }
+        return;
+    }
+    if size <= warm.memory_high[sect] { return; }
+    if VirtualAlloc(warm.write[sect], size, MEM_COMMIT, PAGE_READWRITE) == null { out_of_memory(); }
+    warm.memory_high[sect] = size;
+}
+
+// Copies the bytes of section sect from byte from up.
+warm_put :: (sect: s64, p: *u8, from: s64, size: s64) {
+    warm_room(sect, size);
+    RtlMoveMemory(*warm.write[sect][from], *p[from], size - from);
 }
 
 // --- One program ---
@@ -513,10 +619,9 @@ warm_one :: (path: *u8) -> s64 {
     warm.in_program = false;
     warm_step(6);
     if unwind.used > 0 { RtlDeleteFunctionTable(unwind.base); }
-    warm_unload(SECT_TEXT, w.obj_code.used);
-    warm_unload(SECT_RDATA, obj_rdata.used);
-    warm_unload(SECT_DATA, obj_data.used);
-    warm_unload(SECT_BSS, obj_bss_size);
+    // What the program could write: it starts as zeros for the next one.
+    RtlZeroMemory(warm.write[SECT_DATA], (obj_data.used + 4095) & ~4095);
+    RtlZeroMemory(warm.write[SECT_BSS], (obj_bss_size + 4095) & ~4095);
     return code;
 }
 
@@ -552,26 +657,19 @@ warm_table_room :: () {
     for i in 0..<warm_ntables { arena_commit(*warm_tables[i], (ck_decl_count + 1) * warm_sizes[i]); }
 }
 
-// Takes the memory of the program's part of section sect away. What the prelude has there gets
-// its first bytes again.
-warm_unload :: (sect: s64, size: s64) {
-    first := (warm_image[sect] + 4095) & ~4095;
-    if size > first { VirtualFree(*lnr_memory[lnr_at[sect] + first], size - first, 0x4000); }
-    if sect == SECT_BSS && first > 0 { RtlZeroMemory(*lnr_memory[lnr_at[sect]], first); }
-}
-
 // Writes the result of the program: "<index> <exit code> <output bytes> <error bytes>", a line end, and the
 // bytes.
 warm_result :: (code: s64) {
-    line: [128]u8;
+    line: [512]u8;
     n := 0;
-    v: [4]s64;
+    v: [4 + WARM_STEPS]s64;
     v[0] = warm.index;
     v[1] = code;
     if code != WARM_FRESH { v[1] = code & 0xFFFFFFFF; }
     v[2] = warm.used[0];
     v[3] = warm.used[1];
-    for k in 0..<4 {
+    for k in 0..<WARM_STEPS { v[4 + k] = warm.ticks[k]; }
+    for k in 0..<4 + WARM_STEPS {
         digits: [24]u8;
         i := 0;
         x := v[k];
@@ -590,10 +688,13 @@ warm_result :: (code: s64) {
         n += 1;
     }
     line[n - 1] = #char "\n";
-    done: u32;
-    WriteFile(warm.result, *line[0], cast(u32) n, *done, null);
-    if v[2] > 0 { WriteFile(warm.result, warm.data[0], cast(u32) v[2], *done, null); }
-    if v[3] > 0 { WriteFile(warm.result, warm.data[1], cast(u32) v[3], *done, null); }
+    if warm.results_used + n + v[2] + v[3] > WARM_RESULTS { ExitProcess(77); }      // the next process has room
+    p := *warm.results[8 + warm.results_used];
+    RtlMoveMemory(p, *line[0], n);
+    RtlMoveMemory(*p[n], warm.data[0], v[2]);
+    RtlMoveMemory(*p[n + v[2]], warm.data[1], v[3]);
+    warm.results_used += n + v[2] + v[3];
+    (cast(*s64) warm.results).* = warm.results_used;
 }
 
 // Did something write to the pipes themselves, such as the C library or another process?
@@ -617,7 +718,10 @@ main_warm :: () -> s64 {
     if list == null { fail_read(arg_words[2]); }
     warm_start();
     warm.verify = same_cstr(arg_words[1], "warm-verify");
-    warm.result = CreateFileW(to_wide(arg_words[3]), PE_GENERIC_WRITE, 1, null, PE_CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null);
+    warm.result = CreateFileW(to_wide(arg_words[3]), PE_GENERIC_WRITE | GENERIC_READ, 1, null, PE_CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null);
+    // Shared memory, so that what is there stays when the process ends in any way.
+    warm.results = MapViewOfFileEx(CreateFileMappingW(warm.result, null, 4, 0, WARM_RESULTS + 8, null), 2, 0, 0, 0, null);
+    if warm.results == null { out_of_memory(); }
     warm_load_prelude(5, arg_count);
     warm.errors = GetStdHandle(STD_ERROR);
     SetStdHandle(STD_OUTPUT, warm.out[0]);
@@ -632,6 +736,7 @@ main_warm :: () -> s64 {
     warm_keep();
     warm.line = list;
     first := bld_parse(arg_words[4]);
+    QueryPerformanceCounter(*warm_t);
     while warm.line[0] != 0 {
         path := warm.line;
         i := 0;
@@ -643,7 +748,6 @@ main_warm :: () -> s64 {
         dir[i] = 0;
         warm.line = *dir[i + 1];
         if warm.index >= first {
-            QueryPerformanceCounter(*warm_t);
             SetCurrentDirectoryW(to_wide(dir));
             warm.used[0] = 0;
             warm.used[1] = 0;
@@ -652,7 +756,6 @@ main_warm :: () -> s64 {
             if warm.dirty != 0 || warm_loose() { code = WARM_FRESH; }
             warm_result(code);
             if warm.dirty != 0 { ExitProcess(77); }
-            QueryPerformanceCounter(*warm_t);
             if warm.heap != null {
                 HeapDestroy(warm.heap);
                 warm.heap = null;
@@ -673,6 +776,14 @@ main_warm :: () -> s64 {
     for k in 0..<WARM_STEPS { out_field(*e, " ", warm.ticks[k]); }
     out_field(*e, " arenas ", warm.nslices);
     out_field(*e, " bytes ", warm.kept);
+    if warm.verify {
+        for i in 0..warm.nslices {
+            if i < warm.nslices && warm.slices[i].kept == 0 { continue; }
+            out_field(*e, "\nslice ", i);
+            out_field(*e, " bytes ", warm.slices[i].kept);
+            out_field(*e, " changed ", warm.changed[i]);
+        }
+    }
     out_flush(*e);
     done: u32;
     WriteFile(warm.errors, warm.data[1], cast(u32) warm.used[1], *done, null);
