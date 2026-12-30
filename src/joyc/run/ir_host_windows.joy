@@ -11,6 +11,10 @@ ir_SetConsoleCtrlHandler :: (handler: (u32) -> s32, add: s32) -> s32 #foreign ke
 ir_Sleep :: (ms: u32) #foreign kernel32 "Sleep";
 ir_GetModuleHandleExA :: (flags: u32, name: *u8, module: **u8) -> s32 #foreign kernel32 "GetModuleHandleExA";
 ir_GetModuleHandleExW :: (flags: u32, name: *u8, module: **u8) -> s32 #foreign kernel32 "GetModuleHandleExW";
+ir_RtlCaptureStackBackTrace :: (skip: u32, n: u32, frames: *u64, hash: *u32) -> u16 #foreign kernel32 "RtlCaptureStackBackTrace";
+ir_RtlCaptureContext :: (registers: *u8) #foreign kernel32 "RtlCaptureContext";
+ir_RtlLookupFunctionEntry :: (pc: u64, base: *u64, history: *u8) -> *u8 #foreign kernel32 "RtlLookupFunctionEntry";
+ir_RtlVirtualUnwind :: (kind: u32, base: u64, pc: u64, entry: *u8, registers: *u8, data: **u8, frame: *u64, pointers: *u8) -> *u8 #foreign kernel32 "RtlVirtualUnwind";
 
 IR_CRASH_ACCESS :: 0xC0000005;  // the exception codes of faults (ir_crash)
 IR_CRASH_DIVIDE :: 0xC0000094;
@@ -121,6 +125,11 @@ ir_host_symbol :: (dll: *u8, fname: *u8) -> *u8 {
         call = ir_line_w;
         return (cast(**u8) *call).*;
     }
+    if run_native && same_cstr(fname, "RtlCaptureStackBackTrace") {
+        call := ir_RtlCaptureStackBackTrace;
+        call = ir_stack_trace;
+        return (cast(**u8) *call).*;
+    }
     if same_cstr(fname, "GetModuleHandleExA") {
         call := ir_GetModuleHandleExA;
         call = ir_module_a;
@@ -140,6 +149,36 @@ ir_cmdline_wide: *u8;
 ir_line_a :: () -> *u8 { return ir_cmdline; }
 // The same in UTF-16.
 ir_line_w :: () -> *u8 { return ir_cmdline_wide; }
+
+// RtlCaptureStackBackTrace for machine code: that of Windows stops at code whose unwind data
+// came with RtlAddFunctionTable. The leak report needs it. hash is not used.
+ir_stack_trace :: (skip: u32, n: u32, frames: *u64, hash: *u32) -> u16 {
+    room: [1248]u8;                 // a CONTEXT, at a multiple of 16
+    c := cast(*u8) ((cast(s64) *room[0] + 15) & ~15);
+    ir_RtlCaptureContext(c);
+    rsp := cast(*u64) *c[0x98];
+    rip := cast(*u64) *c[0xF8];
+    // The first pc is in this procedure, the next in the one that calls it: frame 0.
+    found: u32 = 0;
+    for k in 0..<cast(s64) (skip + n) + 1 {
+        if rip.* == 0 { break; }
+        if k > cast(s64) skip {
+            frames[found] = rip.*;
+            found += 1;
+        }
+        base: u64 = 0;
+        entry := ir_RtlLookupFunctionEntry(rip.*, *base, null);
+        if entry == null {
+            rip.* = (cast(*u64) cast(s64) rsp.*).*;
+            rsp.* += 8;
+        } else {
+            data: *u8 = null;
+            frame: u64 = 0;
+            ir_RtlVirtualUnwind(0, base, rip.*, entry, c, *data, *frame, null);
+        }
+    }
+    return cast(u16) found;
+}
 
 // GetModuleHandleExA for the program and its C code.
 ir_module_a :: (flags: u32, name: *u8, module: **u8) -> s32 {
