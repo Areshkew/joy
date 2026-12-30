@@ -501,6 +501,7 @@ Test :: struct {
     problems: [..]string;   // what is wrong with each part, or ""
     left: s64;          // the parts that did not end yet
     mine: s64;          // the parts that run here (--part)
+    cached: s64;        // those of them that passed before (kit/cache.joy)
 }
 
 // The tests that the words of the command line name, or all.
@@ -595,6 +596,8 @@ Unit :: struct {
     needs: string;      // the file of model.py that must be there first, or ""
     timed: bool;        // of a test of TIMED
     started: bool;
+    cached: bool;
+    reads: string;      // with the cache: the file for what joyc reads in it
     wall_ns: s64;
 }
 
@@ -627,7 +630,7 @@ model_words :: (tests: []Test, units: []Unit, work: string, system: kit.System) 
     w := kit.words(kit.python(), kit.path(kit.root(), "tests", "std", "model.py"), "all", kit.path(work, "model"));
     files: [..]string;
     for u in units {
-        if u.needs.count == 0 || name_in(u.needs, files) { continue; }
+        if u.started || u.needs.count == 0 || name_in(u.needs, files) { continue; }
         array_add(*files, u.needs);
         array_add(*w, tests[u.test].name);
         array_add(*w, mode_of_model(tests[u.test].parts[u.part], system));
@@ -647,10 +650,14 @@ run_units :: (tests: []Test, units: []Unit, own: []string, model: []string, jobs
         array_add(*running, os.start_running(model, "", "", -1, context.allocator, false));
         array_add(*which, -1);
     }
-    left := units.count;
+    left := 0;
     told := 0;
     timed := 0;             // the units of TIMED that did not end
-    for u in units { if u.timed { timed += 1; } }
+    for u in units {
+        if u.started { continue; }          // it is in the cache
+        left += 1;
+        if u.timed { timed += 1; }
+    }
     others := 0;            // the other units that run now
     while left > 0 || running.count > 0 {
         for *u, i in units {
@@ -661,6 +668,7 @@ run_units :: (tests: []Test, units: []Unit, own: []string, model: []string, jobs
             cmd: [..]string;
             for w in own { array_add(*cmd, w); }
             for w in kit.words("--one", tests[u.test].parts[u.part], tests[u.test].name) { array_add(*cmd, w); }
+            if kit.caching { for w in kit.words("--reads", u.reads) { array_add(*cmd, w); } }
             if !u.timed { cmd = kit.background(cmd); }
             array_add(*running, os.start_running(cmd, "", "", -1, context.allocator, false));
             array_add(*which, i);
@@ -703,7 +711,49 @@ run_units :: (tests: []Test, units: []Unit, own: []string, model: []string, jobs
 print_result :: (t: *Test) {
     if t.mine == 0 { return; }
     problem := problem_of(t);
-    if problem.count > 0 { print("FAIL %: %\n", t.file, crlf_text(problem)); } else { print("PASS %\n", t.file); }
+    if problem.count > 0 { print("FAIL %: %\n", t.file, crlf_text(problem)); } else if t.cached > 0 { print("PASS % (% of its % parts cached)\n", t.file, t.cached, t.mine); } else { print("PASS %\n", t.file); }
+}
+
+// The name of a unit in the cache.
+unit_name :: (t: Test, u: Unit, system: kit.System) -> string {
+    return fmt.sprint("run_std % % % % % %", kit.target_name(system), optimize, cpu, kit.build_only, t.name, t.parts[u.part]);
+}
+
+// Marks the units that the cache has: they do not run.
+find_cached :: (tests: []Test, units: []Unit, work: string, system: kit.System) {
+    for *u, i in units {
+        t := *tests[u.test];
+        u.reads = kit.path(work, "reads", str.from_int(i));
+        if !kit.case_find(unit_name(t.*, u.*, system)) { continue; }
+        u.started = true;
+        u.cached = true;
+        t.left -= 1;
+        t.cached += 1;
+    }
+}
+
+// Puts the units that passed now in the cache. A unit reads what joyc read for it, the
+// Python files, and the files that model.py checks.
+keep_units :: (tests: []Test, units: []Unit, joyc: string, system: kit.System) {
+    if !kit.caching { return; }
+    std := kit.path(kit.root(), "tests", "std");
+    own := kit.own_inputs(joyc);
+    if system != .WINDOWS { for x in kit.system_inputs(true) { array_add(*own, x); } }
+    array_add(*own, kit.Input{#char "T", kit.path(kit.root(), "tests", "macos"), ""});
+    array_add(*own, kit.Input{#char "T", os.join(std, "assets"), ""});
+    for n in kit.names(std, ".py") { array_add(*own, kit.Input{#char "R", os.join(std, n), ""}); }
+    for u in units {
+        if u.cached { continue; }
+        t := tests[u.test];
+        reads: [..]kit.Input;
+        whole := kit.add_reads(*reads, u.reads);
+        inputs: [..]kit.Input;
+        for x in own { array_add(*inputs, x); }
+        array_add(*inputs, kit.Input{#char "R", os.join(std, t.file), ""});
+        for x in reads { if !kit.is_work(x.name) { array_add(*inputs, x); } }
+        kit.case_keep(unit_name(t, u, system), whole && t.problems[u.part].count == 0, inputs);
+    }
+    kit.save_cache();
 }
 
 // Notes the result r of a unit in its test.
@@ -798,6 +848,8 @@ main :: () -> s64 {
     }
     tests := find_tests(selected, system);
     units := find_units(tests, work, system);
+    kit.cache_start();
+    find_cached(tests, units, work, system);
     own := kit.words(joyc, "run", kit.absolute(all[0]), "--", "--joyc", joyc, "--target", kit.target_name(system), "--work", work);
     if optimize { array_add(*own, "--optimize"); }
     if cpu.count > 0 { for word in kit.words("--cpu", cpu) { array_add(*own, word); } }
@@ -806,6 +858,7 @@ main :: () -> s64 {
     if kit.cross { array_add(*own, "--cross"); }
     run_units(tests, units, own, model_words(tests, units, work, system), jobs);
     if times { print_times(tests, units); }
+    keep_units(tests, units, joyc, system);
     failed := 0;
     count := 0;
     for *t in tests {
