@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -44,6 +45,8 @@ struct buffer { char *data; size_t from, to, room; };
 static struct run *runs;
 static int run_count, run_room;
 static struct buffer requests, replies;
+static struct { char *path; int batch; } *seen;        // the files of /mnt that commands named, and the first batch
+static int seen_count, batch;                           // of each; a batch ends when no program runs
 static void (*old_pipe)(int);
 static char *loader_words[32];          // qemu, its options and the loader of macOS programs; none: run.sh starts it
 static char *loader_env[2];
@@ -138,9 +141,51 @@ static char **after_env(char **w) {
   return *p && **p != '-' ? p : w;
 }
 
+// Was this file named by a command of an earlier batch? Then the runner may have built it again.
+static int named_before(const char *path) {
+  if (strncmp(path, "/mnt/", 5)) return 0;
+  for (int i = 0; i < seen_count; i++) if (!strcmp(seen[i].path, path)) return seen[i].batch < batch;
+  if (seen_count % 256 == 0 && !(seen = realloc(seen, (seen_count + 256) * sizeof *seen))) die("memory");
+  if (!(seen[seen_count].path = strdup(path))) die("memory");
+  seen[seen_count++].batch = batch;
+  return 0;
+}
+
+// Does a mapping of the file have other bytes than a read of it? When Windows puts a new file in the
+// place of one that a process still has mapped, a mapping of the new one, and so the program that starts,
+// has the bytes of the old one. That may last some ms after the old program has ended.
+static int is_old(const char *path) {
+  static char part[PART];
+  struct stat s;
+  int old = 0, f = open(path, O_RDONLY | O_CLOEXEC);
+  if (f < 0) return 0;
+  if (!fstat(f, &s) && S_ISREG(s.st_mode) && s.st_size) {
+    char *m = mmap(0, s.st_size, PROT_READ, MAP_PRIVATE, f, 0);
+    off_t at = 0;
+    if (m == MAP_FAILED) at = s.st_size;
+    for (ssize_t n; m != MAP_FAILED && !old && (n = pread(f, part, sizeof part, at)) > 0; at += n)
+      old = at + n > s.st_size || memcmp(m + at, part, n);
+    old = old || at != s.st_size;
+    if (m != MAP_FAILED) munmap(m, s.st_size);
+  }
+  close(f);
+  return old;
+}
+
+// Waits until a program sees the new bytes of the file.
+static void wait_new(const char *path) {
+  for (int i = 0; is_old(path); i++) {
+    if (i == 1000) {
+      dprintf(2, "wsl_agent: WSL still gives the old bytes of %s after 5 s\n", path);
+      _exit(127);
+    }
+    usleep(5000);
+  }
+}
+
 // In the new process: starts the program w. What "env A=B", "prlimit --core=1" and run.sh do is done
 // here, with no process for each of them.
-static void child(char **w, char *directory, int in, int out, int err) {
+static void child(char **w, const char *again, char *directory, int in, int out, int err) {
   pid_t agent = getppid();
   setsid();
   prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -151,6 +196,7 @@ static void child(char **w, char *directory, int in, int out, int err) {
     dprintf(2, "wsl_agent: cannot go to %s: %s\n", directory, strerror(errno));
     _exit(127);
   }
+  for (int i = 0; w[i]; i++) if (again[i]) wait_new(w[i]);
   char **p = after_env(w);
   for (char **e = w + 1; e < p; e++) putenv(*e);
   if (p[1] && p[2] && !strcmp(p[0], "prlimit") && !strcmp(p[1], "--core=1")) {
@@ -190,7 +236,10 @@ static void start(char *body) {
   p += 8;
   char **w = calloc(n + 1, sizeof *w);
   if (!w) die("memory");
-  for (uint32_t i = 0; i < n; i++) w[i] = text(&p, 0);
+  char *again = calloc(n + 1, 1);       // which words name a file that may be a new one
+  if (!again) die("memory");
+  if (!run_count) batch++;
+  for (uint32_t i = 0; i < n; i++) w[i] = text(&p, 0), again[i] = named_before(w[i]);
   char *directory = text(&p, 0);
   r.input = text(&p, &length);
   r.left = length;
@@ -201,10 +250,10 @@ static void start(char *body) {
   r.start = now();
   if (timeout > 0) r.deadline = r.start + timeout * 1000000;
   r.pid = fork();
-  if (!r.pid) child(w, directory, in[0], out[1], err[1]);
+  if (!r.pid) child(w, again, directory, in[0], out[1], err[1]);
   if (r.pid < 0) die("fork");
   if ((r.pidfd = syscall(SYS_pidfd_open, r.pid, 0)) < 0) die("pidfd_open");
-  free(w);
+  free(w), free(again);
   close(in[0]), close(out[1]), close(err[1]);
   r.in = in[1], r.fd[0] = out[0], r.fd[1] = err[0];
   for (int i = 0; i < 3; i++) fcntl(i ? r.fd[i - 1] : r.in, F_SETFL, O_NONBLOCK);
