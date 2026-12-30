@@ -22,11 +22,20 @@
 // tests/std/floats.joy, whose results a Python has with more digits (test_peer).
 //
 // With --optimize the programs of the first kind are optimizing builds, and with --cpu
-// builds for that processor.
+// builds for that processor. Nothing else depends on the two: with --builds-only only
+// these programs run, and a run without the two does the rest (run_all.joy).
 //
-// Usage: joyc run tests/std/run_std.joy [--joyc build/joyc/joyc.exe] [--target <name>] [--optimize] [--cpu <name>] [name ...]
-// Work files go to tests/work/run_std/, run_std-linux/ or run_std-macos/, or
-// those with -optimize and -cpu at the end.
+// Each test has parts, such as joyc test, joyc run and the .exe. Every part is a process
+// of its own, this runner with --part, so that it has its own environment and a crash
+// of it is one failure. The tests of TIMED come first, as they need free processors;
+// after them as many parts run at a time as there are processors (--jobs), those of
+// LONGEST first. One Python writes all that model.py knows, and a part starts when its
+// file is there.
+//
+// Usage: joyc run tests/std/run_std.joy [--joyc build/joyc/joyc.exe] [--target <name>] [--optimize] [--cpu <name>] [--builds-only] [--jobs n] [--times] [name ...]
+// --times writes at the end how long each part took. Work files go to a new folder in
+// tests/work/run_std/, run_std-linux/ or run_std-macos/, or those with -optimize and
+// -cpu at the end. It stays when a test fails, for a day.
 
 kit :: #import "../kit";
 str :: #import "std/str";
@@ -40,12 +49,6 @@ SetEnvironmentVariableW :: (name: *u16, value: *u16) -> s32 #foreign kernel32;
 
 // What model.py's setup says of a program.
 #load "../kit/std_model/setup.joy";
-
-SavedVar :: struct {
-    name: string;
-    had: bool;
-    value: string;
-}
 
 concat :: (a: string, b: string) -> string {
     sb: str.Builder;
@@ -104,49 +107,13 @@ unset_env :: (name: string) {
     free(cast(*u8) w);
 }
 
-load_setup :: (name: string, mode: string) -> ModelSetup {
-    out := run_py(kit.words(kit.python(), model_script(), "setup", name, mode));
-    return parse_setup(out);
+// The file, without its extension, in which model.py says all of test name in mode.
+model_file :: (work: string, name: string, mode: string) -> string {
+    return kit.path(work, "model", fmt.sprint("%-%", name, mode));
 }
 
-model_script :: () -> string {
-    return kit.path(kit.root(), "tests", "std", "model.py");
-}
-
-run_py :: (w: []string) -> string {
-    r := kit.run(w);
-    if r.exit_code != 0 {
-        fmt.eprint("run_std: model.py failed: %\n", utf8_replace(r.errors));
-        os.exit(1);
-    }
-    return r.output;
-}
-
-model_expected :: (name: string, mode: string) -> string {
-    script := model_script();
-    return run_py(kit.words(kit.python(), script, name, mode));
-}
-
-env_apply :: (name: string, val: string, have_val: bool, saved: *[..]SavedVar) {
-    found := false;
-    for item in saved.* {
-        if str.equal(item.name, name) { found = true; break; }
-    }
-    if !found {
-        orig, had := os.get_env(name);
-        sv: SavedVar;
-        sv.name = name;
-        sv.had = had;
-        sv.value = orig;
-        array_add(saved, sv);
-    }
+set_env :: (name: string, val: string, have_val: bool) {
     if have_val { os.set_env(name, val); } else { unset_env(name); }
-}
-
-env_restore :: (saved: *[..]SavedVar) {
-    for item in saved.* {
-        if item.had { os.set_env(item.name, item.value); } else { unset_env(item.name); }
-    }
 }
 
 run_program :: (words: []string, cwd: string, input: string) -> s64, string, string {
@@ -154,12 +121,18 @@ run_program :: (words: []string, cwd: string, input: string) -> s64, string, str
     return p.exit_code, p.output, p.errors;
 }
 
+// The mode of model.py for a part of a test.
+mode_of_model :: (part: string, system: kit.System) -> string {
+    if system != .WINDOWS { return "linux"; }
+    if str.starts_with(part, "run") { return "run"; }
+    return "exe";
+}
+
 run_mode :: (joyc: string, test_path: string, exe_path: string, name: string, mode: string, work: string, system: kit.System) -> string {
-    model_mode := mode;
-    if str.starts_with(mode, "run") { model_mode = "run"; }
-    if system != .WINDOWS { model_mode = "linux"; }
-    s := load_setup(name, model_mode);
-    want := model_expected(name, model_mode);
+    model_mode := mode_of_model(mode, system);
+    model := model_file(work, name, model_mode);
+    s := parse_setup(kit.read(concat(model, ".json")));
+    want := kit.read(concat(model, ".out"));
     folder := os.join(work, fmt.sprint("%-%", name, mode));
     kit.make_dirs(folder);
     for i in 0..<s.file_names.count {
@@ -184,7 +157,7 @@ run_mode :: (joyc: string, test_path: string, exe_path: string, name: string, mo
     if str.starts_with(mode, "run") {
         array_add(*cmd, joyc);
         array_add(*cmd, "run");
-        if str.equal(mode, "run --interpret") { array_add(*cmd, "--interpret"); }
+        if str.starts_with(mode, "run --interpret") { array_add(*cmd, "--interpret"); }
         array_add(*cmd, test_path);
         array_add(*cmd, "--");
     } else if str.equal(mode, "linux") {
@@ -194,17 +167,19 @@ run_mode :: (joyc: string, test_path: string, exe_path: string, name: string, mo
         array_add(*cmd, exe_path);
     }
     for a in s.words { array_add(*cmd, a); }
+    if str.starts_with(mode, "run --interpret ") {      // a piece (PIECES)
+        for a in str.split(mode["run --interpret ".count..<mode.count], " ") { array_add(*cmd, a); }
+        if !str.ends_with(mode, " others") { want = ""; }
+    }
     if str.equal(model_mode, "linux") { cmd = kit.wsl(cmd); }
-    saved: [..]SavedVar;
     for i in 0..<s.env_names.count {
         if !kit.on_windows() { break; }
-        env_apply(s.env_names[i], s.env_values[i], s.env_have[i], *saved);
+        set_env(s.env_names[i], s.env_values[i], s.env_have[i]);
     }
     if s.has_now && kit.on_windows() {
-        env_apply("JOY_TEST_NOW", str.from_int(time.now_ns()), true, *saved);
+        set_env("JOY_TEST_NOW", str.from_int(time.now_ns()), true);
     }
     code, out, err := run_program(cmd, folder, s.stdin_data);
-    env_restore(*saved);
     if code != s.want_exit {
         return fmt.sprint("joyc %: exit %, want %: %", mode, code, s.want_exit, chars_head(err, 300));
     }
@@ -225,13 +200,9 @@ crlf_text :: (s: string) -> string {
     return kit.replace(s, "\n", "\r\n");
 }
 
-strip_test_suffix :: (file_name: string) -> string {
-    suffix := "_test.joy";
-    return file_name[0..<file_name.count - suffix.count];
-}
-
 optimize: bool;         // --optimize
 cpu: string;            // --cpu
+builds_only: bool;      // --builds-only
 
 // The words that build test_path as exe.
 build_words :: (joyc: string, exe: string, test_path: string, system: kit.System) -> [..]string {
@@ -242,38 +213,24 @@ build_words :: (joyc: string, exe: string, test_path: string, system: kit.System
     return w;
 }
 
-run_unix :: (joyc: string, test_file: string, test_path: string, work: string, system: kit.System) -> string {
-    name := strip_test_suffix(test_file);
-    exe := os.join(work, name);
-    code, out, err := run_program(build_words(joyc, exe, test_path, system), work, "");
-    if code != 0 {
-        return fmt.sprint("joyc build exit %: %", code, chars_head(err, 300));
+// One part of name_test.joy: "test", "run", "run --interpret" or "exe", the program of joyc build.
+test_model :: (joyc: string, work: string, system: kit.System, name: string, part: string) -> string {
+    test_path := kit.path(kit.root(), "tests", "std", concat(name, "_test.joy"));
+    exe := os.join(work, kit.exe_name(name));
+    if str.equal(part, "test") {
+        folder := os.join(work, concat(name, "-test"));
+        kit.make_dirs(folder);
+        code, out, err := run_program(kit.words(joyc, "test", test_path), folder, "");
+        if code != 0 { return fmt.sprint("joyc test exit %: %", code, chars_tail(concat(out, err), 300)); }
+        return "";
     }
-    if system == kit.host() {
-        problem := run_mode(joyc, test_path, exe, name, "run", work, system);
-        if problem.count == 0 { problem = run_mode(joyc, test_path, exe, name, "run --interpret", work, system); }
-        if problem.count > 0 { return problem; }
+    mode := part;
+    if str.equal(part, "exe") {
+        code, out, err := run_program(build_words(joyc, exe, test_path, system), work, "");
+        if code != 0 { return fmt.sprint("joyc build exit %: %", code, chars_head(err, 300)); }
+        if system != .WINDOWS { mode = "linux"; }
     }
-    return run_mode(joyc, test_path, exe, name, "linux", work, system);
-}
-
-run_case :: (joyc: string, test_file: string, test_path: string, work: string, system: kit.System) -> string {
-    name := strip_test_suffix(test_file);
-    code, out, err := run_program(kit.words(joyc, "test", test_path), work, "");
-    if code != 0 {
-        return fmt.sprint("joyc test exit %: %", code, chars_tail(concat(out, err), 300));
-    }
-    if system != .WINDOWS { return run_unix(joyc, test_file, test_path, work, system); }
-    exe := os.join(work, concat(name, ".exe"));
-    code, out, err = run_program(build_words(joyc, exe, test_path, system), work, "");
-    if code != 0 {
-        return fmt.sprint("joyc build exit %: %", code, chars_head(err, 300));
-    }
-    problem := run_mode(joyc, test_path, exe, name, "run", work, system);
-    if problem.count == 0 { problem = run_mode(joyc, test_path, exe, name, "run --interpret", work, system); }
-    if problem.count > 0 { return problem; }
-    problem = run_mode(joyc, test_path, exe, name, "exe", work, system);
-    return problem;
+    return run_mode(joyc, test_path, exe, name, mode, work, system);
 }
 
 // Starts a program on Windows in a console of its own, which has no window:
@@ -282,38 +239,40 @@ OWN_CONSOLE :: "import subprocess, sys; r = subprocess.run(sys.argv[1:], creatio
 
 // Requests to stop (std/os, stop.joy): as a program and under joyc run, one
 // that is caught, a second one, and one that is not caught.
-test_stop :: (joyc: string, work: string, system: kit.System) -> string {
+test_stop :: (joyc: string, work: string, system: kit.System, part: string) -> string {
     source := kit.path(kit.root(), "tests", "std", "stop.joy");
     exe := os.join(work, kit.exe_name("stop"));
-    built := kit.run(kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe, source));
-    if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
+    mode := 0;
+    if str.starts_with(part, "run") { mode = 1; }
+    if str.equal(part, "run --interpret") { mode = 2; }
+    if mode == 0 {
+        built := kit.run(kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe, source));
+        if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
+    }
     how: [3]string;
     how[0] = "once";
     how[1] = "twice";
     how[2] = "plain";
     ended := kit.target_code(0xC000013A, system);
     if system == .WINDOWS { ended = 99; }
-    for mode in 0..<3 {
-        if mode > 0 && system != kit.host() { break; }
-        for word, i in how {
-            cmd: [..]string;
-            if system == .WINDOWS { cmd = kit.words(kit.python(), "-c", OWN_CONSOLE); }
-            if mode == 1 {
-                for w in kit.words(joyc, "run", source, "--") { array_add(*cmd, w); }
-            } else if mode == 2 {
-                for w in kit.words(joyc, "run", "--interpret", source, "--") { array_add(*cmd, w); }
-            } else {
-                for w in kit.program(exe, system) { array_add(*cmd, w); }
-            }
-            array_add(*cmd, word);
-            r := kit.run(cmd, "", "", 60000);
-            want := concat(word, "\n");
-            if i < 2 { want = concat(want, "stopping\n"); }
-            want_code := ended;
-            if i == 0 { want_code = 7; }
-            if r.exit_code != want_code || !str.equal(kit.unix_lines(r.output), want) {
-                return fmt.sprint("mode % %: exit %, output %, errors %", mode, word, r.exit_code, r.output, chars_head(r.errors, 300));
-            }
+    for word, i in how {
+        cmd: [..]string;
+        if system == .WINDOWS { cmd = kit.words(kit.python(), "-c", OWN_CONSOLE); }
+        if mode == 1 {
+            for w in kit.words(joyc, "run", source, "--") { array_add(*cmd, w); }
+        } else if mode == 2 {
+            for w in kit.words(joyc, "run", "--interpret", source, "--") { array_add(*cmd, w); }
+        } else {
+            for w in kit.program(exe, system) { array_add(*cmd, w); }
+        }
+        array_add(*cmd, word);
+        r := kit.run(cmd, "", "", 60000);
+        want := concat(word, "\n");
+        if i < 2 { want = concat(want, "stopping\n"); }
+        want_code := ended;
+        if i == 0 { want_code = 7; }
+        if r.exit_code != want_code || !str.equal(kit.unix_lines(r.output), want) {
+            return fmt.sprint("mode % %: exit %, output %, errors %", mode, word, r.exit_code, r.output, chars_head(r.errors, 300));
         }
     }
     return "";
@@ -323,41 +282,40 @@ test_stop :: (joyc: string, work: string, system: kit.System) -> string {
 // line of the thread that did it. For Linux also with threads of the C library,
 // and at last under joyc run, whose interpreter, the only way on arm64, has another limit
 // for deep calls.
-test_crash :: (joyc: string, work: string, system: kit.System) -> string {
+test_crash :: (joyc: string, work: string, system: kit.System, part: string) -> string {
     source := kit.path(kit.root(), "tests", "std", "crash.joy");
-    with_c := os.join(work, "crash_c.joy");
-    kit.write(with_c, str.replace(kit.read(source), "C_LIBRARY :: 0;", "C_LIBRARY :: 1;"));
-    for build in 0..<5 {
-        if build == 2 && system != .LINUX { continue; }
-        if build >= 3 && system != kit.host() { break; }
-        exe := os.join(work, kit.exe_name(fmt.sprint("crash%", build)));
-        cmd := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe);
-        if build == 1 { array_add(*cmd, "--guard"); }
-        if build == 2 { array_add(*cmd, with_c); } else { array_add(*cmd, source); }
-        if build < 3 {
-            built := kit.run(cmd);
-            if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
+    build, _ := str.to_int(part);
+    exe := os.join(work, kit.exe_name(fmt.sprint("crash%", build)));
+    cmd := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe);
+    if build == 1 { array_add(*cmd, "--guard"); }
+    if build == 2 {
+        source = os.join(work, "crash_c.joy");
+        kit.write(source, str.replace(kit.read(kit.path(kit.root(), "tests", "std", "crash.joy")), "C_LIBRARY :: 0;", "C_LIBRARY :: 1;"));
+    }
+    array_add(*cmd, source);
+    if build < 3 {
+        built := kit.run(cmd);
+        if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
+    }
+    for word in str.split("work deep bad freed", " ") {
+        if build != 1 && str.equal(word, "freed") { break; }
+        if str.equal(word, "deep") && (build == 4 || (build == 3 && TARGET_ARCH != .X64)) { continue; }
+        run := kit.program(exe, system);
+        if build == 3 { run = kit.words(joyc, "run", source, "--"); }
+        if build == 4 { run = kit.words(joyc, "run", "--interpret", source, "--"); }
+        array_add(*run, word);
+        r := kit.run(run, work, "", 60000);     // qemu writes a core file in this folder
+        want := "access violation";
+        place := concat(": ", word);
+        if str.equal(word, "deep") {
+            want = "stack overflow";
+            place = ": down";
         }
-        for word in str.split("work deep bad freed", " ") {
-            if build != 1 && str.equal(word, "freed") { break; }
-            if str.equal(word, "deep") && (build == 4 || (build == 3 && TARGET_ARCH != .X64)) { continue; }
-            run := kit.program(exe, system);
-            if build == 3 { run = kit.words(joyc, "run", source, "--"); }
-            if build == 4 { run = kit.words(joyc, "run", "--interpret", source, "--"); }
-            array_add(*run, word);
-            r := kit.run(run, work, "", 60000);     // qemu writes a core file in this folder
-            want := "access violation";
-            place := concat(": ", word);
-            if str.equal(word, "deep") {
-                want = "stack overflow";
-                place = ": down";
-            }
-            good := r.exit_code != 0 && str.starts_with(r.errors, want) && str.contains(str.split(kit.unix_lines(r.errors), "\n")[1], place);
-            // Windows gives another code when the stack has no room for the report.
-            if system == .WINDOWS && str.equal(word, "deep") && r.exit_code != 0xC00000FD { good = false; }
-            if str.equal(word, "work") { good = r.exit_code == 0 && r.errors.count == 0 && str.equal(kit.unix_lines(r.output), "128\n"); }
-            if !good { return fmt.sprint("build % %: exit %, output %, errors %", build, word, r.exit_code, r.output, chars_head(r.errors, 300)); }
-        }
+        good := r.exit_code != 0 && str.starts_with(r.errors, want) && str.contains(str.split(kit.unix_lines(r.errors), "\n")[1], place);
+        // Windows gives another code when the stack has no room for the report.
+        if system == .WINDOWS && str.equal(word, "deep") && r.exit_code != 0xC00000FD { good = false; }
+        if str.equal(word, "work") { good = r.exit_code == 0 && r.errors.count == 0 && str.equal(kit.unix_lines(r.output), "128\n"); }
+        if !good { return fmt.sprint("build % %: exit %, output %, errors %", build, word, r.exit_code, r.output, chars_head(r.errors, 300)); }
     }
     return "";
 }
@@ -365,13 +323,13 @@ test_crash :: (joyc: string, work: string, system: kit.System) -> string {
 // joyc build --race (race.joy): the races are found, each with both of its lines,
 // and programs with none run as always, as do the tests of servers. An emulator is
 // too slow for the time limits of serve and for the 300 threads of many.
-test_race :: (joyc: string, work: string, system: kit.System) -> string {
-    for name in kit.words("poll", "serve", "websocket") {
-        if str.equal(name, "serve") && kit.loader(system).count > 0 { continue; }
-        server, problem := build_race(joyc, work, system, fmt.sprint("%_test", name));
+test_race :: (joyc: string, work: string, system: kit.System, part: string) -> string {
+    if !str.equal(part, "words") {
+        server, problem := build_race(joyc, work, system, fmt.sprint("%_test", part));
         if problem.count > 0 { return problem; }
         r := kit.run(kit.program(server, system), "", "", 300000);
-        if r.exit_code != 0 { return fmt.sprint("%: exit %, errors %", name, r.exit_code, chars_head(r.errors, 600)); }
+        if r.exit_code != 0 { return fmt.sprint("%: exit %, errors %", part, r.exit_code, chars_head(r.errors, 600)); }
+        return "";
     }
     exe, problem := build_race(joyc, work, system, "race");
     if problem.count > 0 { return problem; }
@@ -408,26 +366,30 @@ build_race :: (joyc: string, work: string, system: kit.System, name: string) -> 
 // (std/math). secure is a client of TLS (std/tls), and host a server. Both need more of
 // the system than WSL has for a program of macOS or arm64, and on macOS the client
 // does not work with joyc run.
-test_peer :: (joyc: string, work: string, system: kit.System, name: string) -> string {
+test_peer :: (joyc: string, work: string, system: kit.System, name: string, part: string) -> string {
     source := kit.path(kit.root(), "tests", "std", concat(name, ".joy"));
     script := kit.path(kit.root(), "tests", "std", concat(name, ".py"));
-    exe := os.join(work, kit.exe_name(name));
-    built := kit.run(kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe, source));
-    if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
-    cmd := kit.words(kit.python(), script, exe);
-    if system != .WINDOWS {
-        cmd = kit.words("python3", kit.linux_path(script));
-        for w in kit.loader(system) { array_add(*cmd, w); }
-        array_add(*cmd, kit.linux_path(exe));
-        cmd = kit.wsl(cmd);
+    if str.equal(part, "exe") {
+        exe := os.join(work, kit.exe_name(name));
+        built := kit.run(kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe, source));
+        if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
+        cmd := kit.words(kit.python(), script, exe);
+        if system != .WINDOWS {
+            cmd = kit.words("python3", kit.linux_path(script));
+            for w in kit.loader(system) { array_add(*cmd, w); }
+            array_add(*cmd, kit.linux_path(exe));
+            cmd = kit.wsl(cmd);
+        }
+        r := kit.run(cmd, "", "", 120000);
+        if r.exit_code != 0 { return fmt.sprint("the program: % %", r.output, chars_tail(r.errors, 600)); }
+        return "";
     }
+    cmd := kit.words(kit.python(), script, joyc, "run");
+    if str.equal(part, "run --interpret") { array_add(*cmd, "--interpret"); }
+    array_add(*cmd, source);
+    array_add(*cmd, "--");
     r := kit.run(cmd, "", "", 120000);
-    if r.exit_code != 0 { return fmt.sprint("the program: % %", r.output, chars_tail(r.errors, 600)); }
-    if system != kit.host() || (system == .MACOS && str.equal(name, "secure")) { return ""; }
-    r = kit.run(kit.words(kit.python(), script, joyc, "run", source, "--"), "", "", 120000);
-    if r.exit_code != 0 { return fmt.sprint("joyc run: % %", r.output, chars_tail(r.errors, 600)); }
-    r = kit.run(kit.words(kit.python(), script, joyc, "run", "--interpret", source, "--"), "", "", 120000);
-    if r.exit_code != 0 { return fmt.sprint("joyc run --interpret: % %", r.output, chars_tail(r.errors, 600)); }
+    if r.exit_code != 0 { return fmt.sprint("joyc %: % %", part, r.output, chars_tail(r.errors, 600)); }
     return "";
 }
 
@@ -440,17 +402,21 @@ ZONE_UNIX :: "import time; [print(time.localtime(t).tm_gmtoff) for t in range(-2
 // for the zone of the system.
 ZONES :: "- UTC Europe/Madrid America/New_York America/Bogota Asia/Kolkata Asia/Gaza Africa/Casablanca Australia/Lord_Howe America/Nuuk Pacific/Apia Europe/Dublin :Asia/Tokyo Nowhere/None EST5 CET-1CEST,M3.5.0,M10.5.0/3 <-03>3<-02>,M3.5.0/-2,M10.5.0/-1 AAA3BBB,J60/0,300/24:30 NZST-12NZDT,M9.5.0,M4.1.0/3 AAA-5:45:10";
 
+// The parts of test_zones on Linux and macOS: each has every fourth of ZONES.
+ZONE_PARTS :: 4;
+
 // Local time (std/time): the offsets of zone.joy are those of the system.
-test_zones :: (joyc: string, work: string, system: kit.System) -> string {
+test_zones :: (joyc: string, work: string, system: kit.System, part: string) -> string {
     source := kit.path(kit.root(), "tests", "std", "zone.joy");
-    exe := os.join(work, kit.exe_name("zone"));
+    exe := os.join(work, kit.exe_name(concat("zone", part)));
     built := kit.run(kit.words(joyc, "build", "--target", kit.target_name(system), "-o", exe, source));
     if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
     if system == .WINDOWS {
         want := kit.run(kit.words("powershell", "-NoProfile", "-Command", ZONE_WINDOWS));
         return zone_differs("the local zone", kit.run(kit.words(exe)), want);
     }
-    for zone in str.split(ZONES, " ") {
+    for zone, i in str.split(ZONES, " ") {
+        if !str.equal(part, str.from_int(i % ZONE_PARTS)) { continue; }
         cmd := kit.words("env");
         want_cmd := kit.words("env");
         if !str.equal(zone, "-") {
@@ -490,94 +456,297 @@ name_in :: (name: string, names: []string) -> bool {
     return false;
 }
 
-main :: () -> s64 {
-    o := kit.options();
-    def_joyc := kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"));
-    joyc_arg := kit.option(*o, "--joyc", def_joyc);
-    system := kit.target_option(*o);
-    optimize = kit.flag(*o, "--optimize");
-    cpu = kit.option(*o, "--cpu", "");
-    selected := kit.rest(*o);
-    joyc := kit.absolute(joyc_arg);
-    tests_dir := kit.path(kit.root(), "tests", "std");
-    work := kit.path(kit.root(), "tests", "work", "run_std");
-    work = concat(work, kit.target_suffix(system));
-    if optimize { work = concat(work, "-optimize"); }
-    if cpu.count > 0 { work = concat(work, "-cpu"); }
-    kit.remove_tree(work);
-    kit.make_dirs(work);
-    all_tests := kit.names(tests_dir, "_test.joy");
-    failed := 0;
-    ran := 0;
-    for test_file in all_tests {
-        name := strip_test_suffix(test_file);
-        if selected.count == 0 || name_in(name, selected) {
-            ran += 1;
-            test_path := os.join(tests_dir, test_file);
-            problem := "";
-            if system != kit.host() { problem = run_unix(joyc, test_file, test_path, work, system); } else { problem = run_case(joyc, test_file, test_path, work, system); }
-            if problem.count > 0 {
-                print("FAIL %: %\n", test_file, crlf_text(problem));
-                failed += 1;
-            } else {
-                print("PASS %\n", test_file);
+// A test: its name on the command line, its file, and its parts in the order of a report.
+Test :: struct {
+    name: string;
+    file: string;
+    parts: [..]string;
+    problems: [..]string;   // what is wrong with each part, or ""
+    left: s64;          // the parts that did not end yet
+}
+
+// The tests that the words of the command line name, or all.
+find_tests :: (selected: []string, system: kit.System) -> [..]Test {
+    tests: [..]Test;
+    host := system == kit.host();
+    emulated := kit.loader(system).count > 0;
+    ways := kit.words("exe");
+    if host && !builds_only { ways = kit.words("exe", "run", "run --interpret"); }
+    for file in kit.names(kit.path(kit.root(), "tests", "std"), "_test.joy") {
+        parts := kit.words("exe");
+        name := file[0..<file.count - "_test.joy".count];
+        if host && !builds_only {
+            parts = kit.words("test", "run");
+            for piece in str.split(PIECES, ",") {
+                if str.starts_with(piece, concat(name, ":")) { array_add(*parts, concat("run --interpret ", piece[name.count + 1..<piece.count])); }
+            }
+            if parts.count == 2 { array_add(*parts, "run --interpret"); }
+            array_add(*parts, "exe");
+        }
+        add_test(*tests, selected, name, file, parts);
+    }
+    if builds_only { return tests; }
+    add_test(*tests, selected, "stop", "stop.joy", ways);
+    zones := kit.words("0");
+    if system != .WINDOWS { for i in 1..<ZONE_PARTS { array_add(*zones, str.from_int(i)); } }
+    add_test(*tests, selected, "zone", "zone.joy", zones);
+    builds := kit.words("0", "1");
+    if system == .LINUX { array_add(*builds, "2"); }
+    if host { for word in kit.words("3", "4") { array_add(*builds, word); } }
+    add_test(*tests, selected, "crash", "crash.joy", builds);
+    races := kit.words("poll", "serve", "websocket", "words");
+    if emulated { races = kit.words("poll", "websocket", "words"); }
+    add_test(*tests, selected, "race", "race.joy", races);
+    for name in kit.words("peer", "packs", "web", "floats", "secure", "host") {
+        if emulated && (str.equal(name, "secure") || str.equal(name, "host")) { continue; }
+        parts := ways;
+        if system == .MACOS && str.equal(name, "secure") { parts = kit.words("exe"); }
+        add_test(*tests, selected, name, concat(name, ".joy"), parts);
+    }
+    return tests;
+}
+
+// Adds a test when it is one of selected, or that is empty.
+add_test :: (tests: *[..]Test, selected: []string, name: string, file: string, parts: [..]string) {
+    if selected.count == 0 || name_in(name, selected) {
+        t := Test{name = name, file = file, parts = parts, left = parts.count};
+        for part in parts { array_add(*t.problems, ""); }
+        array_add(tests, t);
+    }
+}
+
+// What is wrong with one part of the test name, or "".
+run_part :: (joyc: string, work: string, system: kit.System, name: string, part: string) -> string {
+    if str.equal(name, "stop") { return test_stop(joyc, work, system, part); }
+    if str.equal(name, "zone") { return test_zones(joyc, work, system, part); }
+    if str.equal(name, "crash") { return test_crash(joyc, work, system, part); }
+    if str.equal(name, "race") { return test_race(joyc, work, system, part); }
+    if name_in(name, kit.words("peer", "packs", "web", "floats", "secure", "host")) { return test_peer(joyc, work, system, name, part); }
+    return test_model(joyc, work, system, name, part);
+}
+
+// The tests with time limits, or with waits that must be long enough. They wait most of the
+// time, so twice as many as there are processors may run at once, but next to them only
+// a few others: with all processors in use, web failed in 3 of 8 runs.
+TIMED :: "web,host,secure,serve,race,os,names,stop,peer,websocket,tcp,udp,poll,params,time,net";
+
+// The two programs that take the longest in the interpreter do their work there in pieces,
+// each in a process: the words that they get, after the name of the test. Together the
+// pieces are all of the work; only "others" writes the output.
+PIECES :: "thread:others,thread:blocks 0 2,thread:blocks 2 3,thread:blocks 3 5,str:others,str:repeats 0 256,str:repeats 256 512";
+
+// The parts that take the longest, in the order in which they start; the others come
+// after them (--times shows how long each takes).
+LONGEST :: "thread run --interpret blocks 0 2,thread run --interpret blocks 3 5,host run --interpret,secure run --interpret,web run --interpret,web run,web exe,secure exe,host exe,secure run,host run,serve run --interpret,race serve,serve exe,serve run,os run --interpret,os exe,stop exe,packs run --interpret,thread run --interpret others,thread run --interpret blocks 2 3,str run --interpret repeats 0 256,str run --interpret repeats 256 512,str run --interpret others,thread exe,names run --interpret,names test,os run,names exe,names run,thread test,race websocket,websocket run --interpret,compress run --interpret,wycheproof run --interpret,map run --interpret,hash run --interpret";
+
+// A part of a test, as a process.
+Unit :: struct {
+    test: s64;          // its index
+    part: s64;          // its index in the parts of the test
+    needs: string;      // the file of model.py that must be there first, or ""
+    timed: bool;        // of a test of TIMED
+    started: bool;
+    wall_ns: s64;
+}
+
+// The parts of all tests, those of LONGEST first.
+find_units :: (tests: []Test, work: string, system: kit.System) -> [..]Unit {
+    units: [..]Unit;
+    longest := str.split(LONGEST, ",");
+    for i in 0..longest.count {
+        for t, k in tests {
+            for part, p in t.parts {
+                name := fmt.sprint("% %", t.name, part);
+                if i < longest.count && !str.equal(name, longest[i]) { continue; }
+                if i == longest.count && name_in(name, longest) { continue; }
+                u := Unit{test = k, part = p, timed = name_in(t.name, str.split(TIMED, ","))};
+                if str.ends_with(t.file, "_test.joy") && !str.equal(part, "test") {
+                    u.needs = concat(model_file(work, t.name, mode_of_model(part, system)), ".out");
+                }
+                array_add(*units, u);
             }
         }
     }
-    if selected.count == 0 || name_in("stop", selected) {
-        ran += 1;
-        problem := test_stop(joyc, work, system);
-        if problem.count > 0 {
-            print("FAIL stop.joy: %\n", crlf_text(problem));
-            failed += 1;
-        } else {
-            print("PASS stop.joy\n");
-        }
+    return units;
+}
+
+// The command that starts model.py for what the units need, in their order.
+model_words :: (tests: []Test, units: []Unit, work: string, system: kit.System) -> [..]string {
+    w := kit.words(kit.python(), kit.path(kit.root(), "tests", "std", "model.py"), "all", kit.path(work, "model"));
+    files: [..]string;
+    for u in units {
+        if u.needs.count == 0 || name_in(u.needs, files) { continue; }
+        array_add(*files, u.needs);
+        array_add(*w, tests[u.test].name);
+        array_add(*w, mode_of_model(tests[u.test].parts[u.part], system));
     }
-    if selected.count == 0 || name_in("zone", selected) {
-        ran += 1;
-        problem := test_zones(joyc, work, system);
-        if problem.count > 0 {
-            print("FAIL zone.joy: %\n", crlf_text(problem));
-            failed += 1;
-        } else {
-            print("PASS zone.joy\n");
-        }
+    return w;
+}
+
+// Runs the units, at most jobs at a time (see TIMED), and writes the result of each test
+// when it and those before it have ended. own is the command of this runner, to which the
+// test and the part are added. It is os.run_processes with these rules, and units that
+// need a file of model.py wait for it.
+run_units :: (tests: []Test, units: []Unit, own: []string, model: []string, jobs: s64) {
+    running: [..]os.Running;
+    which: [..]s64;         // the unit of each, or -1 for model.py
+    asking := model.count > 4;
+    if asking {
+        array_add(*running, os.start_running(model, "", "", -1, context.allocator, false));
+        array_add(*which, -1);
     }
-    if selected.count == 0 || name_in("crash", selected) {
-        ran += 1;
-        problem := test_crash(joyc, work, system);
-        if problem.count > 0 {
-            print("FAIL crash.joy: %\n", crlf_text(problem));
-            failed += 1;
-        } else {
-            print("PASS crash.joy\n");
+    left := units.count;
+    told := 0;
+    timed := 0;             // the units of TIMED that did not end
+    for u in units { if u.timed { timed += 1; } }
+    others := 0;            // the other units that run now
+    while left > 0 || running.count > 0 {
+        for *u, i in units {
+            if u.started { continue; }
+            if u.timed && running.count >= 2 * jobs { continue; }
+            if !u.timed && (running.count >= jobs || (timed > 0 && others >= jobs / 8)) { continue; }
+            if asking && u.needs.count > 0 && !os.exists(u.needs) { continue; }
+            cmd: [..]string;
+            for w in own { array_add(*cmd, w); }
+            for w in kit.words("--part", tests[u.test].parts[u.part], tests[u.test].name) { array_add(*cmd, w); }
+            array_add(*running, os.start_running(cmd, "", "", -1, context.allocator, false));
+            array_add(*which, i);
+            u.started = true;
+            if !u.timed { others += 1; }
         }
-    }
-    if selected.count == 0 || name_in("race", selected) {
-        ran += 1;
-        problem := test_race(joyc, work, system);
-        if problem.count > 0 {
-            print("FAIL race.joy: %\n", crlf_text(problem));
-            failed += 1;
-        } else {
-            print("PASS race.joy\n");
+        moved := false;
+        i := 0;
+        while i < running.count {
+            if os.poll_running(*running[i]) { moved = true; }
+            if running[i].out_open || running[i].err_open {
+                i += 1;
+                continue;
+            }
+            r := os.result_of(*running[i]);
+            if which[i] < 0 {
+                asking = false;
+                if r.exit_code != 0 { fmt.eprint("run_std: model.py failed: %\n", utf8_replace(r.errors)); }
+            } else {
+                left -= 1;
+                if units[which[i]].timed { timed -= 1; } else { others -= 1; }
+                unit_ended(tests, *units[which[i]], r);
+            }
+            last := running.count - 1;
+            running[i] = running[last];
+            which[i] = which[last];
+            running.count -= 1;
+            which.count -= 1;
+            moved = true;
         }
-    }
-    for name in kit.words("peer", "packs", "web", "floats", "secure", "host") {
-        if selected.count > 0 && !name_in(name, selected) { continue; }
-        tls := str.equal(name, "secure") || str.equal(name, "host");
-        if tls && kit.loader(system).count > 0 { continue; }
-        ran += 1;
-        problem := test_peer(joyc, work, system, name);
-        if problem.count > 0 {
-            print("FAIL %.joy: %\n", name, crlf_text(problem));
-            failed += 1;
-        } else {
-            print("PASS %.joy\n", name);
+        while told < tests.count && tests[told].left == 0 {
+            print_result(*tests[told]);
+            told += 1;
         }
+        if !moved { os.wait_any(running.data, running.count); }
     }
-    print("% tests, % passed, % failed\n", ran, ran - failed, failed);
+}
+
+// Writes the line of a test that has ended.
+print_result :: (t: *Test) {
+    problem := problem_of(t);
+    if problem.count > 0 { print("FAIL %: %\n", t.file, crlf_text(problem)); } else { print("PASS %\n", t.file); }
+}
+
+// Notes the result r of a unit in its test.
+unit_ended :: (tests: []Test, u: *Unit, r: os.ProcessResult) {
+    t := *tests[u.test];
+    t.left -= 1;
+    u.wall_ns = r.wall_ns;
+    if r.exit_code == 0 && str.equal(r.output, PASSED) { return; }
+    if r.exit_code == 1 && str.starts_with(r.output, FAILED) {
+        t.problems[u.part] = r.output[FAILED.count..<r.output.count];
+        return;
+    }
+    t.problems[u.part] = fmt.sprint("the runner of the part % ended with exit %: % %", t.parts[u.part], r.exit_code, chars_tail(r.output, 300), chars_tail(r.errors, 600));
+}
+
+// The problem of the first part of t that failed, or "".
+problem_of :: (t: *Test) -> string {
+    for p in t.problems { if p.count > 0 { return p; } }
+    return "";
+}
+
+// What a runner with --part writes; after FAILED comes the problem.
+PASSED :: "passed\n";
+FAILED :: "failed\n";
+
+// A new folder in folder, named by the time in milliseconds. Those older than a day go.
+new_work :: (folder: string) -> string {
+    now := time.now_ns() / 1000000;
+    kit.make_dirs(folder);
+    for name in kit.list_folder(folder) {
+        made, ok := str.to_int(name);
+        if ok && now - made > 86400000 { kit.remove_tree(os.join(folder, name)); }
+    }
+    while !os.make_directory(os.join(folder, str.from_int(now))) { now += 1; }
+    return os.join(folder, str.from_int(now));
+}
+
+// Writes how long the units took, the longest first.
+print_times :: (tests: []Test, units: []Unit) {
+    done: [..]bool;
+    for u in units { array_add(*done, false); }
+    for n in 0..<units.count {
+        best := -1;
+        for u, i in units { if !done[i] && (best < 0 || u.wall_ns > units[best].wall_ns) { best = i; } }
+        done[best] = true;
+        t := *tests[units[best].test];
+        print("% ms % %\n", units[best].wall_ns / 1000000, t.name, t.parts[units[best].part]);
+    }
+}
+
+main :: () -> s64 {
+    all := os.args();
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
+    system := kit.target_option(*o);
+    optimize = kit.flag(*o, "--optimize");
+    cpu = kit.option(*o, "--cpu", "");
+    builds_only = kit.flag(*o, "--builds-only");
+    times := kit.flag(*o, "--times");
+    jobs := kit.int_option(*o, "--jobs", kit.cpu_count());
+    if jobs < 1 { jobs = 1; }
+    work := kit.option(*o, "--work", "");
+    part := kit.option(*o, "--part", "");
+    selected := kit.rest(*o);
+    if part.count > 0 {
+        problem := run_part(joyc, work, system, selected[0], part);
+        if problem.count == 0 {
+            print("%", PASSED);
+            return 0;
+        }
+        print("%", FAILED);
+        print("%", problem);
+        return 1;
+    }
+    folder := fmt.sprint("run_std%", kit.target_suffix(system));
+    if optimize { folder = concat(folder, "-optimize"); }
+    if cpu.count > 0 { folder = concat(folder, "-cpu"); }
+    work = new_work(kit.path(kit.root(), "tests", "work", folder));
+    tests := find_tests(selected, system);
+    units := find_units(tests, work, system);
+    own := kit.words(joyc, "run", kit.absolute(all[0]), "--", "--joyc", joyc, "--target", kit.target_name(system), "--work", work);
+    if optimize { array_add(*own, "--optimize"); }
+    if cpu.count > 0 { for word in kit.words("--cpu", cpu) { array_add(*own, word); } }
+    run_units(tests, units, own, model_words(tests, units, work, system), jobs);
+    if times { print_times(tests, units); }
+    failed := 0;
+    for *t in tests { if problem_of(t).count > 0 { failed += 1; } }
+    if failed == 0 { kit.remove_tree(work); } else { print("the work files are in %\n", work); }
+    note := "";
+    if builds_only { note = fmt.sprint("; only the programs of joyc build: % runs the other parts and tests", plain_suite(system)); }
+    print("% tests, % passed, % failed%\n", tests.count, tests.count - failed, failed, note);
     if failed > 0 { return 1; }
     return 0;
+}
+
+// The suite of run_all.joy that runs what --builds-only leaves out.
+plain_suite :: (system: kit.System) -> string {
+    if system == kit.host() { return "run_std"; }
+    return concat("run_std ", kit.target_suffix(system)[1..<kit.target_suffix(system).count]);
 }
