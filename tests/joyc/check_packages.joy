@@ -77,8 +77,8 @@ PARTS :: 25;
 run_part :: (part: s64) {
     if part == 0 { signatures(); }
     if part == 1 { audit(); audit_updates(); }
-    if part == 2 { several(); interrupted(); }
-    if part == 3 { limit_files(); }
+    if part == 2 { several(); interrupted(); other_repository(); }     // the last one: GIT_DIR stays set
+    if part == 3 { limit_files(); many_in_lock(); }
     if part == 4 { limit_bytes(); }
     if part == 5 { limit_path(); wrong_versions(); }
     if part == 6 { versions(); }
@@ -963,10 +963,10 @@ wrong_versions :: () {
     check("a wrong version in the joy.pkg of a package", g.exit_code == 0 && str.equal(run_main(app, store), "1"), text_of(g));
 }
 
-// The joy.pkg lines for <name>-0 to <name>-9.
-require_many :: (name: string) -> string {
+// The joy.pkg lines for the first count of <name>-0 to <name>-9.
+require_many :: (name: string, count: s64 = 10) -> string {
     b: str.Builder;
-    for i in 0..<10 { str.append(*b, require(fmt.sprint("%-%", name, i), "v1.0.0")); }
+    for i in 0..<count { str.append(*b, require(fmt.sprint("%-%", name, i), "v1.0.0")); }
     return str.to_string(*b);
 }
 
@@ -1034,6 +1034,47 @@ interrupted :: () {
     g := joy(app, store, "get");
     check("joyc get after one that was stopped", clean && g.exit_code == 0 && os.exists(kit.path(store, sha, "n.joy")) &&
           !os.exists(kit.path(store, sha, "part.joy")), text_of(g));
+    check("joyc get deletes what one that was stopped long ago left", !os.exists(kit.path(store, "git", fmt.sprint("%.123", names[0]))) &&
+          !os.exists(kit.path(store, fmt.sprint("%.123", sha))), "");
+}
+
+// joyc get changes no other repository: not the one that the store is in, when a copy
+// is broken, and not that of GIT_DIR, which a Git hook sets.
+other_repository :: () {
+    app := new_project("other-app", require_many("many", 2), "many-0");
+    outer := new_repo("outer");
+    kit.write(kit.path(outer, "a.txt"), "a");
+    git(outer, "add", "-A");
+    git(outer, "commit", "-q", "-m", "one");
+    git(outer, "branch", "keep");
+    git(outer, "checkout", "-q", "--detach");
+    before := git(outer, "for-each-ref");
+    store := kit.path(outer, "store");
+    joy(app, store, "get");
+    names, _ := os.list_directory(kit.path(store, "git"));
+    kit.remove_tree(kit.path(store, "git", names[0]));
+    kit.make_dirs(kit.path(store, "git", names[0], "objects"));
+    g := joy(app, store, "get");
+    check("joyc get with a broken copy in the folder of another repository", g.exit_code == 0 && str.equal(git(outer, "for-each-ref"), before), text_of(g));
+    os.set_env("GIT_DIR", kit.path(outer, ".git"));
+    g = joy(app, store, "get");
+    fresh := joy(app, kit.path(WORK, "store-hook"), "get");
+    a := joy(app, store, "audit");
+    check("joyc get in a Git hook", g.exit_code == 0 && fresh.exit_code == 0 && a.exit_code == 0 && str.equal(git(outer, "for-each-ref"), before),
+          kit.join(kit.words(text_of(g), text_of(fresh), text_of(a)), ""));
+}
+
+// A joy.lock may have more than 256 packages.
+many_in_lock :: () {
+    app := new_project("lock-app", "", "p299");
+    b: str.Builder;
+    for i in 0..<300 {
+        str.append(*b, fmt.sprint("package p% v1.0.0 0000000000000000000000000000000000000000 ", i));
+        str.append(*b, "0000000000000000000000000000000000000000000000000000000000000000 ../p\n");
+    }
+    kit.write(kit.path(app, "joy.lock"), str.to_string(*b));
+    g := joy(app, kit.path(WORK, "store-hook"), "check", "main.joy");
+    check("a joy.lock with 300 packages", str.contains(text_of(g), "package 'p299' of joy.lock is not in the store"), text_of(g));
 }
 
 // Two joyc get that fill one store at the same time.

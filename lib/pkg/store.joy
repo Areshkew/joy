@@ -64,7 +64,9 @@ git_try :: (repo: string, args: ..string) -> string, bool #must_use {
     return r.output, true;
 }
 
-// The command that runs git with args in repository repo (none when it is "").
+// The command that runs git with args in repository repo (none when it is ""). With
+// --git-dir it is that one or none: Git would look for another one in the folders above
+// a broken copy, and a Git hook that runs joyc sets GIT_DIR to the user's own.
 git_words :: (repo: string, args: []string) -> [..]string {
     w: [..]string;
     array_add(*w, "git");
@@ -73,6 +75,7 @@ git_words :: (repo: string, args: []string) -> [..]string {
     if repo.count > 0 {
         array_add(*w, "-C");
         array_add(*w, repo);
+        array_add(*w, "--git-dir=.");
     }
     for a in args { array_add(*w, a); }
     return w;
@@ -81,14 +84,7 @@ git_words :: (repo: string, args: []string) -> [..]string {
 // Runs git with input as its standard input; gives its output, and stops
 // when it fails.
 git_input :: (repo: string, input: string, args: ..string) -> string {
-    w: [..]string;
-    array_add(*w, "git");
-    array_add(*w, "-c");
-    array_add(*w, "core.autocrlf=false");
-    array_add(*w, "-C");
-    array_add(*w, repo);
-    for a in args { array_add(*w, a); }
-    r, started := os.run_process(w, input);
+    r, started := os.run_process(git_words(repo, args), input);
     if !started || r.exit_code != 0 { fail("git % failed: %", args[0], str.trim(r.errors)); }
     return r.output;
 }
@@ -117,14 +113,14 @@ Copy :: struct {
 
 // The copy for the repository at url. A local folder such as "../a" is
 // another one for each project, and Git runs in the copy to update it. A
-// clone gets its name when it is complete: one that was stopped in the
-// middle is no repository, and Git would look for one in the folders above.
+// clone gets its name when it is complete. A folder with no HEAD is no copy: an
+// older joyc that was stopped in the middle left it, and it is cloned again.
 copy_of :: (url: string) -> Copy {
     c: Copy;
     c.from = url;
     if os.is_directory(url) { c.from = os.join(os.current_directory(), url); }
     c.repo = os.join(os.join(store_dir(), "git"), sha256(c.from)[0..<16]);
-    if !os.is_directory(c.repo) { c.new = fmt.sprint("%.%", c.repo, time.now_ns()); }
+    if !os.exists(os.join(c.repo, "HEAD")) { c.new = fmt.sprint("%.%", c.repo, time.now_ns()); }
     return c;
 }
 
@@ -146,9 +142,31 @@ copy_command :: (c: Copy) -> string, [..]string {
 // Gives a new clone its name; says whether the copy is there. Another joyc
 // may have made the same one in the meantime: then that one stays.
 finish_copy :: (c: Copy) -> bool {
-    if c.new.count == 0 || os.rename(c.new, c.repo) { return true; }
+    if c.new.count == 0 { return true; }
+    head := os.join(c.repo, "HEAD");
+    if os.is_directory(c.repo) && !os.exists(head) { os.remove_tree(c.repo); }
+    if os.rename(c.new, c.repo) { return true; }
     os.remove_tree(c.new);
-    return os.is_directory(c.repo);
+    return os.exists(head);
+}
+
+STOPPED_NS :: 86400 * 1000000000;       // no joyc takes a day for one package
+
+// Deletes the folders <name>.<time> of the store that a joyc left that was stopped, a
+// day after that time. Another one can still be at work in a newer one.
+remove_stopped :: () {
+    dirs: [2]string;
+    dirs[0] = store_dir();
+    dirs[1] = os.join(dirs[0], "git");
+    for dir in dirs {
+        names, _ := os.list_directory(dir);
+        for n in names {
+            dot := str.find(n, ".");
+            if dot < 0 { continue; }
+            made, ok := str.to_int(n[dot + 1..<n.count]);
+            if ok && time.now_ns() - made > STOPPED_NS { os.remove_tree(os.join(dir, n)); }
+        }
+    }
 }
 
 // The version tags of repo, newest first.
