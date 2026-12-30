@@ -196,25 +196,8 @@ vec_first :: (e: u32, b: u32) -> u32 {
     return r;
 }
 
-// x op y for the parts x and y of vectors with elements of type elem. For a shift
-// y is the count, a number.
-vec_part :: (op: Tk, elem: u32, x: u32, y: u32) -> u32 {
-    if vec_on() { return vec_part_wide(op, elem, x, y); }
-    if ck_is_comparison(op) {
-        it := ir_int_ty(ty_table[elem].size);
-        v := ir_emit2(ir_compare_op(op, elem), .I8, x, y);
-        if it != .I8 { v = ir_emit(.ZEXT, it, v, 0, 0); }
-        return ir_emit(.NEG, it, v, 0, 0);
-    }
-    if op == .SHL || op == .SHR { return vec_part_shift(op, elem, x, y); }
-    w := cast(*Work) context.user_data;
-    w.ir_wrap += 1;
-    v := ir_arith(op, elem, x, y, 0);
-    w.ir_wrap -= 1;
-    return v;
-}
-
-// The same for V128 or V256 parts.
+// x op y for the V128 or V256 parts x and y of vectors with elements of type elem. For a
+// shift y is the count, a number.
 vec_part_wide :: (op: Tk, elem: u32, x: u32, y: u32) -> u32 {
     w := cast(*Work) context.user_data;
     t := ir_ty_of(elem);
@@ -240,33 +223,37 @@ vec_count :: (count: u32) -> u32 {
     return ir_emit2(.AND, .I64, n, ir_const(.I64, 63));
 }
 
-// x << count or x >> count for the element x, with the low 6 bits of the count, in
-// 64 bits: the count can be more than the bits of the element.
-vec_part_shift :: (op: Tk, elem: u32, x: u32, count: u32) -> u32 {
-    t := ir_ty_of(elem);
-    signed := ty_table[elem].signed;
-    v := x;
-    if t != .I64 { if signed { v = ir_emit(.SEXT, .I64, x, 0, 0); } else { v = ir_emit(.ZEXT, .I64, x, 0, 0); } }
-    n := vec_count(count);
-    o := IrOp.SHL;
-    if op == .SHR { if signed { o = .SHRS; } else { o = .SHRU; } }
-    v = ir_emit2(o, .I64, v, n);
-    if t != .I64 { v = ir_emit(.TRUNC, t, v, 0, 0); }
-    return v;
+// Changes each element of the vector of type t at address r to it op that of the vector at
+// address y, or to it op y for a shift. With MOV each becomes the number y. For the
+// interpreter: one instruction in place of some for each element.
+vec_each :: (op: IrOp, t: u32, r: u32, y: u32) {
+    elem := ir_ty_of(ty_table[t].elem);
+    ir_emit(.EACH, .NONE, r, y, cast(u32) op | cast(u32) elem << 8 | cast(u32) ty_table[t].size << 16);
+}
+
+// The operation of vec_each for op on elements of type elem.
+vec_each_op :: (op: Tk, elem: u32) -> IrOp {
+    if ck_is_comparison(op) { return ir_compare_op(op, elem); }
+    return ir_arith_op(op, is_float(elem), ty_table[elem].signed);
 }
 
 // x op y for operands of vector type t, with a result of type rt.
 vec_apply :: (op: Tk, t: u32, rt: u32, x: u32, y: u32) -> u32 {
     elem := ty_table[t].elem;
-    if vec_in_reg(t) { return vec_part(op, elem, x, y); }
+    if vec_in_reg(t) { return vec_part_wide(op, elem, x, y); }
     r := vec_temp(rt);
+    if !vec_on() {
+        ir_emit(.COPY, .NONE, r, x, cast(u32) ty_table[t].size);
+        vec_each(vec_each_op(op, elem), t, r, y);
+        return r;
+    }
     part := vec_start(t);
     k := 0;
     while k < ty_table[t].size {
         a := ir_load(part, ir_ptr_add(x, k));
         b := y;
         if op != .SHL && op != .SHR { b = ir_load(part, ir_ptr_add(y, k)); }
-        ir_store(ir_ptr_add(r, k), vec_part(op, elem, a, b));
+        ir_store(ir_ptr_add(r, k), vec_part_wide(op, elem, a, b));
         k += ir_size_of_ty(part);
     }
     vec_stop();
@@ -396,6 +383,10 @@ vec_cast :: (e: u32) -> u32 {
     vec_stop();
     if vec_in_reg(t) { return v; }
     r := vec_temp(t);
+    if !vec_on() {
+        vec_each(.MOV, t, r, v);
+        return r;
+    }
     k := 0;
     while k < ty_table[t].size {
         ir_store(ir_ptr_add(r, k), v);
