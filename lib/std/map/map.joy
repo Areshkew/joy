@@ -82,9 +82,9 @@ remove_unordered :: (m: *Map($K, $V), key: K) -> bool {
 
 // Makes m empty; it keeps its memory.
 reset :: (m: *Map($K, $V)) {
+    index_reset(*m.slots, m.keys);
     array_reset(*m.keys);
     array_reset(*m.values);
-    for i in 0..<m.slots.count { m.slots[i] = 0; }
 }
 
 // The state of a loop over the entries of a map.
@@ -263,6 +263,38 @@ index_rebuild :: (slots: *[..]u32, keys: []$K) {
     }
 }
 
+// Makes the index of keys empty. When there are few keys and many slots, it looks for the
+// slot of each, but not for strings: the program may have freed their bytes already.
+index_reset :: (slots: *[..]u32, keys: []$K) {
+    #if K != string {
+        if keys.count > 0 && keys.count * 1024 < slots.count && index_clear(slots, keys) { return; }
+    }
+    for i in 0..<slots.count { slots.data[i] = 0; }
+}
+
+// Makes the slot of each of keys free, the last one first: so the ones before it are still
+// found. Gives false when a key is not found, and then some slots may still be in use.
+index_clear :: (slots: *[..]u32, keys: []$K) -> bool {
+    for k in 1..keys.count {
+        slot := index_slot(slots, keys, keys.count - k);
+        if slot < 0 { return false; }
+        slots.data[slot] = 0;
+    }
+    return true;
+}
+
+// The slot of entry, or -1 when the search ends at a free slot: the bytes of a key have
+// changed since it was put in, or a slot before its own is free already.
+index_slot :: (slots: *[..]u32, keys: []$K, entry: s64) -> s64 {
+    mask := slots.count - 1;
+    i := cast(s64) (key_hash(keys[entry]) & cast(u64) mask);
+    while slots.data[i] != cast(u32) (entry + 1) {
+        if slots.data[i] == 0 { return -1; }
+        i = (i + 1) & mask;
+    }
+    return i;
+}
+
 // Takes what is in slot out of the index. An entry after it that is not in the slot
 // where its search starts moves into the free place, when it can still be found there.
 index_free :: (slots: *[..]u32, keys: []$K, slot: s64) {
@@ -286,8 +318,19 @@ index_free :: (slots: *[..]u32, keys: []$K, slot: s64) {
 // move one place down.
 index_remove :: (slots: *[..]u32, keys: []$K, entry: s64, slot: s64) {
     index_free(slots, keys, slot);
-    if entry == keys.count - 1 { return; }
-    n := cast(u32) (entry + 1);
+    next := entry + 1;      // the first entry whose slot has the old number
+    if (keys.count - next) * 128 < slots.count {
+        // Few entries move: find the slot of each. If one is not found, the loop over all
+        // slots does the rest.
+        while next < keys.count {
+            place := index_slot(slots, keys, next);
+            if place < 0 { break; }
+            slots.data[place] = cast(u32) next;
+            next += 1;
+        }
+        if next == keys.count { return; }
+    }
+    n := cast(u32) next;
     // With no branch, which the processor could not foresee.
     for i in 0..<slots.count { slots.data[i] -= cast(u32) (slots.data[i] > n); }
 }
