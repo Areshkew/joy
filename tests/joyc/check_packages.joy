@@ -26,6 +26,9 @@
 //          many bytes; a store with paths over 260 characters
 //   files  joyc vendor and joyc get name the file or folder that they cannot
 //          read or delete; no build uses the copy of a joyc vendor that failed
+//   many   more packages than Git runs at a time: the messages and joy.lock do
+//          not depend on which of them is ready first; a joyc get after one
+//          that was stopped, and two at the same time
 //   lines  a wrong version in joy.pkg: an error in that of the project, and
 //          left out in that of a package
 //
@@ -87,6 +90,9 @@ main :: () -> s64 {
     old_files();
     vendor_failed();
     wrong_versions();
+    several();
+    interrupted();
+    at_the_same_time();
     print("check_packages: % checks, % failed\n", CHECKS, FAILED);
     if FAILED > 0 { return 1; }
     return 0;
@@ -929,4 +935,85 @@ wrong_versions :: () {
     app = new_project("n-user", require("n-lib", "v1.0.0"), "n-lib");
     g := joy(app, store, "get");
     check("a wrong version in the joy.pkg of a package", g.exit_code == 0 && str.equal(run_main(app, store), "1"), text_of(g));
+}
+
+// The joy.pkg lines for many-0 to many-<count - 1>.
+require_many :: (count: s64) -> string {
+    b: str.Builder;
+    for i in 0..<count { str.append(*b, require(fmt.sprint("many-%", i), "v1.0.0")); }
+    return str.to_string(*b);
+}
+
+// Ten packages, where many-0 requires many-9 in a newer version, and two names for
+// one repository. With two that are missing, the message is for the last one
+// of joy.pkg. A wrong hash in joy.lock still stops joyc get, at that package.
+several :: () {
+    store := kit.path(WORK, "store-many");
+    for i in 0..<10 {
+        name := fmt.sprint("many-%", i);
+        repo := new_repo(name);
+        more := "";
+        if i == 0 { more = require("many-9", "v1.1.0"); }
+        release(repo, 30, "v1.0.0", "joy.pkg", manifest(name, "v1.0.0", more), "n.joy", source(i));
+        release(repo, 20, "v1.1.0", "joy.pkg", manifest(name, "v1.1.0", more), "n.joy", source(i + 100));
+    }
+    many := require_many(10);
+    app := new_project("many-app", kit.join(kit.words(require("many-gone1", "v1.0.0"), many, require("many-gone2", "v1.0.0")), ""), "many-0");
+    g := joy(app, store, "get");
+    check("two missing repositories: the message for the last one alone", g.exit_code == 1 && str.contains(text_of(g), "many-gone2") &&
+          !str.contains(text_of(g), "many-gone1") && !os.exists(kit.path(app, "joy.lock")), text_of(g));
+    kit.write(kit.path(app, "joy.pkg"), kit.join(kit.words(many, "require many-same v1.1.0 ", kit.path(WORK, "many-3"), "\n"), ""));
+    g = joy(app, store, "get");
+    ok := g.exit_code == 0 && str.contains(lock_line(app, "many-9"), " v1.1.0 ") && str.contains(lock_line(app, "many-3"), " v1.0.0 ");
+    last := -1;
+    for i in 0..<10 {
+        at := str.find(text_of(g), fmt.sprint("many-% v1.", i));
+        ok = ok && at > last;
+        last = at;
+    }
+    check("many packages, one of them under two names, in the order of their names", ok && str.contains(lock_line(app, "many-same"), " v1.1.0 ") &&
+          str.find(text_of(g), "many-same v1.1.0") > last, text_of(g));
+    lock := kit.path(app, "joy.lock");
+    right := kit.read(lock);
+    words := str.split(lock_line(app, "many-5"), " ");
+    zero := "0000000000000000000000000000000000000000000000000000000000000000";
+    kit.write(lock, kit.replace(right, words[4], zero));
+    g = joy(app, store, "get");
+    check("a wrong hash of one of many packages stops joyc get", g.exit_code == 1 && str.contains(text_of(g), "the content of many-5 v1.0.0 changed"), text_of(g));
+    kit.write(lock, right);
+}
+
+// What a joyc get that was stopped in the middle leaves: a clone and a folder
+// of files that are not complete, under names that are not in use.
+interrupted :: () {
+    app := kit.path(WORK, "many-app");
+    store := kit.path(WORK, "store-many2");
+    joy(app, store, "get");
+    names, _ := os.list_directory(kit.path(store, "git"));
+    clean := names.count == 10;
+    for n in names { clean = clean && !str.contains(n, "."); }
+    sha := str.split(lock_line(app, "many-5"), " ")[4];
+    kit.remove_tree(kit.path(store, "git", names[0]));
+    kit.write(kit.path(store, "git", fmt.sprint("%.123", names[0]), "config"), "");
+    os.remove_file(kit.path(store, fmt.sprint("%.ok", sha)));
+    kit.remove_tree(kit.path(store, sha));
+    kit.write(kit.path(store, sha, "part.joy"), "");
+    kit.write(kit.path(store, fmt.sprint("%.123", sha), "part.joy"), "");
+    g := joy(app, store, "get");
+    check("joyc get after one that was stopped", clean && g.exit_code == 0 && os.exists(kit.path(store, sha, "n.joy")) &&
+          !os.exists(kit.path(store, sha, "part.joy")), text_of(g));
+}
+
+// Two joyc get that fill one store at the same time.
+at_the_same_time :: () {
+    os.set_env("JOY_STORE", kit.path(WORK, "store-many3"));
+    list: [2]os.Command;
+    for i in 0..<2 {
+        list[i].words = kit.words(JOYC, "get");
+        list[i].directory = new_project(fmt.sprint("many-two%", i), require_many(10), "many-0");
+    }
+    r := os.run_processes(list, 2);
+    check("two joyc get with one store at the same time", r[0].exit_code == 0 && r[1].exit_code == 0 &&
+          str.equal(kit.read(kit.path(list[0].directory, "joy.lock")), kit.read(kit.path(list[1].directory, "joy.lock"))),
+          kit.join(kit.words(text_of(r[0]), text_of(r[1])), ""));
 }

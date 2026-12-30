@@ -1,0 +1,175 @@
+// Git runs ahead of time, several at once.
+//
+// get, update and audit look at one package after the other and stop at the
+// first thing that is wrong. So that they do not wait for Git each time, this
+// asks it before, for all packages: it brings the copies of their
+// repositories up to date, and keeps what Git says of their tags and their
+// joy.pkg (answers), which git_try then gives. It checks nothing, prints
+// nothing and never stops the tool: what fails here is left out, so Git is
+// asked again when it is the turn of that package, which gives the message.
+
+AT_ONCE :: 8;       // runs of Git at a time
+
+answers: map.Map(string, string);     // what Git said, by the words of its command
+asked: map.Map(string, bool);       // the commands that were run here, also those that failed
+
+// Asks Git for each package version that resolve will reach from start.
+ahead :: (project: Manifest, lock: Lock, start: []Require) {
+    urls: map.Map(string, string);
+    seen: map.Map(string, bool);
+    work: [..]Require;
+    for r in start { array_add(*work, r); }
+    while work.count > 0 {
+        wants: [..]Require;
+        i := 0;
+        while i < work.count {
+            r := replacement(project, work[i]);
+            i += 1;
+            url, has := map.get(*urls, r.name);
+            if has && !str.equal(url, r.url) { continue; }      // resolve stops at this one
+            if !has {
+                map.put(*urls, r.name, r.url);
+                old, was := locked(lock, r.name);
+                if was && str.equal(old.url, r.url) { array_add(*work, old_require(old)); }
+            }
+            key := fmt.sprint("% %", r.name, r.version);
+            if map.has(*seen, key) { continue; }
+            map.put(*seen, key, true);
+            array_add(*wants, r);
+        }
+        work.count = 0;
+        for text in look(wants) { add_requires(text, *work); }
+    }
+}
+
+// The version of a package that joy.lock has, as a requirement.
+old_require :: (old: Locked) -> Require { return Require{old.name, old.version, old.url}; }
+
+// Adds the packages that a joy.pkg text requires to out. A line that
+// parse_manifest stops at is left out.
+add_requires :: (text: string, out: *[..]Require) {
+    for line in str.split(text, "\n") {
+        w := words_of(line);
+        if w.count < 4 || !str.equal(w[0], "require") || !good_name(w[1]) || !is_version(w[2]) { continue; }
+        array_add(out, Require{w[1], w[2], rest(line, 3)});
+    }
+}
+
+// Asks Git for the joy.pkg of each of wants, and for that of the newest
+// version of its repository, which may retract it. Gives the texts of the
+// first ones, "" for one that is not there. A want with no version asks for
+// the newest one alone.
+look :: (wants: []Require) -> [..]string {
+    update_copies(wants);
+    list: [..]os.Command;
+    for r in wants {
+        repo := copy_of(r.url).repo;
+        if !contains(fetched, repo) { continue; }
+        ask(*list, repo, "tag", "--list");
+        if r.version.count > 0 { ask(*list, repo, ..commit_args(r.version)); }
+    }
+    run_all(*list);
+    commits: [..]string;
+    newest: [..]string;
+    for r in wants {
+        repo := copy_of(r.url).repo;
+        commit := str.trim(answer(repo, ..commit_args(r.version)));
+        if commit.count > 0 { ask(*list, repo, ..manifest_args(commit)); }
+        array_add(*commits, commit);
+        v := newest_tag(answer(repo, "tag", "--list"));
+        if v.count > 0 { ask(*list, repo, ..commit_args(v)); }
+        array_add(*newest, v);
+    }
+    run_all(*list);
+    texts: [..]string;
+    for r, i in wants {
+        repo := copy_of(r.url).repo;
+        commit := str.trim(answer(repo, ..commit_args(newest[i])));
+        if commit.count > 0 { ask(*list, repo, ..manifest_args(commit)); }
+        array_add(*texts, answer(repo, ..manifest_args(commits[i])));
+    }
+    run_all(*list);
+    return texts;
+}
+
+// The newest version among the tags that Git listed, or "".
+newest_tag :: (tags: string) -> string {
+    best := "";
+    for t in str.split(tags, "\n") {
+        v := str.trim(t);
+        if is_version(v) && (best.count == 0 || version_less(best, v)) { best = v; }
+    }
+    return best;
+}
+
+// Brings the copies of the repositories of wants up to date.
+update_copies :: (wants: []Require) {
+    list: [..]os.Command;
+    copies: [..]Copy;
+    seen: map.Map(string, bool);
+    for r in wants {
+        c := copy_of(r.url);
+        if map.has(*seen, c.repo) || contains(fetched, c.repo) { continue; }
+        map.put(*seen, c.repo, true);
+        make_dirs(os.dir_name(c.repo));
+        repo, args := copy_command(c);
+        quiet := words_of("-c credential.interactive=false");
+        for a in args { array_add(*quiet, a); }
+        x: os.Command;
+        x.words = git_words(repo, quiet);
+        array_add(*list, x);
+        array_add(*copies, c);
+    }
+    if list.count == 0 { return; }
+    // Several questions for a password at once would confuse, so here none
+    // can come: Git's helper gives up, and ssh asks a program that is not
+    // there. One that is needed comes when it is the turn of the package.
+    program, _ := os.get_env("SSH_ASKPASS");
+    when, _ := os.get_env("SSH_ASKPASS_REQUIRE");
+    window, _ := os.get_env("GIT_ASKPASS");     // an editor sets it for its terminal
+    os.set_env("SSH_ASKPASS", "joy-no-program");
+    os.set_env("SSH_ASKPASS_REQUIRE", "force");
+    if window.count > 0 { os.set_env("GIT_ASKPASS", "joy-no-program"); }
+    os.set_env("GIT_TERMINAL_PROMPT", "0");
+    // In parts, so that a run that is stopped keeps the clones of the parts
+    // before. When all of a part fail, as with no network, the rest is not tried.
+    at := 0;
+    end := AT_ONCE;
+    while at < list.count {
+        if end > list.count { end = list.count; }
+        before := fetched.count;
+        for r, i in os.run_processes(list[at..<end], AT_ONCE) {
+            if r.exit_code == 0 && finish_copy(copies[at + i]) { array_add(*fetched, copies[at + i].repo); }
+        }
+        if fetched.count == before { break; }
+        at = end;
+        end += 4 * AT_ONCE;
+    }
+    os.set_env("SSH_ASKPASS", program);
+    os.set_env("SSH_ASKPASS_REQUIRE", when);
+    if window.count > 0 { os.set_env("GIT_ASKPASS", window); }
+}
+
+// Adds a run of git in repo to list, unless it was asked before.
+ask :: (list: *[..]os.Command, repo: string, args: ..string) {
+    c: os.Command;
+    c.words = git_words(repo, args);
+    key := str.join(c.words, "\n");
+    if map.has(*asked, key) { return; }
+    map.put(*asked, key, true);
+    array_add(list, c);
+}
+
+// Runs the commands of list, keeps what those that worked said, and empties list.
+run_all :: (list: *[..]os.Command) {
+    for r, i in os.run_processes(list.*, AT_ONCE) {
+        if r.exit_code == 0 { map.put(*answers, str.join(list.data[i].words, "\n"), r.output); }
+    }
+    list.count = 0;
+}
+
+// What git said in repo, or "" when it was not asked or failed.
+answer :: (repo: string, args: ..string) -> string {
+    said, _ := map.get(*answers, str.join(git_words(repo, args), "\n"));
+    return said;
+}
