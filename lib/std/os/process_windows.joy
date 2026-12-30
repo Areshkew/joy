@@ -10,7 +10,8 @@ Running :: struct {
     err_open: bool;
     output: str.Builder;
     errors: str.Builder;
-    buffer: *u8;
+    reads: *PipeRead;   // of out and of err
+    event: *u8;         // set when one of the reads is done; null with show
     started: bool;
     show: bool;         // it has the output of this program: out_open until it ends
     timed_out: bool;
@@ -20,23 +21,41 @@ Running :: struct {
     end_count: s64;     // when the process was seen to end; 0 before
 }
 
-// Waits up to 1 ms for one of the n processes that has not ended yet to
-// end (WaitForMultipleObjects returns at once when one does); sleeps when
-// none is left to wait on, or when there are more than it can wait on.
+// A read of a pipe, which goes on while this program does other things. Windows
+// writes to it until it is done, so it must not move.
+PipeRead :: struct {
+    overlapped: win.Overlapped;
+    buffer: [PIPE_BUFFER]u8;
+}
+
+// Waits until one of the n processes ends, has output or runs past its timeout.
+// Call it only after a poll_running of each of them gave false: a read that
+// starts resets the event, also when the other read of that event is done.
+// There is room for the handles of 32 processes; with more it waits up to 1 ms.
 wait_any :: (r: *Running, n: s64) {
     handles: [64]*u8;
     count := 0;
+    wait := cast(s64) win.INFINITE - 1;
     for i in 0..<n {
-        if r[i].started && r[i].end_count == 0 && count < 64 {
+        if count + 2 > 64 {
+            wait = 1;
+            break;
+        }
+        if r[i].end_count == 0 {
             handles[count] = r[i].process;
             count += 1;
         }
+        if r[i].event != null {
+            handles[count] = r[i].event;
+            count += 1;
+        }
+        if r[i].timeout_ms >= 0 && !r[i].timed_out {
+            left := r[i].timeout_ms - cast(s64) (win.GetTickCount64() - r[i].start_ticks);
+            if left < 0 { left = 0; }
+            if left + 1 < wait { wait = left + 1; }
+        }
     }
-    if count == 0 || n > 64 {
-        win.Sleep(1);
-        return;
-    }
-    win.WaitForMultipleObjects(cast(u32) count, *handles[0], 0, 1);
+    win.WaitForMultipleObjects(cast(u32) count, *handles[0], 0, cast(u32) wait);
 }
 
 // Starts a process as run_process says, suspended, in a new job object,
@@ -60,10 +79,9 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
     win.CreatePipe(*in_read, *in_write, *security, cast(u32) (input.count + 4096));
     win.SetHandleInformation(in_write, win.HANDLE_FLAG_INHERIT, 0);
     if !show {
-        win.CreatePipe(*r.out, *out_write, *security, 0);
-        win.CreatePipe(*r.err, *err_write, *security, 0);
-        win.SetHandleInformation(r.out, win.HANDLE_FLAG_INHERIT, 0);
-        win.SetHandleInformation(r.err, win.HANDLE_FLAG_INHERIT, 0);
+        r.event = win.CreateEventW(null, 0, 0, null);
+        r.out, out_write = output_pipe(*security);
+        r.err, err_write = output_pipe(*security);
     }
     startup := startup_info(in_read, out_write, err_write, input, show);
     info: win.ProcessInformation;
@@ -83,6 +101,7 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
         win.CloseHandle(in_write);
         close_pipe(r.out);
         close_pipe(r.err);
+        close_pipe(r.event);
         return r;
     }
     r.job = job_of(info.process);
@@ -92,10 +111,45 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
     r.start_ticks = win.GetTickCount64();
     r.out_open = true;
     r.err_open = !show;
-    r.buffer = alloc(PIPE_BUFFER);
+    if !show {
+        r.reads = cast(*PipeRead) alloc(2 * size_of(PipeRead));
+        r.reads[0].overlapped.event = r.event;
+        r.reads[1].overlapped.event = r.event;
+    }
     write_handle(in_write, input);
     win.CloseHandle(in_write);
     return r;
+}
+
+// Gives the ends of a new pipe for output: one to read, with reads that do not
+// wait, and one to write, for the new process. Both are null when it fails.
+// CreatePipe has no such reads, so the pipe has a name, which no other pipe has:
+// the thread and the time.
+output_pipe :: (security: *win.SecurityAttributes) -> *u8, *u8 {
+    now: s64;
+    win.QueryPerformanceCounter(*now);
+    name: str.Builder;
+    str.append(*name, "\\\\.\\pipe\\joy.");
+    str.append_int(*name, cast(s64) win.GetCurrentThreadId());
+    str.append(*name, ".");
+    str.append_int(*name, now);
+    wide := to_wide(str.to_string(*name));
+    array_free(*name.bytes);
+    read := win.CreateNamedPipeW(wide, win.PIPE_ACCESS_INBOUND | win.FILE_FLAG_OVERLAPPED | win.FILE_FLAG_FIRST_PIPE_INSTANCE,
+        win.PIPE_REJECT_REMOTE_CLIENTS, 1, 0, PIPE_BUFFER, 0, null);
+    write: *u8;
+    if cast(s64) read == win.INVALID_HANDLE {
+        read = null;
+    } else {
+        write = win.CreateFileW(wide, win.GENERIC_WRITE | win.FILE_READ_ATTRIBUTES, 0, security, win.OPEN_EXISTING, 0, null);
+        if cast(s64) write == win.INVALID_HANDLE {
+            win.CloseHandle(read);
+            read = null;
+            write = null;
+        }
+    }
+    free(cast(*u8) wide);
+    return read, write;
 }
 
 // Windows: gives the startup information with the standard handles of the new process.
@@ -124,18 +178,20 @@ job_of :: (process: *u8) -> *u8 {
     return job;
 }
 
-// Closes an end of a pipe for output, which a shown process does not have.
+// Closes an end of a pipe for output or its event, which a shown process does not have.
 close_pipe :: (h: *u8) { if h != null { win.CloseHandle(h); } }
 
 // Reads what the pipes of r have now; ends the processes of its job when
-// r runs past its timeout. Gives whether it read some bytes.
+// r runs past its timeout. Gives whether it read some bytes, or saw a pipe
+// close or the process end.
 poll_running :: (r: *Running) -> bool {
     moved := false;
-    if r.out_open && !r.show && pump(r.out, *r.output, *r.out_open, r.buffer) { moved = true; }
-    if r.err_open && pump(r.err, *r.errors, *r.err_open, r.buffer) { moved = true; }
+    if r.out_open && !r.show && pump(r.out, *r.output, *r.out_open, *r.reads[0]) { moved = true; }
+    if r.err_open && pump(r.err, *r.errors, *r.err_open, *r.reads[1]) { moved = true; }
     if r.started && r.end_count == 0 && win.WaitForSingleObject(r.process, 0) == 0 {
         win.QueryPerformanceCounter(*r.end_count);
         if r.show { r.out_open = false; }
+        moved = true;
     }
     // Checked at every poll, also while the process writes all the time.
     if r.started && r.timeout_ms >= 0 && !r.timed_out &&
@@ -194,29 +250,27 @@ finish_running :: (r: *Running) -> ProcessResult {
     win.CloseHandle(r.job);
     close_pipe(r.out);
     close_pipe(r.err);
-    free(r.buffer);
+    close_pipe(r.event);
+    free(cast(*u8) r.reads);
     return result;
 }
 
 PIPE_BUFFER :: 65536;
 
-// Reads what pipe h has now, if anything, into b, through buffer; gives
-// whether it read some bytes. Sets open.* to false when the pipe is
-// closed and empty.
-pump :: (h: *u8, b: *str.Builder, open: *bool, buffer: *u8) -> bool {
-    available: u32;
-    if win.PeekNamedPipe(h, null, 0, null, *available, null) == 0 {
-        open.* = false;
-        return false;
-    }
-    if available == 0 { return false; }
-    n := available;
-    if n > PIPE_BUFFER { n = PIPE_BUFFER; }
+// Adds what the read of pipe h got to b and starts the next read; gives false when
+// the read is not done yet. Sets open.* to false when the pipe is closed and empty.
+// A new read, all zero, counts as done with no bytes.
+pump :: (h: *u8, b: *str.Builder, open: *bool, read: *PipeRead) -> bool {
     done: u32;
-    if win.ReadFile(h, buffer, n, *done, null) == 0 {
+    if win.GetOverlappedResult(h, *read.overlapped, *done, 0) == 0 {
+        if win.GetLastError() == win.ERROR_IO_INCOMPLETE { return false; }
         open.* = false;
-        return false;
+        return true;
     }
-    str.append(b, string{buffer, cast(s64) done});
+    str.append(b, string{*read.buffer[0], cast(s64) done});
+    if win.ReadFile(h, *read.buffer[0], PIPE_BUFFER, null, cast(*u8) *read.overlapped) == 0 &&
+            win.GetLastError() != win.ERROR_IO_PENDING {
+        open.* = false;
+    }
     return true;
 }
