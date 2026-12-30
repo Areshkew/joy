@@ -28,4 +28,4 @@ build/joyc/joyc.exe run tests/check_mem1.joy [-- --joyc build/joyc/joyc.exe]
 build/joyc/joyc.exe run tests/joyc/check_build.joy [-- --joyc build/joyc/joyc.exe]
 ```
 
-`run_joy2.joy` builds each run test with `joyc build` and runs the `.exe`, and runs it again with `joyc run` (the IR interpreter). Both must give the expected exit code and output. Work files go to `tests/work/joy2/`.
+`run_joy2.joy` builds each run test with `joyc build` and runs the `.exe`, and runs it again with `joyc run` (the IR interpreter). Both must give the expected exit code and output. On Windows `joyc warm` does most of the `joyc run` part: it runs up to 16 tests in one process, and a test that does not pass there is run again by `joyc run`, whose result counts. With `--seed <n>` (each night) both run all tests, `joyc warm` in a random order, and must give the same. Work files go to `tests/work/joy2/`.
