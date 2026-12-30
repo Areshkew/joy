@@ -154,6 +154,20 @@ Question :: struct {
     server: s64;            // which one said so, or gave the answer
 }
 
+// How far the servers are with the two questions about a name.
+Asking :: struct {
+    servers: *NameServers;
+    q: [2]Question;
+    sockets: [3]Socket;     // one for each server; not open when it is not asked
+    turn: s64;              // each server has servers.tries turns of servers.timeout_ms
+    turn_end: s64;          // a time of 0 is over
+    last: s64;              // the last one asked, counted as the turns are
+    early: s64;             // how many more are asked before their turn
+    early_at: s64;          // and when the next one is
+    pause: s64;             // the milliseconds until then
+    list_end: s64;          // when the addresses that came are enough, or 0
+}
+
 // The server on this computer, and that it is one.
 parse_local :: () -> Address, s64 {
     a, ok := parse_ip("127.0.0.1", 53);
@@ -196,83 +210,90 @@ number_at :: (s: string, at: s64) -> s64 { return cast(s64) s[at] << 8 | cast(s6
 // server is asked, and it stays asked after it. A lost packet or a server that is not
 // there would cost a whole turn, so each server is also asked once before its turn.
 ask_servers :: (c: *NameServers, name: string, domain: string, port: u16, end: s64, list: *[..]Address) -> Error #must_use {
-    q: [2]Question;
-    if !make_question(*q[0], name, domain, DNS_A) || !make_question(*q[1], name, domain, DNS_AAAA) { return .NO_NAME; }
-    sockets: [3]Socket;
-    defer close_all(sockets);
-    turn := -1;
-    turn_end := 0;              // a time of 0 is over
-    last := 0;                  // the last one asked, counted as the turns are
-    early := c.count;           // how many more are asked before their turn
-    early_at := 0;              // and when the next one is
-    pause := DNS_EARLY_MS;
-    list_end := 0;              // when the addresses in list are enough, or 0
+    a := Asking{servers = c, turn = -1, early = c.count, pause = DNS_EARLY_MS};
+    if !make_question(*a.q[0], name, domain, DNS_A) || !make_question(*a.q[1], name, domain, DNS_AAAA) { return .NO_NAME; }
+    defer close_all(a.sockets);
     while true {
         if ms_left(end) == 0 { return .TIMED_OUT; }
-        if ms_left(list_end) == 0 { break; }
-        now := time.monotonic_ns();
+        if ms_left(a.list_end) == 0 { break; }
         k := 0;
         ok := false;
-        if now >= turn_end || (early > 0 && now >= early_at) {
-            if now >= turn_end {
-                turn += 1;
-                if turn == c.tries * c.count { break; }
-                turn_end = end_of(c.timeout_ms);
-                last = turn;
-            } else {
-                early -= 1;
-                last += 1;
-                pause *= 2;
-            }
-            early_at = end_of(pause);
-            k = last % c.count;
-            if !sockets[k].open { sockets[k] = open_to(c.servers[k]); }
-            ok = send_questions(sockets[k], *q[0]);
+        now := time.monotonic_ns();
+        if now >= a.turn_end || (a.early > 0 && now >= a.early_at) {
+            if !choose_server(*a, now) { break; }
+            k = a.last % c.count;
+            if !a.sockets[k].open { a.sockets[k] = open_to(c.servers[k]); }
+            ok = send_questions(a.sockets[k], *a.q[0]);
         } else {
-            handles: [3]s64;
-            servers: [3]s64;
-            count := 0;
-            for s, i in sockets {
-                if !s.open { continue; }
-                handles[count] = s.handle;
-                servers[count] = i;
-                count += 1;
-            }
-            until := turn_end;
-            if early > 0 && early_at < until { until = early_at; }
-            if list_end != 0 && list_end < until { until = list_end; }
-            if end != 0 && end < until { until = end; }
-            ready := system_wait(handles[0..<count], false, ms_left(until));
-            if ready == CANNOT_WAIT { break; }
-            if ready < 0 { continue; }
-            k = servers[ready];
+            k = wait_for_server(*a, end);
+            if k == CANNOT_WAIT { break; }
+            if k < 0 { continue; }
             before := list.count;
-            ok = take_answer(sockets[k], c, k, *q[0], k > turn, port, end, list);
-            if has_both(*q[0]) {
+            ok = take_answer(a.sockets[k], c, k, *a.q[0], k > a.turn, port, end, list);
+            if has_both(*a.q[0]) {
                 if list.count == 0 { return .NO_NAME; }
                 return .NONE;
             }
             // Some servers never answer for IPv6, so IPv4 addresses are soon enough, when
             // this computer has a way to one.
-            if list_end == 0 {
-                for i in before..<list.count {
-                    if !list.*[i].v6 && has_way(list.*[i]) {
-                        list_end = end_of(DNS_V6_MS);
-                        break;
-                    }
-                }
-            }
+            if a.list_end == 0 && has_way_v4(list.*[before..<list.count]) { a.list_end = end_of(DNS_V6_MS); }
         }
         if !ok {
             // It is not there, or it cannot tell: no need to wait for it.
-            close(sockets[k]);
-            sockets[k].open = false;
-            if k == turn % c.count { turn_end = 0; } else { early_at = 0; }
+            close(a.sockets[k]);
+            a.sockets[k].open = false;
+            if k == a.turn % c.count { a.turn_end = 0; } else { a.early_at = 0; }
         }
     }
     // A server that knows one kind of address and fails for the other is enough.
     if list.count > 0 { return .NONE; }
     return .NO_ANSWER;
+}
+
+// Sets a.last to the server to ask at the time now: the one whose turn begins, or else
+// the next one before its turn. False when all turns are over.
+choose_server :: (a: *Asking, now: s64) -> bool {
+    if now >= a.turn_end {
+        a.turn += 1;
+        if a.turn == a.servers.tries * a.servers.count { return false; }
+        a.turn_end = end_of(a.servers.timeout_ms);
+        a.last = a.turn;
+    } else {
+        a.early -= 1;
+        a.last += 1;
+        a.pause *= 2;
+    }
+    a.early_at = end_of(a.pause);
+    return true;
+}
+
+// Waits for a packet until there is something else to do, at most until the time end.
+// Gives the number of the server that sent it, or what system_wait gives below 0.
+wait_for_server :: (a: *Asking, end: s64) -> s64 {
+    handles: [3]s64;
+    servers: [3]s64;
+    count := 0;
+    for s, i in a.sockets {
+        if !s.open { continue; }
+        handles[count] = s.handle;
+        servers[count] = i;
+        count += 1;
+    }
+    until := a.turn_end;
+    if a.early > 0 && a.early_at < until { until = a.early_at; }
+    if a.list_end != 0 && a.list_end < until { until = a.list_end; }
+    if end != 0 && end < until { until = end; }
+    ready := system_wait(handles[0..<count], false, ms_left(until));
+    if ready < 0 { return ready; }
+    return servers[ready];
+}
+
+// Has this computer a way to an IPv4 address of list?
+has_way_v4 :: (list: []Address) -> bool {
+    for a in list {
+        if !a.v6 && has_way(a) { return true; }
+    }
+    return false;
 }
 
 // Makes the message that asks for one kind of address of name in domain. False
