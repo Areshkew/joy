@@ -128,7 +128,7 @@ Formats values as text, into a builder, a new string, or standard error.
 
 ## hash
 
-Utilities for hashing with FNV-1a, CRC-32, Adler-32, SHA-256, SHA-512 and SHA-1. SHA-256 and CRC-32 use the instructions that the processor has for them, if it has them.
+Utilities for hashing with FNV-1a, CRC-32, Adler-32, SHA-256, SHA-512 and SHA-1. SHA-256, SHA-1 and CRC-32 use the instructions that the processor has for them, if it has them.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |
