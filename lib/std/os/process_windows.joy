@@ -58,9 +58,8 @@ wait_any :: (r: *Running, n: s64) {
     win.WaitForMultipleObjects(cast(u32) count, *handles[0], 0, cast(u32) wait);
 }
 
-// Starts a process as run_process says, suspended, in a new job object,
-// then lets it run. A process that cannot start gives a Running with
-// started false and both pipes closed.
+// Starts a process as run_process says, in a new job object. A process that cannot start
+// gives a Running with started false and both pipes closed.
 start_running :: (words: []string, input: string, directory: string, timeout_ms: s64, allocator: Allocator, show: bool) -> Running {
     r: Running;
     r.output.bytes.allocator = allocator;
@@ -83,17 +82,12 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
         r.out, out_write = output_pipe(*security);
         r.err, err_write = output_pipe(*security);
     }
-    startup := startup_info(in_read, out_write, err_write, input, show);
-    info: win.ProcessInformation;
-    line := command_line(words);
-    wide_line := to_wide(line);
-    wide_directory: *u16 = null;
-    if directory.count > 0 { wide_directory = to_wide(directory); }
+    r.job = new_job();
+    startup: win.StartupInfoEx;
+    startup.info = startup_info(in_read, out_write, err_write, input, show);
     win.QueryPerformanceCounter(*r.start_count);
-    r.started = win.CreateProcessW(null, wide_line, null, null, 1, win.CREATE_SUSPENDED, null, wide_directory, *startup, *info) != 0;
-    free(line.data);
-    free(cast(*u8) wide_line);
-    if wide_directory != null { free(cast(*u8) wide_directory); }
+    info: win.ProcessInformation;
+    r.started = create_process(words, directory, *startup, *r.job, *info);
     win.CloseHandle(in_read);
     close_pipe(out_write);
     close_pipe(err_write);
@@ -102,10 +96,9 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
         close_pipe(r.out);
         close_pipe(r.err);
         close_pipe(r.event);
+        win.CloseHandle(r.job);
         return r;
     }
-    r.job = job_of(info.process);
-    win.ResumeThread(info.thread);
     win.CloseHandle(info.thread);
     r.process = info.process;
     r.start_ticks = win.GetTickCount64();
@@ -119,6 +112,34 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
     write_handle(in_write, input);
     win.CloseHandle(in_write);
     return r;
+}
+
+// Windows: starts words in directory with startup and fills info. The new process is in
+// job from its start, so it ends with this program at any time. And it inherits only its
+// own handles: another thread can have some for another process, whose output would then
+// not end before this process does.
+create_process :: (words: []string, directory: string, startup: *win.StartupInfoEx, job: **u8, info: *win.ProcessInformation) -> bool {
+    room: [32]u64;
+    size: u64 = size_of([32]u64);
+    startup.attributes = cast(*u8) *room[0];
+    win.InitializeProcThreadAttributeList(startup.attributes, 2, 0, *size);
+    win.UpdateProcThreadAttribute(startup.attributes, 0, win.PROC_THREAD_ATTRIBUTE_JOB_LIST, cast(*u8) job, 8, null, null);
+    handles: [3]*u8;
+    inherit: s32;
+    count := inherited(*startup.info, handles[0..<3]);
+    if count > 0 {
+        inherit = 1;
+        win.UpdateProcThreadAttribute(startup.attributes, 0, win.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, cast(*u8) *handles[0], cast(u64) count * 8, null, null);
+    }
+    line := command_line(words);
+    wide_line := to_wide(line);
+    wide_directory: *u16 = null;
+    if directory.count > 0 { wide_directory = to_wide(directory); }
+    started := win.CreateProcessW(null, wide_line, null, null, inherit, win.EXTENDED_STARTUPINFO_PRESENT, null, wide_directory, *startup.info, info) != 0;
+    free(line.data);
+    free(cast(*u8) wide_line);
+    if wide_directory != null { free(cast(*u8) wide_directory); }
+    return started;
 }
 
 // Gives the ends of a new pipe for output: one to read, with reads that do not
@@ -155,7 +176,7 @@ output_pipe :: (security: *win.SecurityAttributes) -> *u8, *u8 {
 // Windows: gives the startup information with the standard handles of the new process.
 startup_info :: (in_read: *u8, out_write: *u8, err_write: *u8, input: string, show: bool) -> win.StartupInfo {
     startup: win.StartupInfo;
-    startup.cb = size_of(win.StartupInfo);
+    startup.cb = size_of(win.StartupInfoEx);
     startup.flags = win.STARTF_USESTDHANDLES;
     startup.std_input = in_read;
     startup.std_output = out_write;
@@ -168,13 +189,31 @@ startup_info :: (in_read: *u8, out_write: *u8, err_write: *u8, input: string, sh
     return startup;
 }
 
-// Windows: gives a new job object that holds process and ends it when the job is closed.
-job_of :: (process: *u8) -> *u8 {
+// Windows: puts in list the standard handles of startup that a new process can inherit,
+// each once, and gives their number. With show they are those of this program, which can
+// be missing.
+inherited :: (startup: *win.StartupInfo, list: []*u8) -> s64 {
+    count := 0;
+    all: [3]*u8;
+    all[0] = startup.std_input;
+    all[1] = startup.std_output;
+    all[2] = startup.std_error;
+    for h in all {
+        flags: u32;
+        if h == null || win.GetHandleInformation(h, *flags) == 0 || (flags & win.HANDLE_FLAG_INHERIT) == 0 { continue; }
+        if (count > 0 && list[0] == h) || (count > 1 && list[1] == h) { continue; }
+        list[count] = h;
+        count += 1;
+    }
+    return count;
+}
+
+// Windows: gives a new job object that ends its processes when it is closed.
+new_job :: () -> *u8 {
     job := win.CreateJobObjectW(null, null);
     limits: win.JobExtendedLimits;
     limits.basic.flags = win.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     win.SetInformationJobObject(job, win.JOB_EXTENDED_LIMITS, cast(*u8) *limits, size_of(win.JobExtendedLimits));
-    win.AssignProcessToJobObject(job, process);
     return job;
 }
 
