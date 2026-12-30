@@ -81,10 +81,17 @@ SrcLater :: struct {
 // A folder: its files for the target, and count -1 when it cannot be read.
 SrcFolder :: struct {
     dir: *u8;
-    full: *u8;              // its full path, once it is in src_todo
+    full: *u8;              // its full path, or null
     paths: **u8;
     count: s64;
+    plain: bool;            // folder_plain: its files are those of its full path
+    up: s64;                // Linux: whether dir/.. is plain too, 1 for yes, 2 for no, 0 not known yet
+    first: *SrcFolder;      // the first with the same full path, or itself; only that one has jobs and module
     jobs: *SrcJob;          // of its files, once they are in src_todo
+    module: s64;            // its module, or 0
+    dir_hash: u32;
+    dir_next: *SrcFolder;   // the next in its list of src_dir_lists, and of src_full_lists
+    full_next: *SrcFolder;
 }
 
 // What a thread takes: a piece, or with null a whole file.
@@ -93,9 +100,10 @@ SrcTodo :: struct {
     piece: *SrcPiece;
 }
 
-src_folder_arena: Arena;
-src_folders: *SrcFolder;
-src_nfolders: s64;
+// The folders by the hash of dir, and the first ones by the hash of full.
+SRC_FOLDER_LISTS :: 0x4000;
+src_dir_lists: [SRC_FOLDER_LISTS]*SrcFolder;
+src_full_lists: [SRC_FOLDER_LISTS]*SrcFolder;
 
 src_max_threads: s64;
 src_works: *Work;           // of each thread; the main thread has the first
@@ -310,35 +318,55 @@ src_add_times :: () {
 
 // --- Folders ---
 
-// The folder dir, listed the first time.
+// The folder dir, listed the first time. A folder has many names, such as
+// "a/../c" and "b/../c", so one that is already listed under another name is
+// not listed again. Its paths still start with dir, for the messages.
 src_folder :: (dir: *u8) -> *SrcFolder {
-    if src_folders == null {
-        arena_init(*src_folder_arena);
-        src_folders = cast(*SrcFolder) src_folder_arena.base;
-    }
-    for k in 0..<src_nfolders {
-        if same_cstr(src_folders[k].dir, dir) { return *src_folders[k]; }
-    }
-    f := cast(*SrcFolder) arena_alloc(*src_folder_arena, size_of(SrcFolder));
+    f := src_find_folder(dir);
+    if f != null { return f; }
+    f = cast(*SrcFolder) arena_alloc(*misc, size_of(SrcFolder));
     f.dir = dir;
-    f.paths, f.count = list_joy_files(dir);
-    src_nfolders += 1;
+    f.dir_hash = hash_bytes(dir, cstr_len(dir));
+    f.full = path_full(dir);
+    f.first = f;
+    if f.full != null {
+        f.plain = folder_plain(dir, f.full);
+        list := *src_full_lists[hash_bytes(f.full, cstr_len(f.full)) % SRC_FOLDER_LISTS];
+        g := list.*;
+        while g != null && !same_cstr(g.full, f.full) { g = g.full_next; }
+        if g != null {
+            f.first = g;
+        } else {
+            f.full_next = list.*;
+            list.* = f;
+        }
+    }
+    if f.first != f && f.plain && f.first.plain {
+        f.count = f.first.count;
+        if f.count > 0 { f.paths = cast(**u8) arena_alloc(*misc, f.count * 8); }
+        n := cstr_len(f.first.dir);
+        for i in 0..<f.count { f.paths[i] = pkg_cat(dir, *f.first.paths[i][n]); }
+    } else {
+        f.paths, f.count = list_joy_files(dir);
+    }
+    f.dir_next = src_dir_lists[f.dir_hash % SRC_FOLDER_LISTS];
+    src_dir_lists[f.dir_hash % SRC_FOLDER_LISTS] = f;
+    return f;
+}
+
+// The folder dir if src_folder had it before, or null.
+src_find_folder :: (dir: *u8) -> *SrcFolder {
+    h := hash_bytes(dir, cstr_len(dir));
+    f := src_dir_lists[h % SRC_FOLDER_LISTS];
+    while f != null && (f.dir_hash != h || !same_cstr(f.dir, dir)) { f = f.dir_next; }
     return f;
 }
 
 // Puts the files of folder f in src_todo, unless they were there, also under
 // another name of the folder.
 src_queue_folder :: (f: *SrcFolder) {
-    if f.jobs != null || f.count <= 0 { return; }
-    f.full = path_full(f.dir);
-    for k in 0..<src_nfolders {
-        g := *src_folders[k];
-        if g.jobs != null && f.full != null && same_cstr(g.full, f.full) {
-            f.jobs = g.jobs;
-            return;
-        }
-    }
-    f.jobs = src_queue(f.paths, f.count);
+    if f.first.jobs != null || f.count <= 0 { return; }
+    f.first.jobs = src_queue(f.paths, f.count);
 }
 
 // Puts the files of the modules that module m imports in src_todo. Those of a

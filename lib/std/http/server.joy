@@ -31,12 +31,16 @@ Server :: struct {
     open: s64;                      // how many connections there are
     tired: bool;                    // the system gave no connection: the keeper tries again
     stops: bool;
+    left: s64;                      // while the keeper sleeps: work for so many threads more wakes it
+    left_m: thread.Mutex;
+    wake: thread.Condition;         // left is 0
 }
 
 #param SPARE_THREADS :: 8;  // that no handler holds up: at least so many, and one for each processor
 #run assert(SPARE_THREADS > 0, "SPARE_THREADS of std/http must be 1 or more");
 STOP_MS :: 200;             // how soon the keeper sees that the server stops
 LOOK_MS :: 10;              // and how often it looks for threads that are held up
+SOON_MS :: 1;               // the same when all of them could be
 SPARE_MS :: 5000;           // a thread that is not needed ends after such a time without work
 REFUSE_MS :: 5000;          // for the answer to what is no good request
 KEEP_MOST :: 0x40000;       // bytes of an answer that wait for a slow client without a thread
@@ -162,7 +166,7 @@ keep :: (s: *Server) {
     ms := LOOK_MS;
     next := 0;
     while !atomic.load(*s.stops) {
-        time.sleep_ms(ms);
+        keeper_sleep(s, ms);
         ms = look_at_workers(s);
         now := time.monotonic_ns();
         if now < next { continue; }
@@ -178,6 +182,49 @@ keep :: (s: *Server) {
     for x in s.workers { free_worker(x); }
     end_server(s);
     free_buffers(*w);
+}
+
+// Sleeps ms milliseconds. When so much work comes that it could hold up all threads, looks
+// at them often for a while, and starts more as soon as it does.
+keeper_sleep :: (s: *Server, ms: s64) {
+    // With more threads than usual a handler that only computes for some ms adds no others.
+    if s.workers.count > s.enough {
+        time.sleep_ms(ms);
+        return;
+    }
+    end := net.end_of(ms);
+    thread.lock(*s.left_m);
+    atomic.store(*s.left, s.workers.count);
+    // A thread that began before this did not count itself.
+    for w in s.workers {
+        if atomic.load(*w.turn) % 2 == 1 { atomic.add(*s.left, -1); }
+    }
+    while atomic.load(*s.left) > 0 && net.ms_left(end) > 0 { thread.wait_for(*s.wake, *s.left_m, net.ms_left(end)); }
+    woken := atomic.swap(*s.left, 0) <= 0;
+    thread.unlock(*s.left_m);
+    if !woken { return; }
+
+    end = net.end_of(LOOK_MS);
+    before := 0;
+    while true {
+        // The same sum again: none of them got further.
+        turns := 0;
+        for w in s.workers {
+            turn := atomic.load(*w.turn, .RELAXED);
+            if turn % 2 == 0 {
+                turns = 0;
+                break;
+            }
+            turns += turn;
+        }
+        if turns > 0 && turns == before {
+            start_workers(s, s.enough);
+            return;
+        }
+        if net.ms_left(end) <= 0 { return; }
+        before = turns;
+        time.sleep_ms(SOON_MS);
+    }
 }
 
 // Closes what the threads have left.
@@ -206,6 +253,7 @@ end_server :: (s: *Server) {
 // keeper can sleep.
 look_at_workers :: (s: *Server) -> s64 {
     held := 0;
+    first := 0;         // threads in their first work
     ms := STOP_MS;
     k := 0;
     while k < s.workers.count {
@@ -217,12 +265,22 @@ look_at_workers :: (s: *Server) -> s64 {
             continue;
         }
         turn := atomic.load(*w.turn, .RELAXED);
-        if turn % 2 == 1 && turn == w.seen { held += 1; }
+        if turn % 2 == 1 && turn == w.seen { held += 1; } else if turn == 1 { first += 1; }
         if turn % 2 == 1 || turn != w.seen { ms = LOOK_MS; }
         w.seen = turn;
         k += 1;
     }
-    while s.workers.count - held < s.enough && s.workers.count < math.max(s.connections, 1) {
+    // When none got further, as many more as are held up: a lot of slow requests get their
+    // threads soon.
+    want := s.enough;
+    if held + first == s.workers.count { want = math.max(want, held); }
+    start_workers(s, want - (s.workers.count - held));
+    return ms;
+}
+
+// Starts count threads, or fewer when there cannot be so many connections.
+start_workers :: (s: *Server, count: s64) {
+    for k in 0..<math.min(count, math.max(s.connections, 1) - s.workers.count) {
         w := cast(*Worker) str.allocate(runtime_context.allocator, size_of(Worker));
         w.server = s;
         w.spare = s.workers.count >= s.enough;
@@ -235,7 +293,6 @@ look_at_workers :: (s: *Server) -> s64 {
         }
         array_add(*s.workers, w);
     }
-    return ms;
 }
 
 // Waits until the thread of w has ended, and frees w.
@@ -320,7 +377,13 @@ work :: (w: *Worker) {
         list := net.wait_events(*s.poller, room, ms);
         if list.count == 0 && w.spare { break; }
         if list.count == 0 || list[0] == net.WOKEN { continue; }
-        atomic.store(*w.turn, w.turn + 1, .RELAXED);
+        // In one order with left, so that the keeper or this thread counts it.
+        atomic.store(*w.turn, w.turn + 1);
+        if atomic.load(*s.left) > 0 && atomic.add(*s.left, -1) == 1 {
+            thread.lock(*s.left_m);
+            thread.signal(*s.wake);
+            thread.unlock(*s.left_m);
+        }
         if list[0] == LISTENER {
             take_connections(w);
         } else {

@@ -251,6 +251,10 @@ append_string :: (b: *str.Builder, s: string) {
 
 #private
 
+own :: #library "instruction";      // instructions of the processor, no file
+
+trailing_zeros :: (x: u64) -> s64 #foreign own "trailing_zeros";
+
 Parser :: struct {
     text: string;
     i: s64;             // the next byte
@@ -399,6 +403,15 @@ parse_number :: (p: *Parser, v: *Value) {
 
 // The string at p, at its '"', without its escapes, in new memory.
 parse_string :: (p: *Parser) -> string {
+    start := p.i + 1;
+    end := plain_end(p.text, start);
+    if end < p.text.count && p.text[end] == #char "\"" {
+        // No escapes: a copy that has only the memory it needs, which is none for "".
+        s: string;
+        if end > start { s = str.copy(p.text[start..<end]); }
+        p.i = end + 1;
+        return s;
+    }
     b: str.Builder;
     read_string(p, *b);
     if p.failed {
@@ -407,6 +420,33 @@ parse_string :: (p: *Parser) -> string {
         return empty;
     }
     return str.to_string(*b);
+}
+
+// The number of bytes at the start of the 16 at p before the first '"', '\' or byte below
+// 0x20.
+plain_bytes :: (p: *u8) -> s64 #inline {
+    x := (cast(*#vector [16]u8) p).*;
+    ends := (x == cast(#vector [16]u8) #char "\"") | (x == cast(#vector [16]u8) #char "\\") | (x < cast(#vector [16]u8) 0x20);
+    halves := cast(*u64) *ends;
+    if halves[0] != 0 { return trailing_zeros(halves[0]) / 8; }
+    if halves[1] != 0 { return 8 + trailing_zeros(halves[1]) / 8; }
+    return 16;
+}
+
+// The index of the first '"', '\' or byte below 0x20 in s at start or after, or s.count.
+plain_end :: (s: string, start: s64) -> s64 {
+    i := start;
+    while i + 16 <= s.count {
+        n := plain_bytes(*s.data[i]);
+        i += n;
+        if n < 16 { return i; }
+    }
+    while i < s.count {
+        c := s[i];
+        if c == #char "\"" || c == #char "\\" || c < 0x20 { break; }
+        i += 1;
+    }
+    return i;
 }
 
 // The string at p, at its '"', without its escapes, added to b.
@@ -425,7 +465,20 @@ read_string :: (p: *Parser, b: *str.Builder) {
             return;
         }
         if c != #char "\\" {
-            str.append_byte(b, c);
+            if p.i + 15 > p.text.count || p.text[p.i] == #char "\\" {
+                str.append_byte(b, c);
+                continue;
+            }
+            p.i -= 1;
+            n := plain_bytes(*p.text.data[p.i]);
+            if b.bytes.count + 16 <= b.bytes.allocated {
+                // Copying 16 bytes is faster than copying n. The next go over the extra ones.
+                str.copy_bytes(*b.bytes.data[b.bytes.count], *p.text.data[p.i], 16);
+                b.bytes.count += n;
+            } else {
+                str.append(b, p.text[p.i..<p.i + n]);
+            }
+            p.i += n;
             continue;
         }
         if p.i >= p.text.count {

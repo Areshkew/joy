@@ -12,6 +12,7 @@ CG_SIGN :: -0x7FFFFFFFFFFFFFFF - 1;   // the sign bit of 64 bits
 CG_R10 :: 10;
 CG_R11 :: 11;
 CG_X0 :: 16;                // xmm0 as a register number
+X64_LOOP_MAX :: 512;        // a loop copies or zeroes at most so many bytes: for more, rep is faster
 CG_PROLOGUE :: 115;         // the most bytes a prologue takes (cg_prologue)
 
 // The memory operand of fixed address v (see cg_fixed_addr): the frame
@@ -1140,10 +1141,38 @@ cg_copy_small_down :: (ma: X64_Mem, mb: X64_Mem, n: s64) {
     }
 }
 
+// Copies n bytes, 64 or more, from rsi to rdi in a loop with r11 and rcx, 64 bytes in
+// each pass: from the first byte up, or from the last byte down.
+cg_copy_loop :: (n: s64, down: bool) {
+    whole := n & ~63;
+    ma := x64_mem_index(X64_RDI, X64_RCX, 1, 0);
+    mb := x64_mem_index(X64_RSI, X64_RCX, 1, 0);
+    again := obj_label();
+    // The moves of a pass keep the flags for the jump.
+    if down {
+        cg_copy_small_down(x64_mem(X64_RDI, whole), x64_mem(X64_RSI, whole), n - whole);
+        x64_mov_ri(4, X64_RCX, whole);
+        obj_place(again);
+        x64_alu_ri(X64_SUB, 8, X64_RCX, 64);
+        cg_copy_small_down(ma, mb, 64);
+        x64_jcc(X64_CC_NE, again);
+        return;
+    }
+    x64_lea(8, X64_RDI, x64_mem(X64_RDI, whole));
+    x64_lea(8, X64_RSI, x64_mem(X64_RSI, whole));
+    x64_mov_ri(8, X64_RCX, -whole);
+    obj_place(again);
+    cg_copy_small(ma, mb, 64);
+    x64_alu_ri(X64_ADD, 8, X64_RCX, 64);
+    x64_jcc(X64_CC_NE, again);
+    cg_copy_small(x64_mem(X64_RDI, 0), x64_mem(X64_RSI, 0), n - whole);
+}
+
 // Copies n bytes from the address in b to the address in a, as if
 // through a temporary (spec.md, 14.1). Through pointers the two may
 // overlap: then the copy goes from the last byte down when the
-// destination is above the source.
+// destination is above the source, for more than 128 bytes only when it
+// starts inside of the source.
 cg_copy :: (a: s64, b: s64, n: s64, p: s64) {
     w := cast(*Work) context.user_data;
     apart := cg_apart(a, b, n);
@@ -1159,37 +1188,50 @@ cg_copy :: (a: s64, b: s64, n: s64, p: s64) {
     cg_copy_to(a, X64_RDI);
     cg_copy_to(b, X64_RSI);
     w.cg_callee_used |= (cg_bit(X64_RDI) | cg_bit(X64_RSI)) & cg_callee_mask;
-    if apart {
-        x64_mov_ri(4, X64_RCX, n);
-        x64_rep_movsb();
-        return;
-    }
     down := obj_label();
     done := obj_label();
-    x64_alu_rr(X64_CMP, 8, X64_RDI, X64_RSI);
-    x64_jcc(X64_CC_A, down);
     if n <= 128 {
+        x64_alu_rr(X64_CMP, 8, X64_RDI, X64_RSI);
+        x64_jcc(X64_CC_A, down);
         cg_copy_small(x64_mem(X64_RDI, 0), x64_mem(X64_RSI, 0), n);
         x64_jmp(done);
         obj_place(down);
         cg_copy_small_down(x64_mem(X64_RDI, 0), x64_mem(X64_RSI, 0), n);
-    } else {
+        obj_place(done);
+        return;
+    }
+    if !apart || n > X64_LOOP_MAX {
+        x64_mov_rr(8, CG_R11, X64_RDI);
+        x64_alu_rr(X64_SUB, 8, CG_R11, X64_RSI);
+    }
+    if !apart {
+        x64_alu_ri(X64_CMP, 8, CG_R11, n);
+        x64_jcc(X64_CC_B, down);
+    }
+    if n > X64_LOOP_MAX {
+        // rep movsb is slow when the destination is 1 to 31 bytes above the source
+        // in the low 12 bits of the address, also when the two are far apart.
+        up := obj_label();
+        x64_alu_ri(X64_SUB, 4, CG_R11, 1);
+        x64_alu_ri(X64_AND, 4, CG_R11, 4095);
+        x64_alu_ri(X64_CMP, 4, CG_R11, 31);
+        x64_jcc(X64_CC_B, up);
         x64_mov_ri(4, X64_RCX, n);
         x64_rep_movsb();
         x64_jmp(done);
+        obj_place(up);
+    }
+    cg_copy_loop(n, false);
+    if !apart {
+        x64_jmp(done);
         obj_place(down);
-        x64_lea(8, X64_RDI, x64_mem(X64_RDI, n - 1));
-        x64_lea(8, X64_RSI, x64_mem(X64_RSI, n - 1));
-        x64_mov_ri(4, X64_RCX, n);
-        obj_byte(0xFD);     // std: rep movsb goes down
-        x64_rep_movsb();
-        obj_byte(0xFC);     // cld
+        cg_copy_loop(n, true);
     }
     obj_place(done);
 }
 
 // Stores n zero bytes at address a at position p: mov with immediate
-// zero up to 128 bytes, else rep stosb with rdi, rcx and rax.
+// zero up to 128 bytes, else with rdi, rcx and rax a loop or rep stosb.
 cg_zero :: (a: s64, n: s64, p: s64) {
     w := cast(*Work) context.user_data;
     if n <= 128 {
@@ -1209,10 +1251,29 @@ cg_zero :: (a: s64, n: s64, p: s64) {
     cg_take(X64_RCX, p);
     cg_take(X64_RAX, p);
     cg_copy_to(a, X64_RDI);
-    x64_mov_ri(4, X64_RAX, 0);
-    x64_mov_ri(4, X64_RCX, n);
-    x64_rep_stosb();
     w.cg_callee_used |= cg_bit(X64_RDI) & cg_callee_mask;
+    x64_mov_ri(4, X64_RAX, 0);
+    if n > X64_LOOP_MAX {
+        x64_mov_ri(4, X64_RCX, n);
+        x64_rep_stosb();
+        return;
+    }
+    whole := n & ~63;
+    x64_mov_ri(4, X64_RCX, whole);
+    again := obj_label();
+    obj_place(again);
+    for k in 1..8 { x64_mov_mr(8, x64_mem_index(X64_RDI, X64_RCX, 1, -8 * k), X64_RAX); }
+    x64_alu_ri(X64_SUB, 8, X64_RCX, 64);
+    x64_jcc(X64_CC_NE, again);
+    k := whole;
+    size := 8;
+    while size > 0 {
+        while k + size <= n {
+            x64_mov_mr(size, x64_mem(X64_RDI, k), X64_RAX);
+            k += size;
+        }
+        size /= 2;
+    }
 }
 
 // Value x to [rsp + off], 8 bytes (4 for an f32, 16 for a V128, 32 for a V256), through

@@ -291,28 +291,37 @@ assert :: (ok: bool, message: string, loc: SourceLocation = #caller_location) {
 // print(format, args): format on standard output, with each '%' replaced
 // by the next argument, written as its type says (rt_print_any); "%%"
 // writes one '%'. A '%' with no argument left is written as it is, and
-// arguments with no '%' are not written.
+// arguments with no '%' are not written. The text is written before print
+// returns, with one rt_out if it has room in an RtOut.
 print :: (format: string, args: ..Any) {
+    out: RtOut = ---;
+    out.count = 0;
+    o := *out;
     next := 0;
     start := 0;
     i := 0;
     while i < format.count {
         if format.data[i] == 37 {
-            rt_out(*format.data[start], i - start);
+            rt_put(o, *format.data[start], i - start);
             if i + 1 < format.count && format.data[i + 1] == 37 {
-                rt_out(*format.data[i], 1);
+                rt_put(o, *format.data[i], 1);
                 i += 1;
             } else if next < args.count {
-                rt_print_any(args.data[next]);
+                rt_print_any(o, args.data[next]);
                 next += 1;
             } else {
-                rt_out(*format.data[i], 1);
+                rt_put(o, *format.data[i], 1);
             }
             start = i + 1;
         }
         i += 1;
     }
-    rt_out(*format.data[start], format.count - start);
+    if out.count == 0 {     // often there are no values, and nothing to copy
+        rt_out(*format.data[start], format.count - start);
+        return;
+    }
+    rt_put(o, *format.data[start], format.count - start);
+    rt_out(cast(*u8) *out.bytes, out.count);
 }
 
 // --- The default context ---
@@ -355,8 +364,11 @@ RtHeapList :: struct {
     full_last: *RtHeapBlock;
 }
 
-// Those of all classes with at most 1 KB.
-RuntimeHeapCache :: struct { lists: [11]RtHeapList; }
+// Those of all classes with at most 1 KB, and one large block, or null.
+RuntimeHeapCache :: struct {
+    lists: [11]RtHeapList;
+    large: *RtHeapBlock;
+}
 
 RtStart :: struct { run: () #c_abi; }
 
@@ -997,13 +1009,37 @@ runtime_fail :: (file: *u8, at: u64) #c_abi {
 
 // --- print ---
 
-// Writes s to standard output.
-rt_out_text :: (s: string) {
-    rt_out(s.data, s.count);
+// The text of one print that is not written yet. It is on the stack of print, whose frame
+// stays below a page.
+RT_OUT_ROOM :: 3584;
+RtOut :: struct {
+    count: s64;
+    bytes: [RT_OUT_ROOM]u8;
 }
 
-// Writes the decimal digits of v to standard output.
-rt_out_u64 :: (v: u64) #wrap {
+// Adds the n bytes at p to o. When they have no room, what o has is written first, so a piece
+// is never cut in two; a piece larger than o is written from where it is.
+rt_put :: (o: *RtOut, p: *u8, n: s64) {
+    if n <= 0 { return; }
+    if o.count + n > RT_OUT_ROOM {
+        rt_out(cast(*u8) *o.bytes, o.count);
+        o.count = 0;
+        if n > RT_OUT_ROOM {
+            rt_out(p, n);
+            return;
+        }
+    }
+    rt_copy(*(cast(*u8) *o.bytes)[o.count], p, n);
+    o.count += n;
+}
+
+// Adds s to o.
+rt_out_text :: (o: *RtOut, s: string) {
+    rt_put(o, s.data, s.count);
+}
+
+// Adds the decimal digits of v to o.
+rt_out_u64 :: (o: *RtOut, v: u64) #wrap {
     digits: [24]u8;
     d := cast(*u8) *digits;
     n := 0;
@@ -1014,21 +1050,21 @@ rt_out_u64 :: (v: u64) #wrap {
         x /= 10;
         if x == 0 { break; }
     }
-    rt_out(*d[24 - n], n);
+    rt_put(o, *d[24 - n], n);
 }
 
-// Writes the signed decimal number v to standard output.
-rt_out_s64 :: (v: s64) {
+// Adds the signed decimal number v to o.
+rt_out_s64 :: (o: *RtOut, v: s64) {
     if v < 0 {
-        rt_out_text("-");
-        #wrap { rt_out_u64(cast(u64) 0 - cast(u64) v); }
+        rt_out_text(o, "-");
+        #wrap { rt_out_u64(o, cast(u64) 0 - cast(u64) v); }
         return;
     }
-    rt_out_u64(cast(u64) v);
+    rt_out_u64(o, cast(u64) v);
 }
 
-// Writes v in hexadecimal with a 0x prefix to standard output.
-rt_out_hex :: (v: u64) #wrap {
+// Adds v in hexadecimal with a 0x prefix to o.
+rt_out_hex :: (o: *RtOut, v: u64) #wrap {
     digits: [16]u8;
     d := cast(*u8) *digits;
     n := 0;
@@ -1040,25 +1076,25 @@ rt_out_hex :: (v: u64) #wrap {
         x >>= 4;
         if x == 0 { break; }
     }
-    rt_out_text("0x");
-    rt_out(*d[16 - n], n);
+    rt_out_text(o, "0x");
+    rt_put(o, *d[16 - n], n);
 }
 
 // x with up to 6 digits after the point, at least one: 1.5, 2.0, -0.25.
 // From 1e15 up and below 0.0001: a digit, the point, the digits and "e" with
 // the power of 10.
-rt_out_f64 :: (v: f64) #wrap {
+rt_out_f64 :: (o: *RtOut, v: f64) #wrap {
     x := v;
     if x != x {
-        rt_out_text("nan");
+        rt_out_text(o, "nan");
         return;
     }
     if x < 0.0 {
-        rt_out_text("-");
+        rt_out_text(o, "-");
         x = -x;
     }
     if x > 1.7976931348623157e308 {
-        rt_out_text("inf");
+        rt_out_text(o, "inf");
         return;
     }
     power := 0;
@@ -1082,8 +1118,8 @@ rt_out_f64 :: (v: f64) #wrap {
         whole = 1;
         power += 1;
     }
-    rt_out_s64(whole);
-    rt_out_text(".");
+    rt_out_s64(o, whole);
+    rt_out_text(o, ".");
     digits: [6]u8;
     d := cast(*u8) *digits;
     for k in 0..<6 {
@@ -1092,10 +1128,10 @@ rt_out_f64 :: (v: f64) #wrap {
     }
     n := 6;
     while n > 1 && d[n - 1] == 48 { n -= 1; }
-    rt_out(d, n);
+    rt_put(o, d, n);
     if power != 0 {
-        rt_out_text("e");
-        rt_out_s64(power);
+        rt_out_text(o, "e");
+        rt_out_s64(o, power);
     }
 }
 
@@ -1116,18 +1152,18 @@ rt_load_int :: (p: *u8, size: s64, signed: bool) -> s64 {
     return (cast(*s64) p).*;
 }
 
-// Prints the name of the enum value at p, or its number when no name has it.
-rt_print_enum :: (info: *TypeInfo, p: *u8) {
+// Adds the name of the enum value at p, or its number when no name has it.
+rt_print_enum :: (o: *RtOut, info: *TypeInfo, p: *u8) {
     base := type_info(info.elem);
     v := rt_load_int(p, base.size, base.signed);
     for i in 0..<info.values.count {
         e := *info.values.data[i];
         if e.value == v {
-            rt_out_text(e.name);
+            rt_out_text(o, e.name);
             return;
         }
     }
-    if base.signed { rt_out_s64(v); } else { rt_out_u64(cast(u64) v); }
+    if base.signed { rt_out_s64(o, v); } else { rt_out_u64(o, cast(u64) v); }
 }
 
 // One value as its type says: integers in decimal, floats as
@@ -1136,63 +1172,63 @@ rt_print_enum :: (info: *TypeInfo, p: *u8) {
 // [1, 2, 3], structs as {x = 1, y = 2}, enums by the name of the value,
 // Type values by the name of the type, an Any as the value in it, an enum
 // union as NAME or NAME(value).
-rt_print_any :: (a: Any) {
+rt_print_any :: (o: *RtOut, a: Any) {
     info := type_info(a.type);
     k := info.kind;
     p := a.value;
     if k == .INT {
         v := rt_load_int(p, info.size, info.signed);
-        if info.signed { rt_out_s64(v); } else { rt_out_u64(cast(u64) v); }
+        if info.signed { rt_out_s64(o, v); } else { rt_out_u64(o, cast(u64) v); }
     } else if k == .FLOAT {
         if info.size == 4 {
-            rt_out_f64(cast(f64) (cast(*f32) p).*);
+            rt_out_f64(o, cast(f64) (cast(*f32) p).*);
         } else {
-            rt_out_f64((cast(*f64) p).*);
+            rt_out_f64(o, (cast(*f64) p).*);
         }
     } else if k == .BOOL {
-        if p.* != 0 { rt_out_text("true"); } else { rt_out_text("false"); }
+        if p.* != 0 { rt_out_text(o, "true"); } else { rt_out_text(o, "false"); }
     } else if k == .POINTER || k == .PROCEDURE {
         v := cast(u64) rt_load_int(p, info.size, false);
-        if v == 0 { rt_out_text("null"); } else { rt_out_hex(v); }
+        if v == 0 { rt_out_text(o, "null"); } else { rt_out_hex(o, v); }
     } else if k == .SLICE {
         s := (cast(*string) p).*;
         if a.type == string {
-            rt_out_text(s);
+            rt_out_text(o, s);
         } else {
-            rt_print_list(info.elem, s.data, s.count);
+            rt_print_list(o, info.elem, s.data, s.count);
         }
     } else if k == .RESIZABLE {
         r := cast(*RuntimeArray) p;
-        rt_print_list(info.elem, r.data, r.count);
+        rt_print_list(o, info.elem, r.data, r.count);
     } else if k == .ARRAY || k == .VECTOR {
-        rt_print_list(info.elem, p, info.count);
+        rt_print_list(o, info.elem, p, info.count);
     } else if k == .STRUCT && a.type == Any {
-        rt_print_any((cast(*Any) p).*);
+        rt_print_any(o, (cast(*Any) p).*);
     } else if k == .STRUCT {
-        rt_out_text("{");
+        rt_out_text(o, "{");
         for i in 0..<info.fields.count {
             f := *info.fields.data[i];
-            if i > 0 { rt_out_text(", "); }
-            rt_out_text(f.name);
-            rt_out_text(" = ");
-            rt_print_any(Any{f.type, *p[f.offset]});
+            if i > 0 { rt_out_text(o, ", "); }
+            rt_out_text(o, f.name);
+            rt_out_text(o, " = ");
+            rt_print_any(o, Any{f.type, *p[f.offset]});
         }
-        rt_out_text("}");
+        rt_out_text(o, "}");
     } else if k == .ENUM {
-        rt_print_enum(info, p);
+        rt_print_enum(o, info, p);
     } else if k == .TYPE {
-        rt_out_text(type_info((cast(*Type) p).*).name);
+        rt_out_text(o, type_info((cast(*Type) p).*).name);
     } else if k == .ENUM_UNION {
         tag := rt_load_int(p, type_info(info.elem).size, false);
-        rt_out_text(info.values[tag].name);
+        rt_out_text(o, info.values[tag].name);
         f := runtime_member(info, tag);
         if f != null {
-            rt_out_text("(");
-            rt_print_any(Any{f.type, *p[f.offset]});
-            rt_out_text(")");
+            rt_out_text(o, "(");
+            rt_print_any(o, Any{f.type, *p[f.offset]});
+            rt_out_text(o, ")");
         }
     } else {
-        rt_out_text(info.name);
+        rt_out_text(o, info.name);
     }
 }
 
@@ -1209,13 +1245,13 @@ runtime_member :: (info: *TypeInfo, tag: s64) -> *TypeField {
     return null;
 }
 
-// Prints the count elements of type elem at data as a list.
-rt_print_list :: (elem: Type, data: *u8, count: s64) {
+// Adds the count elements of type elem at data to o as a list.
+rt_print_list :: (o: *RtOut, elem: Type, data: *u8, count: s64) {
     size := type_info(elem).size;
-    rt_out_text("[");
+    rt_out_text(o, "[");
     for i in 0..<count {
-        if i > 0 { rt_out_text(", "); }
-        rt_print_any(Any{elem, *data[i * size]});
+        if i > 0 { rt_out_text(o, ", "); }
+        rt_print_any(o, Any{elem, *data[i * size]});
     }
-    rt_out_text("]");
+    rt_out_text(o, "]");
 }
