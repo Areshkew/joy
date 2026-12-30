@@ -16,6 +16,8 @@ Pool :: struct {
     jobs: [..]PoolJob;      // those from number first on wait for a thread
     first: s64;
     open: s64;              // the jobs that are not done
+    asleep: s64;            // the threads that wait for more
+    waking: s64;            // how many of them have a signal and not the lock yet
     ends: bool;
     threads: [..]*Thread;
 }
@@ -55,7 +57,13 @@ pool_add :: (p: *Pool, work: (*T), data: *$T) {
     }
     array_add(*p.jobs, PoolJob{(cast(*(*u8)) *w).*, cast(*u8) data});
     p.open += 1;
-    signal(*p.more);
+    // A signal costs far more than a small job, so there is none while a thread wakes:
+    // that one wakes the next, in pool_job. Inside the lock, as after it the job can be
+    // done and p be gone.
+    if p.asleep > 0 && p.waking == 0 {
+        p.waking = 1;
+        signal(*p.more);
+    }
     unlock(*p.m);
 }
 
@@ -89,7 +97,12 @@ pool_stop :: (p: *Pool) {
 pool_work :: (p: *Pool) {
     lock(*p.m);
     while true {
-        while p.first == p.jobs.count && !p.ends { wait(*p.more, *p.m); }
+        while p.first == p.jobs.count && !p.ends {
+            p.asleep += 1;
+            wait(*p.more, *p.m);
+            p.asleep -= 1;
+            if p.waking > 0 { p.waking -= 1; }      // 0: it woke with no signal
+        }
         if p.first == p.jobs.count { break; }
         pool_job(p);
         reset_temp();
@@ -105,7 +118,16 @@ pool_job :: (p: *Pool) {
         p.first = 0;
         p.jobs.count = 0;
     }
+    // Wakes threads for the jobs that still wait. Two at most: with one, the last thread
+    // begins late when the processors are busy, and with more, this job does.
+    wake := p.jobs.count - p.first;
+    if wake > p.asleep { wake = p.asleep; }
+    wake -= p.waking;
+    if wake > 2 { wake = 2; }
+    if wake > 0 { p.waking += wake; }
     unlock(*p.m);
+    // After the lock, so that they need not wait for it. p stays, as this job is open.
+    for i in 0..<wake { signal(*p.more); }
     job.work(job.data);
     lock(*p.m);
     p.open -= 1;
