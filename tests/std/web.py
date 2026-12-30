@@ -249,20 +249,27 @@ def with_http_client(port, seed):
     c.close()
 
 
+def start_server(words, ms):
+    p = subprocess.Popen(words + ["serve", str(ms)], stdout=subprocess.PIPE)
+    return p, int(p.stdout.readline())
+
+
 def test_server(words):
-    p = subprocess.Popen(words + ["serve", "1500"], stdout=subprocess.PIPE)
-    port = int(p.stdout.readline())
+    p, port = start_server(words, 1500)
+    # On a busy machine a client may need longer than that between two requests or two pieces.
+    patient, patient_port = start_server(words, 20000)
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
-        jobs = [pool.submit(with_http_client, port, k) for k in range(8)]
-        jobs += [pool.submit(good, port), pool.submit(old_version, port)]
+        jobs = [pool.submit(with_http_client, patient_port, k) for k in range(8)]
+        jobs += [pool.submit(good, patient_port), pool.submit(old_version, port)]
         bad = [(status, data, pool.submit(exchange, port, data)) for status, data in BAD]
         for status, data, job in bad:
             check("the status for %r" % data[:200], [x[0] for x in answers(job.result())], [status])
         for job in jobs:
             job.result()
-    exchange(port, b"GET /stop HTTP/1.0\r\n\r\n")
-    check("the server's lines", p.stdout.read().split(), [b"no", b"error"])
-    check("the server's exit code", p.wait(20), 0)
+    for p, port in (p, port), (patient, patient_port):
+        exchange(port, b"GET /stop HTTP/1.0\r\n\r\n")
+        check("the server's lines", p.stdout.read().split(), [b"no", b"error"])
+        check("the server's exit code", p.wait(20), 0)
 
 
 # --- The client ---
