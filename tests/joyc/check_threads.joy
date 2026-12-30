@@ -38,9 +38,20 @@ failures := 0;
 // Two builds that must be the same.
 Pair :: struct {
     name: string;
-    first: os.Command;
+    first: s64;         // the place of the first build in baselines
     second: os.Command;
 }
+
+// A build with one thread. Pairs that need the same one share it.
+Baseline :: struct {
+    words: string;      // the command without its -o
+    folder: string;
+    command: os.Command;
+    done: bool;
+    result: os.ProcessResult;
+}
+
+baselines: [..]Baseline;
 
 main :: () -> s64 {
     ROOT = kit.root();
@@ -112,7 +123,7 @@ main :: () -> s64 {
         array_add(*alone, pair(fmt.sprint("rm%", i), "", joyc, "1", race, "5", none, last));
     }
     compare(alone, 1);
-    print("check_threads: % builds compared, % differ\n", pairs.count + races.count + alone.count, failures);
+    print("check_threads: % builds compared with % of one thread, % differ\n", pairs.count + races.count + alone.count, baselines.count, failures);
     if failures > 0 { return 1; }
     return 0;
 }
@@ -339,9 +350,22 @@ command :: (directory: string, words: ..string) -> os.Command {
 pair :: (name: string, directory: string, a: string, threads_a: string, b: string, threads_b: string, options: []string, program: ..string) -> Pair {
     p: Pair;
     p.name = name;
-    p.first = build(kit.path(WORK, "a", name), directory, a, threads_a, options, program);
+    p.first = baseline(name, directory, a, threads_a, options, program);
     p.second = build(kit.path(WORK, "b", name), directory, b, threads_b, options, program);
     return p;
+}
+
+// The place in baselines of this build, which is added when no pair had it before.
+// lint: many-params: the words of a build
+baseline :: (name: string, directory: string, joyc: string, threads: string, options: []string, program: []string) -> s64 {
+    words := fmt.sprint("%\n%\n%\n%\n%", directory, joyc, threads, kit.join(options, "\n"), kit.join(program, "\n"));
+    for b, i in baselines { if str.equal(b.words, words) { return i; } }
+    b: Baseline;
+    b.words = words;
+    b.folder = kit.path(WORK, "a", name);
+    b.command = build(b.folder, directory, joyc, threads, options, program);
+    array_add(*baselines, b);
+    return baselines.count - 1;
 }
 
 build :: (out: string, directory: string, joyc: string, threads: string, options: []string, program: []string) -> os.Command {
@@ -359,16 +383,21 @@ build :: (out: string, directory: string, joyc: string, threads: string, options
 // Runs both builds of each pair, jobs at a time, and compares what they wrote.
 compare :: (pairs: []Pair, jobs: s64) {
     commands: [..]os.Command;
+    first: [..]s64;         // the baselines among the commands, which come first
     for p in pairs {
-        array_add(*commands, p.first);
-        array_add(*commands, p.second);
+        if baselines[p.first].done { continue; }
+        baselines[p.first].done = true;
+        array_add(*first, p.first);
+        array_add(*commands, baselines[p.first].command);
     }
+    for p in pairs { array_add(*commands, p.second); }
     results := os.run_processes(commands, jobs);
+    for place, i in first { baselines[place].result = results[i]; }
     for p, i in pairs {
-        a := results[2 * i];
-        b := results[2 * i + 1];
+        a := baselines[p.first].result;
+        b := results[first.count + i];
         same := !b.timed_out && a.exit_code == b.exit_code && str.equal(a.output, b.output) && str.equal(a.errors, b.errors);
-        if same { same = same_files(kit.path(WORK, "a", p.name), kit.path(WORK, "b", p.name)); }
+        if same { same = same_files(baselines[p.first].folder, kit.path(WORK, "b", p.name)); }
         if same { continue; }
         failures += 1;
         if failures <= 10 {
