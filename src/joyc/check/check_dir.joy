@@ -28,16 +28,33 @@ ck_dirs_ready: bool;                    // the top-level directives may be decid
 ck_dir_pending: [MAX_MODULES]s64;       // per module: directives not decided yet
 ck_dir_work: [MAX_MODULES]s64;          // per module: not decided yet or being decided
 ck_dir_failed: [MAX_MODULES]bool;       // per module: a directive failed
+ck_dir_first: [MAX_MODULES]u32;         // per module: its first directive, but for some that are done (CkDecl.ty has the next)
+ck_dir_last: [MAX_MODULES]u32;          // per module: the directive that ck_dir_add put in last
+ck_dir_never: Arena;                    // u32 per name: a module + 1 whose directives never declare it
 ck_cycle_dir: u32;                      // E0809: the #if whose condition needs ck_cycle_name
 ck_cycle_name: u32;
 ck_insert_count: s64;
 
 // --- Waiting for directives ---
 
+// Puts directive d of module m after the last one that was put in, or first.
+ck_dir_add :: (m: u32, d: u32) {
+    link := *ck_dir_first[cast(s64) m];
+    last := ck_dir_last[cast(s64) m];
+    if last != 0 { link = *ck_decls[last].ty; }
+    ck_decls[d].ty = link.*;
+    link.* = d;
+    ck_dir_last[cast(s64) m] = d;
+}
+
 // Name was not found in module m, which has directives not decided yet
 // or being decided.
 ck_lookup_wait :: (m: u32, name: u32) -> u32 {
     if !ck_dirs_ready { return 0; }
+    if ck_dir_never.base == null { arena_init(*ck_dir_never); }
+    arena_commit(*ck_dir_never, (cast(s64) name + 1) * 4);
+    never := *(cast(*u32) ck_dir_never.base)[name];
+    if never.* == m + 1 { return 0; }
     mi := cast(s64) m;
     if ck_dir_pending[mi] > 0 {
         ck_decide_for(m, name);
@@ -45,7 +62,19 @@ ck_lookup_wait :: (m: u32, name: u32) -> u32 {
         if d != 0 { return d; }
     }
     if ck_dir_work[mi] > ck_dir_pending[mi] { ck_find_cycle(m, name); }
+    if ck_never_declared(m, name) { never.* = m + 1; }
     return 0;
+}
+
+// Can no directive of module m that is not done declare name? It stays so: new directives
+// come only from inside these, and an #insert may declare anything.
+ck_never_declared :: (m: u32, name: u32) -> bool {
+    d := ck_dir_first[cast(s64) m];
+    while d != 0 {
+        if ck_decls[d].state < 2 && ck_may_declare(ck_decls[d].node, name, true) { return false; }
+        d = ck_decls[d].ty;
+    }
+    return true;
 }
 
 // Decides the top-level directives of module m that are not decided yet,
@@ -69,18 +98,13 @@ ck_decide_module :: (m: u32) {
 // The first directive of module m that is not decided yet, after directive node
 // after in source order when that is not 0; or 0.
 ck_next_directive :: (m: u32, after: u32) -> u32 {
-    found := after == 0;
-    for i in 0..<src_count {
-        if src_files[i].module != m { continue; }
-        x := src_files[i].decls;
-        while x != 0 {
-            k := nodes[x].kind;
-            if found && (k == .D_IF || k == .D_INSERT) && node_ref[x] != 0 && ck_decls[node_ref[x]].state == 0 { return x; }
-            if x == after { found = true; }
-            x = nodes[x].next;
-        }
-    }
-    return 0;
+    first := *ck_dir_first[cast(s64) m];
+    // One that is being decided stays: its branch goes in after it.
+    while first.* != 0 && ck_decls[first.*].state >= 2 { first.* = ck_decls[first.*].ty; }
+    d := first.*;
+    if after != 0 { d = ck_decls[node_ref[after]].ty; }
+    while d != 0 && ck_decls[d].state != 0 { d = ck_decls[d].ty; }
+    return ck_decls[d].node;
 }
 
 // Decides the directives of module m that may declare name, in source
@@ -490,6 +514,7 @@ ck_splice_decls :: (n: u32, list: u32, d: u32) {
     nodes[n].next = list;
     m := w.ck_module;
     silent := w.ck_silent;
+    ck_dir_last[cast(s64) m] = d;
     x = list;
     while x != after {
         w.ck_module = m;
