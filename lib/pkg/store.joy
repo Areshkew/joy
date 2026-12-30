@@ -5,7 +5,8 @@
 // <sha256>/ holds the files of one package version, read-only, and
 // <sha256>.ok says it is complete; <commit>.sha holds the SHA-256 of a
 // commit that is there; git/<key>/ holds a bare copy of each
-// package's Git repository. The SHA-256 of a
+// package's Git repository. A folder with a "." and a number after its name is
+// not complete yet, or a joyc that was stopped left it. The SHA-256 of a
 // package's content: the SHA-256 of the lines "<SHA-256 of the file>  <path>"
 // of its files, by path, with "/" between folders.
 
@@ -50,8 +51,21 @@ git :: (repo: string, args: ..string) -> string {
 }
 
 // Runs git; gives its output (or its errors) and whether it worked. Line
-// ends are not changed and no credential prompt can wait for a user.
+// ends are not changed and no credential prompt can wait for a user. What
+// ahead.joy has asked before is not asked again.
 git_try :: (repo: string, args: ..string) -> string, bool #must_use {
+    w := git_words(repo, args);
+    said, has := map.get(*answers, str.join(w, "\n"));
+    if has { return said, true; }
+    os.set_env("GIT_TERMINAL_PROMPT", "0");
+    r, started := os.run_process(w);
+    if !started { fail("cannot start git; is it installed?"); }
+    if r.exit_code != 0 { return str.trim(r.errors), false; }
+    return r.output, true;
+}
+
+// The command that runs git with args in repository repo (none when it is "").
+git_words :: (repo: string, args: []string) -> [..]string {
     w: [..]string;
     array_add(*w, "git");
     array_add(*w, "-c");
@@ -61,11 +75,7 @@ git_try :: (repo: string, args: ..string) -> string, bool #must_use {
         array_add(*w, repo);
     }
     for a in args { array_add(*w, a); }
-    os.set_env("GIT_TERMINAL_PROMPT", "0");
-    r, started := os.run_process(w);
-    if !started { fail("cannot start git; is it installed?"); }
-    if r.exit_code != 0 { return str.trim(r.errors), false; }
-    return r.output, true;
+    return w;
 }
 
 // Runs git with input as its standard input; gives its output, and stops
@@ -83,24 +93,62 @@ git_input :: (repo: string, input: string, args: ..string) -> string {
     return r.output;
 }
 
-fetched: [..]string;    // the URLs fetched by this run
+fetched: [..]string;    // the copies brought up to date by this run
 
 // The bare copy of the repository at url in the store, fetched once per
-// run: cloned the first time, updated after. A local folder such as "../a"
-// is another one for each project, and Git runs in the copy to update it.
+// run: cloned the first time, updated after.
 fetch :: (url: string) -> string {
-    from := url;
-    if os.is_directory(url) { from = os.join(os.current_directory(), url); }
-    repo := os.join(os.join(store_dir(), "git"), sha256(from)[0..<16]);
-    for u in fetched { if str.equal(u, url) { return repo; } }
-    if os.is_directory(repo) {
-        git(repo, "fetch", "--quiet", "--force", "--prune", "--", from, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*");
-    } else {
-        make_dirs(os.dir_name(repo));
-        git("", "clone", "--quiet", "--bare", "--", from, repo);
+    c := copy_of(url);
+    if contains(fetched, c.repo) { return c.repo; }
+    make_dirs(os.dir_name(c.repo));
+    repo, args := copy_command(c);
+    git(repo, ..args);
+    if !finish_copy(c) { fail("cannot write %", c.repo); }
+    array_add(*fetched, c.repo);
+    return c.repo;
+}
+
+// The copy of a repository in the store.
+Copy :: struct {
+    from: string;
+    repo: string;
+    new: string;        // the folder to clone it to, or "" when repo is there
+}
+
+// The copy for the repository at url. A local folder such as "../a" is
+// another one for each project, and Git runs in the copy to update it. A
+// clone gets its name when it is complete: one that was stopped in the
+// middle is no repository, and Git would look for one in the folders above.
+copy_of :: (url: string) -> Copy {
+    c: Copy;
+    c.from = url;
+    if os.is_directory(url) { c.from = os.join(os.current_directory(), url); }
+    c.repo = os.join(os.join(store_dir(), "git"), sha256(c.from)[0..<16]);
+    if !os.is_directory(c.repo) { c.new = fmt.sprint("%.%", c.repo, time.now_ns()); }
+    return c;
+}
+
+// The repository to run Git in, and its arguments, to bring c up to date.
+copy_command :: (c: Copy) -> string, [..]string {
+    line := "fetch --quiet --force --prune --";
+    if c.new.count > 0 { line = "clone --quiet --bare --"; }
+    args := words_of(line);
+    array_add(*args, c.from);
+    if c.new.count > 0 {
+        array_add(*args, c.new);
+        return "", args;
     }
-    array_add(*fetched, url);
-    return repo;
+    array_add(*args, "+refs/heads/*:refs/heads/*");
+    array_add(*args, "+refs/tags/*:refs/tags/*");
+    return c.repo, args;
+}
+
+// Gives a new clone its name; says whether the copy is there. Another joyc
+// may have made the same one in the meantime: then that one stays.
+finish_copy :: (c: Copy) -> bool {
+    if c.new.count == 0 || os.rename(c.new, c.repo) { return true; }
+    os.remove_tree(c.new);
+    return os.is_directory(c.repo);
 }
 
 // The version tags of repo, newest first.
@@ -119,9 +167,16 @@ newer :: (a: string, b: string) -> bool { return version_less(b, a); }
 
 // The commit of version tag v in repo; stops when there is no such tag.
 commit_of :: (repo: string, v: string) -> string {
-    out, ok := git_try(repo, "rev-parse", "--verify", "--quiet", fmt.sprint("refs/tags/%^{commit}", v));
+    out, ok := git_try(repo, ..commit_args(v));
     if !ok { fail("no version % in %", v, repo); }
     return str.trim(out);
+}
+
+// The arguments of Git that give the commit of version tag v.
+commit_args :: (v: string) -> [..]string {
+    args := words_of("rev-parse --verify --quiet");
+    array_add(*args, fmt.sprint("refs/tags/%^{commit}", v));
+    return args;
 }
 
 // When commit was made, in seconds since 1970.
@@ -132,12 +187,19 @@ commit_time :: (repo: string, commit: string) -> s64 {
 
 // The joy.pkg of commit; an empty one when it has none.
 manifest_at :: (repo: string, commit: string) -> Manifest {
-    text, ok := git_try(repo, "show", fmt.sprint("%:joy.pkg", commit));
+    text, ok := git_try(repo, ..manifest_args(commit));
     if !ok {
         none: Manifest;
         return none;
     }
     return parse_manifest(text, fmt.sprint("joy.pkg of %", commit[0..<12]), false);
+}
+
+// The arguments of Git that give the joy.pkg of commit.
+manifest_args :: (commit: string) -> [..]string {
+    args := words_of("show");
+    array_add(*args, fmt.sprint("%:joy.pkg", commit));
+    return args;
 }
 
 // Whether version v of the package at url is retracted, by the joy.pkg of
@@ -166,17 +228,12 @@ resolve :: (project: Manifest, lock: Lock, minimums: []Require) -> [..]Choice {
     work: [..]Require;
     for r in project.requires { array_add(*work, r); }
     for r in minimums { array_add(*work, r); }
+    ahead(project, lock, work);
     seen: [..]string;
     best: [..]Require;
     while work.count > 0 {
-        r := work[work.count - 1];
+        r := replacement(project, work[work.count - 1]);
         work.count -= 1;
-        for x in project.replaces {
-            if str.equal(x.name, r.name) {
-                r.version = x.version;
-                if x.url.count > 0 { r.url = x.url; }
-            }
-        }
         found := false;
         for *b in best {
             if !str.equal(b.name, r.name) { continue; }
@@ -211,6 +268,18 @@ resolve :: (project: Manifest, lock: Lock, minimums: []Require) -> [..]Choice {
         array_add(*chosen, c);
     }
     return chosen;
+}
+
+// Requirement r, with the version and the URL of the project's replacement if it has one.
+replacement :: (project: Manifest, r: Require) -> Require {
+    out := r;
+    for x in project.replaces {
+        if str.equal(x.name, r.name) {
+            out.version = x.version;
+            if x.url.count > 0 { out.url = x.url; }
+        }
+    }
+    return out;
 }
 
 // Says whether package a sorts before package b by name.
@@ -266,20 +335,47 @@ store_version :: (url: string, commit: string) -> string {
     dir := os.join(store_dir(), sha);
     done := fmt.sprint("%.ok", dir);
     if !os.exists(done) { store_files(dir, entries, fmt.sprint("% %\n", commit, url)); }
-    if !os.write_file(known, sha) { fail("cannot write %", known); }
+    write_mark(known, sha);
     return sha;
 }
 
-// Writes the files of a version to folder dir, then <dir>.ok with mark.
+// Writes the files of a version to folder dir, then <dir>.ok with mark. The
+// folder gets its name when it is complete, so another joyc that stores the
+// same version at this time takes nothing away from it.
 store_files :: (dir: string, entries: []Entry, mark: string) {
-    remove_old(dir);
-    for e in entries {
-        p := os.join(dir, e.path);
-        make_dirs(os.dir_name(p));
-        if !os.write_file(p, e.data) { fail("cannot write %", p); }
-        os.make_read_only(p);
+    if !holds(dir, entries) {
+        remove_old(dir);
+        new := fmt.sprint("%.%", dir, time.now_ns());
+        make_dirs(new);
+        for e in entries {
+            p := os.join(new, e.path);
+            make_dirs(os.dir_name(p));
+            if !os.write_file(p, e.data) { fail("cannot write %", p); }
+            os.make_read_only(p);
+        }
+        if !os.rename(new, dir) {
+            os.remove_tree(new);
+            if !holds(dir, entries) { fail("cannot write %", dir); }
+        }
     }
-    if !os.write_file(fmt.sprint("%.ok", dir), mark) { fail("cannot write %.ok", dir); }
+    write_mark(fmt.sprint("%.ok", dir), mark);
+}
+
+// Writes a small file of the store. Another joyc may write the same text to
+// it at this time, which stops this one on Windows, but the file is there.
+write_mark :: (path: string, text: string) {
+    if !os.write_file(path, text) && !os.exists(path) { fail("cannot write %", path); }
+}
+
+// Says whether folder dir has the files of entries and no others.
+holds :: (dir: string, entries: []Entry) -> bool {
+    paths, ok := os.list_tree(dir);
+    if !ok || paths.count != entries.count { return false; }
+    for e in entries {
+        data, read_ok := os.read_file(os.join(dir, e.path));
+        if !read_ok || !str.equal(data, e.data) { return false; }
+    }
+    return true;
 }
 
 // The files of commit, as Git stores them: listed by ls-tree and read by
