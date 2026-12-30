@@ -216,7 +216,41 @@ same :: (kind: Kind, want: string, got: string) -> bool {
     return kit.search(re, got).ok;
 }
 
-run_case :: (joyc: string, work: string, c: Case) -> bool, [..]string {
+// When a case runs: those of one step run at the same time. joyc check has a step of its
+// own, in which no file may appear. A case that writes the file of another one, or runs
+// the program of another one, is in a later step.
+LAST_STEP :: 3;
+step_of :: (c: Case) -> s64 {
+    if c.args.count > 0 && str.equal(c.args[0], "check") { return 0; }
+    if c.special > 0 || str.equal(c.name, "interpret args") || str.equal(c.name, "build target macos") { return 2; }
+    if str.equal(c.name, "run args with spaces") { return 3; }
+    return 1;
+}
+
+// Runs the cases, and gives their results in the order of the cases, and the files that
+// joyc check wrote.
+run_cases :: (joyc: string, work: string, cases: []Case) -> [..]os.ProcessResult, [..]string {
+    wrote: [..]string;
+    before := fmt.sprint("\n%\n", kit.join(kit.names(work), "\n"));
+    results: [..]os.ProcessResult;
+    none: os.ProcessResult;
+    for c in cases { array_add(*results, none); }
+    for step in 0..LAST_STEP {
+        commands: [..]os.Command;
+        places: [..]s64;
+        for c, i in cases {
+            if step_of(c) != step { continue; }
+            array_add(*commands, kit.task(command_of(joyc, work, c), work, "", 120000));
+            array_add(*places, i);
+        }
+        for r, k in kit.run_many(commands) { results[places[k]] = r; }
+        if step > 0 { continue; }
+        for name in kit.names(work) { if !str.contains(before, fmt.sprint("\n%\n", name)) { array_add(*wrote, name); } }
+    }
+    return results, wrote;
+}
+
+command_of :: (joyc: string, work: string, c: Case) -> [..]string {
     cmd: [..]string;
     if c.special == 1 {
         array_add(*cmd, os.join(work, kit.exe_name("pass_fail.test")));
@@ -227,8 +261,11 @@ run_case :: (joyc: string, work: string, c: Case) -> bool, [..]string {
         array_add(*cmd, joyc);
         for w in c.args { array_add(*cmd, w); }
     }
-    before := kit.join(kit.names(work), "\n");
-    p := kit.run(cmd, work, "", 120000);
+    return cmd;
+}
+
+// What is wrong with p, the result of case c.
+check_case :: (work: string, c: Case, p: os.ProcessResult) -> [..]string {
     got_out := decode_text(p.output);
     got_err := decode_text(p.errors);
     bad: [..]string;
@@ -241,9 +278,6 @@ run_case :: (joyc: string, work: string, c: Case) -> bool, [..]string {
     if !same(c.err_kind, c.err_text, got_err) {
         array_add(*bad, fmt.sprint("standard error:\n%", got_err));
     }
-    if c.args.count > 0 && str.equal(c.args[0], "check") && !str.equal(before, kit.join(kit.names(work), "\n")) {
-        array_add(*bad, "joyc check wrote a file");
-    }
     if str.equal(c.name, "run args") && (!os.exists(os.join(work, "args.txt")) || os.exists(os.join(work, kit.exe_name("args")))) {
         array_add(*bad, "joyc run did not write args.txt, or wrote args.exe");
     }
@@ -253,7 +287,7 @@ run_case :: (joyc: string, work: string, c: Case) -> bool, [..]string {
             array_add(*bad, "an error without file, line, column and code");
         }
     }
-    return bad.count == 0, bad;
+    return bad;
 }
 
 // A program for x86-64-v3 (39.12) runs, and its start code ends one with a changed list
@@ -385,9 +419,14 @@ main :: () -> s64 {
     for i in 0..<100000 { str.append(*deep, "("); }
     kit.write(os.join(work, "deep.h"), str.to_string(*deep));
     cases := make_cases();
+    results, wrote := run_cases(joyc, work, cases);
     failed := 0;
-    for c in cases {
-        _, bad := run_case(joyc, work, c);
+    if wrote.count > 0 {
+        failed += 1;
+        print("FAIL joyc check wrote files: %\n", kit.join(wrote, ", "));
+    }
+    for c, i in cases {
+        bad := check_case(work, c, results[i]);
         if bad.count == 0 {
             print("ok   %\n", c.name);
         } else {

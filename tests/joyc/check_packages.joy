@@ -1,7 +1,7 @@
 // check_packages: the packages, PKG-1 to PKG-6, with local Git
 // repositories and no network. Each case makes its packages and projects
 // under tests/work/check_packages/, with Git commit dates set from now
-// (GIT_COMMITTER_DATE) so the minimum age can be tested, and a store of
+// so the minimum age can be tested, and a store of
 // its own (JOY_STORE).
 //
 //   PKG-1  two projects that use the same version: one copy in the store
@@ -47,55 +47,59 @@ JOYC: string;
 NOW: s64;           // seconds since 1970
 FAILED: s64;
 CHECKS: s64;
+CONFIG: string;     // the gitconfig of this part
 
 main :: () -> s64 {
     ROOT = kit.root();
     o := kit.options();
     JOYC = kit.absolute(kit.option(*o, "--joyc", kit.path(ROOT, "build", "joyc", kit.exe_name("joyc"))));
+    kit.take_part(*o);
     kit.rest(*o);
     WORK = kit.path(ROOT, "tests", "work", "check_packages");
-    kit.remove_tree(WORK);
-    kit.make_dirs(WORK);
+    if kit.part_count == 0 {
+        kit.remove_tree(WORK);
+        kit.make_dirs(WORK);
+        sums := kit.run_parts(JOYC, PARTS);
+        print("check_packages: % checks, % failed\n", sums[1], sums[0]);
+        return cast(s64) (sums[0] > 0);
+    }
     NOW = time.now_ns() / 1000000000;
-    os.set_env("GIT_CONFIG_GLOBAL", kit.path(WORK, "gitconfig"));
-    kit.write(kit.path(WORK, "gitconfig"), "[user]\n\tname = joyc test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[core]\n\tautocrlf = false\n");
-    pkg1();
-    contents();
-    pkg2();
-    pkg3();
-    pkg4();
-    pkg5();
-    pkg6();
-    selection();
-    replacement();
-    moved_tag();
-    near_folders();
-    grants();
-    c_calls();
-    own_file();
-    versions();
-    vendor();
-    bad_name();
-    two_places();
-    dropped();
-    hostile_lock();
-    pinned_retracted();
-    library_name();
-    audit();
-    audit_updates();
-    signatures();
-    limits();
-    vendor_no_folder();
-    vendor_unreadable();
-    old_files();
-    vendor_failed();
-    wrong_versions();
-    several();
-    interrupted();
-    at_the_same_time();
-    print("check_packages: % checks, % failed\n", CHECKS, FAILED);
-    if FAILED > 0 { return 1; }
-    return 0;
+    CONFIG = kit.path(WORK, fmt.sprint("gitconfig%", kit.part_index));
+    os.set_env("GIT_CONFIG_GLOBAL", CONFIG);
+    kit.write(CONFIG, "[user]\n\tname = joyc test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[core]\n\tautocrlf = false\n");
+    run_part(kit.part_index);
+    return kit.end_part(FAILED, CHECKS);
+}
+
+PARTS :: 25;
+
+// The cases of a part. Those that use the same package, project or store are in one part.
+run_part :: (part: s64) {
+    if part == 0 { signatures(); }
+    if part == 1 { audit(); audit_updates(); }
+    if part == 2 { several(); interrupted(); }
+    if part == 3 { limit_files(); }
+    if part == 4 { limit_bytes(); }
+    if part == 5 { limit_path(); wrong_versions(); }
+    if part == 6 { versions(); }
+    if part == 7 { own_file(); }
+    if part == 8 { pkg6(); vendor(); }
+    if part == 9 { near_folders(); pinned_retracted(); }
+    if part == 10 { vendor_unreadable(); }
+    if part == 11 { selection(); replacement(); }
+    if part == 12 { dropped(); hostile_lock(); }
+    if part == 13 { c_calls(); }
+    if part == 14 { pkg1(); contents(); }
+    if part == 15 { pkg2(); }
+    if part == 16 { pkg3(); }
+    if part == 17 { pkg4(); }
+    if part == 18 { pkg5(); }
+    if part == 19 { moved_tag(); two_places(); }
+    if part == 20 { grants(); bad_name(); }
+    if part == 21 { library_name(); vendor_no_folder(); }
+    if part == 22 { old_files(); }
+    if part == 23 { vendor_failed(); }
+    if part == 24 { at_the_same_time(); }
 }
 
 // --- Helpers ---
@@ -132,16 +136,35 @@ new_repo :: (name: string) -> string {
     return dir;
 }
 
-// Writes the files (path, text, path, text ...) into dir, commits them
-// as made days days ago, and tags the commit with version.
+// Commits the files (path, text, path, text ...) and those of the last commit in
+// repository dir, as made days days ago, and tags the commit with version. One
+// git fast-import does it all, and the files are not in the folder dir.
 release :: (dir: string, days: s64, version: string, files: ..string) {
-    for i in 0..<files.count / 2 { kit.write(kit.path(dir, files[2 * i]), files[2 * i + 1]); }
-    date := fmt.sprint("@% +0000", NOW - days * 86400);
-    os.set_env("GIT_COMMITTER_DATE", date);
-    os.set_env("GIT_AUTHOR_DATE", date);
-    git(dir, "add", "-A");
-    git(dir, "commit", "-q", "-m", version);
-    git(dir, "tag", version);
+    b: str.Builder;
+    begin_commit(*b, dir, days, version);
+    for i in 0..<files.count / 2 {
+        fmt.bprint(*b, "M 100644 inline %\ndata %\n", files[2 * i], files[2 * i + 1].count);
+        str.append(*b, files[2 * i + 1]);
+        str.append(*b, "\n");
+    }
+    import_commit(dir, version, str.to_string(*b));
+}
+
+// The start of a commit for git fast-import, after the last one of dir.
+begin_commit :: (b: *str.Builder, dir: string, days: s64, version: string) {
+    fmt.bprint(b, "commit refs/heads/main\ncommitter joyc test <test@example.com> % +0000\ndata %\n", NOW - days * 86400, version.count);
+    fmt.bprint(b, "%\n", version);
+    if os.exists(kit.path(dir, ".git", "refs", "heads", "main")) { str.append(b, "from refs/heads/main^0\n"); }
+}
+
+// Gives commit to git fast-import, and the new commit the tag version.
+import_commit :: (dir: string, version: string, commit: string) {
+    text := kit.join(kit.words(commit, "reset refs/tags/", version, "\nfrom refs/heads/main\n\n"), "");
+    r := kit.run(kit.words("git", "fast-import", "--quiet"), dir, text);
+    if r.exit_code != 0 {
+        print("check_packages: git fast-import failed in %: %\n", dir, r.errors);
+        os.exit(2);
+    }
 }
 
 // A project at WORK/<name> with joy.pkg text pkg and a main.joy that
@@ -273,8 +296,8 @@ pkg3 :: () {
     release(sneaky, 30, "v1.0.0", "joy.pkg", manifest("p3-sneaky", "v1.0.0"), "sneaky.joy", writes, "build.joy", build,
             "run.cmd", fmt.sprint("echo ran > \"%\"\n", marker), ".gitattributes", "* filter=sneaky\nsneaky.joy export-subst\n");
     // A filter the user's Git knows: Git would run it to check a file out.
-    kit.write(kit.path(WORK, "gitconfig"), fmt.sprint("%[filter \"sneaky\"]\n\tsmudge = echo ran > '%'\n",
-              kit.read(kit.path(WORK, "gitconfig")), kit.replace(marker, "\\", "/")));
+    kit.write(CONFIG, fmt.sprint("%[filter \"sneaky\"]\n\tsmudge = echo ran > '%'\n",
+              kit.read(CONFIG), kit.replace(marker, "\\", "/")));
     store := kit.path(WORK, "store3");
     app := new_project("p3-app", require("p3-sneaky", "v1.0.0"), "p3-sneaky");
     r := joy(app, store, "get");
@@ -381,9 +404,7 @@ moved_tag :: () {
     store := kit.path(WORK, "store-m");
     app := new_project("m-app", require("m-moved", "v1.0.0"), "m-moved");
     joy(app, store, "get");
-    kit.write(kit.path(moved, "moved.joy"), source(666));
-    git(moved, "commit", "-q", "-a", "-m", "changed");
-    git(moved, "tag", "-f", "v1.0.0");
+    release(moved, 0, "v1.0.0", "moved.joy", source(666));
     g := joy(app, store, "get");
     check("a moved tag stops joyc get", g.exit_code == 1 && str.contains(text_of(g), "the package changed under the same version") &&
           str.equal(run_main(app, store), "1"), text_of(g));
@@ -757,33 +778,38 @@ repeat :: (s: string, n: s64) -> string {
     return str.to_string(*b);
 }
 
-// Commits n files of the content text at the paths <prefix><i>.joy, without writing them
-// to the folder, where a long path is a problem for Git.
+// Commits n files of the content text at the paths <prefix><i>.joy.
 release_paths :: (dir: string, version: string, text: string, prefix: string, n: s64) {
-    blob := str.trim(kit.run(kit.words("git", "hash-object", "-w", "--stdin"), dir, text).output);
     b: str.Builder;
+    fmt.bprint(*b, "blob\nmark :1\ndata %\n", text.count);
+    str.append(*b, text);
+    str.append(*b, "\n");
+    begin_commit(*b, dir, 0, version);
     for i in 0..<n {
-        fmt.bprint(*b, "100644 %\t%", blob, prefix);
+        fmt.bprint(*b, "M 100644 :1 %", prefix);
         fmt.bprint(*b, "%.joy\n", i);
     }
-    kit.run(kit.words("git", "update-index", "--index-info"), dir, str.to_string(*b));
-    git(dir, "commit", "-q", "-m", version);
-    git(dir, "tag", version);
+    import_commit(dir, version, str.to_string(*b));
 }
 
-limits :: () {
+limit_files :: () {
+    dir := new_repo("n-many");
+    release_paths(dir, "v1.0.0", "", "f", 20001);
+    too_big("too many files", "n-many", kit.path(WORK, "store-n1"), "more than 20000 files");
+}
+
+limit_bytes :: () {
+    dir := new_repo("n-bytes");
+    release_paths(dir, "v1.0.0", repeat("0123456789abcdef", 65536), "f", 257);
+    too_big("too many bytes", "n-bytes", kit.path(WORK, "store-n2"), "more than 256 MB of files");
+}
+
+limit_path :: () {
     store := kit.path(WORK, "store-n");
     long := repeat("a-long-name/", 16);        // 192 bytes
     dir := new_repo("n-long");
     release_paths(dir, "v1.0.0", "", kit.join(kit.words(long, "seven-more"), ""), 1);
     too_big("a path that is too long", "n-long", store, "a path of more than 200 bytes");
-    dir = new_repo("n-many");
-    release_paths(dir, "v1.0.0", "", "f", 20001);
-    too_big("too many files", "n-many", store, "more than 20000 files");
-    dir = new_repo("n-bytes");
-    release_paths(dir, "v1.0.0", repeat("0123456789abcdef", 65536), "f", 257);
-    too_big("too many bytes", "n-bytes", store, "more than 256 MB of files");
-
     dir = new_repo("n-deep");
     release(dir, 30, "v0.1.0", "joy.pkg", manifest("n-deep", "v0.1.0"), "deep.joy", fmt.sprint("#load \"%d0.joy\";\n", long));
     release_paths(dir, "v1.0.0", source(8), kit.join(kit.words(long, "d"), ""), 1);
@@ -937,11 +963,24 @@ wrong_versions :: () {
     check("a wrong version in the joy.pkg of a package", g.exit_code == 0 && str.equal(run_main(app, store), "1"), text_of(g));
 }
 
-// The joy.pkg lines for many-0 to many-<count - 1>.
-require_many :: (count: s64) -> string {
+// The joy.pkg lines for <name>-0 to <name>-9.
+require_many :: (name: string) -> string {
     b: str.Builder;
-    for i in 0..<count { str.append(*b, require(fmt.sprint("many-%", i), "v1.0.0")); }
+    for i in 0..<10 { str.append(*b, require(fmt.sprint("%-%", name, i), "v1.0.0")); }
     return str.to_string(*b);
+}
+
+// Ten packages <name>-0 to <name>-9 in two versions, where the first requires the
+// newer version of the last.
+new_many :: (name: string) {
+    for i in 0..<10 {
+        one := fmt.sprint("%-%", name, i);
+        repo := new_repo(one);
+        more := "";
+        if i == 0 { more = require(fmt.sprint("%-9", name), "v1.1.0"); }
+        release(repo, 30, "v1.0.0", "joy.pkg", manifest(one, "v1.0.0", more), "n.joy", source(i));
+        release(repo, 20, "v1.1.0", "joy.pkg", manifest(one, "v1.1.0", more), "n.joy", source(i + 100));
+    }
 }
 
 // Ten packages, where many-0 requires many-9 in a newer version, and two names for
@@ -949,15 +988,8 @@ require_many :: (count: s64) -> string {
 // of joy.pkg. A wrong hash in joy.lock still stops joyc get, at that package.
 several :: () {
     store := kit.path(WORK, "store-many");
-    for i in 0..<10 {
-        name := fmt.sprint("many-%", i);
-        repo := new_repo(name);
-        more := "";
-        if i == 0 { more = require("many-9", "v1.1.0"); }
-        release(repo, 30, "v1.0.0", "joy.pkg", manifest(name, "v1.0.0", more), "n.joy", source(i));
-        release(repo, 20, "v1.1.0", "joy.pkg", manifest(name, "v1.1.0", more), "n.joy", source(i + 100));
-    }
-    many := require_many(10);
+    new_many("many");
+    many := require_many("many");
     app := new_project("many-app", kit.join(kit.words(require("many-gone1", "v1.0.0"), many, require("many-gone2", "v1.0.0")), ""), "many-0");
     g := joy(app, store, "get");
     check("two missing repositories: the message for the last one alone", g.exit_code == 1 && str.contains(text_of(g), "many-gone2") &&
@@ -1006,11 +1038,12 @@ interrupted :: () {
 
 // Two joyc get that fill one store at the same time.
 at_the_same_time :: () {
-    os.set_env("JOY_STORE", kit.path(WORK, "store-many3"));
+    new_many("both");
+    os.set_env("JOY_STORE", kit.path(WORK, "store-both"));
     list: [2]os.Command;
     for i in 0..<2 {
         list[i].words = kit.words(JOYC, "get");
-        list[i].directory = new_project(fmt.sprint("many-two%", i), require_many(10), "many-0");
+        list[i].directory = new_project(fmt.sprint("both-app%", i), require_many("both"), "both-0");
     }
     r := os.run_processes(list, 2);
     check("two joyc get with one store at the same time", r[0].exit_code == 0 && r[1].exit_code == 0 &&
