@@ -15,7 +15,8 @@
 //
 // Usage: joyc run tests/ports/run_ports.joy [--joyc build/joyc/joyc.exe] [--target linux-x64] [--optimize] [--all] [--show] [name ...]
 // A name picks the ports whose folder path contains it. --show prints each
-// program's output, and --optimize makes optimizing builds. Work files go to
+// program's output, and --optimize makes optimizing builds, which run in the
+// memory of joyc on Windows (kit.in_memory). Work files go to
 // tests/work/ports/, or tests/work/ports-linux/ or -macos/, with -optimize at
 // the end for --optimize.
 
@@ -28,6 +29,7 @@ sort :: #import "std/sort";
 sort_base: string = "";
 optimize: bool;         // --optimize
 with_joyc: bool;        // does this runner do "joyc test" and "joyc run"?
+memory: bool;           // does the built program run in the memory of joyc (kit.in_memory)?
 
 concat :: (a: string, b: string) -> string {
     sb: str.Builder;
@@ -142,7 +144,8 @@ add_commands :: (p: *Port, joyc: string, work: string, system: kit.System, comma
     build := kit.words(joyc, "build", "--target", kit.target_name(system), "-o", p.exe);
     if optimize { array_add(*build, "--optimize"); }
     array_add(*build, program);
-    array_add(commands, command(build, work));
+    if memory { array_add(commands, command(kit.run_built(joyc, program, kit.words("--optimize")), p.folder)); }
+    else { array_add(commands, command(build, work)); }
     if with_joyc { array_add(commands, command(kit.words(joyc, "run", program), p.folder)); }
     if with_joyc && p.tests > 0 { array_add(commands, command(kit.words(joyc, "test", program), work)); }
 }
@@ -157,6 +160,11 @@ check_commands :: (p: *Port, results: []os.ProcessResult) -> string {
         }
     }
     build := results[p.first];
+    if memory {
+        p.out = build.output;
+        problem := check_run(p, build);
+        if problem.count > 0 || !with_joyc { return problem; }
+    }
     if build.exit_code != 0 { return fmt.sprint("joyc build: exit %: %", build.exit_code, decode_head(concat(build.output, build.errors), 400)); }
     if !with_joyc { return ""; }
     ran := results[p.first + 1];
@@ -172,12 +180,18 @@ check_output :: (p: *Port, what: string, output: string) -> string {
     return "";
 }
 
-// What is wrong with the run of the .exe, or "".
+// The name of the run of the built program.
+how_run :: (p: *Port) -> string {
+    if memory { return "joyc run --optimize"; }
+    return concat(p.name, ".exe");
+}
+
+// What is wrong with the run of the built program, or "".
 check_run :: (p: *Port, built: os.ProcessResult) -> string {
-    if built.exit_code != 0 { return fmt.sprint("%.exe: exit %: %", p.name, built.exit_code, decode_head(built.errors, 400)); }
+    if built.exit_code != 0 { return fmt.sprint("%: exit %: %", how_run(p), built.exit_code, decode_head(built.errors, 400)); }
     leak := kit.leak_report(built.errors);
-    if leak.count > 0 { return fmt.sprint("%.exe: leaks: %", p.name, decode_head(leak, 400)); }
-    return check_output(p, "the .exe", built.output);
+    if leak.count > 0 { return fmt.sprint("%: leaks: %", how_run(p), decode_head(leak, 400)); }
+    return check_output(p, how_run(p), built.output);
 }
 
 matches_names :: (rel: string, names: []string) -> bool {
@@ -194,6 +208,7 @@ main :: () -> s64 {
     show := kit.flag(*o, "--show");
     system := kit.target_option(*o);
     optimize = kit.flag(*o, "--optimize");
+    memory = optimize && kit.in_memory(system);
     with_joyc = kit.flag(*o, "--all") || (system == kit.host() && !optimize);
     names := kit.rest(*o);
     ports := kit.path(kit.root(), "tests", "ports");
@@ -224,13 +239,13 @@ main :: () -> s64 {
     programs: [..]os.Command;
     for *p in list {
         p.problem = check_commands(p, results);
-        if p.problem.count == 0 && !kit.only_built(system) { array_add(*programs, command(kit.program(p.exe, system), p.folder)); }
+        if p.problem.count == 0 && !memory && !kit.only_built(system) { array_add(*programs, command(kit.program(p.exe, system), p.folder)); }
     }
     outputs := kit.run_many(programs);
     failed := 0;
     next := 0;
     for *p in list {
-        if p.problem.count == 0 && !kit.only_built(system) {
+        if p.problem.count == 0 && !memory && !kit.only_built(system) {
             p.problem = check_run(p, outputs[next]);
             p.out = outputs[next].output;
             next += 1;
