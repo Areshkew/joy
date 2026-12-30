@@ -255,13 +255,22 @@ sha1_begin :: (h: *Sha1) {
 // Adds data to hash h.
 sha1_add :: (h: *Sha1, data: []u8) {
     h.length += cast(u64) data.count;
-    for b in data {
+    at := 0;
+    if h.used > 0 {
+        while h.used < 64 && at < data.count {
+            h.block[h.used] = data[at];
+            h.used += 1;
+            at += 1;
+        }
+        if h.used < 64 { return; }
+        sha1_blocks(h, *h.block[0], 1);
+        h.used = 0;
+    }
+    n := (data.count - at) / 64;
+    if n > 0 { sha1_blocks(h, *data[at], n); }
+    for b in data[at + 64 * n..<data.count] {
         h.block[h.used] = b;
         h.used += 1;
-        if h.used == 64 {
-            sha1_block(h);
-            h.used = 0;
-        }
     }
 }
 
@@ -275,7 +284,7 @@ sha1_end :: (h: *Sha1) -> Sha1Digest {
             h.block[h.used] = 0;
             h.used += 1;
         }
-        sha1_block(h);
+        sha1_blocks(h, *h.block[0], 1);
         h.used = 0;
     }
     while h.used < 56 {
@@ -283,7 +292,7 @@ sha1_end :: (h: *Sha1) -> Sha1Digest {
         h.used += 1;
     }
     for i in 0..<8 { h.block[56 + i] = cast(u8) (bits >> cast(u64) (56 - 8 * i)); }
-    sha1_block(h);
+    sha1_blocks(h, *h.block[0], 1);
     d: Sha1Digest;
     for i in 0..<5 {
         for k in 0..<4 { d.bytes[4 * i + k] = cast(u8) (h.state[i] >> cast(u32) (24 - 8 * k)); }
@@ -520,21 +529,30 @@ rotl :: (x: u32, n: u32) -> u32 {
     return (x << n) | (x >> (32 - n));
 }
 
-// Runs the compression function of FIPS 180-4, section 6.1.2, on the full
-// block of h.
-sha1_block :: (h: *Sha1) #wrap {
+// Changes the state of h by n blocks of 64 bytes at data.
+sha1_blocks :: (h: *Sha1, data: *u8, n: s64) {
+    if (cpu.has(.SHA) && cpu.has(.SSSE3)) || cpu.has(.ARM_SHA1) {
+        sha1_fast(*h.state[0], data, n);
+        return;
+    }
+    for k in 0..<n { sha1_block(*h.state[0], *data[64 * k]); }
+}
+
+// Runs the compression function of FIPS 180-4, section 6.1.2, on the block of 64 bytes
+// at data.
+sha1_block :: (state: *u32, data: *u8) #wrap {
     w: [80]u32;
     for i in 0..<16 {
         j := 4 * i;
-        w[i] = (cast(u32) h.block[j] << 24) | (cast(u32) h.block[j + 1] << 16)
-            | (cast(u32) h.block[j + 2] << 8) | cast(u32) h.block[j + 3];
+        w[i] = (cast(u32) data[j] << 24) | (cast(u32) data[j + 1] << 16)
+            | (cast(u32) data[j + 2] << 8) | cast(u32) data[j + 3];
     }
     for i in 16..<80 { w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1); }
-    a := h.state[0];
-    b := h.state[1];
-    c := h.state[2];
-    d := h.state[3];
-    e := h.state[4];
+    a := state[0];
+    b := state[1];
+    c := state[2];
+    d := state[3];
+    e := state[4];
     for i in 0..<80 {
         f: u32 = 0;
         k: u32 = 0;
@@ -558,11 +576,11 @@ sha1_block :: (h: *Sha1) #wrap {
         b = a;
         a = t;
     }
-    h.state[0] += a;
-    h.state[1] += b;
-    h.state[2] += c;
-    h.state[3] += d;
-    h.state[4] += e;
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
 }
 
 hex_digits: string = "0123456789abcdef";
@@ -735,6 +753,224 @@ rounds:
 }
 {
     for j in 0..<n { sha256_block(state, *data[64 * j]); }
+}
+
+// Changes the state of a SHA-1 hash by n blocks of 64 bytes at data. The processor must
+// have SHA and SSSE3, or ARM_SHA1.
+sha1_fast :: (state: *u32, data: *u8, n: s64)
+#asm x64 {
+    x: U32x4;           // a, b, c, d with a at the top
+    e: U32x4;           // e at the top, and the next 4 numbers of the message added
+    x_before: U32x4;
+    e_before: U32x4;
+    m0: U32x4;          // the next 16 numbers of the message, the first at the top
+    m1: U32x4;
+    m2: U32x4;
+    m3: U32x4;
+    t: U32x4;
+    order: U32x4;       // turns all 16 bytes around
+    i: u64;
+    mov i, 0x08090A0B0C0D0E0F;
+    movq order, i;
+    mov i, 0x0001020304050607;
+    movq t, i;
+    punpcklqdq order, t;
+    movdqu x, [state];
+    pshufd x, x, 0x1B;
+    movd e, u32 [state + 16];
+    pslldq e, 12;
+block:
+    movdqu m0, [data];
+    movdqu m1, [data + 16];
+    movdqu m2, [data + 32];
+    movdqu m3, [data + 48];
+    pshufb m0, order;
+    pshufb m1, order;
+    pshufb m2, order;
+    pshufb m3, order;
+    movdqa x_before, x;
+    movdqa e_before, e;
+    paddd e, m0;
+    mov i, 5;
+rounds0:
+    // Four rounds, and four new numbers of the message in the place of m0. The number of
+    // sha1rnds4 says which function and constant, so each 20 rounds have their own loop.
+    movdqa t, x;
+    sha1rnds4 x, e, 0;
+    sha1msg1 m0, m1;
+    pxor m0, m2;
+    sha1msg2 m0, m3;
+    movdqa e, m0;
+    movdqa m0, m1;
+    movdqa m1, m2;
+    movdqa m2, m3;
+    movdqa m3, e;
+    sha1nexte t, m0;
+    movdqa e, t;
+    dec i;
+    jne rounds0;
+    mov i, 5;
+rounds1:
+    movdqa t, x;
+    sha1rnds4 x, e, 1;
+    sha1msg1 m0, m1;
+    pxor m0, m2;
+    sha1msg2 m0, m3;
+    movdqa e, m0;
+    movdqa m0, m1;
+    movdqa m1, m2;
+    movdqa m2, m3;
+    movdqa m3, e;
+    sha1nexte t, m0;
+    movdqa e, t;
+    dec i;
+    jne rounds1;
+    mov i, 5;
+rounds2:
+    movdqa t, x;
+    sha1rnds4 x, e, 2;
+    sha1msg1 m0, m1;
+    pxor m0, m2;
+    sha1msg2 m0, m3;
+    movdqa e, m0;
+    movdqa m0, m1;
+    movdqa m1, m2;
+    movdqa m2, m3;
+    movdqa m3, e;
+    sha1nexte t, m0;
+    movdqa e, t;
+    dec i;
+    jne rounds2;
+    mov i, 5;
+rounds3:
+    movdqa t, x;
+    sha1rnds4 x, e, 3;
+    sha1msg1 m0, m1;
+    pxor m0, m2;
+    sha1msg2 m0, m3;
+    movdqa e, m0;
+    movdqa m0, m1;
+    movdqa m1, m2;
+    movdqa m2, m3;
+    movdqa m3, e;
+    sha1nexte t, m0;
+    movdqa e, t;
+    dec i;
+    jne rounds3;
+    psubd e, m0;        // no message after the last round
+    paddd x, x_before;
+    paddd e, e_before;
+    add data, 64;
+    dec n;
+    jne block;
+    pshufd x, x, 0x1B;
+    movdqu [state], x;
+    psrldq e, 12;
+    movd u32 [state + 16], e;
+}
+#asm arm64 {
+    x: U32x4;           // a, b, c, d
+    e: U32x4;           // e in the first element
+    x_before: U32x4;
+    e_before: U32x4;
+    m0: U32x4;
+    m1: U32x4;
+    m2: U32x4;
+    m3: U32x4;
+    t: U32x4;
+    old: U32x4;
+    k: U32x4;           // the constant of the round
+    w: u32;
+    i: u64;
+    ld1 {x}, [state];
+    ldr w, [state + 16];
+    fmov f32 e, w;
+block:
+    ld1 {U8x16 m0, U8x16 m1, U8x16 m2, U8x16 m3}, [data], 64;
+    rev32 U8x16 m0, U8x16 m0;
+    rev32 U8x16 m1, U8x16 m1;
+    rev32 U8x16 m2, U8x16 m2;
+    rev32 U8x16 m3, U8x16 m3;
+    mov U8x16 x_before, U8x16 x;
+    mov U8x16 e_before, U8x16 e;
+    mov w, 0x5A827999;
+    dup k, w;
+    mov i, 5;
+rounds0:
+    add t, k, m0;
+    mov U8x16 old, U8x16 x;
+    sha1c x, f32 e, t;
+    sha1h f32 e, f32 old;
+    sha1su0 m0, m1, m2;
+    sha1su1 m0, m3;
+    mov U8x16 t, U8x16 m0;
+    mov U8x16 m0, U8x16 m1;
+    mov U8x16 m1, U8x16 m2;
+    mov U8x16 m2, U8x16 m3;
+    mov U8x16 m3, U8x16 t;
+    subs i, i, 1;
+    b.ne rounds0;
+    mov w, 0x6ED9EBA1;
+    dup k, w;
+    mov i, 5;
+rounds1:
+    add t, k, m0;
+    mov U8x16 old, U8x16 x;
+    sha1p x, f32 e, t;
+    sha1h f32 e, f32 old;
+    sha1su0 m0, m1, m2;
+    sha1su1 m0, m3;
+    mov U8x16 t, U8x16 m0;
+    mov U8x16 m0, U8x16 m1;
+    mov U8x16 m1, U8x16 m2;
+    mov U8x16 m2, U8x16 m3;
+    mov U8x16 m3, U8x16 t;
+    subs i, i, 1;
+    b.ne rounds1;
+    mov w, 0x8F1BBCDC;
+    dup k, w;
+    mov i, 5;
+rounds2:
+    add t, k, m0;
+    mov U8x16 old, U8x16 x;
+    sha1m x, f32 e, t;
+    sha1h f32 e, f32 old;
+    sha1su0 m0, m1, m2;
+    sha1su1 m0, m3;
+    mov U8x16 t, U8x16 m0;
+    mov U8x16 m0, U8x16 m1;
+    mov U8x16 m1, U8x16 m2;
+    mov U8x16 m2, U8x16 m3;
+    mov U8x16 m3, U8x16 t;
+    subs i, i, 1;
+    b.ne rounds2;
+    mov w, 0xCA62C1D6;
+    dup k, w;
+    mov i, 5;
+rounds3:
+    add t, k, m0;
+    mov U8x16 old, U8x16 x;
+    sha1p x, f32 e, t;
+    sha1h f32 e, f32 old;
+    sha1su0 m0, m1, m2;
+    sha1su1 m0, m3;
+    mov U8x16 t, U8x16 m0;
+    mov U8x16 m0, U8x16 m1;
+    mov U8x16 m1, U8x16 m2;
+    mov U8x16 m2, U8x16 m3;
+    mov U8x16 m3, U8x16 t;
+    subs i, i, 1;
+    b.ne rounds3;
+    add x, x, x_before;
+    add e, e, e_before;
+    subs n, n, 1;
+    b.ne block;
+    st1 {x}, [state];
+    fmov w, f32 e;
+    str w, [state + 16];
+}
+{
+    for j in 0..<n { sha1_block(state, *data[64 * j]); }
 }
 
 // The CRC-32 state c after n bytes at data; n is a multiple of 16 and at least 64. The

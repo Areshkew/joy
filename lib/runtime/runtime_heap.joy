@@ -8,16 +8,23 @@
 // much again for an odd k. A free block waits in the list of its class,
 // with the next one in place of its size; when the list is empty, the
 // block comes from the end of the newest 1 MB chunk. A larger block is
-// pages of its own (class -1), which its FREE gives back to the system.
+// pages of its own, and its class is their bytes, below 0. Its FREE gives
+// them back to the system, but each thread keeps the last one of up to 1 MB:
+// new pages cost much more than to clear old ones, most of all when many
+// threads ask for them. A block that the program hardly wrote is not kept
+// (rt_heap_is_written): to clear it would cost more, as most of its pages
+// have no memory yet.
 //
 // Those lists have a lock. So each thread keeps free blocks of up to 1 KB for
 // itself (context.heap_cache), and takes and gives many at once. A procedure that
-// C code calls does not know its thread: it has no such blocks, and uses the lock.
+// C code calls does not know its thread: it keeps no blocks, and uses the lock.
 
 #if TARGET_OS != .WINDOWS {
     RT_HEAP_LARGE :: 0x20000;       // 128 KB, class 24
     RT_HEAP_CHUNK :: 0x100000;      // 1 MB
     RT_HEAP_KEPT :: 1008;           // the largest size in class 10, the last one that a thread keeps
+    // The most bytes of the large block that a thread keeps. WASI has one thread, and clears its pages itself.
+    #if TARGET_OS == .WASI { RT_HEAP_LARGE_KEPT :: 0; } else { RT_HEAP_LARGE_KEPT :: 0x100000; }
     rt_heap_lists: [25]*RtHeapBlock;
     rt_heap_next: *u8;              // the free end of the newest chunk
     rt_heap_left: s64;              // its bytes
@@ -89,10 +96,16 @@
     rt_heap_get_shared :: (size: s64) -> *u8 {
         if size < 0 || size > 0x7FFFFFFFFFFF { return null; }
         if size + 16 > RT_HEAP_LARGE {
-            large := cast(*RtHeapBlock) rt_pages_get(size + 16);
-            if large == null { return null; }
+            bytes := size + 16;
+            large := rt_heap_kept(bytes);
+            if large != null {
+                rt_zero(*(cast(*u8) large)[16], size);
+            } else {
+                large = cast(*RtHeapBlock) rt_pages_get(bytes);
+                if large == null { return null; }
+                large.class = -bytes;
+            }
             large.size = size;
-            large.class = -1;
             return *(cast(*u8) large)[16];
         }
         k := 0;
@@ -107,6 +120,18 @@
         if old { rt_zero(*(cast(*u8) b)[16], size); }
         b.size = size;
         return *(cast(*u8) b)[16];
+    }
+
+    // The large block that this thread keeps, if it has the bytes and at most two times as many.
+    // If not, null, and the block goes back to the system: the thread soon frees one that fits better.
+    rt_heap_kept :: (bytes: s64) -> *RtHeapBlock {
+        c := context.heap_cache;
+        if c == null || c.large == null { return null; }
+        b := c.large;
+        c.large = null;
+        if -b.class >= bytes && -b.class <= bytes * 2 { return b; }
+        rt_pages_free(cast(*u8) b, -b.class);
+        return null;
     }
 
     // With the lock: a block of class k that was never used, or null.
@@ -129,7 +154,7 @@
     rt_heap_put :: (b: *RtHeapBlock) #inline {
         k := b.class;
         if k < 0 {
-            rt_pages_free(cast(*u8) b, b.size + 16);
+            rt_heap_put_large(b);
             return;
         }
         c := context.heap_cache;
@@ -143,6 +168,28 @@
         b.size = cast(s64) l.first;
         l.first = b;
         l.count += 1;
+    }
+
+    // Takes large block b back: this thread keeps it in place of the one it had.
+    rt_heap_put_large :: (b: *RtHeapBlock) {
+        c := context.heap_cache;
+        if c != null && -b.class <= RT_HEAP_LARGE_KEPT && rt_heap_is_written(b) {
+            old := c.large;
+            c.large = b;
+            if old == null { return; }
+            b = old;
+        }
+        rt_pages_free(cast(*u8) b, -b.class);
+    }
+
+    // Did the program write large block b? A guess, from 512 bytes in its middle: if they are all
+    // zero, the answer is no.
+    rt_heap_is_written :: (b: *RtHeapBlock) -> bool {
+        p := cast(*u64) *(cast(*u8) b)[b.size / 32 * 16];
+        for i in 0..<64 {
+            if p[i] != 0 { return true; }
+        }
+        return false;
     }
 
     // Makes the full list l of a thread empty.
@@ -192,8 +239,9 @@
         return l.first;
     }
 
-    // At the end of a thread: others can have the free blocks c that it kept.
+    // At the end of a thread: others can have the free blocks c that it kept, and the system the large one.
     runtime_heap_end :: (c: *RuntimeHeapCache) {
+        if c.large != null { rt_pages_free(cast(*u8) c.large, -c.large.class); }
         for k in 0..<11 {
             l := *(cast(*RtHeapList) c)[k];
             if l.first != null { rt_heap_give(k, l.first, l.last); }
