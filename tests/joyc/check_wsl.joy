@@ -1,0 +1,163 @@
+// check_wsl: the agent that runs the programs of a runner in WSL (tests/kit/wsl_windows.joy,
+// wsl_agent.c). Each command of same_commands must give what it gives with a wsl.exe of its
+// own; then come programs that crash, hang, write and use much, leave processes behind or
+// end the agent, two runners at a time, and a WSL that is not there. Only for Windows.
+//
+// Usage: joyc run tests/joyc/check_wsl.joy [-- --joyc build/joyc/joyc.exe]
+
+kit :: #import "../kit";
+os :: #import "std/os";
+str :: #import "std/str";
+fmt :: #import "std/fmt";
+
+failed: s64;
+
+// Says what is wrong, unless good.
+expect :: (good: bool, what: string, r: os.ProcessResult) {
+    if good { return; }
+    failed += 1;
+    print("FAIL %: exit %, timed out %, % bytes of output: %, errors: %\n", what, r.exit_code, r.timed_out, r.output.count, head(r.output), head(r.errors));
+}
+
+// The start of text.
+head :: (text: string) -> string {
+    if text.count > 300 { return text[0..<300]; }
+    return text;
+}
+
+// The command that runs a script of bash in WSL.
+bash :: (script: string, timeout_ms: s64 = 60000) -> os.Command {
+    return os.Command{words = kit.wsl(kit.words("bash", "-c", script)), timeout_ms = timeout_ms};
+}
+
+// Commands that give the same with the agent and without.
+same_commands :: (work: string) -> [..]os.Command {
+    list: [..]os.Command;
+    scripts := kit.words("exit 0", "exit 7", "exit 255", "kill -SEGV $$", "kill -ABRT $$", "kill -KILL $$", "kill -PIPE $$", "echo out; echo err >&2; exit 3",
+        "printf 'a\\0b\\r\\n\\377\\200'", "cat; echo end", "pwd", "env | sort | grep -v WSL_INTEROP", "trap", "umask; ulimit -n; ulimit -s", "exec >&-; sleep 0.2; echo late >&2; exit 4",
+        "exec >&- 2>&-; sleep 0.2; exit 5", "(sleep 30; echo late) & echo main", "sleep 30 >/dev/null 2>&1 & echo main", "seq 100000", "seq 100000 >&2; seq 50000");
+    for script in scripts { array_add(*list, bash(script)); }
+    c := bash("cat");
+    c.input = "some\r\ninput\n";
+    array_add(*list, c);
+    c = bash("pwd; cat | md5sum");
+    c.directory = work;
+    c.input = big_text();
+    array_add(*list, c);
+    c = bash("exit 6");
+    c.input = big_text();       // which it does not read
+    array_add(*list, c);
+    array_add(*list, os.Command{words = kit.wsl(kit.words("prlimit", "--core=1", "bash", "-c", "ulimit -c -H; ulimit -c -S; exit 9"))});
+    array_add(*list, os.Command{words = kit.wsl(kit.words("env", "TZ=Asia/Tokyo", "A=b c=d", "bash", "-c", "echo $TZ $A"))});
+    array_add(*list, os.Command{words = kit.wsl(kit.words("env", "-u", "HOME", "bash", "-c", "echo $HOME."))});
+    array_add(*list, os.Command{words = kit.wsl(kit.words("env", "ONLY=1", "printenv", "ONLY"))});
+    array_add(*list, os.Command{words = kit.wsl(kit.words("printf", "%s|", "", "a b", "\"q\"", "back\\slash", "é", "*"))});
+    return list;
+}
+
+// 3 MB of text.
+big_text :: () -> string {
+    b: str.Builder;
+    while b.bytes.count < 3000000 { str.append(*b, "0123456789 abcdefghijklmnopqrstuvwxyz\n"); }
+    return str.to_string(*b);
+}
+
+// Runs same_commands both ways, in a list with a command for Windows between them.
+check_same :: (work: string) {
+    commands := same_commands(work);
+    mixed: [..]os.Command;
+    for c in commands {
+        array_add(*mixed, c);
+        array_add(*mixed, os.Command{words = kit.words("cmd.exe", "/c", fmt.sprint("echo %", mixed.count))});
+    }
+    want := os.run_processes(commands);
+    got := kit.run_many(mixed);
+    for w, i in want {
+        g := got[i * 2];
+        good := g.exit_code == w.exit_code && str.equal(g.output, w.output) && str.equal(g.errors, w.errors) && g.started && g.wall_ns > 0;
+        expect(good, commands[i].words[commands[i].words.count - 1], g);
+        if !good { print("  with a wsl.exe of its own: exit %, output: %, errors: %\n", w.exit_code, head(w.output), head(w.errors)); }
+        expect(str.equal(got[i * 2 + 1].output, fmt.sprint("%\r\n", i * 2 + 1)), "a command for Windows between them", got[i * 2 + 1]);
+    }
+    print("% commands give the same as with a wsl.exe each\n", want.count);
+}
+
+// Programs that behave badly, next to good ones, which must not change.
+check_bad :: () {
+    commands: [..]os.Command;
+    array_add(*commands, bash("echo start; sleep 77 & sleep 77", 1000));
+    array_add(*commands, bash("trap '' TERM; setsid sleep 78 & while :; do :; done", 1000));
+    array_add(*commands, bash("exec >&- 2>&-; sleep 77", 1000));
+    array_add(*commands, bash("head -c 200000000 /dev/zero"));
+    array_add(*commands, bash("yes", 1000));
+    array_add(*commands, os.Command{words = kit.wsl(kit.words("python3", "-c", "print(sum(bytearray(b'x') * 1000000000) // 120)")), timeout_ms = 60000});
+    array_add(*commands, os.Command{words = kit.wsl(kit.words("/no/such/program"))});
+    bad := commands.count;
+    for i in 0..<100 { array_add(*commands, bash(fmt.sprint("echo %; exit %", i, i))); }
+    r := kit.run_many(commands);
+    expect(r[0].timed_out && r[0].exit_code == 1 && str.equal(r[0].output, "start\n") && r[0].wall_ns < 20000000000, "a program that hangs", r[0]);
+    expect(r[1].timed_out, "a program that ignores a signal and starts another session", r[1]);
+    expect(r[2].timed_out, "a program that closes its output and hangs", r[2]);
+    zeros := 0;
+    for c in r[3].output { if c == 0 { zeros += 1; } }
+    expect(zeros == 200000000 && r[3].exit_code == 0, "200 MB of output", r[3]);
+    expect(r[4].timed_out && str.starts_with(r[4].output, "y\ny\n"), "output without end", r[4]);
+    expect(str.equal(r[5].output, "1000000000\n") && r[5].peak_memory > 900000000, "1 GB of memory", r[5]);
+    expect(r[6].exit_code == 127 && str.contains(r[6].errors, "cannot start /no/such/program"), "a program that is not there", r[6]);
+    for i in 0..<100 { expect(r[bad + i].exit_code == i && str.equal(r[bad + i].output, fmt.sprint("%\n", i)), fmt.sprint("good program %", i), r[bad + i]); }
+    left := kit.run(kit.wsl(kit.words("pgrep", "-fx", "sleep 77")));
+    expect(left.exit_code == 1, "processes left by programs that hang", left);
+    print("% bad programs next to 100 good ones\n", bad);
+}
+
+// A program that ends the agent, among others: only it fails.
+check_killer :: () {
+    commands: [..]os.Command;
+    for i in 0..<40 {
+        script := fmt.sprint("sleep 0.0%; echo %", i % 10, i);
+        if i == 11 || i == 30 { script = "kill -KILL $PPID; sleep 5"; }
+        array_add(*commands, bash(script));
+    }
+    for r, i in kit.run_many(commands) {
+        if i == 11 || i == 30 {
+            expect(r.exit_code == -1 && str.contains(r.errors, "ended the agent in WSL"), "a program that ends the agent", r);
+        } else {
+            expect(r.exit_code == 0 && str.equal(r.output, fmt.sprint("%\n", i)), fmt.sprint("program % next to those that end the agent", i), r);
+        }
+    }
+    print("2 programs that end the agent among 38 good ones\n");
+}
+
+// Without the distribution there is no agent, and a message that says so. Without an
+// agent the programs still run.
+check_none :: () {
+    if kit.agent.process != null { kit.end_agent(); }
+    expect(!kit.start_agent("No-Such-Linux") && kit.agent_failed, "an agent in no distribution", kit.run(kit.wsl(kit.words("true"))));
+    r := kit.run(kit.wsl(kit.words("echo", "without")));
+    expect(r.exit_code == 0 && str.equal(r.output, "without\n"), "a program without an agent", r);
+    kit.agent_failed = false;
+}
+
+main :: () -> s64 {
+    o := kit.options();
+    joyc := kit.absolute(kit.option(*o, "--joyc", kit.path(kit.root(), "build", "joyc", kit.exe_name("joyc"))));
+    one := kit.flag(*o, "--one");       // one of the two runners below
+    kit.rest(*o);
+    work := kit.path(kit.root(), "tests", "work", "check_wsl", "a folder");
+    kit.make_dirs(work);
+    check_killer();
+    check_same(work);
+    if !one {
+        check_bad();
+        check_none();
+        runner: os.Command;
+        runner.words = kit.words(joyc, "run", kit.path(kit.root(), "tests", "joyc", "check_wsl.joy"), "--", "--one");
+        two: [..]os.Command;
+        array_add(*two, runner);
+        array_add(*two, runner);
+        for r in os.run_processes(two, 2) { expect(r.exit_code == 0, "one of two runners at a time", r); }
+    }
+    print("check_wsl: % failed\n", failed);
+    if failed > 0 { return 1; }
+    return 0;
+}

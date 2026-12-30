@@ -18,6 +18,7 @@ if old; then
 fi
 # neoverse-v1 without SVE is the model nearest to an M1 (Armv8.4); "max" would accept instructions that no Mac has.
 qemu="/usr/bin/qemu-aarch64 -cpu neoverse-v1,sve=off,pauth-impdef=on"
+if [ "$1" = --where ]; then printf '%s\n' "$qemu" "$bin"; exit; fi     # for tests/kit/wsl_agent.c, which does the rest itself
 ulimit -c 0
 export MACLOADER_QEMU="$qemu" MACLOADER_BIN="$bin"
 exec $qemu ${MACLOADER_GDB:+-g "$MACLOADER_GDB"} "$bin" "$@"
