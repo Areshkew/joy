@@ -638,7 +638,7 @@ Constants: `RUNE_ERROR`, `RUNE_MAX`.
 
 Work that runs at the same time as the rest of the program. WASI has no threads.
 
-Parameter: `THREAD_STACK` (8 MB), the bytes of the stack of each thread, in whole pages. `joyc run` has its own size.
+Parameter: `THREAD_STACK` (8 MB), the bytes of the stack of each thread, in whole pages. The interpreter of `joyc run` has its own size.
 
 | Procedure or type | What it does | Example |
 | --- | --- | --- |

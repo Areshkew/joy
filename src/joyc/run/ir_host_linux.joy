@@ -161,9 +161,12 @@ ir_host_symbol :: (name: *u8, fname: *u8) -> *u8 {
     return ir_dlsym(h, fname);
 }
 
-// Makes the C code of static libraries, size bytes at code, ready to run
-// (link_run.joy).
-ir_host_seal :: (code: *u8, size: s64) {
+// The size bytes at p, which start a page, are constants.
+ir_host_read_only :: (p: *u8, size: s64) { sys_mprotect(p, size, 1); }
+
+// Makes the code of link_run.joy, size bytes at code, ready to run. Its unwind data, for
+// Windows, is not used.
+ir_host_seal :: (code: *u8, size: s64, unwind: *Arena) {
     ir_flush(code, size);
     sys_mprotect(code, obj_align_up(size, SYS_PAGE), 5);
 }
@@ -180,8 +183,12 @@ ir_back_address :: () -> u64 {
 
 // Gets ready to run the program: what the kernel would put on its stack
 // (runtime_start), with its first file and the words of joyc's after number
-// stop as arguments, and its faults.
+// stop as arguments, and its faults. Machine code catches those itself.
 ir_host_start :: (stop: s64) {
+    if run_native {
+        ir_host_shift(stop);
+        return;
+    }
     count := 1;
     if stop < arg_count { count += arg_count - stop - 1; }
     list := environment();
@@ -195,6 +202,19 @@ ir_host_start :: (stop: s64) {
     for i in 0..<variables { words[count + 1 + i] = list[i]; }
     ir_poke(ir_gaddr[ck_rt_decl("runtime_start_stack", .GLOBAL)], cast(u64) cast(s64) block, .PTR);
     ir_host_faults();
+}
+
+// For machine code (native.joy) that is what the kernel gave joyc, with fewer arguments:
+// a stack trace through C code needs its place on the stack (rt_unwind_c of the runtime).
+ir_host_shift :: (stop: s64) {
+    block := runtime_start();
+    words := cast(**u8) *block[1];
+    first := stop;
+    if stop == arg_count { first -= 1; }
+    file := main_files[0];
+    words[first] = file;
+    native_stack = *block[first];
+    native_stack[0] = cast(u64) (arg_count - first);
 }
 
 // From now on a fault goes to ir_crash_signal.
@@ -235,6 +255,8 @@ ir_joy_call :: (address: u64, block: *IrCallBlock) #foreign linux "joy_call";
 #if TARGET_ARCH == .ARM64 {
     HOST_ARCH :: 1;                 // TARGET_ARM64
     SYS_PAGE :: 65536;              // the largest that a system has
+    // Can joyc run make machine code here (native.joy)? It has none for arm64.
+    ir_host_runs_code :: () -> bool { return false; }
     SYS_O_DIRECTORY :: 0x4000;
     SYS_STAT_MODE :: 2;             // which 8 bytes of a stat have st_mode
     IR_CRASH_DIVIDE :: 5;
@@ -269,7 +291,7 @@ ir_joy_call :: (address: u64, block: *IrCallBlock) #foreign linux "joy_call";
     // with the entry code.
     ir_host_back_seal :: (code: *u8, size: s64, first: bool) {
         if first { RtlMoveMemory(code, a64_back_entry, A64_BACK_ENTRY_SIZE); }
-        ir_host_seal(code, size);
+        ir_host_seal(code, size, null);
     }
 } else {
     HOST_ARCH :: 0;                 // TARGET_X64
@@ -284,6 +306,17 @@ ir_joy_call :: (address: u64, block: *IrCallBlock) #foreign linux "joy_call";
     // x64 sees new code without help.
     ir_flush :: (code: *u8, size: s64) { }
 
+    // Can joyc run make machine code here (native.joy)? Some systems let no program run
+    // memory that it wrote (PR_SET_MDWE, SELinux).
+    ir_host_runs_code :: () -> bool {
+        page := VirtualAlloc(null, SYS_PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if page == null { return false; }
+        page[0] = 0xC3;
+        ok := sys_mprotect(page, SYS_PAGE, 5) >= 0;
+        memory_release(page, SYS_PAGE);
+        return ok;
+    }
+
     // The machine code of ir_back.joy: keeps the argument registers and the address of
     // the stack arguments in an IrBackBlock at rsp, calls the address at IR_BACK_HANDLER
     // with r11d and the block, and takes rax, rdx, xmm0 and xmm1 from it.
@@ -294,7 +327,7 @@ ir_joy_call :: (address: u64, block: *IrCallBlock) #foreign linux "joy_call";
     // with the entry code.
     ir_host_back_seal :: (code: *u8, size: s64, first: bool) {
         if first { RtlMoveMemory(code, ir_back_entry, IR_BACK_ENTRY_SIZE); }
-        ir_host_seal(code, size);
+        ir_host_seal(code, size, null);
     }
 
     // The results are rax and rdx in ints[0] and ints[1], and xmm0 and xmm1 in
