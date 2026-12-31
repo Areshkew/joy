@@ -710,7 +710,7 @@ The system does the work: SChannel on Windows, OpenSSL 3 on Linux, and on macOS 
 
 - On Linux, a program with a client of `tls`, `http` or `websocket`, or with a server that has TLS, uses the C library. It looks for `libssl.so.3` at the first use, and gives the error `NOT_SUPPORTED` when it is not there.
 - On WASI every call gives this error, and on macOS a client with `joyc run`: build the program there.
-- On Windows the system keeps the key of a server in a file of the user until `free_identity`. When a program ends without it, the next `load_identity` of the same user deletes the file. The certificates between the own one and the root go to the store "Intermediate Certification Authorities" of the user, and stay there.
+- On Windows the system keeps the key of a server in a file of the user until `free_identity`. When a program ends without it, the next `load_identity` of the same user deletes the file.
 - A client does not find out that a certificate was revoked before its end.
 
 | Procedure or type | What it does | Example |

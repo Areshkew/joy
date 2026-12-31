@@ -405,8 +405,10 @@ def main():
             problems.append("%s: %s, line %d" % (type(e).__name__, e, e.__traceback__.tb_next.tb_lineno))
     p.kill()
     errors = p.communicate()[1].decode()
-    if sys.platform == "win32":     # where std/tls keeps it, for SChannel
-        subprocess.run(["certutil", "-user", "-delstore", "CA", hashlib.sha1(middle.der).hexdigest()], capture_output=True)
+    if sys.platform == "win32":
+        # The chain must not come from the store of Windows: SChannel sees late what is new in it.
+        words = ["certutil", "-user", "-store", "CA", hashlib.sha1(middle.der).hexdigest()]
+        check("the store has the certificate", subprocess.run(words, capture_output=True).returncode == 0, False)
     if errors:
         problems.append(errors[-1500:])
     for problem in problems[:20]:
