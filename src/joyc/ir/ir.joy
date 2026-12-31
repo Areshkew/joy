@@ -579,25 +579,59 @@ ir_def_grow :: () {
     }
 }
 
-// The value of variable var at the end of block blk. It looks in
-// the definitions first, else uses ir_read_rec.
-ir_read :: (var: u32, blk: u32) -> u32 {
+// The place of variable var in block blk in the definitions table: its key is 0
+// when var is not defined there.
+ir_def_place :: (var: u32, blk: u32) -> s64 {
     w := cast(*Work) context.user_data;
     key := (cast(u64) blk << 32 | cast(u64) var) + 1;
     i := ir_def_slot(key);
-    while w.ir_def_keys[i] != 0 {
-        if w.ir_def_keys[i] == key { return ir_find(w.ir_def_vals[i]); }
-        i = (i + 1) & w.ir_def_mask;
-    }
-    return ir_read_rec(var, blk);
+    while w.ir_def_keys[i] != 0 && w.ir_def_keys[i] != key { i = (i + 1) & w.ir_def_mask; }
+    return i;
 }
 
-// Finds the value of var in blk when it is not defined there. An
-// unsealed block gets an incomplete phi; no predecessor gives zero;
-// one predecessor reads there; more get a phi with operands. The
-// result is written as the definition in blk.
-ir_read_rec :: (var: u32, blk: u32) -> u32 {
+// The value of variable var at the end of block blk. It looks in
+// the definitions first, else uses ir_read_walk.
+ir_read :: (var: u32, blk: u32) -> u32 {
     w := cast(*Work) context.user_data;
+    i := ir_def_place(var, blk);
+    if w.ir_def_keys[i] != 0 { return ir_find(w.ir_def_vals[i]); }
+    return ir_read_walk(var, blk, w.ir_nstk);
+}
+
+// A value that waits for that of its variable at the end of another block, on
+// ir_stk. ir_read does not call itself: a value can come through more blocks than
+// the stack of joyc has room for.
+IrWait :: struct {
+    blk: u32;       // the block that gets the value as its definition, or 0
+    phi: u32;       // the phi there that gets it as an operand, or 0
+    edge: u32;      // the edge of that operand
+    op_at: u32;     // and its place in ir_phiops
+}
+
+IR_WAIT :: 4;       // the u32 of an IrWait
+
+// The value of var at the end of blk, and then of all that waits on ir_stk from
+// base up: gives that of the first.
+ir_read_walk :: (var: u32, blk: u32, base: s64) -> u32 {
+    w := cast(*Work) context.user_data;
+    from := blk;
+    v: u32 = 0;
+    while true {
+        while from != 0 { v, from = ir_read_in(var, from); }
+        if w.ir_nstk == base { return v; }
+        v, from = ir_read_done(var, v);
+    }
+    return v;
+}
+
+// Finds the value of var in blk. An unsealed block gets an incomplete
+// phi; no predecessor gives zero; with one predecessor the value is that
+// at its end; more get a phi with operands. Gives the value, which is then
+// the definition in blk, or the block at whose end var must be read first.
+ir_read_in :: (var: u32, blk: u32) -> u32, u32 {
+    w := cast(*Work) context.user_data;
+    i := ir_def_place(var, blk);
+    if w.ir_def_keys[i] != 0 { return ir_find(w.ir_def_vals[i]), 0; }
     b := *w.ir_blocks[blk];
     v: u32 = 0;
     if !b.sealed {
@@ -612,35 +646,62 @@ ir_read_rec :: (var: u32, blk: u32) -> u32 {
     } else if b.npreds == 0 {
         v = ir_zero_of(w.ir_var_ty[var]);     // every variable starts as zero
     } else if b.npreds == 1 {
-        v = ir_read(var, w.ir_edges[b.pred].from);
+        ir_wait(blk, 0, b.pred, 0);
+        return 0, w.ir_edges[b.pred].from;
     } else {
         v = ir_new_phi(blk, var);
         ir_write(var, blk, v);
-        v = ir_phi_operands(var, v);
+        return 0, ir_phi_operands(blk, v);
     }
     ir_write(var, blk, v);
-    return v;
+    return v, 0;
 }
 
-// Fills the operands of phi from the predecessors of its block, then
-// removes it if it is trivial. Returns the value that stands for it.
-ir_phi_operands :: (var: u32, phi: u32) -> u32 {
+// Puts an IrWait on ir_stk.
+ir_wait :: (blk: u32, phi: u32, edge: u32, op_at: u32) {
     w := cast(*Work) context.user_data;
-    blk := ir_blk(phi);
-    n := cast(s64) w.ir_blocks[blk].npreds;
+    ir_room(*w.ir_stk_arena, w.ir_nstk + IR_WAIT, 4);
+    x := cast(*IrWait) *w.ir_stk[w.ir_nstk];
+    x.blk = blk;
+    x.phi = phi;
+    x.edge = edge;
+    x.op_at = op_at;
+    w.ir_nstk += IR_WAIT;
+}
+
+// The last IrWait of ir_stk gets value v of var. Gives the value of its block, or
+// the block at whose end var must be read for the next operand of its phi. A phi
+// with all operands is removed if it is trivial.
+ir_read_done :: (var: u32, v: u32) -> u32, u32 {
+    w := cast(*Work) context.user_data;
+    x := cast(*IrWait) *w.ir_stk[w.ir_nstk - IR_WAIT];
+    r := v;
+    if x.phi != 0 {
+        w.ir_phiops[x.op_at] = v;
+        x.op_at += 1;
+        x.edge = w.ir_edges[x.edge].next;
+        if x.edge != 0 { return 0, w.ir_edges[x.edge].from; }
+        r = ir_try_trivial(x.phi);
+    }
+    w.ir_nstk -= IR_WAIT;
+    if x.blk != 0 { ir_write(var, x.blk, r); }
+    return r, 0;
+}
+
+// Makes room for the operands of phi, one for each predecessor of its block, of
+// which there is one at least. The phi waits for them, and block blk, or 0, for
+// its value. Gives the block at whose end the first is read.
+ir_phi_operands :: (blk: u32, phi: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    b := *w.ir_blocks[ir_blk(phi)];
+    n := cast(s64) b.npreds;
     start := w.ir_nphiops;
     ir_room(*w.ir_phiop_arena, start + n, 4);
     w.ir_nphiops = start + n;
     w.ir_ins[phi].a = cast(u32) start;
     w.ir_ins[phi].b = cast(u32) n;
-    e := w.ir_blocks[blk].pred;
-    i := start;
-    while e != 0 {
-        w.ir_phiops[i] = ir_read(var, w.ir_edges[e].from);
-        i += 1;
-        e = w.ir_edges[e].next;
-    }
-    return ir_try_trivial(phi);
+    ir_wait(blk, phi, b.pred, cast(u32) start);
+    return w.ir_edges[b.pred].from;
 }
 
 // If all operands of phi are one value (or phi itself), makes that
@@ -670,7 +731,13 @@ ir_seal :: (blk: u32) {
     if w.ir_blocks[blk].sealed { return; }
     i := w.ir_blocks[blk].inc;
     while i != 0 {
-        ir_phi_operands(w.ir_incs[i].var, w.ir_incs[i].phi);
+        phi := w.ir_incs[i].phi;
+        if w.ir_blocks[blk].pred == 0 {
+            ir_try_trivial(phi);
+        } else {
+            base := w.ir_nstk;
+            ir_read_walk(w.ir_incs[i].var, ir_phi_operands(0, phi), base);
+        }
         i = w.ir_incs[i].next;
     }
     w.ir_blocks[blk].inc = 0;
