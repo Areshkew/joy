@@ -787,7 +787,7 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 
 **37.2** `std/thread` starts a thread with a procedure and the pointer that it gets. The thread runs with the default context (20.5), not that of its creator, and has a stack of 8 MB, or of the size that the program gives the parameter `THREAD_STACK` (4.8). Its `context.temp_allocator` has memory of its own, which is freed when the thread ends. Its `context.thread_index` is a number above 0 that no other thread of the program gets, and `main` has 0. The program ends when `main` returns, also when threads still run. Tests: `tests/std/run_std.joy`
 
-**37.3** A failed check or a fault in a thread stops the whole program, with the message and the trace of 31.2, 34.2 or 36.2. The trace is that of the thread. A full stack of a thread is `stack overflow`, as in `main`. Tests: `tests/std/run_std.joy`
+**37.3** A failed check or a fault in a thread stops the whole program, with the message and the trace of 31.2, 34.2 or 36.2. The trace is that of the thread. When several threads fail at the same time, only the first one writes its message and trace, and the program ends with its exit code. The others wait for that end and write nothing, as do a thread that calls `os.exit` and a `main` that returns while a failure is written. A full stack of a thread is `stack overflow`, as in `main`. Tests: `tests/std/run_std.joy`
 
 **37.4** A program for Linux that uses a C library, and every `.so` and `.o`, makes its threads with `pthread_create`, with the stack size that the C library chooses. Any other program for Linux makes them itself. Tests: `tests/std/run_std.joy`
 

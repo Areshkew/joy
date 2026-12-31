@@ -5,6 +5,9 @@
 
 rt_linux :: #library "linux";
 rt_exit :: (code: u32) #foreign rt_linux "exit_group";
+rt_thread_id :: () -> u64 #foreign rt_linux "gettid";
+rt_getpid :: () -> s64 #foreign rt_linux "getpid";
+rt_kill :: (pid: s64, signal: s64) -> s64 #foreign rt_linux "kill";
 rt_write :: (fd: s32, p: *u8, n: s64) -> s64 #foreign rt_linux "write";
 rt_mmap :: (p: *u8, size: s64, protect: s64, flags: s64, fd: s64, offset: s64) -> s64 #foreign rt_linux "mmap";
 rt_munmap :: (p: *u8, size: s64) -> s64 #foreign rt_linux "munmap";
@@ -111,9 +114,7 @@ RtSigstack :: struct {
     size: s64;
 }
 
-// SA_SIGINFO, SA_ONSTACK, SA_RESTORER and SA_RESETHAND: the signal has its
-// default action again when the handler starts.
-RT_SA_FLAGS :: 0x8C000004;
+RT_SA_FLAGS :: 0x0C000004;      // SA_SIGINFO, SA_ONSTACK and SA_RESTORER
 RT_CRASH_STACK :: 32768;
 rt_crash_stack: [32768]u8;      // the handler's stack, as the program's may be full
 
@@ -181,9 +182,11 @@ runtime_crash_setup :: (stack: *u64) #c_abi {
 runtime_library_setup :: (count: s64, arguments: *u64) #c_abi { runtime_start_stack = *arguments[-1]; }
 
 // "<what> (signal <number>)" and the stack trace from the instruction that
-// faulted. When it returns, that instruction runs again and the signal
-// ends the program, as it does with no handler.
+// faulted. Then the signal gets its default action again, not before, as it would end
+// the program when another thread has a fault too. It is sent once more for one that
+// came from another process: no instruction makes that again.
 runtime_crash :: (signal: s32, info: *u8, registers: *u8) #c_abi {
+    rt_end_begin(cast(u32) (128 + signal));
     what := "access violation";
     if signal == 4 { what = "illegal instruction"; }
     if signal == 8 { what = "integer division by zero"; }
@@ -209,12 +212,16 @@ runtime_crash :: (signal: s32, info: *u8, registers: *u8) #c_abi {
     runtime_write_text(" (signal ");
     runtime_write_number(cast(u64) signal, 10);
     runtime_write_text(")\n");
-    if runtime_trace == null { return; }
-    #if TARGET_ARCH == .ARM64 {
-        // A call through a null procedure value, or the stack probe, which has
-        // no frame of its own: the caller is in x30.
-        if pc == 0 || rt_in_probe(pc) { rt_trace_walk(x[30], x[29], false); } else { rt_trace_walk(pc, x[29], true); }
-    } else {
-        rt_trace_walk(pc, sp, true);
+    if runtime_trace != null {
+        #if TARGET_ARCH == .ARM64 {
+            // A call through a null procedure value, or the stack probe, which has
+            // no frame of its own: the caller is in x30.
+            if pc == 0 || rt_in_probe(pc) { rt_trace_walk(x[30], x[29], false); } else { rt_trace_walk(pc, x[29], true); }
+        } else {
+            rt_trace_walk(pc, sp, true);
+        }
     }
+    default: RtSigaction;
+    rt_sigaction(cast(s64) signal, *default, null, 8);
+    rt_kill(rt_getpid(), cast(s64) signal);
 }
