@@ -250,7 +250,7 @@ Parameter: `BUFFER_SIZE` (65,536), the bytes that a writer keeps and that a read
 | `print` | Adds formatted text to a writer. | `io.print(*w, "%", 1)` |
 | `flush` | Writes a writer's bytes out. | `io.flush(*w)` |
 | `free_writer` | Flushes a writer and frees its memory. | `io.free_writer(*w)` |
-| `Reader` | A buffered reader on a handle. | `rd: io.Reader;` |
+| `Reader` | A buffered reader on a handle. A read that fails, as on a broken disk, looks like the end of the file; `rd.failed` then says so. | `rd: io.Reader;` |
 | `reader` | Makes a reader for a handle. | `io.reader(h_in)` |
 | `read_line` | Reads the next line and whether there was one. | `io.read_line(*r)` |
 | `read` | Reads bytes into a buffer: how many, or 0 at the end. | `io.read(*r, buffer)` |
