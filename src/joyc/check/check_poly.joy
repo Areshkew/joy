@@ -28,7 +28,9 @@
 // instances' bodies are checked after the bodies of the declarations
 // (ck_check_instances), and a #run checks one when it first calls it. An
 // instance whose body makes another instance, and so on, may go
-// CK_MAX_BAKE levels deep.
+// CK_MAX_BAKE levels deep. When each instance makes several, there are too
+// many before that level: with more than CK_MANY_WAIT waiting, the newest is
+// taken first (ck_newest_first), which gets to that level at once.
 //
 // A polymorphic struct,
 // "Buffer :: struct (N: s64, T: Type) where N > 0 { ... }", is
@@ -45,6 +47,7 @@
 
 CK_MAX_BINDS :: 64;     // compile-time names of one polymorph
 CK_MAX_BAKE :: 100;     // nested instances
+CK_MANY_WAIT :: 4096;   // more instances than this wait: the newest first
 
 F_CK_CTARG :: 0x0100;   // an argument for a compile-time parameter: no code
 
@@ -76,6 +79,7 @@ ck_inst_arena: Arena;
 ck_insts: *CkInst;
 ck_inst_count: s64;
 ck_inst_checked: s64;   // instances before this have had their bodies checked
+ck_inst_too_deep: bool; // E0908 was found
 ck_bind_arena: Arena;
 ck_bind_decls: *u32;
 ck_bind_total: s64;
@@ -88,6 +92,7 @@ ck_poly_init :: () {
     ck_insts = cast(*CkInst) ck_inst_arena.base;
     ck_inst_count = 1;
     ck_inst_checked = 1;
+    ck_inst_too_deep = false;
     ty_room(*ck_inst_arena, 1, size_of(CkInst));
     arena_init(*ck_bind_arena);
     ck_bind_decls = cast(*u32) ck_bind_arena.base;
@@ -740,6 +745,7 @@ ck_instance :: (p: u32, t: s64, base: s64, count: s64) -> s64 {
     depth: u32 = 1;
     if w.ck_inst_cur != 0 { depth = ck_insts[w.ck_inst_cur].depth + 1; }
     if depth > CK_MAX_BAKE {
+        ck_inst_too_deep = true;
         ck_begin(t, 908);
         err_text("too many nested instances: making an instance of '");
         ck_name(ck_decls[p].name);
@@ -1024,11 +1030,41 @@ ck_fold_dollar :: (n: u32) -> bool {
 ck_check_instances :: () {
     lib_check();
     while ck_inst_checked < ck_inst_count {
-        d := ck_insts[ck_inst_checked].decl;
+        i := ck_inst_checked;
         ck_inst_checked += 1;
-        ck_check_body(ck_decls[d].node);
+        made := ck_inst_count;
+        ck_check_body(ck_decls[ck_insts[i].decl].node);
         lib_check();
+        if ck_insts[i].depth > 1 && ck_inst_count - i > CK_MANY_WAIT && !ck_newest_first(made, true) {
+            ck_inst_checked = ck_inst_count;
+        }
     }
+}
+
+// Checks the bodies of the instances from number first on and lays out the
+// structs, the newest first, each with all that it makes. Without bodies,
+// for a #run (ti_ct_lay_out), it only lays out structs. False if instances
+// are nested too deeply: then the others are left alone, as there may be
+// no end of them.
+ck_newest_first :: (first: s64, bodies: bool) -> bool {
+    i := ck_inst_count - 1;
+    while i >= first && !ck_inst_too_deep {
+        made := ck_inst_count;
+        d := ck_insts[i].decl;
+        if ck_inst_waits(i) {
+            if bodies {
+                ck_lay_out_instance(d);
+            } else if ti_may_lay_out(d) {
+                ck_complete(ck_decls[d].ty, ck_tok(ck_decls[d].node));
+            }
+        } else if bodies {
+            ck_check_body(ck_decls[d].node);
+            lib_check();
+        }
+        ck_newest_first(made, bodies);
+        i -= 1;
+    }
+    return !ck_inst_too_deep;
 }
 
 // Lays out every instance of a polymorphic struct that is not laid out
@@ -1036,28 +1072,44 @@ ck_check_instances :: () {
 // first needed: the program's type info table and compile-time code see
 // the same entry (META-3, ti_ct_lay_out). An instance whose where
 // condition is false or failed is left alone; its use was an error.
-// True if it laid out any.
+// True if it laid out any. After an endless tree of instances (E0908)
+// it does no more.
 ck_lay_out_instances :: () -> bool {
-    w := cast(*Work) context.user_data;
+    if ck_inst_too_deep && ck_inst_count > CK_MANY_WAIT { return false; }
     did := false;
+    old := ck_inst_count;
     i := 1;
     while i < ck_inst_count {
-        rec := *ck_insts[i];
-        d := rec.decl;
-        if ck_decls[d].kind == .TYPE && ck_decls[d].state == 0 && !rec.where_false && !rec.where_failed && !rec.in_where {
-            w.ck_module = ck_decls[d].module;
-            w.ck_inst_cur = 0;
-            w.ck_local_count = 0;
-            w.ck_local_base = 0;
-            w.ck_proc = 0;
-            w.ck_cur = d;
-            w.ck_silent = false;
-            ck_complete(ck_decls[d].ty, ck_tok(ck_decls[d].node));
+        if i > old { old = i; }
+        if ck_inst_waits(i) {
+            made := ck_inst_count;
+            ck_lay_out_instance(ck_insts[i].decl);
             did = true;
+            if ck_inst_count - old > CK_MANY_WAIT && !ck_newest_first(made, true) { return false; }
         }
         i += 1;
     }
     return did;
+}
+
+// Is i an instance of a polymorphic struct that is still to be laid out?
+ck_inst_waits :: (i: s64) -> bool {
+    rec := *ck_insts[i];
+    d := rec.decl;
+    return ck_decls[d].kind == .TYPE && ck_decls[d].state == 0 && !rec.where_false && !rec.where_failed && !rec.in_where;
+}
+
+// Lays out struct instance d, outside of all bodies.
+ck_lay_out_instance :: (d: u32) {
+    w := cast(*Work) context.user_data;
+    w.ck_module = ck_decls[d].module;
+    w.ck_inst_cur = 0;
+    w.ck_local_count = 0;
+    w.ck_local_base = 0;
+    w.ck_proc = 0;
+    w.ck_cur = d;
+    w.ck_silent = false;
+    ck_complete(ck_decls[d].ty, ck_tok(ck_decls[d].node));
 }
 
 // Calls body(n) for the D_PROC node n of every instance whose body is
