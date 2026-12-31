@@ -413,7 +413,7 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `args` | Gives the words of the command line, the program's name first; do not free them. | `os.args()` |
 | `command_line` | Joins words into a command line. | `os.command_line(w)` |
 | `get_env` | Gives an environment variable's value and a bool. | `os.get_env("PATH")` |
-| `set_env` | Sets an environment variable. | `os.set_env("JOY_README", "1")` |
+| `set_env` | Sets an environment variable. Other threads can call `get_env` and `set_env` at the same time. | `os.set_env("JOY_README", "1")` |
 | `read_file` | Reads a file's bytes and a bool. | `os.read_file("a.txt")` |
 | `write_file` | Writes a string to a file. | `ok := os.write_file("a.txt", "x")` |
 | `append_file` | Adds a string at the end of a file, or makes the file. | `ok := os.append_file("a.txt", "x")` |
