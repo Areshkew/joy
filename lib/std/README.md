@@ -250,7 +250,7 @@ Parameter: `BUFFER_SIZE` (65,536), the bytes that a writer keeps and that a read
 | `print` | Adds formatted text to a writer. | `io.print(*w, "%", 1)` |
 | `flush` | Writes a writer's bytes out. | `io.flush(*w)` |
 | `free_writer` | Flushes a writer and frees its memory. | `io.free_writer(*w)` |
-| `Reader` | A buffered reader on a handle. | `rd: io.Reader;` |
+| `Reader` | A buffered reader on a handle. A read that fails, as on a broken disk, looks like the end of the file; `rd.failed` then says so. | `rd: io.Reader;` |
 | `reader` | Makes a reader for a handle. | `io.reader(h_in)` |
 | `read_line` | Reads the next line and whether there was one. | `io.read_line(*r)` |
 | `read` | Reads bytes into a buffer: how many, or 0 at the end. | `io.read(*r, buffer)` |
@@ -441,9 +441,9 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `remove_directory` | Removes an empty directory. | `os.remove_directory("d")` |
 | `list_directory` | Lists a directory's names and a bool. | `os.list_directory("d")` |
 | `make_directories` | Makes a folder and the missing ones above it. | `os.make_directories("d/e")` |
-| `copy_tree` | Copies a folder with everything in it. | `ok := os.copy_tree("d", "f")` |
-| `remove_tree` | Deletes a file or a folder with everything in it. | `os.remove_tree("f")` |
-| `list_tree` | Lists the paths of all files in a folder and those below it, sorted, and a bool. | `os.list_tree("d")` |
+| `copy_tree` | Copies a folder with everything in it. Links to folders inside it are left out, but a link given as the folder itself is followed. A named pipe is left out, and the bool is then false. | `ok := os.copy_tree("d", "f")` |
+| `remove_tree` | Deletes a file or a folder with everything in it. Of a link only the link goes. | `os.remove_tree("f")` |
+| `list_tree` | Lists the paths of all files in a folder and those below it, sorted, and a bool. It goes through links as `copy_tree` does. | `os.list_tree("d")` |
 | `needs_rebuild` | Says whether a file is missing, or older than one of the files that it is made from. | `os.needs_rebuild("a.txt", words)` |
 | `current_directory` | Gives the current directory; always empty on WASI. | `os.current_directory()` |
 | `is_separator` | Says whether a byte is a path separator: `\` or `/` on Windows, `/` on Linux and WASI. | `os.is_separator(#char "\\")` |
@@ -453,7 +453,7 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `join` | Joins two path parts. | `os.join("a", "b")` |
 | `ProcessResult` | What a process did: `started`, `exit_code` (-1 when it could not start), `timed_out`, `output`, `errors`, `wall_ns`, `cpu_ns` and `peak_memory`. | `pr: os.ProcessResult;` |
 | `Command` | One process for `run_processes`: `words`, `input`, `directory`, `timeout_ms` and `show`. After `timeout_ms` milliseconds the process is killed, and so are those that it started. With 0 there is no limit. | `cmd: os.Command;` |
-| `run_process` | Runs a program and gives its result and a bool. It also takes the other members of a `Command`, such as `timeout_ms = 5000`. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. With `show = true` it writes the command and lets the program use the terminal. On Windows a batch file (`.bat`, `.cmd`) gets each argument as plain text, in quotes if it needs them; it does not start when a word has a `"`, a `%` or a control character other than a tab, because `cmd.exe` cannot get them safely. | `os.run_process(words2)` |
+| `run_process` | Runs a program and gives its result and a bool. It also takes the other members of a `Command`, such as `timeout_ms = 5000`. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. With `show = true` it writes the command and lets the program use the terminal. On Windows a batch file (`.bat`, `.cmd`) gets each argument as plain text, in quotes if it needs them; it does not start when a word has a `"`, a `%` or a control character other than a tab, because `cmd.exe` cannot get them safely. No program starts when a word has a zero byte. | `os.run_process(words2)` |
 | `run_processes` | Runs several programs and gives their results in order: some at a time, or as many as there are processors. On WASI none starts. | `os.run_processes(cmds, 4)` |
 | `to_wide` | Converts UTF-8 to zero-terminated UTF-16. | `os.to_wide("a")` |
 | `from_wide` | Converts UTF-16 to UTF-8. | `os.from_wide(wide, 1)` |
@@ -675,7 +675,7 @@ A monotonic clock, the wall clock, and UTC dates.
 | `date_utc` | Gives the UTC date of nanoseconds since the epoch. | `time.date_utc(0)` |
 | `date_local` | Gives the date in the time zone of the user; UTC on WASI. | `time.date_local(0)` |
 | `date_ns` | Gives the nanoseconds since the epoch of a date and a bool. | `time.date_ns(d)` |
-| `date_text` | Writes a date as RFC 3339 text. | `time.date_text(d)` |
+| `date_text` | Writes a date as RFC 3339 text. An offset with seconds, which that text cannot have, becomes one of whole minutes with the time of the same moment. | `time.date_text(d)` |
 | `parse_date` | Reads a date from RFC 3339 text; gives the date and a bool. | `time.parse_date("2026-12-22T09:30:00Z")` |
 
 ## tls
