@@ -321,7 +321,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **13.6** `a[lo..<hi]` is the slice of elements from `lo` up to, not including, `hi`, of a slice or a fixed array. Tests: `tests/joy1/005_slices.joy`
 
-**13.7** Indexing a slice or a fixed array checks `0 <= i < count`, and slicing checks `0 <= lo <= hi <= count`. A failed check writes `<file>:<line>:<column>: bounds check failed` to standard error and ends the program with exit code 124. Indexing a pointer is not checked. Tests: `tests/joy1/006_bounds_index.joy`, `tests/joy1/007_bounds_array.joy`, `tests/joy1/008_bounds_slicing.joy`
+**13.7** Indexing a slice or a fixed array checks `0 <= i < count`, and slicing checks `0 <= lo <= hi <= count`. A failed check writes `<file>:<line>:<column>: bounds check failed` to standard error and ends the program with exit code 124. Indexing a pointer is not checked. Tests: `tests/joy1/006_bounds_index.joy`, `tests/joy1/007_bounds_array.joy`, `tests/joy1/008_bounds_slicing.joy`, `tests/joy2/lang/093_negative_run_index.joy`
 
 ## 14. Structs and arrays as values
 
@@ -341,7 +341,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **15.3** An enum is a distinct type: it mixes with integers only through `cast`. Tests: `tests/joy1/010_enums_switch.joy`, `tests/joy1/106_err_enum_int.joy`
 
-**15.4** `switch` works on an integer or an enum. Each `case` lists constant values, and a value may appear in one case only. Tests: `tests/joy1/010_enums_switch.joy`, `tests/joy1/103_err_dup_case.joy`, `tests/joy1/124_err_switch_float.joy`
+**15.4** `switch` works on an integer or an enum. Each `case` lists constant values, and a value may appear in one case only. Tests: `tests/joy1/010_enums_switch.joy`, `tests/joy1/103_err_dup_case.joy`, `tests/joy1/124_err_switch_float.joy`, `tests/joy2/reject/lang_146_dup_case_run.joy`
 
 **15.5** `case:` with no values matches every other value and must be the last case. Tests: `tests/joy1/010_enums_switch.joy`, `tests/joy1/108_err_default_not_last.joy`
 
@@ -501,7 +501,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **25.2** `Name(a1, a2)` is a type: the instance of the struct for these arguments, one constant per parameter (E0520, E0905), checked against the parameter's type. It may be written wherever a type may, and as a value of type `Type`. The struct's name alone is not a type and not a value (E0911); a type that is not a polymorphic struct takes no arguments (E0912). Tests: `tests/joy2/type/010_poly_structs.joy`, `tests/joy2/reject/pstruct_004_no_args.joy`, `tests/joy2/reject/pstruct_005_not_poly.joy`, `tests/joy2/reject/pstruct_007_arg_count.joy`, `tests/joy2/reject/pstruct_008_not_const.joy`, `tests/joy2/reject/pstruct_015_as_value.joy`
 
-**25.3** The same arguments give the same type everywhere in the program: `Buffer(2 + 2, u8)` and `Buffer(4, u8)` are one type, and a constant that names an instance is that type. Instances are made in the order they are first needed. Tests: `tests/joy2/type/010_poly_structs.joy`
+**25.3** The same arguments give the same type everywhere in the program: `Buffer(2 + 2, u8)` and `Buffer(4, u8)` are one type, and a constant that names an instance is that type. Instances are made in the order they are first needed. Tests: `tests/joy2/type/010_poly_structs.joy`, `tests/joy2/type/093_constant_form.joy`
 
 **25.4** `where c` after the parameters is a condition over them, worked out at compile time like a `#run` once per instance. When it is false, the use is an error that names the values (E0907). An instance needed to work out its own `where` condition is an error (E0910). Tests: `tests/joy2/type/010_poly_structs.joy`, `tests/joy2/reject/pstruct_003_where_false.joy`, `tests/joy2/reject/pstruct_014_where_cycle.joy`, `tests/joy2/reject/lang_129_map_key.joy`, `tests/joy2/meta/039_run_in_layout.joy`
 
