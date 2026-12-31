@@ -353,7 +353,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **16.1** A procedure can return several values: `-> s64, bool` and `return v, true;`. Tests: `tests/joy1/011_multi_return.joy`
 
-**16.2** The values are received only with `a, b := f();` or `a, b = f();`, or returned with `return f();` (16.3), and the count must match. A call on its own as a statement drops them. A place can be `_`, which drops that value: `a, _ := f();` or `a, _ = f();`. Tests: `tests/joy1/011_multi_return.joy`, `tests/joy1/105_err_multi_count.joy`, `tests/joy2/lang/089_blank.joy`
+**16.2** The values are received only with `a, b := f();` or `a, b = f();`, or returned with `return f();` (16.3), and the count must match. A call on its own as a statement drops them. A place can be `_`, which drops that value: `a, _ := f();` or `a, _ = f();`. In `a, b = f();` the call comes first. Then each place gets its value, from left to right, and its address is computed just before that. So `a[i], b = f();` uses the `i` that `f` leaves, but `a[i] = f();` the one before the call (10.1), and `i, a[i] = f();` uses the new `i`. Tests: `tests/joy1/011_multi_return.joy`, `tests/joy1/105_err_multi_count.joy`, `tests/joy2/lang/089_blank.joy`, `tests/joy2/lang/100_multi_assign_order.joy`
 
 **16.3** In a procedure with several return values, `return f();` returns all the values of the call when its return types are the procedure's return types, in the same order (E0501 otherwise). Tests: `tests/joy2/lang/037_return_call.joy`, `tests/joy2/reject/lang_041_return_call_types.joy`
 
