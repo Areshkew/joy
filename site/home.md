@@ -64,6 +64,7 @@ Windows, Linux and macOS each build programs for every system in this table.
 
 ## News
 
+- **31 December 2026**: Joy 0.2.0 fixes about 100 bugs, a few of them security problems. `joyc run` runs a program as machine code, and [`joyc lint`](../docs/lint.md) finds probable mistakes. A few programs need a [small change](../docs/compatibility.md).
 - **27 December 2026**: Joy 0.1.1 names the command `joyc`. In 0.1.0 it was `joy`, and Windows has a program with that name.
 - **27 December 2026**: Joy 0.1.0, the first release, [is here](../docs/install.md), with an extension for VS Code. From now on, [new versions keep your programs working](../docs/compatibility.md).
 - **27 December 2026**: on Linux and macOS each thread keeps small free blocks of memory for itself, so `alloc` and `free` are faster. Ten test programs need [1.04 times the time of C](comparison.md), before 1.09.

@@ -7,7 +7,7 @@ Joy is one folder, `joy`, with the compiler, its library and the licences. It ne
 For Windows 10 and 11 on x64. It also runs on Windows for arm64, which translates it. In PowerShell:
 
 ```text
-$v = "0.1.1"
+$v = "0.2.0"
 Invoke-WebRequest "https://github.com/Areshkew/joy/releases/download/v$v/joy-$v-windows-x64.zip" -OutFile joy.zip
 Expand-Archive joy.zip $HOME
 [Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$HOME\joy", "User")
@@ -26,19 +26,19 @@ The program has no signature yet, so Windows can warn about it, and Defender can
 For x64 and arm64, with glibc 2.31 or newer: Ubuntu 20.04, Debian 11, Fedora, openSUSE, Arch Linux, Amazon Linux 2023 and later ones. `joyc` does not start on Alpine Linux, which has another C library, but the programs that it makes run there.
 
 ```text
-v=0.1.1
+v=0.2.0
 curl -L https://github.com/Areshkew/joy/releases/download/v$v/joy-$v-linux-x64.tar.gz | tar -xz -C ~
 echo 'export PATH="$HOME/joy:$PATH"' >> ~/.bashrc
 ```
 
-On arm64 the name ends in `linux-arm64.tar.gz`. If your shell is zsh, write `~/.zshrc` in place of `~/.bashrc`. Open a new terminal and run `joyc version`.
+On arm64 the name ends in `linux-arm64.tar.gz`. Version 0.2.0 was not tested there. If your shell is zsh, write `~/.zshrc` in place of `~/.bashrc`. Open a new terminal and run `joyc version`.
 
 ## macOS
 
-For Macs with Apple silicon, with macOS 15 or newer:
+For Macs with Apple silicon, with macOS 15 or newer. Version 0.2.0 was not tested there; 0.1.1 was:
 
 ```text
-v=0.1.1
+v=0.2.0
 curl -L https://github.com/Areshkew/joy/releases/download/v$v/joy-$v-macos-arm64.tar.gz | tar -xz -C ~
 echo 'export PATH="$HOME/joy:$PATH"' >> ~/.zprofile
 ```
@@ -50,7 +50,7 @@ Use the terminal for the download. macOS blocks programs that came through a bro
 The extension colors Joy code, shows errors while you type, and completes names. Get it from the same release, with this in the terminal, on Linux and macOS:
 
 ```text
-v=0.1.1
+v=0.2.0
 curl -LO https://github.com/Areshkew/joy/releases/download/v$v/joy-$v.vsix
 code --install-extension joy-$v.vsix
 ```
@@ -58,7 +58,7 @@ code --install-extension joy-$v.vsix
 On Windows, in PowerShell:
 
 ```text
-$v = "0.1.1"
+$v = "0.2.0"
 Invoke-WebRequest "https://github.com/Areshkew/joy/releases/download/v$v/joy-$v.vsix" -OutFile joy.vsix
 code --install-extension joy.vsix
 ```
