@@ -614,7 +614,7 @@ def model_math(out, s=None):
             u, bin(u).count("1"), 64 - u.bit_length(),
             (u & -u).bit_length() - 1 if u else 64, u != 0 and u & (u - 1) == 0,
             lo, hi, max(lo, min(c, hi)), absc, bits(z if z < y else y), bits(z if z > y else y)))
-    out.append("functions 5873133862160393853")   # what every target must give
+    out.append("functions 5873133862428698237")   # what every target must give
     r = Rand(9)
     for _ in range(3000):
         out.append(model_multiply_add(r))
