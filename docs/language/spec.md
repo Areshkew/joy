@@ -255,7 +255,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **10.2** Structs and arrays can be assigned as a whole, as integers, floats, `bool` and pointers can (clause 14.1). Tests: `tests/joy0/109_err_struct_assign.joy`
 
-**10.3** An expression statement must be a call. A call to a procedure with a return value may drop the value. Tests: `tests/joy0/116_err_expr_stmt.joy`, `tests/joy0/001_hello.joy`
+**10.3** An expression statement must be a call. `Box(s64);` with a polymorphic struct `Box` is a type, not a call (E0602). A call to a procedure with a return value may drop the value. Tests: `tests/joy0/116_err_expr_stmt.joy`, `tests/joy0/001_hello.joy`, `tests/joy2/reject/lang_147_type_statement.joy`
 
 **10.4** `if` runs its block when the condition is `true`, and the `else` part otherwise. `else if` chains are allowed, and a plain block may stand as a statement. Tests: `tests/joy0/026_else_if.joy`
 
