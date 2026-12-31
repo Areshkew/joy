@@ -42,7 +42,7 @@ A version can break a program for one of these reasons only. The notes of the ve
 - The compiler or the library did not do what the rules or the library page say.
 - The rules have a mistake, or say two things that cannot both be true.
 
-Two changes had another reason. In 0.1.1 and before, `_` was a name like others. After 0.1.1 it stands for a value that the program does not use, so it can be declared many times and never read. These programs stop to build:
+Two changes had another reason. In 0.1.1 and before, `_` was a name like others. From 0.2.0 on it stands for a value that the program does not use, so it can be declared many times and never read. These programs stop to build:
 
 - one that reads a variable, a parameter or another name `_` (E0429);
 - one that gives an argument by that name, as in `f(_ = 5)` (E0535);
@@ -50,7 +50,7 @@ Two changes had another reason. In 0.1.1 and before, `_` was a name like others.
 
 Give the variable another name there.
 
-After 0.1.1, more procedures of the library that can fail are `#must_use`: a call that drops the error, or the `bool` after a value, does not build (E0623). An example is `net.send(s, text);`. Test the result, or write `_ = net.send(s, text);` where a failure does not matter. Both changes were made once, while Joy was new.
+From 0.2.0 on, more procedures of the library that can fail are `#must_use`: a call that drops the error, or the `bool` after a value, does not build (E0623). An example is `net.send(s, text);`. Test the result, or write `_ = net.send(s, text);` where a failure does not matter. Both changes were made once, while Joy was new.
 
 ## The version that a project needs
 

@@ -17,10 +17,10 @@ Colors for Joy (`.joy` files), and the help of the language server `joyc lsp`: e
 
 ## Install
 
-Download `joy-0.1.1.vsix` from the [release](https://github.com/Areshkew/joy/releases), and run this in its folder:
+Download `joy-0.2.0.vsix` from the [release](https://github.com/Areshkew/joy/releases), and run this in its folder:
 
 ```text
-code --install-extension joy-0.1.1.vsix
+code --install-extension joy-0.2.0.vsix
 ```
 
 To make this file yourself, run `joyc run editors/vscode/pack.joy` in the Joy repository.
