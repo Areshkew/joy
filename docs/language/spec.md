@@ -269,7 +269,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 **10.9** Parameters and return values are integers, floats, `bool`, pointers, structs or slices (clause 14.2). Tests: `tests/joy0/148_err_struct_param.joy`
 
-**10.10** The locals of one procedure use at most 4,096 bytes, counted over all its blocks with each local aligned. Parameters and temporary values do not count. Tests: `tests/joy0/037_big_buffers.joy`, `tests/joy0/112_err_frame_too_big.joy`, `tests/joy1/017_big_temps.joy`
+**10.10** The locals of one procedure use at most 4,096 bytes, counted over all its blocks with each local aligned. Parameters and temporary values do not count. They have a limit of their own for x64, which `joyc build` and `joyc run` check: those of one procedure, with its locals, take at most 2^31-1 bytes together (E1007). Tests: `tests/joy0/037_big_buffers.joy`, `tests/joy0/112_err_frame_too_big.joy`, `tests/joy1/017_big_temps.joy`, `tests/cli/check_cli.joy`
 
 **10.11** Calls follow the Windows x64 calling convention, with any number of arguments; in a program for Linux, that of Linux for the processor (34.4), and in one for macOS, Apple's (36.4). Tests: `tests/joy2/lang/068_unused_result.joy`, `tests/joy0/024_many_args.joy`, `tests/joy1/013_proc_pointers.joy`
 
