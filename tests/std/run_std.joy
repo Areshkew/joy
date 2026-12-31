@@ -13,6 +13,7 @@
 // It also runs tests/std/stop.joy, which asks itself to stop (test_stop),
 // tests/std/zone.joy, in many time zones (test_zones), and
 // tests/std/crash.joy, whose threads stop the program (test_crash), and
+// on Windows tests/std/pipe.joy, with an overlapped pipe (test_pipe), and
 // tests/std/race.joy, with data races that --race must find (test_race), and
 // tests/std/peer.joy, with connections to and from a Python,
 // tests/std/packs.joy, whose packed data a Python unpacks, and
@@ -312,6 +313,27 @@ test_stop :: (joyc: string, work: string, system: kit.System, part: string) -> s
     return "";
 }
 
+// An overlapped pipe as standard input and output (pipe.joy). The .exe is the parent too.
+test_pipe :: (joyc: string, work: string, part: string) -> string {
+    source := kit.path(kit.root(), "tests", "std", "pipe.joy");
+    exe := os.join(work, concat(kit.replace(concat("pipe ", part), " ", "_"), ".exe"));
+    built := kit.run(kit.words(joyc, "build", "-o", exe, source));
+    if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
+    cmd := kit.words(exe, "parent");
+    if str.equal(part, "exe") {
+        array_add(*cmd, exe);
+    } else {
+        array_add(*cmd, joyc);
+        for w in str.split(part, " ") { array_add(*cmd, w); }
+        for w in kit.words(source, "--") { array_add(*cmd, w); }
+    }
+    r := kit.run(cmd, work, "", 60000);
+    if r.exit_code != 0 || !str.equal(kit.unix_lines(r.output), "print 1048576\nwrite 1048576\nread true hello\n") {
+        return fmt.sprint("%: exit %, output %, errors %", part, r.exit_code, r.output, chars_head(r.errors, 300));
+    }
+    return "";
+}
+
 // Threads that stop the program (std/thread, crash.joy): the message, and the
 // line of the thread that did it. For Linux also with threads of the C library,
 // and at last under joyc run, whose interpreter, the only way on arm64, has another limit
@@ -332,9 +354,10 @@ test_crash :: (joyc: string, work: string, system: kit.System, part: string) -> 
         if built.exit_code != 0 { return fmt.sprint("joyc build: %", chars_head(built.errors, 300)); }
         if kit.only_built(system) { return ""; }
     }
-    for word in str.split("work deep bad freed", " ") {
+    for word in str.split("work deep grow bad many freed", " ") {
         if build != 1 && str.equal(word, "freed") { break; }
-        if str.equal(word, "deep") && (build == 4 || (build == 3 && TARGET_ARCH != .X64)) { continue; }
+        full := str.equal(word, "deep") || str.equal(word, "grow");
+        if full && (build == 4 || (build == 3 && TARGET_ARCH != .X64)) { continue; }
         run := kit.program(exe, system);
         if build == 3 { run = kit.words(joyc, "run", source, "--"); }
         if build == 4 { run = kit.words(joyc, "run", "--interpret", source, "--"); }
@@ -342,13 +365,21 @@ test_crash :: (joyc: string, work: string, system: kit.System, part: string) -> 
         r := kit.run(run, work, "", 60000);     // qemu writes a core file in this folder
         want := "access violation";
         place := concat(": ", word);
-        if str.equal(word, "deep") {
-            want = "stack overflow";
-            place = ": down";
-        }
+        if full { want = "stack overflow"; }
+        if str.equal(word, "deep") { place = ": down"; }
+        if str.equal(word, "grow") { place = ": fill"; }
         good := r.exit_code != 0 && str.starts_with(r.errors, want) && str.contains(str.split(kit.unix_lines(r.errors), "\n")[1], place);
         // Windows gives another code when the stack has no room for the report.
-        if system == .WINDOWS && str.equal(word, "deep") && r.exit_code != 0xC00000FD { good = false; }
+        if system == .WINDOWS && full && r.exit_code != 0xC00000FD { good = false; }
+        // One message and its trace, whichever thread was first.
+        if str.equal(word, "many") {
+            lines := str.split(kit.unix_lines(r.errors), "\n");
+            good = r.exit_code != 0 && lines.count > 2 && str.contains(lines[1], place) && lines[lines.count - 1].count == 0;
+            good = good && (str.contains(lines[0], ": bounds check failed") || str.ends_with(lines[0], ": assertion failed: many") || str.starts_with(lines[0], want));
+            for line in lines[1..<lines.count - 1] {
+                if !str.starts_with(line, "  ") || str.split(line, ".joy:").count != 2 { good = false; }
+            }
+        }
         if str.equal(word, "work") { good = r.exit_code == 0 && r.errors.count == 0 && str.equal(kit.unix_lines(r.output), "128\n"); }
         if !good { return fmt.sprint("build % %: exit %, output %, errors %", build, word, r.exit_code, r.output, chars_head(r.errors, 300)); }
     }
@@ -357,7 +388,7 @@ test_crash :: (joyc: string, work: string, system: kit.System, part: string) -> 
 
 // joyc build --race (race.joy): the races are found, each with both of its lines,
 // and programs with none run as always, as do the tests of servers. An emulator is
-// too slow for the time limits of serve and for the 300 threads of many.
+// too slow for the time limits of serve and the 300 threads of many and numbers.
 test_race :: (joyc: string, work: string, system: kit.System, part: string) -> string {
     if !str.equal(part, "words") {
         server, problem := build_race(joyc, work, system, fmt.sprint("%_test", part));
@@ -369,9 +400,9 @@ test_race :: (joyc: string, work: string, system: kit.System, part: string) -> s
     exe, problem := build_race(joyc, work, system, "race");
     if problem.count > 0 || kit.only_built(system) { return problem; }
     races := true;
-    for word in str.split("count global fill append flag freed called_bad give_relaxed take_relaxed parallel_sum lock atomic release signal bytes memory called floats join many pool parallel", " ") {
+    for word in str.split("count global fill append flag freed called_bad give_relaxed take_relaxed parallel_sum lock atomic release signal bytes memory called floats join stacks many numbers pool parallel", " ") {
         if str.equal(word, "lock") { races = false; }
-        if str.equal(word, "many") && kit.loader(system).count > 0 { continue; }
+        if (str.equal(word, "many") || str.equal(word, "numbers")) && kit.loader(system).count > 0 { continue; }
         run := kit.program(exe, system);
         array_add(*run, word);
         r := kit.run(run, "", "", 300000);
@@ -535,6 +566,7 @@ find_tests :: (selected: []string, system: kit.System) -> [..]Test {
     if system == .LINUX { array_add(*builds, "2"); }
     if host { for word in kit.words("3", "4") { array_add(*builds, word); } }
     add_test(*tests, selected, "crash", "crash.joy", builds);
+    if system == .WINDOWS { add_test(*tests, selected, "pipe", "pipe.joy", ways); }
     races := kit.words("poll", "serve", "websocket", "words");
     if emulated { races = kit.words("poll", "websocket", "words"); }
     add_test(*tests, selected, "race", "race.joy", races);
@@ -561,6 +593,7 @@ run_part :: (joyc: string, work: string, system: kit.System, name: string, part:
     if str.equal(name, "stop") { return test_stop(joyc, work, system, part); }
     if str.equal(name, "zone") { return test_zones(joyc, work, system, part); }
     if str.equal(name, "crash") { return test_crash(joyc, work, system, part); }
+    if str.equal(name, "pipe") { return test_pipe(joyc, work, part); }
     if str.equal(name, "race") { return test_race(joyc, work, system, part); }
     if name_in(name, kit.words("peer", "packs", "web", "floats", "secure", "host")) { return test_peer(joyc, work, system, name, part); }
     return test_model(joyc, work, system, name, part);

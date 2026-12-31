@@ -139,6 +139,17 @@ ck_plan_args :: (e: u32, n: u32, proc_name: u32, report: bool) -> bool {
     return true;
 }
 
+// The plan that ck_plan_args just made, for a caller that looks at the
+// arguments while it goes through it. That can lay out a struct and check
+// the calls of its #run, which make plans of their own, so this is a copy,
+// and ck_args_top goes past its slots. The caller sets ck_args_top back.
+ck_keep_plan :: () -> CkPlan {
+    w := cast(*Work) context.user_data;
+    plan := w.ck_plan;
+    if !plan.trivial { w.ck_args_top = plan.vbase + plan.vcount; }
+    return plan;
+}
+
 // Whether call e of procedure node n needs more than one argument per
 // parameter in order (a varargs parameter, a default value, a named
 // argument or a ".."), and its number of arguments. Sets ck_plan.vparam.
@@ -336,7 +347,10 @@ ck_varargs :: (e: u32, expected: u32) -> u32 {
         a = nodes[a].next;
     }
     // The IR keeps them in a frame object of this array type.
-    if count > 0 { node_ref[e] = array_of(elem, count); }
+    if count > 0 {
+        node_ref[e] = array_of(elem, count);
+        if !ck_complete(node_ref[e], ck_tok(e)) { return ty_err; }
+    }
     return expected;
 }
 
@@ -494,7 +508,9 @@ ck_arg_cost :: (a: u32, k: s64, want: u32) -> s64 {
     case CK_ARG_NULL: fits = wk == .POINTER || wk == .PROC;
     case CK_ARG_ENUM: fits = wk == .ENUM || ty_table[want].is_tagged;
     case CK_ARG_LAMBDA: fits = wk == .PROC && cast(s64) ty_table[want].count == ck_list_count(nodes[nodes[x].a].a);
-    case: fits = wk == .STRUCT || wk == .ARRAY || wk == .VECTOR;     // .{...}
+    case:     // .{...}
+        if wk == .SLICE { return 1; }
+        fits = wk == .STRUCT || wk == .ARRAY || wk == .VECTOR;
     }
     if fits { return 0; }
     return CK_COST_NONE;
@@ -528,28 +544,29 @@ ck_int_cost :: (x: u32, want: u32) -> s64 {
 
 // The costs of candidate d for the arguments of call e, into
 // ck_args_buf from out on, by argument position. False if d
-// cannot take them.
+// cannot take them. The caller sets ck_args_top back.
 ck_candidate_costs :: (e: u32, d: u32, out: s64) -> bool {
     w := cast(*Work) context.user_data;
     n := ck_decls[d].node;
     if !ck_plan_args(e, n, ck_decls[d].name, false) { return false; }
+    plan := ck_keep_plan();
     pt := ck_decls[d].ty;
     // Each argument's position and the type it goes to.
     f := ty_table[pt].fields;
     i := 0;
     while f != 0 {
         want := ty_fields[f].ty;
-        if i == w.ck_plan.vparam && !w.ck_plan.spread {
+        if i == plan.vparam && !plan.spread {
             elem := ty_table[want].elem;
-            for j in 0..<w.ck_plan.vcount {
-                a := w.ck_args_buf[w.ck_plan.vbase + j];
+            for j in 0..<plan.vcount {
+                a := w.ck_args_buf[plan.vbase + j];
                 c := ck_arg_cost(a, ck_arg_kind(a), elem);
                 if c >= CK_COST_NONE { return false; }
                 w.ck_args_buf[out + ck_arg_position(e, a)] = cast(u32) (c + 1);
             }
         } else {
-            a := w.ck_args_buf[w.ck_plan.slots + i];
-            if w.ck_plan.trivial { a = ck_nth_arg(e, i); }
+            a := w.ck_args_buf[plan.slots + i];
+            if plan.trivial { a = ck_nth_arg(e, i); }
             if a != 0 {
                 c := ck_arg_cost(a, ck_arg_kind(a), want);
                 if c >= CK_COST_NONE { return false; }

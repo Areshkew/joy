@@ -28,7 +28,9 @@
 // instances' bodies are checked after the bodies of the declarations
 // (ck_check_instances), and a #run checks one when it first calls it. An
 // instance whose body makes another instance, and so on, may go
-// CK_MAX_BAKE levels deep.
+// CK_MAX_BAKE levels deep. When each instance makes several, there are too
+// many before that level: with more than CK_MANY_WAIT waiting, the newest is
+// taken first (ck_newest_first), which gets to that level at once.
 //
 // A polymorphic struct,
 // "Buffer :: struct (N: s64, T: Type) where N > 0 { ... }", is
@@ -45,6 +47,7 @@
 
 CK_MAX_BINDS :: 64;     // compile-time names of one polymorph
 CK_MAX_BAKE :: 100;     // nested instances
+CK_MANY_WAIT :: 4096;   // more instances than this wait: the newest first
 
 F_CK_CTARG :: 0x0100;   // an argument for a compile-time parameter: no code
 
@@ -76,6 +79,7 @@ ck_inst_arena: Arena;
 ck_insts: *CkInst;
 ck_inst_count: s64;
 ck_inst_checked: s64;   // instances before this have had their bodies checked
+ck_inst_too_deep: bool; // E0908 was found
 ck_bind_arena: Arena;
 ck_bind_decls: *u32;
 ck_bind_total: s64;
@@ -88,6 +92,7 @@ ck_poly_init :: () {
     ck_insts = cast(*CkInst) ck_inst_arena.base;
     ck_inst_count = 1;
     ck_inst_checked = 1;
+    ck_inst_too_deep = false;
     ty_room(*ck_inst_arena, 1, size_of(CkInst));
     arena_init(*ck_bind_arena);
     ck_bind_decls = cast(*u32) ck_bind_arena.base;
@@ -242,13 +247,14 @@ ck_first_dollar :: (n: u32) -> u32 {
 
 // Checks what does not depend on the compile-time values: the names, and
 // the types of "$NAME: type" parameters. Each such type is kept in
-// node_type of the parameter.
+// node_type of the parameter. The caller sets ck_pb_top back.
 ck_poly_check :: (d: u32) {
     w := cast(*Work) context.user_data;
     n := ck_decls[d].node;
     base := w.ck_pb_top;
     count := ck_poly_names(n, base, true);
     if count < 0 { return; }
+    w.ck_pb_top = base + count;
     for i in base..<base + count {
         name := w.ck_pbs[i].name;
         t := cast(s64) w.ck_pbs[i].tok;
@@ -317,6 +323,7 @@ ck_dollar_in_proc :: (n: u32) -> bool {
 
 // Polymorph d checked once, before its first call. False if it failed.
 ck_poly_ready :: (d: u32) -> bool {
+    w := cast(*Work) context.user_data;
     dd := *ck_decls[d];
     if dd.state == 2 { return true; }
     if dd.state == 3 {
@@ -326,7 +333,9 @@ ck_poly_ready :: (d: u32) -> bool {
     if !ck_may_change() { return false; }
     saved := ck_enter(d);
     dd.state = 1;
+    base := w.ck_pb_top;
     ck_poly_check(d);
+    w.ck_pb_top = base;
     if dd.state == 1 { dd.state = 2; }
     return ck_leave(saved);
 }
@@ -452,8 +461,7 @@ ck_poly_bind :: (e: u32, n: u32, base: s64, count: s64) -> bool {
 ck_bind_value :: (arg: u32, param: u32, slot: s64) -> bool {
     w := cast(*Work) context.user_data;
     pty := node_type[param];
-    got := ck_value(arg, pty);
-    if got == ty_err || !ck_expect_type(arg, got, pty) { return false; }
+    if !ck_expect_arg(arg, pty) { return false; }
     b := *w.ck_pbs[slot];
     if nodes[arg].kind == .BOOL {
         b.ty = ty_bool;
@@ -473,17 +481,10 @@ ck_bind_value :: (arg: u32, param: u32, slot: s64) -> bool {
     }
     c := ck_consts[node_ref[arg]];
     b.set = true;
-    if is_int(pty) {
-        ck_run_int(arg, pty);
-        if c.neg { cv_set(true, c.bits); }
-        b.ty = 0;
-        b.neg = w.cv_neg;
-        b.mag = w.cv_mag;
-        return true;
-    }
     b.ty = pty;
+    if is_int(pty) { b.ty = 0; }
+    b.neg = c.neg;
     b.mag = c.bits;
-    if c.neg { b.mag = -c.bits; }
     return true;
 }
 
@@ -536,7 +537,8 @@ ck_poly_takes :: (e: u32, d: u32) -> bool {
     w := cast(*Work) context.user_data;
     n := ck_decls[d].node;
     if !ck_poly_ready(d) || !ck_plan_args(e, n, ck_decls[d].name, false) { return false; }
-    plan := w.ck_plan;
+    saved_top := w.ck_args_top;
+    plan := ck_keep_plan();
     base := w.ck_pb_top;
     count := ck_poly_names(n, base, false);
     w.ck_pb_top = base + count;
@@ -560,6 +562,7 @@ ck_poly_takes :: (e: u32, d: u32) -> bool {
     }
     w.ck_match_module = saved_module;
     w.ck_pb_top = base;
+    w.ck_args_top = saved_top;
     return yes;
 }
 
@@ -582,7 +585,9 @@ ck_poly_fits :: (a: u32, pat: u32, d: u32, base: s64, count: s64) -> bool {
     if want != 0 { return ck_arg_cost(a, k, want) < CK_COST_NONE; }
     if k == CK_ARG_TYPED { return ck_poly_same(pat, node_type[a], d, base, count); }
     pk := nodes[pat].kind;
-    if k == CK_ARG_LITERAL { return pk == .T_INST || pk == .T_ARRAY; }
+    if k == CK_ARG_STRING { return ck_poly_same(pat, ty_string, d, base, count) || ck_poly_same(pat, ty_ptr_u8, d, base, count); }
+    if k == CK_ARG_ENUM { return pk == .T_INST && ck_flag(ck_decls[ck_pattern_struct(nodes[pat].a)].node, F_TAGGED); }
+    if k == CK_ARG_LITERAL { return pk == .T_INST || pk == .T_ARRAY || pk == .T_SLICE; }
     if k == CK_ARG_LAMBDA { return pk == .T_PROC && ck_list_count(nodes[pat].b) == ck_list_count(nodes[nodes[a].a].a); }
     return k == CK_ARG_NULL && (pk == .T_POINTER || pk == .T_PROC);
 }
@@ -617,13 +622,63 @@ ck_poly_same :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool {
         return (tk == .SLICE || tk == .ARRAY || tk == .RESIZABLE) && ck_poly_same(elem, ty_table[ty].elem, d, base, count);
     }
     if k == .T_RESIZABLE { return tk == .RESIZABLE && ck_poly_same(elem, ty_table[ty].elem, d, base, count); }
+    if k == .T_ARRAY && tk == ck_fixed_kind(pat) && !ck_poly_const(nodes[pat].b, 0, false, cast(u64) ty_table[ty].count, d, base, count) { return false; }
     if k == .T_ARRAY {
-        return tk == ck_fixed_kind(pat) && ck_poly_number(nodes[pat].b, cast(u64) ty_table[ty].count, base, count)
+        return tk == ck_fixed_kind(pat) && ck_poly_number(nodes[pat].b, false, cast(u64) ty_table[ty].count, base, count)
             && ck_poly_same(elem, ty_table[ty].elem, d, base, count);
     }
     if k == .T_INST || k == .CALL { return ck_poly_same_inst(pat, ty, d, base, count); }
     want := ck_poly_named(pat, d, base, count);
     return want == 0 || want == ty;
+}
+
+// As ck_poly_number, for the other expressions: is (neg, mag) the value of
+// constant n in a type of polymorph d, an argument for parameter param of a
+// struct, or the size of an array (param is 0)? True where n uses a name bound
+// at base: only the instance can tell. The value is worked out once, in a copy
+// of n, which node_ref[n] keeps.
+ck_poly_const :: (n: u32, param: u32, neg: bool, mag: u64, d: u32, base: s64, count: s64) -> bool {
+    k := nodes[n].kind;
+    if k == .INT || k == .T_POLY || (k == .NAME && ck_pb_find(base, count, ck_nm(n)) >= 0) { return true; }
+    if node_ref[n] == 0 && (!ck_may_change() || !ck_poly_copy(n, param, d, base, count)) { return false; }
+    x := node_ref[n];
+    if !ck_is_marked_const(x) { return true; }
+    c := ck_consts[node_ref[x]];
+    return c.neg == neg && c.bits == mag;
+}
+
+// Makes the copy of n for ck_poly_const, marked with its value if it uses no
+// name bound at base. False after an error. The copy is kept first: a #run in
+// it may come here again.
+ck_poly_copy :: (n: u32, param: u32, d: u32, base: s64, count: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    from := work_main.node_count;
+    x := ck_copy_node(n);
+    ck_nodes_room();
+    node_ref[n] = x;
+    for i in from..<work_main.node_count {
+        k := nodes[i].kind;
+        if (k == .NAME || k == .T_NAME) && ck_pb_find(base, count, ck_nm(cast(u32) i)) >= 0 { return true; }
+    }
+    saved := ck_enter(d);
+    ok := false;
+    if param == 0 {
+        ok = ck_fold(x);
+        if ok { ck_mark_const(x, w.cv_neg, w.cv_mag); }
+        node_type[x] = ty_s64;
+    } else {
+        slot := w.ck_pb_top;
+        ck_pb_add(slot, 0, ck_nm(param), ck_tok(n), false);
+        w.ck_pb_top = slot + 1;
+        ok = ck_bind_value(x, param, slot);
+        w.ck_pb_top = slot;
+        if ok { ck_mark_const(x, w.ck_pbs[slot].neg, w.ck_pbs[slot].mag); }
+    }
+    if !ck_leave(saved) || !ok {
+        node_ref[n] = 0;
+        return false;
+    }
+    return true;
 }
 
 // Is ty an instance of the polymorphic struct that pat names, with the
@@ -633,29 +688,32 @@ ck_poly_same_inst :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool 
     i := cast(s64) ck_inst_of(ty_table[ty].decl);
     if i == 0 || ck_pattern_struct(nodes[pat].a) != ck_insts[i].poly { return false; }
     k := cast(s64) ck_insts[i].binds;
+    param := nodes[ck_decls[ck_insts[i].poly].node].b;
     arg := nodes[pat].b;
-    while arg != 0 {
+    while arg != 0 && param != 0 {
         bd := *ck_decls[ck_bind_decls[k]];
         if bd.ty == ty_type {
             if !ck_poly_same(arg, cast(u32) bd.mag, d, base, count) { return false; }
-        } else if !ck_poly_number(arg, bd.mag, base, count) {
+        } else if !ck_poly_number(arg, bd.neg, bd.mag, base, count) {
             return false;
         }
+        if bd.ty != ty_type && !ck_poly_const(arg, param, bd.neg, bd.mag, d, base, count) { return false; }
+        param = nodes[param].next;
         arg = nodes[arg].next;
         k += 1;
     }
     return true;
 }
 
-// Is mag the value of n, an integer or a name bound at base? True for
+// Is (neg, mag) the value of n, an integer or a name bound at base? True for
 // other expressions: only the instance can tell.
-ck_poly_number :: (n: u32, mag: u64, base: s64, count: s64) -> bool {
+ck_poly_number :: (n: u32, neg: bool, mag: u64, base: s64, count: s64) -> bool {
     w := cast(*Work) context.user_data;
     k := nodes[n].kind;
-    if k == .INT { return ck_int_value(n) == mag; }
+    if k == .INT { return !neg && ck_int_value(n) == mag; }
     if k != .NAME && k != .T_POLY { return true; }
     i := ck_pb_find(base, count, ck_nm(n));
-    return i < 0 || w.ck_pbs[i].mag == mag;
+    return i < 0 || (w.ck_pbs[i].neg == neg && w.ck_pbs[i].mag == mag);
 }
 
 // Writes type syntax n into the current message, as written.
@@ -740,6 +798,7 @@ ck_instance :: (p: u32, t: s64, base: s64, count: s64) -> s64 {
     depth: u32 = 1;
     if w.ck_inst_cur != 0 { depth = ck_insts[w.ck_inst_cur].depth + 1; }
     if depth > CK_MAX_BAKE {
+        ck_inst_too_deep = true;
         ck_begin(t, 908);
         err_text("too many nested instances: making an instance of '");
         ck_name(ck_decls[p].name);
@@ -943,7 +1002,7 @@ ck_bind_text :: (d: u32) {
     } else {
         ck_type(dd.ty);
         err_text("(");
-        err_dec(ir_sx(dd.mag, ir_ty_of(dd.ty)));
+        ck_const(dd.neg, dd.mag);
         err_text(")");
     }
 }
@@ -1024,11 +1083,41 @@ ck_fold_dollar :: (n: u32) -> bool {
 ck_check_instances :: () {
     lib_check();
     while ck_inst_checked < ck_inst_count {
-        d := ck_insts[ck_inst_checked].decl;
+        i := ck_inst_checked;
         ck_inst_checked += 1;
-        ck_check_body(ck_decls[d].node);
+        made := ck_inst_count;
+        ck_check_body(ck_decls[ck_insts[i].decl].node);
         lib_check();
+        if ck_insts[i].depth > 1 && ck_inst_count - i > CK_MANY_WAIT && !ck_newest_first(made, true) {
+            ck_inst_checked = ck_inst_count;
+        }
     }
+}
+
+// Checks the bodies of the instances from number first on and lays out the
+// structs, the newest first, each with all that it makes. Without bodies,
+// for a #run (ti_ct_lay_out), it only lays out structs. False if instances
+// are nested too deeply: then the others are left alone, as there may be
+// no end of them.
+ck_newest_first :: (first: s64, bodies: bool) -> bool {
+    i := ck_inst_count - 1;
+    while i >= first && !ck_inst_too_deep {
+        made := ck_inst_count;
+        d := ck_insts[i].decl;
+        if ck_inst_waits(i) {
+            if bodies {
+                ck_lay_out_instance(d);
+            } else if ti_may_lay_out(d) {
+                ck_complete(ck_decls[d].ty, ck_tok(ck_decls[d].node));
+            }
+        } else if bodies {
+            ck_check_body(ck_decls[d].node);
+            lib_check();
+        }
+        ck_newest_first(made, bodies);
+        i -= 1;
+    }
+    return !ck_inst_too_deep;
 }
 
 // Lays out every instance of a polymorphic struct that is not laid out
@@ -1036,28 +1125,44 @@ ck_check_instances :: () {
 // first needed: the program's type info table and compile-time code see
 // the same entry (META-3, ti_ct_lay_out). An instance whose where
 // condition is false or failed is left alone; its use was an error.
-// True if it laid out any.
+// True if it laid out any. After an endless tree of instances (E0908)
+// it does no more.
 ck_lay_out_instances :: () -> bool {
-    w := cast(*Work) context.user_data;
+    if ck_inst_too_deep && ck_inst_count > CK_MANY_WAIT { return false; }
     did := false;
+    old := ck_inst_count;
     i := 1;
     while i < ck_inst_count {
-        rec := *ck_insts[i];
-        d := rec.decl;
-        if ck_decls[d].kind == .TYPE && ck_decls[d].state == 0 && !rec.where_false && !rec.where_failed && !rec.in_where {
-            w.ck_module = ck_decls[d].module;
-            w.ck_inst_cur = 0;
-            w.ck_local_count = 0;
-            w.ck_local_base = 0;
-            w.ck_proc = 0;
-            w.ck_cur = d;
-            w.ck_silent = false;
-            ck_complete(ck_decls[d].ty, ck_tok(ck_decls[d].node));
+        if i > old { old = i; }
+        if ck_inst_waits(i) {
+            made := ck_inst_count;
+            ck_lay_out_instance(ck_insts[i].decl);
             did = true;
+            if ck_inst_count - old > CK_MANY_WAIT && !ck_newest_first(made, true) { return false; }
         }
         i += 1;
     }
     return did;
+}
+
+// Is i an instance of a polymorphic struct that is still to be laid out?
+ck_inst_waits :: (i: s64) -> bool {
+    rec := *ck_insts[i];
+    d := rec.decl;
+    return ck_decls[d].kind == .TYPE && ck_decls[d].state == 0 && !rec.where_false && !rec.where_failed && !rec.in_where;
+}
+
+// Lays out struct instance d, outside of all bodies.
+ck_lay_out_instance :: (d: u32) {
+    w := cast(*Work) context.user_data;
+    w.ck_module = ck_decls[d].module;
+    w.ck_inst_cur = 0;
+    w.ck_local_count = 0;
+    w.ck_local_base = 0;
+    w.ck_proc = 0;
+    w.ck_cur = d;
+    w.ck_silent = false;
+    ck_complete(ck_decls[d].ty, ck_tok(ck_decls[d].node));
 }
 
 // Calls body(n) for the D_PROC node n of every instance whose body is

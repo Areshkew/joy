@@ -10,6 +10,7 @@ HOST_ARCH :: 0;                 // TARGET_X64
 PATH_SEPARATOR: *u8 = "\\";     // what joyc puts between folders of the host
 
 kernel32 :: #library "kernel32.dll";
+ntdll :: #library "ntdll.dll";
 
 GetStdHandle :: (which: s32) -> *u8 #foreign kernel32;
 WriteFile :: (h: *u8, bytes: *u8, n: u32, done: *u32, ov: *u8) -> s32 #foreign kernel32;
@@ -32,6 +33,7 @@ RtlMoveMemory :: (dst: *u8, src: *u8, size: s64) #foreign kernel32;
 GetCommandLineW :: () -> *u16 #foreign kernel32;
 CreateFileW :: (path: *u16, access: u32, share: u32, sec: *u8, disposition: u32, flags: u32, template: *u8) -> *u8 #foreign kernel32;
 SetFileInformationByHandle :: (h: *u8, class: s32, info: *u8, size: u32) -> s32 #foreign kernel32;
+GetFileInformationByHandle :: (h: *u8, info: *u32) -> s32 #foreign kernel32;
 GetFinalPathNameByHandleW :: (h: *u8, path: *u16, size: u32, flags: u32) -> u32 #foreign kernel32;
 CreateThread :: (sec: *u8, stack: s64, start: (*u8) -> u32, param: *u8, flags: u32, id: *u32) -> *u8 #foreign kernel32;
 WaitForSingleObject :: (h: *u8, ms: u32) -> u32 #foreign kernel32;
@@ -44,17 +46,19 @@ GetFullPathNameW :: (path: *u16, size: u32, full: *u16, part: *u8) -> u32 #forei
 GetModuleFileNameW :: (module: *u8, name: *u16, size: u32) -> u32 #foreign kernel32;
 GetEnvironmentVariableW :: (name: *u16, value: *u16, size: u32) -> u32 #foreign kernel32;
 GetCurrentProcessId :: () -> u32 #foreign kernel32;
+RtlUpcaseUnicodeChar :: (c: u16) -> u16 #foreign ntdll;
 WideCharToMultiByte :: (page: u32, flags: u32, wide: *u16, n: s32, text: *u8, room: s32, other: *u8, used: *s32) -> s32 #foreign kernel32;
 
-// Writes n bytes of text to h, as WriteFile; a console gets them as UTF-16.
+// Writes n bytes of text to h, a file or pipe; a console gets them as UTF-16.
 write_text :: (h: *u8, bytes: *u8, n: u32, done: *u32) -> s32 {
     if warm_on && warm_write(h, bytes, cast(s64) n) {
         done.* = n;
         return 1;
     }
-    if !runtime_is_console(h) { return WriteFile(h, bytes, n, done, null); }
-    runtime_console_write(h, bytes, cast(s64) n);
-    done.* = n;
+    wrote := cast(s64) n;
+    if runtime_is_console(h) { runtime_console_write(h, bytes, wrote); } else { wrote = runtime_write_block(h, bytes, wrote); }
+    if wrote < 0 { return 0; }
+    done.* = cast(u32) wrote;
     return 1;
 }
 
@@ -130,6 +134,20 @@ file_final_path :: (h: *u8) -> *u8 {
     return from_wide(*wide_name[0]);
 }
 
+// Says in id which file is at path (sys.joy).
+file_id :: (path: *u8, id: *FileId) -> s64 {
+    h := CreateFileW(wide_path(path), 0, 7, null, OPEN_EXISTING, 0, null);
+    if cast(s64) h == -1 { return FILE_NONE; }
+    info: [13]u32;                              // BY_HANDLE_FILE_INFORMATION
+    ok := GetFileInformationByHandle(h, *info[0]);
+    CloseHandle(h);
+    if ok == 0 { return FILE_OTHER; }           // a device, such as NUL
+    id.volume = cast(s64) info[7];
+    id.size = cast(s64) info[8] << 32 | cast(s64) info[9];
+    id.number = cast(s64) info[11] << 32 | cast(s64) info[12];
+    return FILE_PLAIN;
+}
+
 // The value of variable name of the environment, or null.
 environment_value :: (name: *u8) -> *u8 {
     n := GetEnvironmentVariableW(to_wide(name), *wide_name[0], WIDE_MAX);
@@ -164,7 +182,7 @@ run_on_stack :: (size: s64, start: () -> s64) -> s64 {
 
 // Splits the command line into words (arg_words, arg_count), by the rules
 // of joy0 (joy0.md, section 8). Words are separated by spaces or tabs;
-// quotes group and are removed.
+// quotes group and are removed. Two quotes inside a group are one quote of the word.
 args_split :: () {
     line := from_wide(GetCommandLineW());
     n := 0;
@@ -182,9 +200,10 @@ args_split :: () {
             arg_count += 1;
             quoted := false;
             while line[i] != 0 && (quoted || (line[i] != #char " " && line[i] != #char "\t")) {
-                if line[i] == #char "\"" {
+                if line[i] == #char "\"" && (!quoted || line[i + 1] != #char "\"") {
                     quoted = !quoted;
                 } else {
+                    if line[i] == #char "\"" { i += 1; }
                     out[o] = line[i];
                     o += 1;
                 }
@@ -214,6 +233,18 @@ path_full :: (path: *u8) -> *u8 {
     full := cast(*u16) arena_alloc(*misc, cast(s64) n * 2);
     GetFullPathNameW(wide, n, full, null);
     return from_wide(full);
+}
+
+// What all spellings of the full path full have in common: it in upper case, as
+// Windows compares names.
+path_key :: (full: *u8) -> *u8 {
+    wide := to_wide(full);
+    i := 0;
+    while wide[i] != 0 {
+        wide[i] = RtlUpcaseUnicodeChar(wide[i]);
+        i += 1;
+    }
+    return from_wide(wide);
 }
 
 // Whether the files of folder dir are those of its full path full. Not when dir
@@ -276,10 +307,10 @@ COMMAND_LINE_MAX :: 32000;
 
 // Runs program exe with the count words (the first is its name), waits for
 // it, and returns its exit code (0 to 0xFFFFFFFF), or -1 if it cannot be
-// started. Every word is quoted.
+// started. Every word is quoted, and a quote in it is written twice (args_split).
 process_run :: (exe: *u8, words: **u8, count: s64) -> s64 {
     reads_note(#char "P", exe);
-    line := arena_alloc(*misc, COMMAND_LINE_MAX + 1);
+    line := arena_alloc(*misc, COMMAND_LINE_MAX * 3);
     len := 0;
     for k in 0..<count {
         n := cstr_len(words[k]);
@@ -292,7 +323,11 @@ process_run :: (exe: *u8, words: **u8, count: s64) -> s64 {
             len += 1;
         }
         line[len] = #char "\"";
-        for i in 0..<n { line[len + 1 + i] = words[k][i]; }
+        for i in 0..<n {
+            line[len + 1 + i] = words[k][i];
+            if words[k][i] == #char "\"" { len += 1; }
+            line[len + 1 + i] = words[k][i];
+        }
         line[len + 1 + n] = #char "\"";
         len += n + 2;
     }

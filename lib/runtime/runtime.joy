@@ -14,6 +14,7 @@
 // of the program, the walk of the stack and crashes. joyc takes the one of
 // the build's target. Each declares:
 //   rt_exit(code)                    ends the program
+//   rt_thread_id()                   the number of this thread, not 0
 //   runtime_write(p, n)              n bytes on standard error
 //   rt_out(p, n)                     n bytes on standard output
 //   runtime_heap_proc                the heap as an allocator (but for
@@ -21,8 +22,8 @@
 //   RT_PAGE                          the size of a page
 //   rt_pages_get(size) -> p          zeroed pages of their own, or null
 //   rt_pages_free(p, size)           gives them back
-//   rt_page_guard(p)                 a use of the page at p stops the program
-//   rt_pages_drop(p, size)           the same for pages, for good
+//   rt_page_guard(p) -> done         a use of the page at p stops the program
+//   rt_pages_drop(p, size) -> done   the same for pages, for good
 //   rt_lock(lock), rt_unlock(lock)
 //   rt_track_stack(frames)           the return addresses of an allocation
 //   runtime_trace_print()            the stack trace
@@ -124,6 +125,10 @@ type_info :: (t: Type) -> *TypeInfo {
 }
 
 // --- What programs call ---
+
+// More bytes than any system gives a program. A size from the caller is compared with this
+// before a sum or product with it, which could wrap around to a small one.
+RT_MEMORY_MOST :: 0x7FFFFFFFFFFF;
 
 // size bytes of zeroed memory from the context's allocator. A failed
 // allocation goes to the assert handler (decision D26).
@@ -258,6 +263,10 @@ array_remove_unordered :: (a: *[..]$T, i: s64) {
 
 // Makes room for n items, so that adding up to n does not allocate.
 array_reserve :: (a: *[..]$T, n: s64) where align_of(T) <= 16 {
+    if n > RT_MEMORY_MOST / size_of(T) {
+        context.assert_handler("out of memory", "", 0);
+        return;
+    }
     rt_array_grow(cast(*RuntimeArray) a, n, size_of(T));
 }
 
@@ -327,7 +336,7 @@ print :: (format: string, args: ..Any) {
                 rt_put(o, *format.data[i], 1);
                 i += 1;
             } else if next < args.count {
-                rt_print_any(o, args.data[next]);
+                rt_print_any(o, Any{Any, cast(*u8) *args.data[next]}, null);
                 next += 1;
             } else {
                 rt_put(o, *format.data[i], 1);
@@ -431,7 +440,7 @@ runtime_temp_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_memory:
         t.used = 16;
         return null;
     }
-    if mode == .FREE || size < 0 { return null; }
+    if mode == .FREE || size < 0 || size > RT_MEMORY_MOST { return null; }
     n := (size + 15) / 16 * 16;
     if t.chunk == null || t.used + n > t.chunk.size {
         bytes := n + 16;
@@ -508,7 +517,7 @@ runtime_temp_check_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_m
             t.chunk = null;
             return null;
         }
-        if mode == .FREE || size < 0 { return null; }
+        if mode == .FREE || size < 0 || size > RT_MEMORY_MOST { return null; }
         n := (size + 15) / 16 * 16;
         c = cast(*RuntimeChunk) rt_track_get(n + 16);
         if c == null { return null; }
@@ -631,11 +640,13 @@ rt_track_locked :: (mode: AllocatorMode, size: s64, old_memory: *u8) -> *u8 {
 rt_track_end :: (old: *u8, p: *u8, size: s64, frees: bool, frames: *RtTrackStack) #wrap {
     b := rt_track_find(old);
     if b == null {
+        rt_end_begin(125);
         runtime_write_text("free of memory that is not allocated (not from this allocator)\n");
         runtime_trace_print();
         rt_exit(125);
     }
     if b.order < 0 {
+        rt_end_begin(125);
         runtime_write_text("double free\n");
         runtime_trace_print();
         runtime_write_text("freed before at\n");
@@ -687,7 +698,7 @@ rt_track_get :: (size: s64) -> *u8 #wrap {
         room := (n + 16 + RT_PAGE - 1) / RT_PAGE * RT_PAGE;
         base := rt_pages_get(room + RT_PAGE);
         if base == null { return null; }
-        rt_page_guard(*base[room]);
+        if !rt_page_guard(*base[room]) { rt_guard_failed(); }
         p = *base[room - n];
     } else {
         p = runtime_heap_proc(.ALLOCATE, size + 32, 0, null, null);
@@ -709,7 +720,19 @@ rt_track_put :: (p: *u8, size: s64) #wrap {
     }
     n := (size + 15) / 16 * 16;
     room := (n + 16 + RT_PAGE - 1) / RT_PAGE * RT_PAGE;
-    rt_pages_drop(cast(*u8) (cast(s64) p + n - room), room + RT_PAGE);
+    if !rt_pages_drop(cast(*u8) (cast(s64) p + n - room), room + RT_PAGE) { rt_guard_failed(); }
+}
+
+// Ends the program when the system does not protect the pages of a block: --guard
+// would find nothing from here on. The pages of a block in use and the one after them
+// are two memory maps for Linux, which has a limit for their number.
+rt_guard_failed :: () {
+    #if TARGET_OS == .LINUX {
+        runtime_write_text("--guard cannot protect the pages of a block: too many blocks for the limit of Linux; raise vm.max_map_count, each block in use needs 2\n");
+    } else {
+        runtime_write_text("--guard cannot protect the pages of a block\n");
+    }
+    rt_exit(125);
 }
 
 // The table entry of p, from a hash of its address, or null.
@@ -791,6 +814,7 @@ rt_track_fences :: (b: *RtTrackBlock) #wrap {
 // Writes "<what><at> of <size> bytes, allocated at" and the stack of the
 // allocation of block b.
 rt_track_bad :: (what: string, at: s64, b: *RtTrackBlock) {
+    rt_end_begin(125);
     runtime_write_text(what);
     runtime_write_number(cast(u64) at, 10);
     runtime_write_text(" of ");
@@ -808,6 +832,7 @@ rt_track_grow :: () #wrap {
     while cap < (rt_track_live + rt_track_held + 1) * 4 { cap *= 2; }
     rt_track_table = cast(*RtTrackBlock) runtime_heap_proc(.ALLOCATE, cap * size_of(RtTrackBlock), 0, null, null);
     if rt_track_table == null {
+        rt_end_begin(125);
         runtime_write_text("out of memory for the table of the tracking allocator\n");
         rt_exit(125);
     }
@@ -839,6 +864,7 @@ runtime_track_report :: (code: s64) -> s64 #c_abi {
         e := *rt_track_table[k];
         if cast(s64) e.p > 1 && e.order > 0 { rt_track_fences(e); }
     }
+    rt_end_begin(0);
     if rt_track_live == 0 { return code; }
     runtime_write_text("leak: ");
     runtime_write_number(cast(u64) rt_track_live, 10);
@@ -862,6 +888,37 @@ runtime_track_report :: (code: s64) -> s64 #c_abi {
     return code;
 }
 
+// --- The end by a failure ---
+
+rt_atomic :: #library "atomic";
+rt_compare_swap :: (p: *u64, old: u64, v: u64) -> u64 #foreign rt_atomic "compare_swap8";
+
+rt_end_thread: u64;             // the thread that ends the program (rt_thread_id), or 0
+rt_end_code: u32;               // the exit code of its failure, or 0 for none
+rt_end_wait: *u8;               // a lock that no thread gives back
+
+// This thread is about to write the message of a failure and end the program with
+// exit code code, or, for code 0, to end it with no failure. Only the first thread
+// returns from here: the others wait until the program has ended, so nothing gets into
+// the message. A failure while it writes the message ends the program at once.
+rt_end_begin :: (code: u32) {
+    if #is_compile_time { return; }
+    me := rt_thread_id();
+    first := rt_compare_swap(*rt_end_thread, 0, me);
+    if first != 0 && first != me {
+        while true { rt_lock(*rt_end_wait); }       // one thread gets it, and waits the second time
+    }
+    if rt_end_code != 0 { rt_exit(rt_end_code); }
+    rt_end_code = code;
+}
+
+// Run by the start code when main returns, with its result: a thread that writes the
+// message of a failure ends the program, not this one.
+runtime_main_end :: (code: s64) -> s64 #c_abi {
+    rt_end_begin(0);
+    return code;
+}
+
 // The default logger: the message and a line end on standard error.
 runtime_log_proc :: (message: string, data: *u8) {
     runtime_write(message.data, message.count);
@@ -872,6 +929,7 @@ runtime_log_proc :: (message: string, data: *u8) {
 // The default assert handler: "<file>:<line>: assertion failed: <message>"
 // on standard error, and exit code 125.
 runtime_assert_proc :: (message: string, file: string, line: s64) {
+    rt_end_begin(125);
     if file.count > 0 {
         runtime_write(file.data, file.count);
         colon: *u8 = ":";
@@ -894,6 +952,7 @@ runtime_assert_proc :: (message: string, file: string, line: s64) {
 // host calls that work only in compile-time code. The program calls this
 // instead (and "joyc run" too): it stops with exit code 125.
 runtime_host_only :: () #c_abi {
+    rt_end_begin(125);
     message := "a procedure of the library \"joyc\" works only at compile time\n";
     runtime_write(message.data, message.count);
     rt_exit(125);
@@ -1017,6 +1076,7 @@ rt_cstr_len :: (p: *u8) -> s64 {
 // its low 3 bits what failed (joyc's ir_fail_kind). When all of it has 32 bits,
 // the line is from bit 12 up (joyc's cg_short_place).
 runtime_fail :: (file: *u8, at: u64) #c_abi {
+    rt_end_begin(124);
     place := at;
     if at >> 32 == 0 { place = at >> 12 << 32 | (at & 0xFFF); }
     runtime_write(file, rt_cstr_len(file));
@@ -1199,8 +1259,8 @@ rt_print_enum :: (o: *RtOut, info: *TypeInfo, p: *u8) {
 // null), strings as their bytes, slices, arrays and [..] arrays as
 // [1, 2, 3], structs as {x = 1, y = 2}, enums by the name of the value,
 // Type values by the name of the type, an Any as the value in it, an enum
-// union as NAME or NAME(value).
-rt_print_any :: (o: *RtOut, a: Any) {
+// union as NAME or NAME(value). outer is the Any that a is in, or null.
+rt_print_any :: (o: *RtOut, a: Any, outer: *RuntimeOuterAny) {
     info := type_info(a.type);
     k := info.kind;
     p := a.value;
@@ -1223,15 +1283,16 @@ rt_print_any :: (o: *RtOut, a: Any) {
         if a.type == string {
             rt_out_text(o, s);
         } else {
-            rt_print_list(o, info.elem, s.data, s.count);
+            rt_print_list(o, info.elem, s.data, s.count, outer);
         }
     } else if k == .RESIZABLE {
         r := cast(*RuntimeArray) p;
-        rt_print_list(o, info.elem, r.data, r.count);
+        rt_print_list(o, info.elem, r.data, r.count, outer);
     } else if k == .ARRAY || k == .VECTOR {
-        rt_print_list(o, info.elem, p, info.count);
-    } else if k == .STRUCT && a.type == Any {
-        rt_print_any(o, (cast(*Any) p).*);
+        rt_print_list(o, info.elem, p, info.count, outer);
+    } else if k == .ANY {
+        inner := RuntimeOuterAny{cast(*Any) p, outer};
+        if runtime_any_ends(*inner) { rt_out_text(o, info.name); } else { rt_print_any(o, inner.any.*, *inner); }
     } else if k == .STRUCT {
         rt_out_text(o, "{");
         for i in 0..<info.fields.count {
@@ -1239,7 +1300,7 @@ rt_print_any :: (o: *RtOut, a: Any) {
             if i > 0 { rt_out_text(o, ", "); }
             rt_out_text(o, f.name);
             rt_out_text(o, " = ");
-            rt_print_any(o, Any{f.type, *p[f.offset]});
+            rt_print_any(o, Any{f.type, *p[f.offset]}, outer);
         }
         rt_out_text(o, "}");
     } else if k == .ENUM {
@@ -1252,12 +1313,31 @@ rt_print_any :: (o: *RtOut, a: Any) {
         f := runtime_member(info, tag);
         if f != null {
             rt_out_text(o, "(");
-            rt_print_any(o, Any{f.type, *p[f.offset]});
+            rt_print_any(o, Any{f.type, *p[f.offset]}, outer);
             rt_out_text(o, ")");
         }
     } else {
         rt_out_text(o, info.name);
     }
+}
+
+// An Any whose value is being written, and the one that it is in, or null.
+RuntimeOuterAny :: struct {
+    any: *Any;
+    outer: *RuntimeOuterAny;
+}
+
+// Has the Any of a no value to write? It is empty, or its value is being written already: that
+// value holds the Any, and writing it again would never end. Such an Any is written as "Any".
+// std/fmt calls it too.
+runtime_any_ends :: (a: *RuntimeOuterAny) -> bool {
+    if a.any.value == null { return true; }
+    o := a.outer;
+    while o != null {
+        if o.any.value == a.any.value && o.any.type == a.any.type { return true; }
+        o = o.outer;
+    }
+    return false;
 }
 
 // The member that an enum union with this tag holds, or null when it has
@@ -1274,12 +1354,12 @@ runtime_member :: (info: *TypeInfo, tag: s64) -> *TypeField {
 }
 
 // Adds the count elements of type elem at data to o as a list.
-rt_print_list :: (o: *RtOut, elem: Type, data: *u8, count: s64) {
+rt_print_list :: (o: *RtOut, elem: Type, data: *u8, count: s64, outer: *RuntimeOuterAny) {
     size := type_info(elem).size;
     rt_out_text(o, "[");
     for i in 0..<count {
         if i > 0 { rt_out_text(o, ", "); }
-        rt_print_any(o, Any{elem, *data[i * size]});
+        rt_print_any(o, Any{elem, *data[i * size]}, outer);
     }
     rt_out_text(o, "]");
 }

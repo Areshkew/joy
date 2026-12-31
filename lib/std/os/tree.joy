@@ -11,17 +11,26 @@ make_directories :: (path: string) -> bool {
 }
 
 // Deletes the file or folder at path, with everything in it, read-only files
-// too. Of a link only the link goes. Gives whether nothing is there now.
+// too. Of a link only the link goes, also when path ends with a separator or
+// "/.". Gives whether nothing is there now.
 remove_tree :: (path: string) -> bool {
     a := attributes(path);
     if a == NO_FILE { return true; }
+    // All systems but Windows go through a link when a separator comes after it.
+    #if TARGET_OS != .WINDOWS {
+        plain := without_end(path);
+        if plain.count < path.count { return remove_tree(plain); }
+    }
     if (a & LINK) != 0 && remove_directory(path) { return true; }
     if (a & LINK) != 0 || (a & FOLDER) == 0 {
-        return remove_file(path) || (make_writable(path) && remove_file(path));
+        if remove_file(path) { return true; }
+        // Only on Windows a link has its own mark; elsewhere this changes its target.
+        if (a & LINK) != 0 && TARGET_OS != .WINDOWS { return false; }
+        return make_writable(path) && remove_file(path);
     }
     names, ok := list_directory(path);
     for name in names {
-        inside := join(path, name);
+        inside := child_path(path, name);
         if !remove_tree(inside) { ok = false; }
         free(inside.data);
         free(name.data);
@@ -37,8 +46,8 @@ copy_tree :: (path: string, new_path: string) -> bool #must_use {
     names, ok := list_directory(path);
     if ok { ok = make_directories(new_path); }
     for name in names {
-        from := join(path, name);
-        to := join(new_path, name);
+        from := child_path(path, name);
+        to := child_path(new_path, name);
         if !is_directory(from) {
             if !copy_file(from, to) { ok = false; }
         } else if (attributes(from) & LINK) == 0 {
@@ -58,7 +67,7 @@ copy_tree :: (path: string, new_path: string) -> bool #must_use {
 list_tree :: (path: string, allocator: Allocator = context.allocator) -> []string, bool #must_use {
     paths: [..]string;
     paths.allocator = allocator;
-    ok := add_tree(path, *paths);
+    ok := add_tree(path, path, *paths);
     sort.sort(paths);
     return paths, ok;
 }
@@ -83,19 +92,47 @@ FOLDER :: 0x10;
 LINK :: 0x400;
 NO_FILE :: 0xFFFFFFFF;
 
+// path without the separators and the names "." at its end; "/" and "." stay.
+without_end :: (path: string) -> string {
+    n := path.count;
+    while n > 1 && (is_separator(path[n - 1]) || (path[n - 1] == #char "." && is_separator(path[n - 2]))) { n -= 1; }
+    return path[0..<n];
+}
+
 // list_tree for the folder at path: adds its files to paths, in no order.
-add_tree :: (path: string, paths: *[..]string) -> bool {
+// Each has shown in front, which is path as the caller of list_tree wrote it.
+add_tree :: (path: string, shown: string, paths: *[..]string) -> bool {
     names, ok := list_directory(path);
     for name in names {
-        inside := join(path, name);
+        inside := child_path(path, name);
         if !is_directory(inside) {
-            array_add(paths, join(path, name, paths.allocator));
-        } else if (attributes(inside) & LINK) == 0 && !add_tree(inside, paths) {
-            ok = false;
+            array_add(paths, join(shown, name, paths.allocator));
+        } else if (attributes(inside) & LINK) == 0 {
+            folder := join(shown, name);
+            if !add_tree(inside, folder, paths) { ok = false; }
+            free(folder.data);
         }
         free(inside.data);
         free(name.data);
     }
     free(cast(*u8) names.data);
     return ok;
+}
+
+// The path of name, which list_directory(path) gave, in new memory. On Windows
+// it is a full one with "\\?\": without it Windows cuts dots and spaces off the
+// end of a name, and takes one such as "nul" for a device.
+child_path :: (path: string, name: string) -> string {
+    #if TARGET_OS == .WINDOWS {
+        all := join(path, "*");         // what list_directory asks for
+        w := wide_path(all, 0);
+        full := from_wide(w, wide_count(w));
+        child := join(full[0..<full.count - 1], name);
+        free(all.data);
+        free(cast(*u8) w);
+        free(full.data);
+        return child;
+    } else {
+        return join(path, name);
+    }
 }

@@ -16,6 +16,7 @@ CType :: struct {
     size: s64;
     align: s64;
     joy_align: s64;     // the alignment of what the output has for it
+    asked: s64;         // of a struct for Windows: the alignment that the source asks for in it, 0 for none
     raised: s64;        // of a struct: the N of its #align, 0 for none
     to: s32;            // of a POINTER, ARRAY, PROC (its result) or NAMED
     count: s64;         // of an ARRAY, 0 when C gives none
@@ -166,6 +167,13 @@ joy_align_of :: (type: s32) -> s64 {
     return t.joy_align;
 }
 
+// The alignment that the source asks for in a type, which Microsoft's compiler keeps in a packed struct.
+asked_align_of :: (type: s32) -> s64 {
+    t := types[resolved(type)];
+    if t.kind == .ARRAY { return asked_align_of(t.to); }
+    return t.asked;
+}
+
 // Can Joy not give a value of this type to a C procedure as C does?
 is_inexact :: (type: s32) -> bool {
     t := types[resolved(type)];
@@ -194,20 +202,31 @@ layout :: (type: s32, pack: s64, packed: bool, least: s64) {
     t := *types[type];
     p: Place;
     p.align = 1;
+    asked := least;
     size := 0;
     for i in t.first..<t.first + t.members {
         m := *members[i];
         bytes, a := size_of_type(m.type);
         if packed { a = 1; }
-        if pack > 0 && a > pack { a = pack; }
-        if m.least > a { a = m.least; }
-        if t.kind == .UNION { p.bits = 0; p.unit = 0; }
+        // Microsoft's pack does not lower an alignment that the source asks for; that of the others does.
+        if windows_layout && pack > 0 && a > pack { a = pack; }
+        m_asked := m.least;
+        of_type := asked_align_of(m.type);
+        if of_type > m_asked { m_asked = of_type; }
+        if m_asked > a { a = m_asked; }
+        if !windows_layout && pack > 0 && a > pack { a = pack; }
+        if m_asked > asked { asked = m_asked; }
+        if t.kind == .UNION {
+            p.bits = 0;
+            p.unit_end = 0;
+            if m.bits != 0 { p.unit = 0; }
+        }
         if m.bits < 0 {
             place_member(*p, m, bytes, a);
         } else if !windows_layout {
             place_bits(*p, m, bytes, a, packed);
-        } else if !place_bits_windows(*p, m, bytes, a) {
-            continue;
+        } else {
+            place_bits_windows(*p, m, bytes, a, t.kind == .UNION);
         }
         end := p.bits;
         if p.unit > 0 { end = p.unit_end; }
@@ -216,6 +235,7 @@ layout :: (type: s32, pack: s64, packed: bool, least: s64) {
     if least > p.align { p.align = least; }
     t.size = round_up(size, p.align);
     t.align = p.align;
+    if windows_layout { t.asked = asked; }
 }
 
 // Ends the open unit of bit fields: the next member goes after it.
@@ -245,25 +265,29 @@ place_bits :: (p: *Place, m: *Member, bytes: s64, a: s64, packed: bool) {
     if m.name != 0 && a > p.align { p.align = a; }
 }
 
-// The same as Microsoft's compiler does. False for a bit field of 0 bits, which only ends the
-// open unit and takes no place in the struct.
-place_bits_windows :: (p: *Place, m: *Member, bytes: s64, a: s64) -> bool {
+// The same as Microsoft's compiler does. A bit field of 0 bits counts only right after another bit
+// field, and one in a union does not change the alignment of the union.
+place_bits_windows :: (p: *Place, m: *Member, bytes: s64, a: s64, in_union: bool) {
     width := cast(s64) m.bits;
-    if width == 0 && p.unit == 0 { return false; }
     if width > 0 && p.unit == bytes && p.bits + width <= p.unit_end {
         m.bit = p.bits;
         p.bits += width;
-        return true;
+        return;
     }
+    after_bits := p.unit > 0;
     close_unit(p);
+    m.bit = p.bits;
+    if width == 0 && !after_bits { return; }
     start := round_up((p.bits + 7) / 8, a);
     m.bit = start * 8;
     p.bits = start * 8 + width;
-    if width == 0 { return false; }
-    p.unit = bytes;
-    p.unit_end = (start + bytes) * 8;
-    if a > p.align { p.align = a; }
-    return true;
+    if width > 0 {
+        p.unit = bytes;
+        p.unit_end = (start + bytes) * 8;
+    } else if in_union {
+        p.bits = bytes * 8;
+    }
+    if !in_union && a > p.align { p.align = a; }
 }
 
 // Does a bit field of width bits at bit pos go over the end of a unit of

@@ -5,6 +5,7 @@
 
 #load "common/common.joy";
 os :: #import "std/os";
+io :: #import "std/io";
 fmt :: #import "std/fmt";
 hash :: #import "std/hash";
 sort :: #import "std/sort";
@@ -69,6 +70,36 @@ test_command_line :: () @test {
     assert(str.equal(line, "\"a b\" \"\" x\\\\\\\"y \"c d\\\\\""), "command_line");
     free(line.data);
     free(cast(*u8) words.data);
+}
+
+#if TARGET_OS == .WINDOWS {
+    // Runs the batch file name with the argument word; gives whether it wrote want, or with
+    // want "" whether it did not start.
+    batch_gives :: (name: string, word: string, want: string) -> bool {
+        words: [2]string;
+        words[0] = name;
+        words[1] = word;
+        r, ok := os.run_process(words, "", 60000);
+        right := ok == (want.count > 0) && str.equal(r.output, want);
+        free(r.output.data);
+        free(r.errors.data);
+        return right;
+    }
+
+    // An argument of a batch file is text for cmd.exe, and never a second command.
+    test_batch :: () @test {
+        assert(os.write_file("a&b.bat", "@echo got %*\r\n") && os.write_file("args.cmd", "@echo got [%1] [%2]\r\n"), "write a batch file");
+        assert(batch_gives(".\\a&b.bat", "a&echo:SECOND", "got \"a&echo:SECOND\"\r\n"), "& in an argument");
+        assert(batch_gives(".\\args.CMD", "a,b c|d>e^f\\", "got [\"a,b c|d>e^f\\\\\"] []\r\n"), "other signs of cmd.exe");
+        assert(batch_gives("./args.cmd", "-x:C:\\y_1.z", "got [-x:C:\\y_1.z] []\r\n"), "a plain argument");
+        assert(batch_gives(".\\args.cmd", "", "got [\"\"] []\r\n"), "an empty argument");
+        assert(batch_gives(".\\args.cmd", "\"&echo SECOND", "") && batch_gives(".\\args.cmd.", "%OS%", ""), "a quote and a percent sign");
+        assert(batch_gives(".\\args.cmd", "a\necho SECOND", "") && batch_gives(".\\args.cmd. ", "a\x00", ""), "control characters");
+        os.remove_file("a&b.bat");
+        os.remove_file("args.cmd");
+    }
+} else {
+    test_batch :: () @test { }
 }
 
 test_files :: () @test {
@@ -152,6 +183,62 @@ test_trees :: () @test {
     free(two.data);
 }
 
+// WASI cannot start a process, which makes the links here.
+#if TARGET_OS != .WASI {
+    // Makes at a link to target: on Windows a junction, which needs no
+    // special rights. target starts at the current folder there, else at the link.
+    make_link :: (target: string, at: string) {
+        #if TARGET_OS == .WINDOWS { line := "cmd /c mklink /J"; } else { line := "ln -s"; }
+        words := str.split(line, " ");
+        all: [6]string;
+        for w, k in words { all[k] = w; }
+        n := words.count;
+        #if TARGET_OS == .WINDOWS { all[n] = at; all[n + 1] = target; } else { all[n] = target; all[n + 1] = at; }
+        r, ok := os.run_process(all[0..<n + 2]);
+        assert(ok && r.exit_code == 0 && os.exists(at), "a link");
+        free(cast(*u8) words.data);
+        free(r.output.data);
+        free(r.errors.data);
+    }
+
+    // Of a link remove_tree takes only the link, however its path ends.
+    test_remove_links :: () @test {
+        #if TARGET_OS == .WINDOWS { ends := " / // /. /./ /.//. \\ \\\\ \\. \\.\\"; } else { ends := " / // /. /./ /.//."; }
+        list := str.split(ends, " ");
+        os.remove_tree("near");
+        assert(os.make_directories("far/sub") && os.write_file("far/sub/keep.txt", "keep"), "a folder outside");
+        for end in list {
+            make_link("far", "near");
+            path: str.Builder;
+            str.append(*path, "near");
+            str.append(*path, end);
+            assert(os.remove_tree(str.to_string(*path)) && os.attributes("near") == 0xFFFFFFFF, "remove_tree of a link");
+            check_file("far/sub/keep.txt", "keep", "a file outside of the tree");
+            array_free(*path.bytes);
+        }
+        free(cast(*u8) list.data);
+        assert(os.make_directory("near") && os.write_file("near/in.txt", "in"), "a folder");
+        assert(os.remove_tree("near/./") && !os.exists("near"), "remove_tree of a folder with /./ at its end");
+        assert(os.remove_tree("far//") && !os.exists("far"), "remove_tree of a folder with // at its end");
+    }
+}
+
+#if TARGET_OS == .LINUX || TARGET_OS == .MACOS {
+    // A link that cannot go, because its folder is read-only: its target stays read-only.
+    test_link_that_stays :: () @test {
+        os.make_writable("shut");
+        os.remove_tree("shut");
+        assert(os.write_file("aim.txt", "aim") && os.make_read_only("aim.txt") && os.make_directory("shut"), "a read-only file");
+        make_link("../aim.txt", "shut/link");
+        os.make_read_only("shut");
+        os.remove_tree("shut");         // root can do it
+        aim, ok := os.file_info("aim.txt");
+        os.make_writable("shut");
+        assert(ok && aim.read_only, "remove_tree changed the target of a link");
+        assert(os.remove_tree("shut") && os.remove_file("aim.txt"), "remove_tree of a link to a file");
+    }
+}
+
 test_needs_rebuild :: () @test {
     inputs: [2]string;
     inputs[0] = "in1.txt";
@@ -170,10 +257,95 @@ test_needs_rebuild :: () @test {
     os.remove_file("out.txt");
 }
 
+#if TARGET_OS == .WINDOWS {
+    // Names that Windows takes only behind "\\?\": without it a dot or a space at
+    // the end goes away, and "nul" is a device. Each stands beside the name that
+    // it would be taken for.
+    test_exact_names :: () @test {
+        with_context { allocator = context.temp_allocator; } { check_exact_names(); }
+        reset_temp();
+    }
+
+    check_exact_names :: () {
+        here := os.current_directory();
+        top := fmt.sprint("\\\\?\\%\\exact", here);
+        assert(os.remove_tree("exact"), "what an earlier run left");
+        names := str.split("x|x.|x |x. .|...|nul|aux.txt|sub\\in|sub.\\in|sub.\\in.|sub \\deep.\\in ", "|");
+        folders := str.split("from|from\\sub|from\\sub.|from\\sub |from\\sub \\deep.|from\\empty.", "|");
+        assert(os.make_directory(top), "a folder");
+        for f in folders { assert(os.make_directory(fmt.sprint("%\\%", top, f)), "a folder with an exact name"); }
+        for n in names { assert(os.write_file(fmt.sprint("%\\from\\%", top, n), n), "a file with an exact name"); }
+        assert(os.make_read_only(fmt.sprint("%\\from\\x.", top)), "a read-only file");
+
+        assert(os.copy_tree("exact/from", "exact/to"), "copy_tree of exact names");
+        for n in names { check_file(fmt.sprint("%\\to\\%", top, n), n, "a copy with an exact name"); }
+        assert(os.is_directory(fmt.sprint("%\\to\\empty.", top)), "a copied folder with a dot");
+        list, ok := os.list_tree("exact/to");
+        assert(ok && list.count == names.count, "list_tree of exact names");
+        for n in names {
+            found := false;
+            for path in list { if str.equal(path, fmt.sprint("exact/to\\%", n)) { found = true; } }
+            assert(found, "a path of list_tree with an exact name");
+        }
+
+        // Only what is in the folder goes, not what stands beside it.
+        assert(os.remove_tree(fmt.sprint("%\\to\\sub.", top)), "remove_tree of a folder with a dot");
+        check_file("exact/to/sub/in", "sub\\in", "the folder without the dot");
+        assert(os.remove_tree("exact/to") && !os.exists("exact/to"), "remove_tree of exact names");
+        for n in names { check_file(fmt.sprint("%\\from\\%", top, n), n, "a file of the other folder"); }
+        // Windows' own rule holds for a path that the caller wrote.
+        assert(os.remove_tree("exact/from/x.") && !os.exists(fmt.sprint("%\\from\\x", top)), "remove_tree of a written path");
+        check_file(fmt.sprint("%\\from\\x.", top), "x.", "the file with a dot");
+
+        // The same below a path of more than 240 characters.
+        part := "a_name_of_100_characters____________________________________________________________________________";
+        assert(os.copy_tree("exact/from", fmt.sprint("exact/%/%/%", part, part, part)), "copy_tree to a long path");
+        check_file(fmt.sprint("%\\%\\%\\%\\x.", top, part, part, part), "x.", "a long path with a dot");
+        check_file(fmt.sprint("%\\%/../%\\%\\%\\sub\\in", top, part, part, part, part), "sub\\in", "a long path with /../, which Windows works out");
+        assert(os.remove_tree("exact") && !os.exists("exact"), "remove_tree of all");
+    }
+}
+
 // 1 for true, 0 for false.
 bit :: (x: bool) -> s64 {
     if x { return 1; }
     return 0;
+}
+
+// WASI has no threads.
+#if TARGET_OS != .WASI {
+    env_set: bool;
+
+    // Sets a variable to a short and a long value in turn, and many new ones, which need a longer list.
+    set_variables :: (long: *string) {
+        for k in 0..<1000 {
+            os.set_env("JOY_TEST_THREADS", long.*);
+            os.set_env("JOY_TEST_THREADS", "short");
+            #if TARGET_OS != .WINDOWS {
+                name := fmt.sprint("JOY_TEST_%", k);
+                os.set_env(name, "x");
+                free(name.data);
+            }
+        }
+        atomic.store(*env_set, true);
+    }
+
+    // get_env gives the old or the new value while another thread sets it.
+    test_env_threads :: () @test {
+        atomic.store(*env_set, false);
+        long := string{alloc(3000), 3000};
+        for *c in long { c.* = #char "L"; }
+        os.set_env("JOY_TEST_THREADS", "short");
+        t, started := thread.start(set_variables, *long);
+        assert(started, "a thread");
+        while !atomic.load(*env_set) {
+            v, ok := os.get_env("JOY_TEST_THREADS");
+            assert(ok && (str.equal(v, "short") || str.equal(v, long)), "get_env while another thread sets it");
+            free(v.data);
+        }
+        thread.join(t);
+        free(long.data);
+    }
 }
 
 // The arguments after the program's name, the environment, and the
@@ -557,11 +729,38 @@ processes :: () {
     print("at once % %\n", right, bit(results[39].timed_out));
     free(cast(*u8) results.data);
     array_free(*echo);
+    // One closes its pipes and runs until there is a file. Meanwhile the second runs past its
+    // timeout, then the third starts, writes more than a pipe holds, and makes the file.
+    commands.count = 0;
+    holder: [3]string;
+    holder[0] = python;
+    holder[1] = "-c";
+    holder[2] = "import os, time\nos.close(1); os.close(2)\nwhile not os.path.exists('go.txt'): time.sleep(0.01)\nos._exit(5)";
+    maker: [3]string;
+    maker[0] = python;
+    maker[1] = "-c";
+    maker[2] = "import sys; sys.stdout.write('x' * 1000000); sys.stdout.flush(); open('go.txt', 'w').close()";
+    c: os.Command;
+    c.words = holder;
+    c.timeout_ms = 20000;
+    array_add(*commands, c);
+    array_add(*commands, late);
+    c.words = maker;
+    array_add(*commands, c);
+    results = os.run_processes(commands, 2);
+    print("closed pipes % % % % %\n", results[0].exit_code, bit(results[0].timed_out), bit(results[1].timed_out), results[2].exit_code, results[2].output.count);
+    for x in results {
+        free(x.output.data);
+        free(x.errors.data);
+    }
+    free(cast(*u8) results.data);
+    os.remove_file("go.txt");
     array_free(*commands);
     array_free(*slow);
     array_free(*none);
     shown(python);
     beside_a_thread(python);
+    closed_input(python);
     free(python.data);
 }
 
@@ -588,16 +787,34 @@ beside_a_thread :: (python: string) {
     atomic.store(*all_ran, true);
     thread.join(t);
 }
+
+// A process gets its input also when this program has its own standard input closed.
+closed_input :: (python: string) {
+    os.close_file(io.standard_input());
+    words: [3]string;
+    words[0] = python;
+    words[1] = "-c";
+    words[2] = "import sys; sys.stdout.write(sys.stdin.read())";
+    r, ok := os.run_process(words, "hello", 60000);
+    print("closed input % % [%]\n", bit(ok), r.exit_code, r.output);
+    free(r.output.data);
+    free(r.errors.data);
+}
 main :: () -> s64 {
     test_paths();
     test_drives();
     test_wide();
     test_command_line();
+    test_batch();
     test_files();
     test_file_places();
     test_rename_copy();
     test_trees();
+    #if TARGET_OS != .WASI { test_remove_links(); }
+    #if TARGET_OS == .LINUX || TARGET_OS == .MACOS { test_link_that_stays(); }
     test_needs_rebuild();
+    #if TARGET_OS == .WINDOWS { test_exact_names(); }
+    #if TARGET_OS != .WASI { test_env_threads(); }
     show_input();
     random_paths();
     random_wide();

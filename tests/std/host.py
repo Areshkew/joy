@@ -231,6 +231,18 @@ def answer(c, rest=b""):
     return data[:size], data[size:]
 
 
+def websocket(port, x, path):
+    c = connect(port, x)
+    key = base64.b64encode(b"0123456789abcdef").decode()
+    request(c, path, more="Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+            "Origin: https://localhost\r\nSec-WebSocket-Key: %s\r\n" % key)
+    head = b""
+    while b"\r\n\r\n" not in head:
+        head += c.recv(1)
+    check("wss", head.split()[1], b"101")
+    return c
+
+
 def web(port, x, second):
     """Requests to the server of std/http."""
     c = connect(port, x)
@@ -285,19 +297,23 @@ def web(port, x, second):
     for c in stuck + many:
         c.close()
 
-    c = connect(port, x)
-    key = base64.b64encode(b"0123456789abcdef").decode()
-    request(c, "/talk", more="Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-            "Origin: https://localhost\r\nSec-WebSocket-Key: %s\r\n" % key)
-    head = b""
-    while b"\r\n\r\n" not in head:
-        head += c.recv(1)
-    check("wss", head.split()[1], b"101")
+    c = websocket(port, x, "/talk")
     for text in (b"hello", b"again"):
         c.sendall(bytes([0x81, 0x85, 0, 0, 0, 0]) + text)
         check("wss, a message", read(c, 7)[0], b"\x81\x05" + text)
     c.sendall(b"\x88\x82\0\0\0\0\x03\xe8")
     check("wss, the end", read(c), (b"\x88\x02\x03\xe8", "end"))
+    finish(c)
+
+    # A client that takes its bytes late, while the server waits for the rest of a frame.
+    c = websocket(port, x, "/much")
+    c.sendall(b"\x81\x85\0\0\0\0he")
+    time.sleep(0.5)
+    c.sendall(b"llo")
+    data, end = read(c)
+    message = b"\x82\x7f" + MANY.to_bytes(8, "big") + PATTERN[:MANY]
+    check("wss, a late client", (len(data), data.count(message), b"\x81\x05hello" in data, end),
+          (7 * len(message) + 11, 7, True, "end"))
     finish(c)
 
     c = connect(port)
@@ -317,6 +333,10 @@ def web(port, x, second):
         request(one, "/after")
         check("https, after a new certificate", answer(one)[0], b"/after")
         one.close()
+    stop(port, x)
+
+
+def stop(port, x):
     h = http.client.HTTPSConnection("localhost", port, context=x, timeout=20)
     h.request("GET", "/stop")
     check("https, stop", h.getresponse().read(), b"/stop")
@@ -376,6 +396,10 @@ def main():
                 check("identity %d" % k, line(), "NONE")
             broken(ports[0], x, root, line)
             web(int(port), x, other)
+            check("a second start without use_https", line(), "BAD_CERTIFICATE")
+            said, _, port = line().partition(" ")
+            check("a second start", said, "NONE")
+            stop(int(port), x)
             check("the exit code", p.wait(20), 0)
         except (OSError, subprocess.TimeoutExpired) as e:
             problems.append("%s: %s, line %d" % (type(e).__name__, e, e.__traceback__.tb_next.tb_lineno))

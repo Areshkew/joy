@@ -11,6 +11,10 @@ rt_VirtualFree :: (p: *u8, size: u64, kind: u32) -> s32 #foreign rt_kernel32 "Vi
 rt_GetStdHandle :: (which: s32) -> *u8 #foreign rt_kernel32 "GetStdHandle";
 rt_WriteFile :: (h: *u8, bytes: *u8, n: u32, done: *u32, ov: *u8) -> s32 #foreign rt_kernel32 "WriteFile";
 rt_exit :: (code: u32) #foreign rt_kernel32 "ExitProcess";
+rt_GetCurrentThreadId :: () -> u32 #foreign rt_kernel32 "GetCurrentThreadId";
+
+// Windows: gives the number of this thread.
+rt_thread_id :: () -> u64 { return cast(u64) rt_GetCurrentThreadId(); }
 
 RT_PAGE :: 4096;
 RT_HEAP_ZERO_MEMORY :: 8;
@@ -29,10 +33,19 @@ runtime_heap_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_memory:
         return rt_HeapAlloc(heap, RT_HEAP_ZERO_MEMORY, cast(u64) size);
     }
     if mode == .RESIZE {
+        rt_stack_touch();
         return rt_HeapReAlloc(heap, RT_HEAP_ZERO_MEMORY, old_memory, cast(u64) size);
     }
     if mode == .FREE && old_memory != null { rt_HeapFree(heap, 0, old_memory); }
     return null;
+}
+
+// Run before a call of Windows that catches a stack overflow inside of it: such a call returns
+// with no result, and the room for the message (runtime_crash_room) is used up. It takes about
+// 2 KB, so a stack with less than a page left overflows here, in the frame of this procedure.
+rt_stack_touch :: () #no_inline {
+    room: [RT_PAGE]u8 = ---;
+    room[0] = 0;
 }
 
 // The heap of Windows keeps the free blocks of a thread itself.
@@ -51,16 +64,16 @@ rt_pages_free :: (p: *u8, size: s64) {
     rt_VirtualFree(p, 0, RT_MEM_RELEASE);
 }
 
-// A use of the page at p stops the program.
-rt_page_guard :: (p: *u8) {
+// A use of the page at p stops the program. false: the system refused.
+rt_page_guard :: (p: *u8) -> bool {
     old: u32;
-    rt_VirtualProtect(p, RT_PAGE, RT_PAGE_NOACCESS, *old);
+    return rt_VirtualProtect(p, RT_PAGE, RT_PAGE_NOACCESS, *old) != 0;
 }
 
 // Takes the memory of the pages at p away; they stay reserved, so they
-// can no longer be used and are never given again.
-rt_pages_drop :: (p: *u8, size: s64) {
-    rt_VirtualFree(p, cast(u64) size, RT_MEM_DECOMMIT);
+// can no longer be used and are never given again. false: the system refused.
+rt_pages_drop :: (p: *u8, size: s64) -> bool {
+    return rt_VirtualFree(p, cast(u64) size, RT_MEM_DECOMMIT) != 0;
 }
 
 rt_VirtualProtect :: (p: *u8, size: u64, protect: u32, old: *u32) -> s32 #foreign rt_kernel32 "VirtualProtect";
@@ -72,6 +85,7 @@ rt_unlock :: (lock: **u8) #foreign rt_kernel32 "ReleaseSRWLockExclusive";
 // caller (runtime_track_proc), or from the frame above it, 0 for none.
 rt_track_stack :: (frames: *u64) {
     for f in 0..<RT_TRACK_FRAMES { frames[f] = 0; }
+    rt_stack_touch();
     rt_RtlCaptureStackBackTrace(3, RT_TRACK_FRAMES, frames, null);
 }
 
@@ -89,8 +103,100 @@ rt_write_to :: (h: *u8, p: *u8, n: s64) {
         runtime_console_write(h, p, n);
         return;
     }
+    pipe := false;
+    if h != rt_no_pipe {
+        pipe = rt_is_pipe(h);
+        if !pipe { rt_no_pipe = h; }
+    }
+    at := 0;
+    while at < n {
+        done := rt_write_block(h, *p[at], n - at, pipe);
+        if done <= 0 { return; }
+        at += done;
+    }
+}
+
+// --- Files and pipes ---
+//
+// A pipe can be overlapped, as those of Git Bash are, and this program did not open it. A
+// read or write with no OVERLAPPED then waits for the pipe, which any other read or write
+// that ends wakes, also one of another process: it returns too early, and Windows writes its
+// result later, to a stack frame that is gone. So each one waits for an event of its own.
+// A pipe that is not overlapped takes that too. A file needs its own place, not that of an
+// OVERLAPPED, and gets none.
+
+rt_ReadFile :: (h: *u8, bytes: *u8, n: u32, done: *u32, ov: *u8) -> s32 #foreign rt_kernel32 "ReadFile";
+rt_GetFileType :: (h: *u8) -> u32 #foreign rt_kernel32 "GetFileType";
+rt_CreateEventW :: (security: *u8, manual: s32, set: s32, name: *u16) -> *u8 #foreign rt_kernel32 "CreateEventW";
+rt_GetOverlappedResult :: (h: *u8, ov: *u8, done: *u32, wait: s32) -> s32 #foreign rt_kernel32 "GetOverlappedResult";
+rt_GetLastError :: () -> u32 #foreign rt_kernel32 "GetLastError";
+rt_CloseHandle :: (h: *u8) -> s32 #foreign rt_kernel32 "CloseHandle";
+
+RT_BLOCK_MAX :: 0x40000000;     // the most bytes of one read or write
+RT_FILE_TYPE_PIPE :: 3;
+RT_ERROR_IO_PENDING :: 997;
+
+rt_no_pipe: *u8;        // the last handle of rt_write_to that was none, so most writes need not ask
+
+RtOverlapped :: struct {        // OVERLAPPED
+    status: u64;
+    count: u64;
+    offset: u64;
+    event: s64;
+}
+
+// Windows: writes some of the n bytes at p to h, a file or pipe; gives how many, or -1.
+runtime_write_block :: (h: *u8, p: *u8, n: s64) -> s64 { return rt_write_block(h, p, n, rt_is_pipe(h)); }
+
+// The same for an h of which the caller knows whether it is a pipe.
+rt_write_block :: (h: *u8, p: *u8, n: s64, pipe: bool) -> s64 {
+    size := n;
+    if size > RT_BLOCK_MAX { size = RT_BLOCK_MAX; }
+    o: RtOverlapped;
+    ov := rt_overlapped(pipe, *o);
     done: u32;
-    rt_WriteFile(h, p, cast(u32) n, *done, null);
+    ok := rt_WriteFile(h, p, cast(u32) size, *done, ov);
+    return rt_block_end(h, ov, ok, done);
+}
+
+// Windows: reads up to n bytes from h, a file or pipe, into p; gives how many, or -1.
+runtime_read_block :: (h: *u8, p: *u8, n: s64) -> s64 {
+    size := n;
+    if size > RT_BLOCK_MAX { size = RT_BLOCK_MAX; }
+    o: RtOverlapped;
+    ov := rt_overlapped(rt_is_pipe(h), *o);
+    done: u32;
+    ok := rt_ReadFile(h, p, cast(u32) size, *done, ov);
+    return rt_block_end(h, ov, ok, done);
+}
+
+// Windows: is h a pipe or a socket? Never at compile time, where no write is overlapped.
+rt_is_pipe :: (h: *u8) -> bool {
+    if #is_compile_time { return false; }
+    return rt_GetFileType(h) == RT_FILE_TYPE_PIPE;
+}
+
+// Gives o with a new event for a pipe, or null, also when Windows has no more events. The 1
+// in the event says that a completion port of the program that made the pipe gets no message.
+rt_overlapped :: (pipe: bool, o: *RtOverlapped) -> *u8 {
+    if !pipe { return null; }
+    event := rt_CreateEventW(null, 1, 0, null);
+    if event == null { return null; }
+    o.event = cast(s64) event | 1;
+    return cast(*u8) o;
+}
+
+// Waits for the end of a read or write of h with ov, which returned ok and done bytes;
+// gives how many bytes it moved, or -1.
+rt_block_end :: (h: *u8, ov: *u8, ok: s32, done: u32) -> s64 {
+    good := ok;
+    count := done;
+    if ov != null {
+        if good == 0 && rt_GetLastError() == RT_ERROR_IO_PENDING { good = rt_GetOverlappedResult(h, ov, *count, 1); }
+        rt_CloseHandle(cast(*u8) ((cast(*RtOverlapped) ov).event - 1));
+    }
+    if good == 0 { return -1; }
+    return cast(s64) count;
 }
 
 // --- The console ---
@@ -246,6 +352,7 @@ runtime_crash :: (info: *u8) -> s32 #c_abi {
     record := (cast(**u8) info).*;
     registers := (cast(**u8) *info[8]).*;
     code := (cast(*u32) record).*;
+    rt_end_begin(code);
     what := "exception";
     if code == 0xC0000005 { what = "access violation"; }
     else if code == 0xC0000094 { what = "integer division by zero"; }

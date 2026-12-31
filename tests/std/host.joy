@@ -9,7 +9,8 @@
 //     f    MANY bytes go to the client, and finish
 //     c    "bye", and the end at once
 // A line says what came of each connection. A last server is one of std/http, with https and the
-// first pair; "/renew" gives it the second one, and "/stop" ends the program.
+// first pair; "/renew" gives it the second one. "/stop" ends it; then it starts again without https,
+// which must fail, and with it, and the next "/stop" ends the program.
 
 atomic :: #import "std/atomic";
 http :: #import "std/http";
@@ -113,6 +114,11 @@ listen :: (p: *Place) {
     }
 }
 
+hear :: (s: *websocket.Socket) {
+    text, error := websocket.receive(s);
+    if error == .NONE { error = websocket.send(s, text); }
+}
+
 answer :: (q: *http.Request, r: *http.Response, data: *u8) {
     size := 0;
     if str.equal(q.path, "/large") { size = MANY; }
@@ -131,6 +137,23 @@ answer :: (q: *http.Request, r: *http.Response, data: *u8) {
             error = websocket.send(s, text);
             if error == .NONE { text, error = websocket.receive(s); }
         }
+        websocket.close(s);
+        return;
+    }
+    if str.equal(q.path, "/much") {
+        s, ok := websocket.accept(q, r);
+        if !ok { return; }
+        t, started := thread.start(hear, s);
+        assert(started, "a thread");
+        time.sleep_ms(200);         // the part of a frame is there then
+        bytes := []u8{alloc(MANY), MANY};
+        for k in 0..<MANY { bytes[k] = byte_at(k); }
+        error := http.Error.NONE;
+        for k in 0..<7 {
+            if error == .NONE { error = websocket.send(s, bytes, true); }
+        }
+        free(bytes.data);
+        thread.join(t);
         websocket.close(s);
         return;
     }
@@ -188,7 +211,16 @@ main :: () -> s64 {
     if problem == .NONE { problem = http.start_server(*server, local); }
     print("% %\n", problem, server.address.port);
     if problem != .NONE { return 1; }
-    thread.join(server.keeper);
+    while !atomic.load(*server.stops) { time.sleep_ms(10); }
+    http.stop_server(*server);
+    // A second start, with https again and never without it.
+    print("%\n", http.start_server(*server, local));
+    problem = use(1);
+    if problem == .NONE { problem = http.start_server(*server, local); }
+    print("% %\n", problem, server.address.port);
+    if problem != .NONE { return 1; }
+    while !atomic.load(*server.stops) { time.sleep_ms(10); }
+    http.stop_server(*server);
     atomic.store(*over, true);
     for t in threads { thread.join(t); }
     for p in places {

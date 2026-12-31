@@ -13,6 +13,7 @@
 //   - all of these do the same with "joyc run", when it is for this system;
 //   - use.joy must write use.out: it calls the shared library of dll.joy, which
 //     has the C code in it;
+//   - many.joy must write many.out, on Linux: its C file has more than 65535 sections;
 //   - each program of ERRORS must give its message;
 //   - with bytes of the library changed at random, joyc must build the program or
 //     give an error of its own (E10xx), and never crash.
@@ -258,6 +259,15 @@ check_fat :: (c: Compiler) {
     check_program("fat", directory, "main.joy", "main.out");
 }
 
+// An object file with more sections than fit in the 2 bytes of a symbol.
+check_many :: (c: Compiler) {
+    directory := kit.path(work, "many");
+    kit.make_dirs(directory);
+    for f in kit.words("many.c", "many.joy") { kit.copy_file(kit.path(here, f), kit.path(directory, f)); }
+    if !compile(c, "many.c", "many.o", directory) || !archive(c, "many.a", directory, "many.o") { return; }
+    check_program("many", directory, "many.joy", "many.out");
+}
+
 // A program with an error in its library.
 Bad :: struct {
     name: string;
@@ -302,8 +312,18 @@ check_errors :: (c: Compiler) -> s64 {
         fixed := "-fno-pie";
         if kit.linux_arm { fixed = "-fno-pie\n-mcmodel=large"; }
         array_add(*list, Bad{"fixed", "int v[9]; int f(void) { return v[f()]; }", fixed, "f", "(bad.o) has code for a fixed address: compile it with -fPIC"});
+        // A function that a resolver chooses: called by C code, by the program, and one of the file alone.
+        chosen := "(bad.o) has a function that is chosen when the program starts (ifunc or target_clones), which joyc cannot link";
+        code := "static int one(void) { return 1; } static int (*pick(void))(void) { return one; } int g(void) __attribute__((ifunc(\"pick\"))); int f(void) { return g(); }";
+        array_add(*list, Bad{"ifunc", code, "", "f", chosen});
+        array_add(*list, Bad{"ifunc_program", code, "", "g", chosen});
+        array_add(*list, Bad{"ifunc_static", kit.replace(code, "; int g(void) __", "; static int g(void) __"), "", "f", chosen});
     }
     if system != .WASI { array_add(*list, Bad{"thread", "__thread int f = 5; int g(void) { return f; }", "", "f", "error E1005: 'bad.a' has 'f' as a thread-local variable, which only C code can use", true}); }
+    if system == .WINDOWS || (system == .LINUX && !kit.linux_arm) {
+        array_add(*list, Bad{"big", "char a[1500000000], b[1500000000], c[1500000000]; int f(void) { return a[1] + b[1] + c[1]; }", "", "f",
+            "error E1006: 'bad.a' (bad.o) has global variables that are too big"});
+    }
     for e in list { check_error(c, e); }
     // joyc run knows that a name is missing when it is called.
     if system == kit.host() {
@@ -398,7 +418,7 @@ main :: () -> s64 {
     if kit.piece_count == 0 { kit.remove_tree(work); }
     list := compilers();
     if kit.piece_count == 0 {
-        // A part for each compiler, one for the errors and one for check_fat.
+        // A part for each compiler, one for the errors and one for check_fat or check_many.
         sums := kit.run_parts(joyc, list.count + 2);
         print("run_link: % compilers, % errors, % problems\n", sums[1], sums[2], sums[0]);
         return cast(s64) (sums[0] > 0);
@@ -413,5 +433,6 @@ main :: () -> s64 {
     errors := 0;
     if kit.my_piece(list.count) { errors = check_errors(list[0]); }
     if kit.my_piece(list.count + 1) && system == .MACOS { check_fat(list[0]); }
+    if kit.my_piece(list.count + 1) && system == .LINUX { check_many(list[0]); }
     return kit.end_part(failed, done, errors);
 }

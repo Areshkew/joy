@@ -98,9 +98,10 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
     // The child writes to this pipe when it cannot start the program; when
     // it can, the pipe is closed with nothing in it.
     failed_read, failed_write := make_pipe();
+    variables := environment();     // not in the new process: with --race it takes a lock, which another thread may have
     r.start_ns = clock_ns();
     r.pid = macos.fork();
-    if r.pid == 0 { run_child(program, list, folder, directory, input, in_file, out_write, err_write, failed_write, show); }
+    if r.pid == 0 { run_child(program, list, variables, folder, directory, input, above_standard(in_file), above_standard(out_write), above_standard(err_write), above_standard(failed_write), show); }
     macos.close(in_file);
     if !show {
         macos.close(out_write);
@@ -132,8 +133,16 @@ start_running :: (words: []string, input: string, directory: string, timeout_ms:
     return r;
 }
 
+// macOS: gives file, or a copy of it above 2 when this program had one of 0 to 2 closed and file
+// got that number. There the dup2 of another file would replace it, and its own dup2 would do
+// nothing, so that it closes when the program starts.
+above_standard :: (file: s32) -> s32 {
+    if file > 2 { return file; }
+    return macos.fcntl(file, macos.F_DUPFD_CLOEXEC, 3);
+}
+
 // macOS: sets up the files of the new process and starts the program in it; ends it when that fails.
-run_child :: (program: *u8, list: **u8, folder: *u8, directory: string, input: string, in_file: s32, out_write: s32, err_write: s32, failed_write: s32, show: bool) {
+run_child :: (program: *u8, list: **u8, variables: **u8, folder: *u8, directory: string, input: string, in_file: s32, out_write: s32, err_write: s32, failed_write: s32, show: bool) {
     if !show { macos.setpgid(0, 0); }
     if !show || input.count > 0 { macos.dup2(in_file, 0); }
     if !show {
@@ -141,7 +150,7 @@ run_child :: (program: *u8, list: **u8, folder: *u8, directory: string, input: s
         macos.dup2(err_write, 2);
     }
     if directory.count == 0 || macos.chdir(folder) >= 0 {
-        macos.execve(program, list, environment());
+        macos.execve(program, list, variables);
     }
     macos.write(failed_write, "x", 1);
     macos.exit(127);
@@ -214,6 +223,9 @@ poll_running :: (r: *Running) -> bool {
     }
     return moved;
 }
+
+// macOS: did the last poll_running of r see that its process runs?
+still_runs :: (r: *Running) -> bool { return r.started && r.end_ns == 0; }
 
 // Waits for the process of r, whose pipes are closed, and gives its result.
 finish_running :: (r: *Running) -> ProcessResult {

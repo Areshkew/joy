@@ -159,8 +159,16 @@ ck_run_expr :: (e: u32, expected: u32) -> u32 {
     if ty == ty_err || !ck_run_type_ok(ty, t) { return ty_err; }
     rd := ck_new_decl(.RUN, 0, e, w.ck_module);
     ck_decls[rd].ty = ty;
-    buf: u64 = 0;
-    if query_no_run { buf = cast(u64) cast(s64) arena_alloc(*misc, ty_table[ty].size + 16); } else { buf = ir_ct_run(rd, t); }
+    ok := false;
+    if query_no_run { ok = ck_run_result(e, ty, cast(u64) cast(s64) arena_alloc(*misc, ty_table[ty].size + 16)); } else { ok = ir_ct_run(rd, t); }
+    if !ok { return ty_err; }
+    node_type[e] = ty;
+    return ty;
+}
+
+// Marks #run node e with its value, which has type ty and is at buf.
+// False after an error.
+ck_run_result :: (e: u32, ty: u32, buf: u64) -> bool {
     if is_aggregate(ty) || is_vector(ty) {
         b := buf;
         n := ty_table[ty].size;
@@ -170,8 +178,8 @@ ck_run_expr :: (e: u32, expected: u32) -> u32 {
             n = 0;
             if count > 0 && count <= IR_CT_MEMORY { n = count * ty_table[ty_table[ty].elem].size; }
             if count != 0 && (n == 0 || !ir_ct_mem_ok(b, cast(u64) n, false)) {
-                ck_fail(t, 806, "the result of this #run is a string or slice whose bytes are not memory of the #run");
-                return ty_err;
+                ck_fail(ck_tok(e), 806, "the result of this #run is a string or slice whose bytes are not memory of the #run");
+                return false;
             }
         }
         ck_set_flag(e, F_CK_BLOB);
@@ -179,24 +187,12 @@ ck_run_expr :: (e: u32, expected: u32) -> u32 {
     } else {
         bits := ir_peek(buf, ir_mem_ty(ir_ty_of(ty)));
         if ty_table[ty].kind == .POINTER && bits != 0 {
-            ck_fail(t, 806, "the result of this #run is a pointer that is not null; a pointer cannot become a constant");
-            return ty_err;
+            ck_fail(ck_tok(e), 806, "the result of this #run is a pointer that is not null; a pointer cannot become a constant");
+            return false;
         }
-        ck_mark_const(e, false, bits);
+        ck_mark_bits(e, ty, bits);
     }
-    node_type[e] = ty;
-    return ty;
-}
-
-// The value of an integer #run node e into cv_neg and cv_mag.
-ck_run_int :: (e: u32, ty: u32) {
-    bits := ck_consts[node_ref[e]].bits;
-    v := ir_sx(bits, ir_ty_of(ty));
-    if ty_table[ty].signed && v < 0 {
-        cv_set(true, -cast(u64) v);
-    } else {
-        cv_set(false, bits);
-    }
+    return true;
 }
 
 // "#run expr" where an integer constant is needed (an array size).
@@ -207,14 +203,14 @@ ck_run_fold :: (e: u32) -> bool {
         ck_fail_type(ck_tok(e), 705, "the result of this #run is of type ", ty, ", not an integer");
         return false;
     }
-    ck_run_int(e, ty);
+    c := ck_consts[node_ref[e]];
+    cv_set(c.neg, c.bits);
     return true;
 }
 
 // "NAME :: #run expr;": constant declaration d gets the value of RUN
 // node a, which must have type want, if that is not 0.
 ck_run_const :: (d: u32, a: u32, want: u32) {
-    w := cast(*Work) context.user_data;
     ty := ck_run_expr(a, want);
     if ty == ty_err {
         ck_failed();
@@ -225,17 +221,12 @@ ck_run_const :: (d: u32, a: u32, want: u32) {
         return;
     }
     dd := *ck_decls[d];
-    if is_int(ty) {
-        ck_run_int(a, ty);
-        dd.neg = w.cv_neg;
-        dd.mag = w.cv_mag;
-        return;
-    }
-    dd.ty = ty;
-    dd.neg = false;
+    if !is_int(ty) { dd.ty = ty; }
     if is_aggregate(ty) || is_vector(ty) {
+        dd.neg = false;
         dd.mag = cast(u64) node_ref[a];
     } else {
+        dd.neg = ck_consts[node_ref[a]].neg;
         dd.mag = ck_consts[node_ref[a]].bits;
     }
 }
@@ -328,9 +319,9 @@ ir_ct_init :: () {
     if ir_ct_allow_c && ct_for_host() { ir_back_start(); }
 }
 
-// Runs #run declaration rd, whose #run is at token t. Returns the address
-// of its result.
-ir_ct_run :: (rd: u32, t: s64) -> u64 {
+// Runs #run declaration rd, whose #run is at token t, and marks its node
+// with the value, if it has one. False if that cannot be a constant.
+ir_ct_run :: (rd: u32, t: s64) -> bool {
     if !ir_ct_ready { ir_ct_init(); }
     if !ck_global_ready(ck_rt_default) { ir_ct_abort(); }
     // A #run may start while another runs (a body checked on demand): keep
@@ -373,6 +364,8 @@ ir_ct_run :: (rd: u32, t: s64) -> u64 {
     args[0] = ir_global_addr(ck_rt_default);
     args[1] = buf;
     ir_exec(rd, *args[0]);
+    // Before the globals are put back: a slice may point into them.
+    ok := ty == 0 || ck_run_result(ck_decls[rd].node, ty, buf);
     if was_ct {
         for i in 0..<saved_used { ir_ct_gl_arena.base[i] = copy[i]; }
         ir_ct_reset_globals(saved_ngl);
@@ -382,7 +375,7 @@ ir_ct_run :: (rd: u32, t: s64) -> u64 {
     ir_steps_left = saved_steps;
     ir_ct_folder = saved_folder;
     ir_ct_folder_len = saved_folder_len;
-    return buf;
+    return ok;
 }
 
 // The folder of the file of token t, which compile-time code may read.
@@ -422,6 +415,7 @@ ir_global_addr :: (d: u32) -> u64 {
     if ir_ct_mode && ir_gaddr[d] == 0 {
         if ck_decls[d].state != 2 { ir_internal(ck_decls[d].node, "a global used at compile time is not checked"); }
         ty := ck_decls[d].ty;
+        if ck_decl_align(d) > 8 { ir_ct_gl_arena.used = round_up(ir_ct_gl_arena.used, ck_decl_align(d)); }
         p := arena_alloc(*ir_ct_gl_arena, round_up(ty_table[ty].size, 8));
         ir_gaddr[d] = cast(u64) cast(s64) p;
         ir_global_set(d, ir_gaddr[d]);
@@ -984,7 +978,7 @@ ir_ct_heap_size :: (d: u32, p: u64) -> u64 {
 
 // A foreign call of compile-time code: through the host-call table.
 ir_ct_foreign :: (d: u32, v: *u64, c: *IrCode) -> u64 {
-    n := cast(s64) (c.aux & IR_CALL_COUNT);
+    n := ir_call_count(c);
     if ct_is_c(d) { return ct_c_call(d, v, c); }
     k := cast(s64) ir_ckind[d];
     if k >= CT_DENY_WRITE && k <= BLD_DENY { ir_ct_deny_kind(d, k); }

@@ -20,7 +20,10 @@ LnElf :: struct {
     syms: s64;                  // the symbols
     nsyms: s64;
     strs: s64;                  // the header of the section with their names
+    more: s64;                  // the section numbers of symbols that do not fit in 2 bytes, 0 for none
 }
+
+LNE_COMMON :: -14;              // SHN_COMMON, as lne_symbol_sect gives it
 
 // The 8-byte number at p, or -1 for one that is no place in a file.
 lne_get64 :: (p: *u8) -> s64 {
@@ -44,6 +47,8 @@ lne_parts :: (f: *LnFile, c: *LnElf) -> bool {
     c.size = f.size;
     c.nsyms = 0;
     c.syms = 0;
+    c.more = 0;
+    nmore := 0;
     if f.size < 64 { return false; }
     c.sects = lne_get64(*d[40]);
     if c.sects < 0 || c.sects + LNE_SECTION > f.size || ln_get(*d[58], 2) != LNE_SECTION { return false; }
@@ -63,9 +68,24 @@ lne_parts :: (f: *LnFile, c: *LnElf) -> bool {
             c.syms = pos;
             c.nsyms = size / LNE_SYMBOL;
             c.strs = c.sects + strs * LNE_SECTION;
+        } else if ln_get(*d[h + 4], 4) == 18 {
+            // SHT_SYMTAB_SHNDX: 4 bytes for each symbol.
+            pos, size := lne_bytes(c, h);
+            if size < 0 { return false; }
+            c.more = pos;
+            nmore = size / 4;
         }
     }
-    return true;
+    return c.more == 0 || nmore >= c.nsyms;
+}
+
+// The section number of symbol i: 0 for none, less than 0 for one that is no section
+// (LNE_COMMON), and -1 if the file is damaged.
+lne_symbol_sect :: (c: *LnElf, i: s64) -> s64 {
+    sect := ln_get(*c.data[c.syms + i * LNE_SYMBOL + 6], 2);
+    if sect == 0xFFFF && c.more != 0 { return ln_get(*c.data[c.more + i * 4], 4); }
+    if sect >= 0xFF00 { return sect - 0x10000; }
+    return sect;
 }
 
 // The text at offset start of the section with names whose header is at h.
@@ -105,14 +125,14 @@ lne_scan :: (fi: s64) {
     for i in 1..<c.nsyms {
         p := *d[c.syms + i * LNE_SYMBOL];
         bind := cast(s64) p[4] >> 4;
-        sect := ln_get(*p[6], 2);
+        sect := lne_symbol_sect(*c, i);
         if bind == 0 || sect == 0 { continue; }
         name := lne_text(*c, c.strs, ln_get(p, 4));
         kind := LN_HERE;
         size := 0;
         align := 0;
         if bind == 2 { kind = LN_WEAK; }
-        if sect == 0xFFF2 {
+        if sect == LNE_COMMON {
             kind = LN_COMMON;
             size = ln_get(*p[16], 4);
             align = ln_get(*p[8], 4);
@@ -156,12 +176,14 @@ lne_open :: (fi: s64) {
     for i in 0..<c.nsyms {
         p := *f.data[c.syms + i * LNE_SYMBOL];
         s := *syms[i];
-        sect := ln_get(*p[6], 2);
+        sect := lne_symbol_sect(*c, i);
         s.value = lne_get64(*p[8]);
-        if sect > 0 && sect < c.nsects { s.sect = f.sects + sect; } else if sect > 0 && sect < 0xFF00 { ok = false; }
+        if sect > 0 && sect < c.nsects { s.sect = f.sects + sect; } else if sect > 0 || sect == -1 { ok = false; }
         if p[4] >> 4 != 0 { s.name = ln_name(lne_text(*c, c.strs, ln_get(p, 4))) + 1; }
         // One that may be missing: its address is then 0.
         s.optional = p[4] >> 4 == 2 && sect == 0;
+        // STT_GNU_IFUNC: its place is that of the resolver.
+        s.chosen = p[4] & 15 == 10;
     }
     if !ok { ln_damaged(fi); }
 }

@@ -218,10 +218,10 @@ Parameters:
 | `add_header` | Adds one more header with a name. | `http.add_header(*r.headers, "Set-Cookie", "a=1")` |
 | `Server` | Has the `handler`, the pointer `data` for it, and the limits: `timeout_ms`, `body_most`, `connections`. | `s.connections = 200;` |
 | `serve` | Answers requests to an address until `ask_stop` is called; gives an error. | `error := http.serve(*s, net.Address{port = 8080})` |
-| `use_https` | Makes a server speak `https` in place of `http`, with a certificate and its key as PEM text; gives an error. Call it before `serve`, and again for a new certificate. | `error := http.use_https(*s, certificates, key)` |
-| `ask_stop` | Ends `serve`. A handler can call it. | `http.ask_stop(*s)` |
+| `use_https` | Makes a server speak `https` in place of `http`, with a certificate and its key as PEM text; gives an error. Call it before each `serve`, and again for a new certificate. | `error := http.use_https(*s, certificates, key)` |
+| `ask_stop` | Ends `serve`. A handler can call it. When no `serve` runs, the next one ends at once. | `http.ask_stop(*s)` |
 | `start_server` | Answers requests in other threads, and returns; gives an error. | `error := http.start_server(*s, a)` |
-| `stop_server` | Ends a server that `start_server` started, after the requests it works on. | `http.stop_server(*s)` |
+| `stop_server` | Ends a server that `start_server` started, after the requests it works on. It can start again. | `http.stop_server(*s)` |
 | `form_value` | Gives a value of a query or a form, and whether it is there. | `name, ok := http.form_value(q.query, "name")` |
 | `status_text` | Gives the usual text for a status. | `http.status_text(404)` |
 | `Error` | Why a call failed: the errors of `tls`, and some more. | `if error == .TIMED_OUT { }` |
@@ -413,7 +413,7 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `args` | Gives the words of the command line, the program's name first; do not free them. | `os.args()` |
 | `command_line` | Joins words into a command line. | `os.command_line(w)` |
 | `get_env` | Gives an environment variable's value and a bool. | `os.get_env("PATH")` |
-| `set_env` | Sets an environment variable. | `os.set_env("JOY_README", "1")` |
+| `set_env` | Sets an environment variable. Other threads can call `get_env` and `set_env` at the same time. | `os.set_env("JOY_README", "1")` |
 | `read_file` | Reads a file's bytes and a bool. | `os.read_file("a.txt")` |
 | `write_file` | Writes a string to a file. | `ok := os.write_file("a.txt", "x")` |
 | `append_file` | Adds a string at the end of a file, or makes the file. | `ok := os.append_file("a.txt", "x")` |
@@ -453,7 +453,7 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `join` | Joins two path parts. | `os.join("a", "b")` |
 | `ProcessResult` | What a process did: `started`, `exit_code` (-1 when it could not start), `timed_out`, `output`, `errors`, `wall_ns`, `cpu_ns` and `peak_memory`. | `pr: os.ProcessResult;` |
 | `Command` | One process for `run_processes`: `words`, `input`, `directory`, `timeout_ms` and `show`. After `timeout_ms` milliseconds the process is killed, and so are those that it started. With 0 there is no limit. | `cmd: os.Command;` |
-| `run_process` | Runs a program and gives its result and a bool. It also takes the other members of a `Command`, such as `timeout_ms = 5000`. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. With `show = true` it writes the command and lets the program use the terminal. | `os.run_process(words2)` |
+| `run_process` | Runs a program and gives its result and a bool. It also takes the other members of a `Command`, such as `timeout_ms = 5000`. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. With `show = true` it writes the command and lets the program use the terminal. On Windows a batch file (`.bat`, `.cmd`) gets each argument as plain text, in quotes if it needs them; it does not start when a word has a `"`, a `%` or a control character other than a tab, because `cmd.exe` cannot get them safely. | `os.run_process(words2)` |
 | `run_processes` | Runs several programs and gives their results in order: some at a time, or as many as there are processors. On WASI none starts. | `os.run_processes(cmds, 4)` |
 | `to_wide` | Converts UTF-8 to zero-terminated UTF-16. | `os.to_wide("a")` |
 | `from_wide` | Converts UTF-16 to UTF-8. | `os.from_wide(wide, 1)` |
