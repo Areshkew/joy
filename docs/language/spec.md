@@ -90,7 +90,7 @@ const_init  = const_expr | STRING | "null" | "true" | "false" ;
 
 ## 4. Modules
 
-**4.1** `#load "file.joy";` adds that file to the current module. The path is relative to the file that has the `#load`. A file that cannot be read is a compile error. Tests: `tests/joy1/001_hello.joy`, `tests/joy1/118_err_missing_load.joy`
+**4.1** `#load "file.joy";` adds that file to the current module. The path is relative to the file that has the `#load`. A file that cannot be read is a compile error. The name of a file, a folder, a library or something in a library cannot have a 0 byte in it (E0210). Tests: `tests/joy1/001_hello.joy`, `tests/joy1/118_err_missing_load.joy`, `tests/joy2/reject/lang_147_load_zero.joy`, `tests/joy2/reject/lang_148_import_zero.joy`, `tests/joy2/reject/lang_149_library_zero.joy`, `tests/joy2/reject/lang_150_foreign_zero.joy`
 
 **4.2** Each file is loaded once, however many times it is named. On Windows, names that differ only in upper and lower case name the same file or folder, unless the folder they are in is set to tell them apart. Tests: `tests/joy1/016_modules.joy`, `tests/cli/check_cli.joy`
 
