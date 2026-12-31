@@ -109,6 +109,16 @@ def talk(port, x, line, name):
     finish(c)
     check(name + ", finish", line(), "NONE NONE")
 
+    if sys.platform == "linux":
+        c = connect(port, x)
+        c.sendall(b"l")
+        c.sendall(b"x")
+        check(name + ", a receive that cannot send", line(), "NONE 1 NONE")
+        # Not as TLS: that would break off at the bytes that are missing.
+        with socket.socket(fileno=c.detach()) as raw:
+            read(raw)
+        check(name + ", the send after it", line(), "TIMED_OUT")
+
     c = connect(port, x)
     c.sendall(b"b")
     c.settimeout(None)
