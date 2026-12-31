@@ -889,18 +889,26 @@ ck_resolve_type :: (n: u32) -> u32 {
         if d == 0 { return ty_err; }
         return ck_type_from_decl(d, ck_nm(n), t);
     }
-    if k == .T_POINTER { return pointer_to(ck_resolve_type(nodes[n].a)); }
-    if k == .T_SLICE { return slice_of(ck_resolve_type(nodes[n].a)); }
-    if k == .T_RESIZABLE { return ck_resizable_of(ck_resolve_type(nodes[n].a), t); }
-    if k == .T_ARRAY { return ck_resolve_array(n); }
+    if k == .T_POINTER { return pointer_to(ck_resolve_behind(nodes[n].a)); }
+    if k == .T_SLICE { return slice_of(ck_resolve_behind(nodes[n].a)); }
+    if k == .T_RESIZABLE { return ck_resizable_of(ck_resolve_behind(nodes[n].a), t); }
+    if k == .T_ARRAY { return ck_resolve_array(n, false); }
     if k == .T_PROC { return ck_resolve_proc_type(n); }
     // The parser makes only type nodes, NAME and FIELD here.
     ck_failed();
     return ty_err;
 }
 
+// The same for a type whose size is not needed here, such as the T of *T: a fixed array may
+// wait for the layout of its elements (ck_complete), so a struct can point at an array of itself.
+ck_resolve_behind :: (n: u32) -> u32 {
+    if nodes[n].kind == .T_ARRAY { return ck_resolve_array(n, true); }
+    return ck_resolve_type(n);
+}
+
 // [N]T or #vector [N]T: N is a positive constant, and the array is not too big.
-ck_resolve_array :: (n: u32) -> u32 {
+// behind: see ck_resolve_behind.
+ck_resolve_array :: (n: u32, behind: bool) -> u32 {
     w := cast(*Work) context.user_data;
     t := ck_tok(n);
     size := nodes[n].b;
@@ -910,14 +918,53 @@ ck_resolve_array :: (n: u32) -> u32 {
         return ty_err;
     }
     count := cast(s64) w.cv_mag;
-    elem := ck_resolve_type(nodes[n].a);
+    elem: u32 = 0;
+    if behind { elem = ck_resolve_behind(nodes[n].a); } else { elem = ck_resolve_type(nodes[n].a); }
+    if behind && !ti_final(elem) && !ck_flag(n, F_VECTOR) {
+        a := array_of(elem, count);
+        if a != ty_err && ty_table[a].ret == 0 { ty_table[a].ret = cast(u32) t; }
+        return a;
+    }
     if !ck_complete(elem, t) { return ty_err; }
     if ck_flag(n, F_VECTOR) { return ck_resolve_vector(elem, count, t); }
     if ty_table[elem].size > CK_MAX_SIZE / count {
         ck_fail_too_big(t);
         return ty_err;
     }
-    return array_of(elem, count);
+    ty := array_of(elem, count);
+    if !ck_complete(ty, t) { return ty_err; }
+    return ty;
+}
+
+// Works out the size of fixed array ty, used at token t, if it waits for its elements. An error
+// is where the array was written first.
+ck_complete_array :: (ty: u32, t: s64) -> bool {
+    if ti_final(ty) { return true; }
+    a := *ty_table[ty];
+    tok := t;
+    if a.ret != 0 { tok = cast(s64) a.ret; }
+    if !ck_complete(a.elem, tok) || !ck_may_change() { return false; }
+    if ty_table[a.elem].size > CK_MAX_SIZE / cast(s64) a.count {
+        ck_fail_too_big(tok);
+        return false;
+    }
+    a.align = ty_table[a.elem].align;
+    a.size = cast(s64) a.count * ty_table[a.elem].size;
+    return true;
+}
+
+// Works out the size of every fixed array that still waits and whose elements are laid out: the
+// type info and the debug info have it.
+ck_lay_out_arrays :: () {
+    w := cast(*Work) context.user_data;
+    w.ck_cur = 0;
+    for i in 1..<ty_count {
+        t := cast(u32) i;
+        if ty_table[t].kind == .ARRAY && ti_final(ty_table[t].elem) {
+            w.ck_silent = false;
+            ck_complete(t, cast(s64) ty_table[t].ret);
+        }
+    }
 }
 
 // A procedure type (T, U) -> R: its parameter and return types.
@@ -1001,7 +1048,7 @@ ck_value_type :: (ty: u32, t: s64, what: *u8) -> bool {
     return true;
 }
 
-// Makes sure the size of ty is known: lays out structs and enums. Returns
+// Makes sure the size of ty is known: lays out structs, enums and arrays of them. Returns
 // false if that failed.
 ck_complete :: (ty: u32, t: s64) -> bool {
     w := cast(*Work) context.user_data;
@@ -1010,6 +1057,7 @@ ck_complete :: (ty: u32, t: s64) -> bool {
         ck_failed();
         return false;
     }
+    if k == .ARRAY { return ck_complete_array(ty, t); }
     if k != .STRUCT && k != .ENUM { return true; }
     d := ty_table[ty].decl;
     dd := *ck_decls[d];
@@ -2109,6 +2157,7 @@ ck_check_modules :: () {
     // that their where conditions make.
     if error_count == 0 {
         while ck_lay_out_instances() { ck_check_instances(); }
+        ck_lay_out_arrays();
     }
     ck_check_main();
 }

@@ -116,7 +116,7 @@ const_init  = const_expr | STRING | "null" | "true" | "false" ;
 
 **5.4** `*T` is a pointer to a `T`: 8 bytes, an address or `null` (0). Tests: `tests/joy0/017_pointers.joy`
 
-**5.5** `[N]T` is a fixed array of N elements, with N a constant from 1 to 2^31-1. Its size is N times the size of `T`, and its alignment is that of `T`. Tests: `tests/joy0/020_arrays.joy`, `tests/joy0/041_size_of.joy`, `tests/joy0/151_err_array_count_big.joy`
+**5.5** `[N]T` is a fixed array of N elements, with N a constant from 1 to 2^31-1. Its size is N times the size of `T`, and its alignment is that of `T`. A struct may lead to a fixed array of itself through a pointer, a slice or a `[..]T`, as in `kids: *[4]Node`; it cannot hold one (E0417). Tests: `tests/joy2/type/093_array_of_self.joy`, `tests/joy2/reject/data_093_array_of_self.joy`, `tests/joy0/020_arrays.joy`, `tests/joy0/041_size_of.joy`, `tests/joy0/151_err_array_count_big.joy`
 
 **5.6** A struct has at least one member. Members are placed in order, each at the next offset that is a multiple of its alignment, and the size is rounded up to the largest member alignment. This is the C layout. `#align` gives more alignment (29.17). Tests: `tests/joy0/021_struct_layout.joy`, `tests/joy0/124_err_empty_struct.joy`
 
