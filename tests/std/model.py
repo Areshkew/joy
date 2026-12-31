@@ -744,8 +744,10 @@ def model_os(out, s):
     out.append("many 1 1 1 []")
     out.append("many 0 -1 0 []")
     out.append("at once 39 1")
+    out.append("closed pipes 5 0 1 0 1000000")
     out += ["shown input", "1 4 0 0 1", "1 1 1"] + ["1 3 0"] * 6
     out += ["beside a thread 1 7"] * 4
+    out.append("closed input 1 0 [hello]")
 
 
 def setup_io(mode):
