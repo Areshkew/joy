@@ -620,6 +620,7 @@ ck_poly_same :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool {
         return (tk == .SLICE || tk == .ARRAY || tk == .RESIZABLE) && ck_poly_same(elem, ty_table[ty].elem, d, base, count);
     }
     if k == .T_RESIZABLE { return tk == .RESIZABLE && ck_poly_same(elem, ty_table[ty].elem, d, base, count); }
+    if k == .T_ARRAY && tk == ck_fixed_kind(pat) && !ck_poly_const(nodes[pat].b, 0, false, cast(u64) ty_table[ty].count, d, base, count) { return false; }
     if k == .T_ARRAY {
         return tk == ck_fixed_kind(pat) && ck_poly_number(nodes[pat].b, false, cast(u64) ty_table[ty].count, base, count)
             && ck_poly_same(elem, ty_table[ty].elem, d, base, count);
@@ -629,6 +630,55 @@ ck_poly_same :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool {
     return want == 0 || want == ty;
 }
 
+// As ck_poly_number, for the other expressions: is (neg, mag) the value of
+// constant n in a type of polymorph d, an argument for parameter param of a
+// struct, or the size of an array (param is 0)? True where n uses a name bound
+// at base: only the instance can tell. The value is worked out once, in a copy
+// of n, which node_ref[n] keeps.
+ck_poly_const :: (n: u32, param: u32, neg: bool, mag: u64, d: u32, base: s64, count: s64) -> bool {
+    k := nodes[n].kind;
+    if k == .INT || k == .T_POLY || (k == .NAME && ck_pb_find(base, count, ck_nm(n)) >= 0) { return true; }
+    if node_ref[n] == 0 && (!ck_may_change() || !ck_poly_copy(n, param, d, base, count)) { return false; }
+    x := node_ref[n];
+    if !ck_is_marked_const(x) { return true; }
+    c := ck_consts[node_ref[x]];
+    return c.neg == neg && c.bits == mag;
+}
+
+// Makes the copy of n for ck_poly_const, marked with its value if it uses no
+// name bound at base. False after an error. The copy is kept first: a #run in
+// it may come here again.
+ck_poly_copy :: (n: u32, param: u32, d: u32, base: s64, count: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    from := work_main.node_count;
+    x := ck_copy_node(n);
+    ck_nodes_room();
+    node_ref[n] = x;
+    for i in from..<work_main.node_count {
+        k := nodes[i].kind;
+        if (k == .NAME || k == .T_NAME) && ck_pb_find(base, count, ck_nm(cast(u32) i)) >= 0 { return true; }
+    }
+    saved := ck_enter(d);
+    ok := false;
+    if param == 0 {
+        ok = ck_fold(x);
+        if ok { ck_mark_const(x, w.cv_neg, w.cv_mag); }
+        node_type[x] = ty_s64;
+    } else {
+        slot := w.ck_pb_top;
+        ck_pb_add(slot, 0, ck_nm(param), ck_tok(n), false);
+        w.ck_pb_top = slot + 1;
+        ok = ck_bind_value(x, param, slot);
+        w.ck_pb_top = slot;
+        if ok { ck_mark_const(x, w.ck_pbs[slot].neg, w.ck_pbs[slot].mag); }
+    }
+    if !ck_leave(saved) || !ok {
+        node_ref[n] = 0;
+        return false;
+    }
+    return true;
+}
+
 // Is ty an instance of the polymorphic struct that pat names, with the
 // arguments of pat?
 ck_poly_same_inst :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool {
@@ -636,14 +686,17 @@ ck_poly_same_inst :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool 
     i := cast(s64) ck_inst_of(ty_table[ty].decl);
     if i == 0 || ck_pattern_struct(nodes[pat].a) != ck_insts[i].poly { return false; }
     k := cast(s64) ck_insts[i].binds;
+    param := nodes[ck_decls[ck_insts[i].poly].node].b;
     arg := nodes[pat].b;
-    while arg != 0 {
+    while arg != 0 && param != 0 {
         bd := *ck_decls[ck_bind_decls[k]];
         if bd.ty == ty_type {
             if !ck_poly_same(arg, cast(u32) bd.mag, d, base, count) { return false; }
         } else if !ck_poly_number(arg, bd.neg, bd.mag, base, count) {
             return false;
         }
+        if bd.ty != ty_type && !ck_poly_const(arg, param, bd.neg, bd.mag, d, base, count) { return false; }
+        param = nodes[param].next;
         arg = nodes[arg].next;
         k += 1;
     }
