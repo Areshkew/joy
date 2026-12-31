@@ -76,7 +76,7 @@ const_init  = const_expr | STRING | "null" | "true" | "false" ;
 
 **3.3** A local may not have the name of any other visible name: a parameter, another local, a loop variable or a top-level name. Tests: `tests/joy0/101_err_shadow_param.joy`, `tests/joy0/102_err_shadow_global.joy`, `tests/joy1/117_err_shadow_loop_var.joy`
 
-**3.4** Two parameters of one procedure may not have the same name. Tests: `tests/joy0/118_err_dup_param.joy`
+**3.4** Two parameters of one procedure may not have the same name. Tests: `tests/joy0/118_err_dup_param.joy`, `tests/joy2/reject/lang_148_param_twice_late.joy`
 
 **3.5** A name that is not declared is a compile error, for a variable and for a procedure. Tests: `tests/joy0/103_err_unknown_name.joy`, `tests/joy0/113_err_undeclared_proc.joy`
 
@@ -497,7 +497,7 @@ case        = "case" [ expr { "," expr } ] ":" { statement } ;
 
 ## 25. Polymorphic structs
 
-**25.1** `Name :: struct (P1: type1, P2: type2) where c { members }` declares a polymorphic struct. Its parameters are compile-time values written with no `$` (E0902 for `$` in a member); each has the type `Type`, an integer type, `bool` or an enum (E0903). Inside the struct the parameters are constants, as the compile-time names of a polymorph's instance are (24.5); a member may not have a parameter's name (E0410). Tests: `tests/joy2/type/010_poly_structs.joy`, `tests/joy2/reject/pstruct_006_member_param.joy`, `tests/joy2/reject/pstruct_009_dollar_member.joy`, `tests/joy2/reject/pstruct_013_param_type.joy`
+**25.1** `Name :: struct (P1: type1, P2: type2) where c { members }` declares a polymorphic struct. Its parameters are compile-time values written with no `$` (E0902 for `$` in a member); each has the type `Type`, an integer type, `bool` or an enum (E0903). Inside the struct the parameters are constants, as the compile-time names of a polymorph's instance are (24.5); two parameters may not have the same name (E0412), and a member may not have a parameter's name (E0410). Tests: `tests/joy2/type/010_poly_structs.joy`, `tests/joy2/reject/pstruct_006_member_param.joy`, `tests/joy2/reject/pstruct_009_dollar_member.joy`, `tests/joy2/reject/pstruct_013_param_type.joy`, `tests/joy2/reject/pstruct_100_param_twice_late.joy`, `tests/joy2/reject/pstruct_101_member_param_late.joy`
 
 **25.2** `Name(a1, a2)` is a type: the instance of the struct for these arguments, one constant per parameter (E0520, E0905), checked against the parameter's type. It may be written wherever a type may, and as a value of type `Type`. The struct's name alone is not a type and not a value (E0911); a type that is not a polymorphic struct takes no arguments (E0912). Tests: `tests/joy2/type/010_poly_structs.joy`, `tests/joy2/reject/pstruct_004_no_args.joy`, `tests/joy2/reject/pstruct_005_not_poly.joy`, `tests/joy2/reject/pstruct_007_arg_count.joy`, `tests/joy2/reject/pstruct_008_not_const.joy`, `tests/joy2/reject/pstruct_015_as_value.joy`
 
