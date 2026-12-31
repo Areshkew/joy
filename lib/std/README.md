@@ -441,9 +441,9 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `remove_directory` | Removes an empty directory. | `os.remove_directory("d")` |
 | `list_directory` | Lists a directory's names and a bool. | `os.list_directory("d")` |
 | `make_directories` | Makes a folder and the missing ones above it. | `os.make_directories("d/e")` |
-| `copy_tree` | Copies a folder with everything in it. | `ok := os.copy_tree("d", "f")` |
-| `remove_tree` | Deletes a file or a folder with everything in it. | `os.remove_tree("f")` |
-| `list_tree` | Lists the paths of all files in a folder and those below it, sorted, and a bool. | `os.list_tree("d")` |
+| `copy_tree` | Copies a folder with everything in it. Links to folders inside it are left out, but a link given as the folder itself is followed. A named pipe is left out, and the bool is then false. | `ok := os.copy_tree("d", "f")` |
+| `remove_tree` | Deletes a file or a folder with everything in it. Of a link only the link goes. | `os.remove_tree("f")` |
+| `list_tree` | Lists the paths of all files in a folder and those below it, sorted, and a bool. It goes through links as `copy_tree` does. | `os.list_tree("d")` |
 | `needs_rebuild` | Says whether a file is missing, or older than one of the files that it is made from. | `os.needs_rebuild("a.txt", words)` |
 | `current_directory` | Gives the current directory; always empty on WASI. | `os.current_directory()` |
 | `is_separator` | Says whether a byte is a path separator: `\` or `/` on Windows, `/` on Linux and WASI. | `os.is_separator(#char "\\")` |

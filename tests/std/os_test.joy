@@ -108,12 +108,6 @@ test_command_line :: () @test {
     test_batch :: () @test { }
 }
 
-test_files :: () @test {
-    assert(os.write_file("test_files.txt", "abc"), "write_file");
-    data, ok := os.read_file("test_files.txt");
-    assert(ok && str.equal(data, "abc") && os.exists("test_files.txt") && !os.is_directory("test_files.txt"), "read_file");
-    free(data.data);
-    assert(os.remove_file("test_files.txt") && !os.exists("test_files.txt"), "remove_file");
 // A word with a zero byte would lose what comes after it, so nothing starts.
 test_zero_byte :: () @test {
     words: [3]string;
@@ -125,6 +119,12 @@ test_zero_byte :: () @test {
     free(r.errors.data);
 }
 
+test_files :: () @test {
+    assert(os.write_file("test_files.txt", "abc"), "write_file");
+    data, ok := os.read_file("test_files.txt");
+    assert(ok && str.equal(data, "abc") && os.exists("test_files.txt") && !os.is_directory("test_files.txt"), "read_file");
+    free(data.data);
+    assert(os.remove_file("test_files.txt") && !os.exists("test_files.txt"), "remove_file");
     data, ok = os.read_file("test_files.txt");
     assert(!ok && data.count == 0, "read a missing file");
     free(data.data);
@@ -234,6 +234,15 @@ test_trees :: () @test {
             array_free(*path.bytes);
         }
         free(cast(*u8) list.data);
+        // The path that the caller gives may be a link. One inside of it is left out.
+        make_link("far", "near");
+        #if TARGET_OS == .WINDOWS { make_link("far\\sub", "far\\in"); } else { make_link("sub", "far/in"); }
+        names, listed := os.list_tree("near");
+        assert(listed && names.count == 1 && str.ends_with(names[0], "keep.txt"), "list_tree of a link");
+        free(names[0].data);
+        free(cast(*u8) names.data);
+        assert(os.copy_tree("near", "copied") && os.exists("copied/sub/keep.txt") && !os.exists("copied/in"), "copy_tree of a link");
+        assert(os.remove_tree("near") && os.remove_tree("copied"), "remove the link and the copy");
         assert(os.make_directory("near") && os.write_file("near/in.txt", "in"), "a folder");
         assert(os.remove_tree("near/./") && !os.exists("near"), "remove_tree of a folder with /./ at its end");
         assert(os.remove_tree("far//") && !os.exists("far"), "remove_tree of a folder with // at its end");
@@ -253,6 +262,76 @@ test_trees :: () @test {
         os.make_writable("shut");
         assert(ok && aim.read_only, "remove_tree changed the target of a link");
         assert(os.remove_tree("shut") && os.remove_file("aim.txt"), "remove_tree of a link to a file");
+    }
+
+    // A pipe with a name in a folder: copy_tree does not wait for a program at its other end.
+    // It is in /tmp, as the disk of a Windows in WSL takes no pipes.
+    test_copy_pipe :: () @test {
+        with_context { allocator = context.temp_allocator; } {
+            top := fmt.sprint("/tmp/joy_pipes_%", time.now_ns());
+            from := os.join(top, "from");
+            to := os.join(top, "to");
+            assert(os.make_directories(from) && os.write_file(os.join(from, "z.txt"), "z"), "a folder for a pipe");
+            words: [2]string;
+            words[0] = "mkfifo";
+            words[1] = os.join(from, "a");
+            r, ok := os.run_process(words);
+            assert(ok && r.exit_code == 0, "mkfifo");
+            assert(!os.copy_tree(from, to) && !os.exists(os.join(to, "a")), "copy_tree of a pipe");
+            check_file(os.join(to, "z.txt"), "z", "the file beside the pipe");
+            assert(os.remove_tree(top), "remove_tree of a pipe");
+        }
+        reset_temp();
+    }
+}
+
+#if TARGET_OS == .WINDOWS {
+    // Windows does not delete a folder with the read-only mark. The mark of one that stays stays.
+    test_read_only_folders :: () @test {
+        assert(os.make_directories("marked/in") && os.write_file("marked/in/a.txt", "a"), "folders");
+        make_link("marked", "marked\\link");
+        assert(os.make_read_only("marked/in") && os.make_read_only("marked/link") && os.make_read_only("marked"), "read-only folders");
+        h, ok := os.open_append("marked/in/a.txt");
+        assert(ok && !os.remove_tree("marked"), "remove_tree of an open file");
+        os.close_file(h);
+        info, there := os.file_info("marked/in");
+        assert(there && info.read_only && !os.exists("marked/link"), "the mark of a folder that stays");
+        assert(os.remove_tree("marked") && !os.exists("marked"), "remove_tree of read-only folders");
+    }
+
+    // Many folders in each other, with a small part of the stack left.
+    test_deep_folders :: () @test { use_stack(220); }
+
+    // Checks deep folders inside of this many calls, which take 3,600 bytes of the stack each.
+    use_stack :: (calls: s64) {
+        used: [3600]u8 = ---;
+        used[calls] = 7;
+        if calls > 0 { use_stack(calls - 1); } else { check_deep_folders(); }
+        assert(used[calls] == 7, "the stack");
+    }
+
+    check_deep_folders :: () {
+        here := os.current_directory();
+        path: str.Builder;
+        str.append(*path, "\\\\?\\");
+        str.append(*path, here);
+        str.append(*path, "\\deep");
+        os.make_directory(str.to_string(*path));
+        for i in 0..<1000 {
+            str.append(*path, "\\d");
+            os.make_directory(str.to_string(*path));
+        }
+        assert(os.is_directory(str.to_string(*path)), "deep folders");
+        str.append(*path, "\\x");
+        assert(os.write_file(str.to_string(*path), "x"), "a deep file");
+        names, ok := os.list_tree("deep");
+        assert(ok && names.count == 1, "list_tree of deep folders");
+        free(names[0].data);
+        free(cast(*u8) names.data);
+        assert(os.copy_tree("deep", "deep2") && os.remove_tree("deep2"), "copy_tree of deep folders");
+        assert(os.remove_tree("deep") && !os.exists("deep"), "remove_tree of deep folders");
+        array_free(*path.bytes);
+        free(here.data);
     }
 }
 
@@ -823,14 +902,15 @@ main :: () -> s64 {
     test_wide();
     test_command_line();
     test_batch();
+    #if TARGET_OS != .WASI { test_zero_byte(); }
     test_files();
     test_file_places();
     test_rename_copy();
     test_trees();
     #if TARGET_OS != .WASI { test_remove_links(); }
-    #if TARGET_OS == .LINUX || TARGET_OS == .MACOS { test_link_that_stays(); }
+    #if TARGET_OS == .LINUX || TARGET_OS == .MACOS { test_link_that_stays(); test_copy_pipe(); }
     test_needs_rebuild();
-    #if TARGET_OS == .WINDOWS { test_exact_names(); }
+    #if TARGET_OS == .WINDOWS { test_exact_names(); test_read_only_folders(); test_deep_folders(); }
     #if TARGET_OS != .WASI { test_env_threads(); }
     show_input();
     random_paths();
@@ -841,4 +921,3 @@ main :: () -> s64 {
     os.exit(3);
     return 0;
 }
-    #if TARGET_OS != .WASI { test_zero_byte(); }
