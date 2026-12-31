@@ -1,0 +1,125 @@
+// The program of run_std's test_pipe: its standard input and output are one overlapped pipe,
+// as programs of Git Bash and Node give, and another process uses that pipe too.
+//
+// "parent" and the command of the program make the pipe, and start the command with "print",
+// "write" and "read". While it waits in a write or a read, the parent ends one of its own on
+// the same end of the pipe. That must not wake the program: it still waits, and no byte is lost.
+
+io :: #import "std/io";
+os :: #import "std/os";
+str :: #import "std/str";
+win :: #import "std/windows";
+
+kernel32 :: #library "kernel32";
+SetStdHandle :: (which: s32, h: *u8) -> s32 #foreign kernel32;
+PeekNamedPipe :: (h: *u8, p: *u8, n: u32, got: *u32, all: *u32, left: *u32) -> s32 #foreign kernel32;
+
+PIPE_ACCESS_DUPLEX :: 3;
+PIPE_ROOM :: 4096;
+SIZE :: 0x100000;       // more than the pipe has room for
+
+main :: () -> s64 {
+    words := os.args();
+    if str.equal(words[1], "parent") {
+        for what in str.split("print write", " ") { print("% %\n", what, bytes_of(words[2..<words.count], what)); }
+        print("read %\n", line_of(words[2..<words.count]));
+        return 0;
+    }
+    if str.equal(words[1], "read") {
+        print("r");
+        r := io.reader(io.standard_input());
+        line, ok := io.read_line(*r);
+        print("% %", ok, line);
+        io.free_reader(*r);
+        return 0;
+    }
+    text := string{alloc(SIZE), SIZE};
+    if str.equal(words[1], "print") {
+        print("%", text);
+    } else {
+        io.write_block(io.standard_output(), text.data, SIZE);
+    }
+    free(text.data);
+    return 0;
+}
+
+// How many bytes the command writes with the word what.
+bytes_of :: (command: []string, what: string) -> s64 {
+    server, client := new_pipe();
+    child := start(command, what, client);
+    waiting: u32;
+    while waiting == 0 {
+        assert(PeekNamedPipe(server, null, 0, null, *waiting, null) != 0, "the program has the pipe");
+        win.Sleep(1);
+    }
+    // It waits, as the pipe is full. A read of this process ends now.
+    done: u32;
+    b: u8;
+    win.WriteFile(server, "x".data, 1, *done, null);
+    win.ReadFile(client, *b, 1, *done, null);
+    assert(b == #char "x", "the read of the parent");
+    win.WaitForSingleObject(child.process, 300);
+    win.CloseHandle(client);
+    text := rest_of(server, *child);
+    return text.count;
+}
+
+// What the command says of the line "hello", for which it has to wait.
+line_of :: (command: []string) -> string {
+    server, client := new_pipe();
+    child := start(command, "read", client);
+    done: u32;
+    b: u8;
+    win.ReadFile(server, *b, 1, *done, null);
+    assert(b == #char "r", "the program is ready");
+    for i in 0..<20 {       // it waits by one of these
+        win.WriteFile(client, "x".data, 1, *done, null);
+        win.ReadFile(server, *b, 1, *done, null);
+        win.Sleep(10);
+    }
+    win.WriteFile(server, "hello\n".data, 6, *done, null);
+    win.CloseHandle(client);
+    return rest_of(server, *child);
+}
+
+// The two ends of a new pipe; the second is overlapped.
+new_pipe :: () -> *u8, *u8 {
+    text: str.Builder;
+    str.append(*text, "\\\\.\\pipe\\joy.test.");
+    str.append_int(*text, cast(s64) win.GetCurrentThreadId());
+    name := os.to_wide(str.to_string(*text));
+    server := win.CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | win.FILE_FLAG_FIRST_PIPE_INSTANCE, win.PIPE_REJECT_REMOTE_CLIENTS,
+        1, PIPE_ROOM, PIPE_ROOM, 0, null);
+    security: win.SecurityAttributes;
+    security.length = size_of(win.SecurityAttributes);
+    security.inherit = 1;
+    client := win.CreateFileW(name, win.GENERIC_READ | win.GENERIC_WRITE, 0, *security, win.OPEN_EXISTING, win.FILE_FLAG_OVERLAPPED, null);
+    assert(cast(s64) client != win.INVALID_HANDLE, "a pipe");
+    return server, client;
+}
+
+// Starts the command and the word what with the pipe as its standard input and output.
+start :: (command: []string, what: string, pipe: *u8) -> os.Running {
+    words: [..]string;
+    for w in command { array_add(*words, w); }
+    array_add(*words, what);
+    input := io.standard_input();
+    output := io.standard_output();
+    SetStdHandle(win.STD_INPUT_HANDLE, pipe);
+    SetStdHandle(win.STD_OUTPUT_HANDLE, pipe);
+    child := os.start_running(words, "", "", 20000, context.allocator, true);
+    SetStdHandle(win.STD_INPUT_HANDLE, input);
+    SetStdHandle(win.STD_OUTPUT_HANDLE, output);
+    assert(child.started, "start_running");
+    return child;
+}
+
+// The bytes left in the pipe until the child ends, which it does well.
+rest_of :: (server: *u8, child: *os.Running) -> string {
+    r := io.reader(server);
+    text := io.read_all(*r);
+    win.CloseHandle(server);
+    while child.out_open { if !os.poll_running(child) { win.Sleep(1); } }
+    assert(os.result_of(child).exit_code == 0, "the exit code of the program");
+    return text;
+}
