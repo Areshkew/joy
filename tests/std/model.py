@@ -1071,6 +1071,53 @@ def path_for(path, mode):
     return "/mnt/" + path[0].lower() + path[2:].replace("\\", "/")
 
 
+def low_first(n, width):
+    return format(n, "0%db" % width)[::-1] if width else ""
+
+
+def table_block(literals, distances, symbols):
+    """A last block of DEFLATE: how many bits the code of each symbol has, for the two
+    tables, and then symbols, a text of bits. The sizes of 0 to 15 bits have 4 bits each."""
+    bits = "101" + low_first(len(literals) - 257, 5) + low_first(len(distances) - 1, 5) + low_first(15, 4)
+    bits += "000" * 3 + low_first(4, 3) * 16 + "".join(format(n, "04b") for n in literals + distances) + symbols
+    bits += "0" * (-len(bits) % 8)
+    return bytes(int(bits[i:i + 8][::-1], 2) for i in range(0, len(bits), 8))
+
+
+def table_items():
+    """Blocks with full tables, and with too few and too many codes, for each number of
+    symbols that a table can have. Before them is text for the distances to reach."""
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    text = c.compress(bytes(range(251)) * 120) + c.flush(zlib.Z_SYNC_FLUSH)
+    literals = [0] * 97 + [2] + [0] * 158 + [2] + [0] * 28 + [1]    # "a" 10, the end 11, 258 bytes 0
+    blocks = []
+    for n in range(1, 31):
+        more = "0" * max(0, (n - 1) // 2 - 1)       # the bits after the code of the last distance
+        one = [0] * (n - 1) + [1]
+        blocks += [
+            (literals, one, "00" + more + "11"),
+            (literals, one, "01" + more + "11"),                    # not a code
+            (literals, [0] * n, "1011"),
+            (literals, [0] * n, "00" + more + "11"),
+            (literals, [0] * (n - 1) + [2], "00" + more + "011"),   # too few
+        ]
+        if n > 1:
+            blocks.append((literals, [1] + one[1:], "01" + more + "11"))
+            blocks.append((literals, [1] + [0] * (n - 2) + [2], "010" + more + "11"))
+        if n > 2:
+            blocks.append((literals, [1, 1] + one[2:], "00" + more + "11"))     # too many
+    for n in range(257, 287):
+        rest = [0] * (n - 257)
+        blocks += [
+            ([0] * 256 + [1] + rest, [0], "0"),
+            ([0] * 256 + [1] + rest, [0], "1"),
+            ([0] * 256 + [2] + rest, [0], "00"),
+            ([0] * 97 + [1] + [0] * 158 + [1] + rest, [0], "01"),
+            ([1] * 2 + [0] * 254 + [1] + rest, [0], "0"),
+        ]
+    return [(0, text + table_block(*b)) for b in blocks]
+
+
 def compress_items():
     """What theirs.bin has: a format (0 DEFLATE, 1 zlib, 2 gzip) and data in it,
     right or damaged."""
@@ -1094,7 +1141,7 @@ def compress_items():
             else:
                 bad[at] ^= 1 << r.randrange(8)
             items.append((k % 3, bytes(bad)))
-    return items
+    return items + table_items()
 
 
 WINDOW_BITS = [-15, 15, 31]
