@@ -530,10 +530,31 @@ ck_poly_match :: (pat: u32, ty: u32, base: s64, count: s64) -> bool {
 }
 
 // Does polymorph d take the arguments of call e, by their types? The
-// arguments went through ck_overload_args. First the "$NAME"s are bound,
-// then each argument is compared with its parameter's type. True also
-// where only the instance can tell.
-ck_poly_takes :: (e: u32, d: u32) -> bool {
+// arguments went through ck_overload_args. True also where only the
+// instance can tell. With old, d must take them by the rule of 0.1.1 too.
+// That goes first: it works out no constant of a type in d, which can fail.
+ck_poly_takes :: (e: u32, d: u32, old: bool) -> bool {
+    w := cast(*Work) context.user_data;
+    saved := w.ck_fit_old;
+    w.ck_fit_old = true;
+    yes := !old || ck_poly_compare(e, d, 0);
+    w.ck_fit_old = false;
+    yes = yes && ck_poly_compare(e, d, 0);
+    w.ck_fit_old = saved;
+    return yes;
+}
+
+// Polymorph d has call e by the rule of 0.1.1, and plain procedure x (0:
+// several) takes it only since then. Does x get it, because d cannot take the
+// arguments, or because its instance would have the parameter types of x?
+ck_poly_gives_way :: (e: u32, d: u32, x: u32) -> bool {
+    return !ck_poly_takes(e, d, false) || (x != 0 && ck_poly_compare(e, d, x));
+}
+
+// ck_poly_takes by one rule, ck_fit_old. First the "$NAME"s are bound,
+// then each argument is compared with its parameter's type. With procedure x,
+// its parameter types are compared in place of the arguments.
+ck_poly_compare :: (e: u32, d: u32, x: u32) -> bool {
     w := cast(*Work) context.user_data;
     n := ck_decls[d].node;
     if !ck_poly_ready(d) || !ck_plan_args(e, n, ck_decls[d].name, false) { return false; }
@@ -548,8 +569,14 @@ ck_poly_takes :: (e: u32, d: u32) -> bool {
     for round in 0..<2 {
         i := 0;
         p := nodes[n].a;
+        f: u32 = 0;
+        if x != 0 { f = ty_table[ck_decls[x].ty].fields; }
         while p != 0 && yes {
-            if !ck_flag(p, F_CT_PARAM) {
+            if round == 1 && x != 0 {
+                yes = f != 0 && !ck_flag(p, F_CT_PARAM) && ck_poly_same(nodes[p].b, ty_fields[f].ty, d, base, count)
+                    && (nodes[nodes[p].b].kind != .T_SLICE || ty_table[ty_fields[f].ty].kind == .SLICE);
+                f = ty_fields[f].next;
+            } else if !ck_flag(p, F_CT_PARAM) {
                 a := w.ck_args_buf[plan.slots + i];
                 if plan.trivial { a = ck_nth_arg(e, i); }
                 if nodes[a].kind == .NAMED { a = nodes[a].a; }
@@ -580,11 +607,13 @@ ck_arg_type :: (a: u32) -> u32 {
 // Can argument a go to a parameter of polymorph d with type syntax pat,
 // whose names are bound at base?
 ck_poly_fits :: (a: u32, pat: u32, d: u32, base: s64, count: s64) -> bool {
+    w := cast(*Work) context.user_data;
     k := ck_arg_kind(a);
     want := ck_poly_named(pat, d, base, count);
-    if want != 0 { return ck_arg_cost(a, k, want) < CK_COST_NONE; }
+    if want != 0 { return ck_arg_cost(a, k, want, w.ck_fit_old) < CK_COST_NONE; }
     if k == CK_ARG_TYPED { return ck_poly_same(pat, node_type[a], d, base, count); }
     pk := nodes[pat].kind;
+    if w.ck_fit_old && (k == CK_ARG_STRING || k == CK_ARG_ENUM || (k == CK_ARG_LITERAL && pk == .T_SLICE)) { return false; }
     if k == CK_ARG_STRING { return ck_poly_same(pat, ty_string, d, base, count) || ck_poly_same(pat, ty_ptr_u8, d, base, count); }
     if k == CK_ARG_ENUM { return pk == .T_INST && ck_flag(ck_decls[ck_pattern_struct(nodes[pat].a)].node, F_TAGGED); }
     if k == CK_ARG_LITERAL { return pk == .T_INST || pk == .T_ARRAY || pk == .T_SLICE; }
@@ -628,8 +657,27 @@ ck_poly_same :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool {
             && ck_poly_same(elem, ty_table[ty].elem, d, base, count);
     }
     if k == .T_INST || k == .CALL { return ck_poly_same_inst(pat, ty, d, base, count); }
+    if k == .T_PROC { return ck_poly_same_proc(pat, ty, d, base, count); }
     want := ck_poly_named(pat, d, base, count);
     return want == 0 || want == ty;
+}
+
+// Is ty the procedure type pat, or one that goes to it (a Joy procedure where
+// one with the C rules is expected)?
+ck_poly_same_proc :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    if w.ck_fit_old { return true; }
+    t := *ty_table[ty];
+    ret := nodes[pat].a;
+    if t.kind != .PROC || (t.c_abi && !ck_flag(pat, F_C_ABI)) || (ret == 0) != (t.ret == 0) { return false; }
+    f := t.fields;
+    p := nodes[pat].b;
+    while p != 0 && f != 0 {
+        if !ck_poly_same(p, ty_fields[f].ty, d, base, count) { return false; }
+        p = nodes[p].next;
+        f = ty_fields[f].next;
+    }
+    return p == 0 && f == 0 && (ret == 0 || ck_poly_same(ret, t.ret, d, base, count));
 }
 
 // As ck_poly_number, for the other expressions: is (neg, mag) the value of
@@ -638,6 +686,8 @@ ck_poly_same :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool {
 // at base: only the instance can tell. The value is worked out once, in a copy
 // of n, which node_ref[n] keeps.
 ck_poly_const :: (n: u32, param: u32, neg: bool, mag: u64, d: u32, base: s64, count: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    if w.ck_fit_old { return true; }
     k := nodes[n].kind;
     if k == .INT || k == .T_POLY || (k == .NAME && ck_pb_find(base, count, ck_nm(n)) >= 0) { return true; }
     if node_ref[n] == 0 && (!ck_may_change() || !ck_poly_copy(n, param, d, base, count)) { return false; }
@@ -706,14 +756,15 @@ ck_poly_same_inst :: (pat: u32, ty: u32, d: u32, base: s64, count: s64) -> bool 
 }
 
 // Is (neg, mag) the value of n, an integer or a name bound at base? True for
-// other expressions: only the instance can tell.
+// other expressions: only the instance can tell. True also for a "$N: type"
+// parameter, whose value is not bound here; the rule of 0.1.1 took it as 0.
 ck_poly_number :: (n: u32, neg: bool, mag: u64, base: s64, count: s64) -> bool {
     w := cast(*Work) context.user_data;
     k := nodes[n].kind;
     if k == .INT { return !neg && ck_int_value(n) == mag; }
     if k != .NAME && k != .T_POLY { return true; }
     i := ck_pb_find(base, count, ck_nm(n));
-    return i < 0 || (w.ck_pbs[i].neg == neg && w.ck_pbs[i].mag == mag);
+    return i < 0 || (!w.ck_pbs[i].set && !w.ck_fit_old) || (w.ck_pbs[i].neg == neg && w.ck_pbs[i].mag == mag);
 }
 
 // Writes type syntax n into the current message, as written.

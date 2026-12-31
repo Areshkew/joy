@@ -27,7 +27,9 @@
 // wins. A procedure wins if each of its costs is at most the other's and
 // one is smaller, against every other procedure; with no such winner the
 // call is an error, so the order of the declarations does not matter.
-// Polymorphs in a set are tried only when no plain procedure fits.
+// Polymorphs in a set are tried only when no plain procedure fits. What
+// takes a call by the rule of 0.1.1 goes before what takes it only since
+// then (spec 28.10), so a call keeps its procedure; "old" below is that rule.
 
 CkPlan :: struct {
     slots: s64;         // ck_args_buf index of the parameters' arguments
@@ -487,8 +489,9 @@ ck_is_any :: (ty: u32) -> bool {
     return ty_table[ty].kind == .STRUCT && ty_table[ty].decl == ck_rt_any;
 }
 
-// The cost of passing argument a (kind k) as type want.
-ck_arg_cost :: (a: u32, k: s64, want: u32) -> s64 {
+// The cost of passing argument a (kind k) as type want. old: a slice does
+// not take .{...}.
+ck_arg_cost :: (a: u32, k: s64, want: u32, old: bool) -> s64 {
     x := a;
     if nodes[x].kind == .NAMED || nodes[x].kind == .SPREAD { x = nodes[x].a; }
     if want == ty_err { return CK_COST_NONE; }
@@ -509,7 +512,7 @@ ck_arg_cost :: (a: u32, k: s64, want: u32) -> s64 {
     case CK_ARG_ENUM: fits = wk == .ENUM || ty_table[want].is_tagged;
     case CK_ARG_LAMBDA: fits = wk == .PROC && cast(s64) ty_table[want].count == ck_list_count(nodes[nodes[x].a].a);
     case:     // .{...}
-        if wk == .SLICE { return 1; }
+        if wk == .SLICE && !old { return 1; }
         fits = wk == .STRUCT || wk == .ARRAY || wk == .VECTOR;
     }
     if fits { return 0; }
@@ -545,7 +548,7 @@ ck_int_cost :: (x: u32, want: u32) -> s64 {
 // The costs of candidate d for the arguments of call e, into
 // ck_args_buf from out on, by argument position. False if d
 // cannot take them. The caller sets ck_args_top back.
-ck_candidate_costs :: (e: u32, d: u32, out: s64) -> bool {
+ck_candidate_costs :: (e: u32, d: u32, out: s64, old: bool) -> bool {
     w := cast(*Work) context.user_data;
     n := ck_decls[d].node;
     if !ck_plan_args(e, n, ck_decls[d].name, false) { return false; }
@@ -560,7 +563,7 @@ ck_candidate_costs :: (e: u32, d: u32, out: s64) -> bool {
             elem := ty_table[want].elem;
             for j in 0..<plan.vcount {
                 a := w.ck_args_buf[plan.vbase + j];
-                c := ck_arg_cost(a, ck_arg_kind(a), elem);
+                c := ck_arg_cost(a, ck_arg_kind(a), elem, old);
                 if c >= CK_COST_NONE { return false; }
                 w.ck_args_buf[out + ck_arg_position(e, a)] = cast(u32) (c + 1);
             }
@@ -568,7 +571,7 @@ ck_candidate_costs :: (e: u32, d: u32, out: s64) -> bool {
             a := w.ck_args_buf[plan.slots + i];
             if plan.trivial { a = ck_nth_arg(e, i); }
             if a != 0 {
-                c := ck_arg_cost(a, ck_arg_kind(a), want);
+                c := ck_arg_cost(a, ck_arg_kind(a), want, old);
                 if c >= CK_COST_NONE { return false; }
                 w.ck_args_buf[out + ck_arg_position(e, a)] = cast(u32) c;
             }
@@ -632,10 +635,18 @@ ck_call_overload_now :: (e: u32, s: u32, nargs: s64) -> u32 {
     nproc, hidden := ck_overload_procs(s);
     if nproc < 0 { return ty_err; }
     saved_top := w.ck_args_top;
-    count := ck_overload_costs(e, s, nargs, nproc);
-    if count == 0 { return ck_call_overload_poly(e, s, hidden); }
+    count := ck_overload_costs(e, s, nargs, nproc, true);
     chosen := ck_overload_best(saved_top, nargs, count);
-    w.ck_args_top = saved_top;
+    if count == 0 {
+        poly, several := ck_overload_poly(e, s, true);
+        if !w.ck_silent && (poly == 0 || ck_has_bare_literal(e)) {
+            count = ck_overload_costs(e, s, nargs, nproc, false);
+            chosen = ck_overload_best(saved_top, nargs, count);
+            if poly != 0 && count > 0 && !ck_poly_gives_way(e, poly, chosen) { count = 0; }
+            if poly == 0 && count == 0 && !several { poly, several = ck_overload_poly(e, s, false); }
+        }
+        if count == 0 { return ck_call_overload_poly(e, s, hidden, poly, several); }
+    }
     if chosen == 0 {
         ck_fail_name(t, 542, "this call fits several procedures named '", set_name, "' equally well; give an argument a type, for example with cast");
         return ty_err;
@@ -663,10 +674,10 @@ ck_overload_takes :: (e: u32, s: u32) -> bool {
     nproc, hidden := ck_overload_procs(s);
     if nproc < 0 { return true; }
     saved_top := w.ck_args_top;
-    if ck_overload_costs(e, s, ck_list_count(nodes[e].b), nproc) > 0 { return true; }
+    if ck_overload_costs(e, s, ck_list_count(nodes[e].b), nproc, true) > 0 { return true; }
     d := ck_decls[s].target;
     while d != 0 {
-        if ck_decls[d].kind == .POLY && ck_visible_file(d) && ck_poly_takes(e, d) {
+        if ck_decls[d].kind == .POLY && ck_visible_file(d) && ck_poly_takes(e, d, true) {
             w.ck_args_top = saved_top;
             return true;
         }
@@ -715,7 +726,7 @@ ck_overload_procs :: (s: u32) -> s64, u32 {
 // One row per plain procedure of set s that takes call e, from
 // ck_args_top: the declaration, then a cost per argument. Planning a
 // procedure uses the room after its row. Returns the number of rows.
-ck_overload_costs :: (e: u32, s: u32, nargs: s64, nproc: s64) -> s64 {
+ck_overload_costs :: (e: u32, s: u32, nargs: s64, nproc: s64, old: bool) -> s64 {
     w := cast(*Work) context.user_data;
     saved_top := w.ck_args_top;
     rows := saved_top;
@@ -729,7 +740,7 @@ ck_overload_costs :: (e: u32, s: u32, nargs: s64, nproc: s64) -> s64 {
             w.ck_args_buf[r] = d;
             for i in 0..<nargs { w.ck_args_buf[r + 1 + i] = 0; }
             w.ck_args_top = r + width;
-            if ck_candidate_costs(e, d, r + 1) { count += 1; }
+            if ck_candidate_costs(e, d, r + 1, old) { count += 1; }
             w.ck_args_top = saved_top;
         }
         d = ck_ovl_next[d];
@@ -758,42 +769,52 @@ ck_overload_best :: (rows: s64, nargs: s64, count: s64) -> u32 {
     return chosen;
 }
 
-// Call e of overload set s that no plain procedure takes: the polymorph
-// that takes this many arguments, or when several do, the one that takes
-// arguments of these types. hidden: a procedure left out by #private, for
-// the error.
-ck_call_overload_poly :: (e: u32, s: u32, hidden: u32) -> u32 {
-    w := cast(*Work) context.user_data;
-    t := ck_tok(e);
-    set_name := ck_decls[s].name;
-    saved_top := w.ck_args_top;
+// The polymorph of overload set s for call e: the one that takes this many
+// arguments, or when several do, the one that takes arguments of these
+// types. 0 if there is none, and also, with true, if there are several.
+ck_overload_poly :: (e: u32, s: u32, old: bool) -> u32, bool {
     chosen: u32 = 0;
     count := 0;
     d := ck_decls[s].target;
     while d != 0 {
-        if ck_decls[d].kind == .POLY && ck_visible_file(d) && ck_plan_args(e, ck_decls[d].node, set_name, false) {
+        if ck_decls[d].kind == .POLY && ck_visible_file(d) && ck_plan_args(e, ck_decls[d].node, ck_decls[d].name, false) {
             chosen = d;
             count += 1;
         }
         d = ck_ovl_next[d];
     }
-    if count > 1 {
-        chosen = 0;
-        d = ck_decls[s].target;
-    }
+    if count < 2 { return chosen, false; }
+    chosen = 0;
+    d = ck_decls[s].target;
     while d != 0 {
-        if ck_decls[d].kind == .POLY && ck_visible_file(d) && ck_poly_takes(e, d) {
-            if chosen != 0 {
-                w.ck_args_top = saved_top;
-                ck_fail_name(t, 542, "this call fits several polymorphic procedures named '", set_name, "'; give an argument a type, for example with cast");
-                return ty_err;
-            }
+        if ck_decls[d].kind == .POLY && ck_visible_file(d) && ck_poly_takes(e, d, old) {
+            if chosen != 0 { return 0, true; }
             chosen = d;
         }
         d = ck_ovl_next[d];
     }
-    w.ck_args_top = saved_top;
+    return chosen, false;
+}
+
+// Is an argument of call e a literal .{...}?
+ck_has_bare_literal :: (e: u32) -> bool {
+    a := nodes[e].b;
+    while a != 0 && ck_arg_kind(a) != CK_ARG_LITERAL { a = nodes[a].next; }
+    return a != 0;
+}
+
+// Call e of overload set s that no plain procedure takes, with the result
+// of ck_overload_poly. hidden: a procedure left out by #private, for the
+// error.
+ck_call_overload_poly :: (e: u32, s: u32, hidden: u32, chosen: u32, several: bool) -> u32 {
+    w := cast(*Work) context.user_data;
+    t := ck_tok(e);
+    set_name := ck_decls[s].name;
     if w.ck_silent { return ty_err; }
+    if several {
+        ck_fail_name(t, 542, "this call fits several polymorphic procedures named '", set_name, "'; give an argument a type, for example with cast");
+        return ty_err;
+    }
     if chosen == 0 && hidden != 0 {
         w.ck_private_miss = hidden;
         ck_fail_private(t, set_name);
