@@ -11,7 +11,7 @@
 // compile error and a missing file (docs/language/spec.md, section 33).
 // --target: joyc check and joyc build for Linux, --dll for Linux (not yet),
 // and a target joyc does not know (31.11). A program of 4,201 files. On Linux
-// and macOS, joyc build of a program that runs.
+// and macOS, joyc build of a program that runs. An output that is a source file.
 //
 // Usage: joyc run tests/cli/check_cli.joy [--joyc build/joyc/joyc.exe]
 // Work files go to tests/work/check_cli/.
@@ -355,6 +355,81 @@ build_running :: (joyc: string, work: string) -> bool {
     return first.exit_code == 0 && again.exit_code == 0 && new.exit_code == 0;
 }
 
+// joyc build and joyc test write over no file that the program is made from, and not two
+// outputs to one file: exit code 2, and the folder stays as it is. Gives what went wrong.
+output_is_source :: (joyc: string, work: string) -> [..]string {
+    dir := os.join(work, "outputs");
+    kit.make_dirs(kit.path(dir, "part", "other"));
+    icon: [22]u8;       // one image of no bytes
+    icon[2] = 1;
+    icon[4] = 1;
+    icon[18] = 22;
+    files := kit.words("main.joy", "plain", "x.pdb", "x.test", "part/load.joy", "part/other/other.joy", "part/c.o", "i.ico", "build.joy");
+    texts: [..]string;
+    for f in files { array_add(*texts, "main :: () -> s64 { return 3; }\n"); }
+    texts[0] = "#load \"part/load.joy\";\no :: #import \"part/other\";\nmain :: () -> s64 { return two() + o.three(); }\n";
+    texts[3] = "helper :: () { }\n";
+    texts[4] = "c :: #library \"c.o\";\ntwo :: () -> s64 { return 2; }\n";
+    texts[5] = "three :: () -> s64 { return 3; }\n";
+    texts[6] = "object code";
+    texts[7] = str.copy(icon[0..<22]);
+    texts[8] = "b :: #import \"build\";\ncheck_program :: () { }\nconfigure :: () { b.add_file(\"main.joy\"); b.set_output(\"main.joy\"); }\n";
+    for f, i in files { kit.write(os.join(dir, f), texts[i]); }
+    commands: [..]string;
+    array_add(*commands, "build main.joy -o main.joy");
+    array_add(*commands, "build main.joy -o part/../main.joy");
+    array_add(*commands, fmt.sprint("build main.joy -o %", os.join("DIR", "main.joy")));
+    array_add(*commands, "build main.joy -o part/load.joy");
+    array_add(*commands, "build main.joy -o part/other/other.joy");
+    array_add(*commands, "build main.joy -o part/c.o");
+    array_add(*commands, "build main.joy -o new.exe --icon i.ico --map i.ico");
+    array_add(*commands, "build main.joy -o new.exe --map main.joy");
+    array_add(*commands, "build main.joy -o build.joy --rules build.joy");
+    array_add(*commands, "build --target linux-x64 plain");
+    array_add(*commands, "build --target windows-x64 x.pdb -o x.exe");
+    array_add(*commands, "build --target windows-x64 main.joy -o new.pdb");
+    array_add(*commands, "build main.joy -o new.exe --map part/../new.exe");
+    array_add(*commands, "build");
+    array_add(*commands, "build -o build.joy");
+    if kit.on_windows() {
+        kit.run(kit.words("cmd", "/c", "mklink", "/J", "link", "part"), dir);
+        array_add(*commands, "build main.joy -o MAIN.JOY");
+    } else {
+        kit.run(kit.words("ln", "-s", "part", "link"), dir);
+        kit.run(kit.words("ln", "-s", "main.joy", "main"), dir);
+        array_add(*commands, "build main.joy -o main");
+        array_add(*commands, "test x.joy x.test");
+        kit.write(os.join(dir, "x.joy"), "t :: () @test { helper(); }\n");
+    }
+    array_add(*commands, "build main.joy -o link/load.joy");
+    array_add(*commands, "build main.joy -o part/new.exe --map link/new.exe");
+    bad: [..]string;
+    for command in commands {
+        words := kit.words(joyc);
+        for w in str.split(command, " ") { array_add(*words, str.replace(w, "DIR", dir)); }
+        p := kit.run(words, dir, "", 120000);
+        ok := p.exit_code == 2 && str.contains(p.errors, "; choose another name") && p.output.count == 0;
+        for f, i in files {
+            if !str.equal(kit.read(os.join(dir, f)), texts[i]) {
+                ok = false;
+                kit.write(os.join(dir, f), texts[i]);
+            }
+        }
+        for f in kit.words("new.exe", "new.pdb", "x.exe", "part/new.exe") { ok = ok && !os.exists(os.join(dir, f)); }
+        if !ok { array_add(*bad, fmt.sprint("joyc %: exit %: %", command, p.exit_code, p.errors)); }
+        for f in kit.words("new.exe", "new.pdb", "x.exe", "part/new.exe") { os.remove_file(os.join(dir, f)); }
+    }
+    // The same output again is right, and so is a device as both outputs.
+    null_device := "/dev/null";
+    if kit.on_windows() { null_device = "NUL"; }
+    for i in 0..<2 {
+        p := kit.run(kit.words(joyc, "build", "plain", "-o", "plain.exe", "--map", "plain.map"), dir, "", 120000);
+        q := kit.run(kit.words(joyc, "build", "--no-debug", "plain", "-o", null_device, "--map", null_device), dir, "", 120000);
+        if p.exit_code != 0 || q.exit_code != 0 { array_add(*bad, fmt.sprint("a right build: % %", p.errors, q.errors)); }
+    }
+    return bad;
+}
+
 // Options after the files, help for a command, and command lines that are wrong.
 add_command_line_cases :: (cases: *[..]Case) {
     add_case(cases, "version option", kit.words("--version"), 0, .PATTERN, "\\Ajoyc v[0-9]+\\.", .EXACT, "", 0);
@@ -488,6 +563,13 @@ main :: () -> s64 {
             failed += 1;
             print("FAIL build a running program\n");
         }
+    }
+    outputs := output_is_source(joyc, work);
+    if outputs.count == 0 {
+        print("ok   an output is a source file\n");
+    } else {
+        failed += 1;
+        print("FAIL an output is a source file:\n%\n", kit.join(outputs, "\n"));
     }
     print("check_cli: % failed\n", failed);
     if failed > 0 { return 1; }
