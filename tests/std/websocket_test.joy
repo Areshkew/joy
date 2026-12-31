@@ -41,11 +41,40 @@ joined :: (a: string, b: string, c: string) -> string {
 
 // --- The server of the module ---
 
+hears: thread.Mutex;        // while hear runs: main knows then that its thread has ended
+
+hear :: (ws: *websocket.Socket) {
+    text, error := websocket.receive(ws);
+    assert(error == .NONE && str.equal(text, "abc"), "a message while another thread sends");
+}
+
+// Sends 20 MB while another thread receives.
+send_much :: (ws: *websocket.Socket) {
+    thread.lock(*hears);
+    t, ok := thread.start(hear, ws);
+    assert(ok, "a thread");
+    time.sleep_ms(200);         // the part of a frame is there then
+    size := 1000000;
+    p := alloc(size);
+    error := http.Error.NONE;
+    for k in 0..<20 {
+        if error == .NONE { error = websocket.send(ws, string{p, size}, true); }
+    }
+    free(p);
+    thread.join(t);
+    thread.unlock(*hears);
+    websocket.close(ws);
+}
+
 // Sends every message back. The path says how.
 echo :: (q: *http.Request, r: *http.Response, data: *u8) {
     if str.equal(q.path, "/protocol") { http.set_header(*r.headers, "Sec-WebSocket-Protocol", "chat"); }
     ws, ok := websocket.accept(q, r, str.equal(q.path, "/any"));
     if !ok { return; }
+    if str.equal(q.path, "/much") {
+        send_much(ws);
+        return;
+    }
     if str.equal(q.path, "/small") { ws.message_most = 10; }
     if str.equal(q.path, "/pack") { ws.pack_from = 0; }
     if str.equal(q.path, "/quick") { ws.timeout_ms = 400; }
@@ -391,6 +420,30 @@ test_silence :: () {
     net.close(s);
 }
 
+// The client takes its bytes late, while the server waits for the rest of a frame.
+test_late_client :: () {
+    thread.lock(*hears);
+    thread.unlock(*hears);
+    s, head := ask("/much", USUAL);
+    free(head.data);
+    assert(net.send(s, "\x82\x83\x00\x00\x00\x00a") == .NONE, "a part of a frame");
+    time.sleep_ms(500);
+    assert(net.send(s, "bc") == .NONE, "the rest");
+    room := string{alloc(100000), 100000};
+    got := 0;
+    while true {
+        n, error := net.receive(s, room);
+        assert(error == .NONE, net.error_text(error));
+        if n == 0 { break; }
+        got += n;
+    }
+    free(room.data);
+    net.close(s);
+    assert(got == 20 * 1000010 + 4, "all messages, and a close");
+    thread.lock(*hears);
+    thread.unlock(*hears);
+}
+
 // --- A server that says what a test wants ---
 
 Script :: struct {
@@ -540,6 +593,7 @@ main :: () -> s64 {
     test_end();
     test_threads();
     test_silence();
+    test_late_client();
     test_client();
     test_stop();
     reset_temp();
