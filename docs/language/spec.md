@@ -92,7 +92,7 @@ const_init  = const_expr | STRING | "null" | "true" | "false" ;
 
 **4.1** `#load "file.joy";` adds that file to the current module. The path is relative to the file that has the `#load`. A file that cannot be read is a compile error. Tests: `tests/joy1/001_hello.joy`, `tests/joy1/118_err_missing_load.joy`
 
-**4.2** Each file is loaded once, however many times it is named. Tests: `tests/joy1/016_modules.joy`
+**4.2** Each file is loaded once, however many times it is named. On Windows, names that differ only in upper and lower case name the same file or folder, unless the folder they are in is set to tell them apart. Tests: `tests/joy1/016_modules.joy`, `tests/cli/check_cli.joy`
 
 **4.3** `m :: #import "name";` makes the folder `name/` next to the current file a module, with every `.joy` file of that folder in name order. A module imported twice is one module. When that folder has no `.joy` file, joyc's library folder is used (27.1). A file whose name ends in `_windows.joy`, `_linux.joy`, `_macos.joy` or `_wasi.joy` is part of the module only in a build for that system (31.11); a file named by itself, in a `#load` or on the command line, is always read. Tests: `tests/joy1/016_modules.joy`, `tests/joyc/check_build.joy`
 
