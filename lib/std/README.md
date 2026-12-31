@@ -783,7 +783,7 @@ Available to every program without an import.
 | `resize` | Gives a block another size, and its new address. | `p = resize(p, 100, 200)` |
 | `free` | Gives memory back. | `free(p)` |
 | `temp_alloc` | Gives temporary memory, which `reset_temp` takes back. | `p := temp_alloc(100)` |
-| `reset_temp` | Takes back all temporary memory of this thread. | `reset_temp()` |
+| `reset_temp` | Takes back all temporary memory of this thread. The `#c_abi` procedures in a thread of `thread` have memory of their own, which only they take back. | `reset_temp()` |
 | `array_add` | Adds an item at the end of a list, a `[..]T`. | `array_add(*list, 5)` |
 | `array_reserve` | Makes room for a number of items. | `array_reserve(*list, 1000)` |
 | `array_remove` | Takes an item out of a list, and keeps the order of the others. | `array_remove(*list, 0)` |
