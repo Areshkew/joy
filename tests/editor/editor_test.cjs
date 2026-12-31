@@ -262,6 +262,12 @@ async function other_programs() {
     check('a definition where a #run fails', await definition(run, 'ten|th(10)'), 'run.joy:1:1-6');
     check('members where a #run fails', await names(run, 'room.|count'), 'count data');
     run.close();
+    const no_module = new Document('lone/no_module.joy');
+    check('a definition beside an import that cannot be read', await definition(no_module, 'ha|lf(4)'), 'no_module.joy:6:1-5');
+    check('hover beside such an import', await hover(no_module, 'ha|lf(4)'), '```joy~half :: (n: s64) -> s64~```~~~');
+    check('members of such an import', await names(no_module, 'nix.|twice'), '');
+    check('outline beside such an import', (await providers.symbols.provideDocumentSymbols(no_module, token)).map(s => s.name).join(' '), 'nix half main');
+    no_module.close();
     const second = new Document('module/second.joy');
     check('a module without a main', await definition(second, 'p.|a'), 'first.joy:1:18-19');
     second.change('p.b', 'p.c');
