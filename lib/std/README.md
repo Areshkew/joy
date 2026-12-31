@@ -221,7 +221,7 @@ Parameters:
 | `use_https` | Makes a server speak `https` in place of `http`, with a certificate and its key as PEM text; gives an error. Call it before each `serve`, and again for a new certificate. | `error := http.use_https(*s, certificates, key)` |
 | `ask_stop` | Ends `serve`. A handler can call it. When no `serve` runs, the next one ends at once. | `http.ask_stop(*s)` |
 | `start_server` | Answers requests in other threads, and returns; gives an error. | `error := http.start_server(*s, a)` |
-| `stop_server` | Ends a server that `start_server` started, after the requests it works on. It can start again. | `http.stop_server(*s)` |
+| `stop_server` | Ends a server that `start_server` started, after the requests it works on. A client that does not take its answer can hold it up for `timeout_ms`, with 0 without end. It can start again. | `http.stop_server(*s)` |
 | `form_value` | Gives a value of a query or a form, and whether it is there. | `name, ok := http.form_value(q.query, "name")` |
 | `status_text` | Gives the usual text for a status. | `http.status_text(404)` |
 | `Error` | Why a call failed: the errors of `tls`, and some more. | `if error == .TIMED_OUT { }` |
