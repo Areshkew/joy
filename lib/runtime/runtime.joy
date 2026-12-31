@@ -25,6 +25,8 @@
 //   rt_page_guard(p) -> done         a use of the page at p stops the program
 //   rt_pages_drop(p, size) -> done   the same for pages, for good
 //   rt_lock(lock), rt_unlock(lock)
+//   rt_thread_hold(id) -> hold       (Windows and Linux) for rt_thread_ended
+//   rt_thread_ended(id, hold) -> b   has that thread of this process ended?
 //   rt_track_stack(frames)           the return addresses of an allocation
 //   runtime_trace_print()            the stack trace
 //   runtime_crash_setup              the message and trace of a crash
@@ -356,7 +358,8 @@ print :: (format: string, args: ..Any) {
 // --- The default context ---
 
 // runtime_context is the context of a #c_abi procedure, which any thread can call. main has
-// one of its own, with free blocks of the heap that no other thread uses.
+// one of its own, with free blocks of the heap that no other thread uses. The temporary allocator
+// of runtime_context has the data null: the memory is that of the running thread (rt_temp_of).
 runtime_context: Context;
 runtime_main_context: Context;
 runtime_temp: RuntimeTemp;
@@ -365,15 +368,17 @@ rt_main_heap: RuntimeHeapCache;
 // Sets up the runtime context's allocator, logger and assert handler for main.
 runtime_init :: () #c_abi {
     runtime_context.allocator = Allocator{runtime_heap_proc, null};
-    runtime_context.temp_allocator = Allocator{runtime_temp_proc, cast(*u8) *runtime_temp};
+    runtime_context.temp_allocator = Allocator{runtime_temp_proc, null};
     runtime_context.logger = Logger{runtime_log_proc, null};
     runtime_context.assert_handler = runtime_assert_proc;
+    if !#is_compile_time { rt_main_thread = rt_thread_id(); }
     rt_main_setup();
 }
 
 // Makes the context of main from runtime_context.
 rt_main_setup :: () {
     runtime_main_context = runtime_context;
+    runtime_main_context.temp_allocator.data = cast(*u8) *runtime_temp;
     #if TARGET_OS != .WINDOWS { runtime_main_context.heap_cache = *rt_main_heap; }
 }
 
@@ -426,9 +431,91 @@ RuntimeTemp :: struct {
     used: s64;              // bytes of it in use, with the header
 }
 
+// The temporary memory of the #c_abi procedures that one thread runs. Nothing tells the runtime
+// that a thread of C code ends: a later one takes over what an ended one had.
+RtThreadTemp :: struct {
+    temp: RuntimeTemp;
+    thread: u64;            // rt_thread_id
+    hold: *u8;              // rt_thread_hold
+    next: *RtThreadTemp;
+}
+
+RtThreadTemps :: struct {
+    first: *RtThreadTemp;
+    lock: *u8;
+}
+
+RT_TEMP_LISTS :: 16;        // a power of two; the number of a thread says which list has it
+rt_temp_lists: [RT_TEMP_LISTS]RtThreadTemps;
+rt_main_thread: u64;        // the thread that ran runtime_init: its memory is runtime_temp
+
+// The list for a thread. The numbers of Windows are multiples of 4.
+rt_temp_list :: (thread: u64) -> *RtThreadTemps {
+    return *(cast(*RtThreadTemps) *rt_temp_lists)[cast(s64) (thread >> 2) & (RT_TEMP_LISTS - 1)];
+}
+
+// The temporary memory for an allocator with this data. For null, it is that of the running
+// thread, or null when there is no memory for it. macOS and WASI have one for all threads.
+rt_temp_of :: (data: *u8) -> *RuntimeTemp {
+    if data != null { return cast(*RuntimeTemp) data; }
+    if #is_compile_time { return *runtime_temp; }
+    #if TARGET_OS == .WINDOWS || TARGET_OS == .LINUX {
+        me := rt_thread_id();
+        if me == rt_main_thread { return *runtime_temp; }
+        list := rt_temp_list(me);
+        rt_lock(*list.lock);
+        x := list.first;
+        while x != null && x.thread != me { x = x.next; }
+        if x == null { x = rt_temp_new(list, me); }
+        rt_unlock(*list.lock);
+        return cast(*RuntimeTemp) x;        // its first member
+    } else {
+        return *runtime_temp;
+    }
+}
+
+#if TARGET_OS == .WINDOWS || TARGET_OS == .LINUX {
+    // With the lock of list: an entry for thread me, that of an ended thread if there is one, or null.
+    // So a list has no more entries than the most threads that it had at one time.
+    rt_temp_new :: (list: *RtThreadTemps, me: u64) -> *RtThreadTemp {
+        x := list.first;
+        while x != null && !rt_thread_ended(x.thread, x.hold) { x = x.next; }
+        if x != null {
+            runtime_context.temp_allocator.proc(.FREE_ALL, 0, 0, null, cast(*u8) *x.temp);
+        } else {
+            x = cast(*RtThreadTemp) runtime_heap_proc(.ALLOCATE, size_of(RtThreadTemp), 0, null, null);
+            if x == null { return null; }
+            x.next = list.first;
+            list.first = x;
+        }
+        x.thread = me;
+        x.hold = rt_thread_hold(me);
+        return x;
+    }
+}
+
+// std/thread calls it at the end of a thread: gives back the memory that #c_abi procedures got in it.
+runtime_temp_end :: () {
+    #if TARGET_OS == .WINDOWS || TARGET_OS == .LINUX {
+        me := rt_thread_id();
+        list := rt_temp_list(me);
+        rt_lock(*list.lock);
+        x := list.first;
+        while x != null && x.thread != me { x = x.next; }
+        rt_unlock(*list.lock);
+        if x == null { return; }
+        runtime_context.temp_allocator.proc(.FREE_ALL, 0, 0, null, cast(*u8) *x.temp);
+        first := x.temp.first;
+        if first != null { rt_pages_free(cast(*u8) first, first.size); }
+        x.temp.first = null;
+        x.temp.chunk = null;
+    }
+}
+
 // Handles allocation, resizing and freeing for the temporary allocator.
 runtime_temp_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_memory: *u8, data: *u8) -> *u8 {
-    t := cast(*RuntimeTemp) data;
+    t := rt_temp_of(data);
+    if t == null { return null; }
     if mode == .FREE_ALL {
         c := t.chunk;
         while c != null && c != t.first {
@@ -505,7 +592,8 @@ rt_fill :: (p: *u8, n: s64, b: u8) {
 // on pages of its own (rt_track_get), and FREE_ALL decommits them all
 // (rt_track_put), so a use after it stops the program.
 runtime_temp_check_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_memory: *u8, data: *u8) -> *u8 {
-    t := cast(*RuntimeTemp) data;
+    t := rt_temp_of(data);
+    if t == null { return null; }
     c := t.chunk;
     if rt_track_guard {
         if mode == .FREE_ALL {
@@ -537,7 +625,7 @@ runtime_temp_check_proc :: (mode: AllocatorMode, size: s64, old_size: s64, old_m
         if c == t.first { end = t.used; }
         rt_fill(*(cast(*u8) t.first)[16], end - 16, 0xDD);
     }
-    return runtime_temp_proc(mode, size, old_size, old_memory, data);
+    return runtime_temp_proc(mode, size, old_size, old_memory, cast(*u8) t);
 }
 
 // --- The tracking allocator ---
