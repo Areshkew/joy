@@ -283,7 +283,10 @@ cg_build_program :: (out: *u8, want_print: bool, want_verify: bool, map_path: *u
     if w.ir_verify_errors > 0 { return 3; }
     t0 = tm_now();
     cg_free_work();
-    if !cg_write(out) { return EXIT_FILE_ERROR; }
+    if !cg_write(out) {
+        if error_count > 0 { return EXIT_COMPILE_ERROR; }
+        return EXIT_FILE_ERROR;
+    }
     tm_add(TM_WRITE, t0);
     return 0;
 }
@@ -318,8 +321,61 @@ cg_write :: (out: *u8) -> bool {
         if out_kind == OUT_OBJ { return elf_write_obj(out, cg_start_label); }
         return elf_write(out, cg_start_label);
     }
-    if out_kind == OUT_OBJ { return coff_write(out); }
+    if out_kind == OUT_OBJ {
+        if obj_data.used + obj_bss_size > PE_IMAGE_MAX { return cg_too_big(); }
+        return coff_write(out);
+    }
     return pe_write(out, cg_start_label);
+}
+
+// The error for a program that is too big for the target, at its biggest global
+// variable or at the library that has it. Gives false.
+cg_too_big :: () -> bool {
+    size := 0;
+    biggest := 0;
+    for d in 1..<ck_decl_count {
+        dd := *ck_decls[d];
+        if dd.kind == .GLOBAL && !ck_flag(dd.node, F_FOREIGN) && ty_table[dd.ty].size > size {
+            size = ty_table[dd.ty].size;
+            biggest = d;
+        }
+    }
+    file := -1;
+    for i in 0..<ln_nsects {
+        s := ln_sect_at(i);
+        if s.reached && (s.sect == SECT_DATA || s.sect == SECT_BSS) && s.size > size {
+            size = s.size;
+            file = s.file;
+        }
+    }
+    for n in 0..<ln_nnames {
+        nm := ln_name_at(n);
+        if nm.reached && nm.kind == LN_COMMON && nm.size > size {
+            size = nm.size;
+            file = nm.file;
+        }
+    }
+    if file >= 0 {
+        ln_file_error(file, 1006, "has global variables that are too big: those of a program can take about 2 GB together");
+    } else {
+        error_at(ck_tok(ck_decls[biggest].node), 1006, "the global variables are too big: those of a program can take about 2 GB together");
+    }
+    return false;
+}
+
+// The error for relocation r, whose distance does not fit in 4 bytes. Gives false.
+cg_too_far :: (r: *ObjReloc) -> bool {
+    if obj_data.used + obj_bss_size > CG_ADDR_FAR { return cg_too_big(); }
+    // The variables are small, so a file of a library has a wrong number.
+    for i in 0..<ln_nsects {
+        s := ln_sect_at(i);
+        if s.reached && s.sect == r.sect && r.pos >= s.pos && r.pos < s.pos + s.size {
+            ln_damaged(s.file);
+            return false;
+        }
+    }
+    obj_bad("a distance does not fit in 4 bytes");
+    return false;
 }
 
 // A table with size bytes of zeros for each declaration.

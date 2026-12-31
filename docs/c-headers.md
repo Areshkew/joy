@@ -64,7 +64,7 @@ builtins :: #library "libclang_rt.builtins.a";
 - C code with `signal`, `clock`, `mmap` or `getpid` needs the option that its error message names, and the library `libwasi-emulated-<name>.a`.
 - What C writes with `printf` stays in a buffer until `fflush(NULL)`.
 
-When something is wrong with the library, `joyc` says it with an error from E1001 to E1005.
+When something is wrong with the library, `joyc` says it with an error from E1001 to E1006.
 
 ## Options
 
