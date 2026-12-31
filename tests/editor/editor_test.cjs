@@ -200,6 +200,8 @@ async function project() {
     check('hover on a local', await hover(main, '|text)'), '```joy~text: string~```~~~');
     check('hover on a parameter', await hover(shapes, 's|.kind'), '```joy~s: Shape~```~~~');
     check('hover in a procedure that nothing calls', await hover(shapes, 'si|de := s'), '```joy~side: s64~```~~~');
+    const biggest = await hover(shapes, 'big|gest :: (');
+    check('hover on a procedure', /^```joy~biggest :: /.test(biggest), true);
     check('references', await references(main, 'ar|ea(shape)', false), 'main.joy:7:25-29 main.joy:8:37-41');
     check('references with the declaration', await references(shapes, 'side|: s64', true),
         'main.joy:6:44-48 shapes.joy:6:5-9 shapes.joy:11:37-41 shapes.joy:11:46-50 shapes.joy:12:14-18 shapes.joy:12:23-27 shapes.joy:22:15-19');
@@ -215,6 +217,17 @@ async function project() {
     const ranges = s => s.name + ' ' + place(s.range.start) + '-' + place(s.range.end) + (s.children.length ? ' (' + s.children.map(ranges).join(', ') + ')' : '');
     check('places of an outline', (await providers.symbols.provideDocumentSymbols(shapes, token)).map(ranges).join('; '),
         'Pair 1:1-3:10 (a 2:2-2:3, b 2:10-2:11); X 4:12-4:13; Y 4:20-5:12 (P 4:32-4:33, Q 5:2-5:3); last 7:1-9:9');
+    shapes.change(shapes.text, saved);
+
+    // An editor can send one half of a surrogate pair.
+    const old = 'biggest :: (';
+    shapes.change(old, '/* \u{1F600} */ ' + old);
+    shapes.change('\uDE00', '\uDE01');
+    check('after the second half of a character', await hover(shapes, 'big|gest :: ('), biggest);
+    shapes.change('\uD83D', 'x\uD83C');
+    check('after the first half of a character', await hover(shapes, 'big|gest :: ('), biggest);
+    shapes.change('/* x\uD83C\uDE01 */ ' + old, '/* \uDE01 \\\\uD83D */ ' + old);
+    check('after a half alone', await hover(shapes, 'big|gest :: ('), biggest);
     shapes.change(shapes.text, saved);
 
     // Errors, in a text that is not saved, and what can stand in unfinished lines.

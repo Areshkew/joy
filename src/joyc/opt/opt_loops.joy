@@ -370,6 +370,7 @@ lo_hoist :: () {
     ir_dominators();
     lo_find();
     va_find_private();
+    va_tree();
     lo_find_writes();
     opt_constants_first();
     for k in 0..<w.ir_rpo_count {
@@ -476,20 +477,43 @@ lo_always_there :: (p: u32, size: s64) -> bool {
     return offset >= 0 && offset <= all - size;
 }
 
-// lo_writes: the instructions that write memory.
+// The writes of a loop.
+LoWrites :: struct {
+    first: *LoWrite;
+    count: s64;         // LO_WRITES + 1: too many, and not all are in the list
+}
+
+LoWrite :: struct {
+    next: *LoWrite;
+    ins: u32;
+}
+
+// lo_writes: per head of a loop, the instructions in the loop that write memory.
 lo_find_writes :: () {
     w := cast(*Work) context.user_data;
-    w.lo_writes = cast(*u32) ir_tmp_alloc(w.ir_nins * 4);
-    w.lo_nwrites = 0;
+    w.lo_writes = cast(*LoWrites) ir_tmp_alloc(w.ir_nblocks * size_of(LoWrites));
     for k in 0..<w.ir_rpo_count {
-        i := w.ir_blocks[w.ir_rpo_list[k]].first;
+        blk := w.ir_rpo_list[k];
+        i := w.ir_blocks[blk].first;
         while i != 0 {
-            if va_writes(w.ir_ins[i].op) {
-                w.lo_writes[w.lo_nwrites] = i;
-                w.lo_nwrites += 1;
-            }
+            if va_writes(w.ir_ins[i].op) { lo_add_write(i, w.lo_head[blk]); }
             i = ir_next(i);
         }
+    }
+}
+
+// Adds write i to the loop with head h0, or 0, and to those around it. When one has
+// too many, so have those around it.
+lo_add_write :: (i: u32, h0: u32) {
+    w := cast(*Work) context.user_data;
+    h := h0;
+    while h != 0 && w.lo_writes[h].count <= LO_WRITES {
+        x := cast(*LoWrite) ir_tmp_alloc(size_of(LoWrite));
+        x.next = w.lo_writes[h].first;
+        x.ins = i;
+        w.lo_writes[h].first = x;
+        w.lo_writes[h].count += 1;
+        h = w.lo_up[h];
     }
 }
 
@@ -497,12 +521,11 @@ lo_find_writes :: () {
 lo_never_written :: (i: u32, h: u32) -> bool {
     w := cast(*Work) context.user_data;
     x := *w.ir_ins[i];
-    count := 0;
-    for k in 0..<w.lo_nwrites {
-        s := w.lo_writes[k];
-        if !lo_inside(ir_blk(s), h) { continue; }
-        count += 1;
-        if count > LO_WRITES || !va_apart(x.a, ir_size_of_ty(x.ty), va_target(s), va_length(s)) { return false; }
+    if w.lo_writes[h].count > LO_WRITES { return false; }
+    s := w.lo_writes[h].first;
+    while s != null {
+        if !va_apart(x.a, ir_size_of_ty(x.ty), va_target(s.ins), va_length(s.ins)) { return false; }
+        s = s.next;
     }
     return true;
 }
@@ -522,7 +545,7 @@ lo_move :: (i: u32, to: u32) {
 // Value v, or a copy of it at the end of block to when it is not known there.
 lo_operand :: (v: u32, to: u32) -> u32 {
     w := cast(*Work) context.user_data;
-    if ir_dominates(ir_blk(v), to) { return v; }
+    if va_before(ir_blk(v), to) { return v; }
     x := *w.ir_ins[v];
     n := ir_new_ins(x.op, x.ty, x.a, x.b, x.c);
     w.ir_ins[n].aux = x.aux;

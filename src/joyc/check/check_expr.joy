@@ -715,6 +715,22 @@ ck_is_flexible :: (e: u32) -> bool {
     return k == .NULL || k == .ENUM_DOT || ck_is_float_literal(e) || ck_is_constant(e);
 }
 
+// Has expression e no part with a type of its own: is it flexible, or made
+// of such parts with - ~ + - * / % & | ^ and << >> (not its count)? Past the
+// depth limit it says no; ck_expr then reports the depth.
+ck_is_untyped :: (e: u32) -> bool {
+    w := cast(*Work) context.user_data;
+    k := nodes[e].kind;
+    op := nodes[e].op;
+    if k != .BINARY && (k != .UNARY || (op != .MINUS && op != .TILDE)) { return ck_is_flexible(e); }
+    if w.ck_depth + 1 > CK_MAX_DEPTH || (k == .BINARY && !ck_is_const_op(op)) { return false; }
+    w.ck_depth += 1;
+    yes := ck_is_untyped(nodes[e].a);
+    if k == .BINARY && op != .SHL && op != .SHR { yes = yes && ck_is_untyped(nodes[e].b); }
+    w.ck_depth -= 1;
+    return yes;
+}
+
 // "'<op>' <message><type>".
 ck_fail_op :: (t: s64, op: Tk, message: *u8, ty: u32) {
     ck_begin(t, 516);
@@ -826,6 +842,7 @@ ck_fail_compare :: (t: s64, op: Tk, ty: u32) {
 
 // Binary expression e (expected: the type the context wants, or 0).
 ck_binary :: (e: u32, expected: u32) -> u32 {
+    w := cast(*Work) context.user_data;
     op := nodes[e].op;
     a := nodes[e].a;
     b := nodes[e].b;
@@ -854,7 +871,10 @@ ck_binary :: (e: u32, expected: u32) -> u32 {
         // The count never gives its type to the other side.
         left := ck_value(a, expected);
         if left == ty_err { return ty_err; }
+        saved := w.ck_vector_cast;
+        w.ck_vector_cast = false;
         right := ck_value(b, 0);
+        w.ck_vector_cast = saved;
         if right == ty_err { return ty_err; }
         if !is_int(lane_of(left)) || !is_int(right) {
             ck_fail_op(t, op, "needs integers", 0);
@@ -927,11 +947,13 @@ ck_flags_fold :: (e: u32) {
 // Checks two operands that must have the same type, and returns it. A
 // side that can take its type from the context takes the other side's
 // type. If both can, they take the expected number type, else f64 when
-// one is a float literal, else s64. e is their binary expression, or 0: an
+// one is a float literal, else s64. If neither has a type of its own, but
+// one is not a constant, as in "(1 << n) - 1" and "1.0 + 2.0 + 3.0", that
+// one takes the expected type too. e is their binary expression, or 0: an
 // operator of a struct makes it a call, and then the type is the call's.
 ck_pair :: (e: u32, left: u32, right: u32, expected: u32) -> u32 {
-    if !ck_is_flexible(left) && !(nodes[left].kind == .LITERAL && nodes[left].b == 0) { return ck_sides(e, left, right); }
-    if !ck_is_flexible(right) { return ck_sides(e, right, left); }
+    if !ck_is_flexible(left) && !(nodes[left].kind == .LITERAL && nodes[left].b == 0) { return ck_sides(e, left, right, expected); }
+    if !ck_is_flexible(right) { return ck_sides(e, right, left, expected); }
     ty := ty_s64;
     if ck_is_float_literal(left) || ck_is_float_literal(right) { ty = ty_f64; }
     if is_int(expected) || is_float(expected) || is_flags(expected) { ty = expected; }
@@ -940,8 +962,12 @@ ck_pair :: (e: u32, left: u32, right: u32, expected: u32) -> u32 {
 }
 
 // ck_pair when operand first gives its type to the other one.
-ck_sides :: (e: u32, first: u32, other: u32) -> u32 {
-    ty := ck_value(first, 0);
+ck_sides :: (e: u32, first: u32, other: u32, expected: u32) -> u32 {
+    w := cast(*Work) context.user_data;
+    want: u32 = 0;
+    if !w.ck_vector_cast && (is_int(expected) || is_float(expected) || is_flags(expected))
+            && ck_is_untyped(first) && ck_is_untyped(other) { want = expected; }
+    ty := ck_value(first, want);
     if ty == ty_err { return ty_err; }
     op := ck_operator_base(nodes[e].op);
     if oper_names[cast(s64) op] != 0 { return ck_operator_pair(e, op, first, other, ty); }
@@ -973,7 +999,7 @@ ck_call :: (e: u32) -> u32 {
         pt = ck_decls[d].ty;
         node_type[callee] = pt;
         // Named arguments, default values and varargs (check_args.joy).
-        if !ck_arrange(e, ck_decls[d].node, ck_decls[d].name) { return ty_err; }
+        if !ck_arrange(e, d, ck_decls[d].name) { return ty_err; }
     } else {
         pt = ck_callee_value(e, d);
         if pt == ty_err { return ty_err; }
@@ -1133,7 +1159,10 @@ ck_cast :: (e: u32) -> u32 {
     // element of x, a vector with as many.
     want: u32 = 0;
     if k == .VECTOR { want = ty_table[target].elem; }
+    saved := w.ck_vector_cast;
+    w.ck_vector_cast = want != 0 && ck_is_untyped(nodes[e].a);
     source := ck_value(nodes[e].a, want);
+    w.ck_vector_cast = saved;
     if source == ty_err { return ty_err; }
     s := ty_table[source].kind;
     if ck_flag(e, F_CHECKED) {

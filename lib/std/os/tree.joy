@@ -1,5 +1,6 @@
 // Whole folders, and whether a file is out of date: for programs that build,
-// pack or clean something. None of these goes through a link to a folder.
+// pack or clean something. None of these goes through a link to a folder that is
+// inside of path. copy_tree and list_tree follow path itself when it is a link.
 
 // Makes the folder at path, and those above it that are missing. Gives whether
 // it is there now.
@@ -11,8 +12,8 @@ make_directories :: (path: string) -> bool {
 }
 
 // Deletes the file or folder at path, with everything in it, read-only files
-// too. Of a link only the link goes, also when path ends with a separator or
-// "/.". Gives whether nothing is there now.
+// too, and on Windows read-only folders. Of a link only the link goes, also when path
+// ends with a separator or "/.". Gives whether nothing is there now.
 remove_tree :: (path: string) -> bool {
     a := attributes(path);
     if a == NO_FILE { return true; }
@@ -21,43 +22,55 @@ remove_tree :: (path: string) -> bool {
         plain := without_end(path);
         if plain.count < path.count { return remove_tree(plain); }
     }
-    if (a & LINK) != 0 && remove_directory(path) { return true; }
-    if (a & LINK) != 0 || (a & FOLDER) == 0 {
-        if remove_file(path) { return true; }
-        // Only on Windows a link has its own mark; elsewhere this changes its target.
-        if (a & LINK) != 0 && TARGET_OS != .WINDOWS { return false; }
-        return make_writable(path) && remove_file(path);
-    }
-    names, ok := list_directory(path);
-    for name in names {
-        inside := child_path(path, name);
-        if !remove_tree(inside) { ok = false; }
+    if (a & LINK) != 0 || (a & FOLDER) == 0 { return remove_one(path, a); }
+    levels: [..]Level;
+    none: string;
+    ok := enter(*levels, str.copy(path), none);
+    while levels.count > 0 {
+        inside, _, more := next_inside(*levels);
+        if !more {
+            // Only an empty folder loses its read-only mark.
+            top := levels[levels.count - 1];
+            if !remove_directory(top.path) && !(TARGET_OS == .WINDOWS && ok && make_writable(top.path) && remove_directory(top.path)) { ok = false; }
+            leave(*levels);
+            continue;
+        }
+        b := attributes(inside);
+        if b != NO_FILE && (b & LINK) == 0 && (b & FOLDER) != 0 {
+            if !enter(*levels, inside, none) { ok = false; }
+            continue;
+        }
+        if b != NO_FILE && !remove_one(inside, b) { ok = false; }
         free(inside.data);
-        free(name.data);
     }
-    free(cast(*u8) names.data);
-    return remove_directory(path) && ok;
+    array_free(*levels);
+    return ok;
 }
 
 // Copies the folder at path with everything in it to new_path, which may be
 // there already: files of the same name are replaced, others stay. Links to
-// folders are left out. Gives whether all of it worked.
+// folders are left out, but path itself may be one. A pipe with a name is left
+// out too, and counts as a failure. Gives whether all of it worked.
 copy_tree :: (path: string, new_path: string) -> bool #must_use {
-    names, ok := list_directory(path);
+    levels: [..]Level;
+    ok := enter(*levels, str.copy(path), str.copy(new_path));
     if ok { ok = make_directories(new_path); }
-    for name in names {
-        from := child_path(path, name);
-        to := child_path(new_path, name);
-        if !is_directory(from) {
-            if !copy_file(from, to) { ok = false; }
-        } else if (attributes(from) & LINK) == 0 {
-            if !copy_tree(from, to) { ok = false; }
+    while levels.count > 0 {
+        from, name, more := next_inside(*levels);
+        if !more {
+            leave(*levels);
+            continue;
         }
+        to := child_path(levels[levels.count - 1].other, name);
+        if is_directory(from) && (attributes(from) & LINK) == 0 {
+            if !enter(*levels, from, to) || !make_directories(to) { ok = false; }
+            continue;
+        }
+        if !is_directory(from) && !copy_inside(from, to) { ok = false; }
         free(from.data);
         free(to.data);
-        free(name.data);
     }
-    free(cast(*u8) names.data);
+    array_free(*levels);
     return ok;
 }
 
@@ -67,7 +80,25 @@ copy_tree :: (path: string, new_path: string) -> bool #must_use {
 list_tree :: (path: string, allocator: Allocator = context.allocator) -> []string, bool #must_use {
     paths: [..]string;
     paths.allocator = allocator;
-    ok := add_tree(path, path, *paths);
+    // Each file has shown in front, which is path as the caller wrote it.
+    levels: [..]Level;
+    ok := enter(*levels, str.copy(path), str.copy(path));
+    while levels.count > 0 {
+        inside, name, more := next_inside(*levels);
+        if !more {
+            leave(*levels);
+            continue;
+        }
+        shown := levels[levels.count - 1].other;
+        if !is_directory(inside) {
+            array_add(*paths, join(shown, name, allocator));
+        } else if (attributes(inside) & LINK) == 0 {
+            if !enter(*levels, inside, join(shown, name)) { ok = false; }
+            continue;
+        }
+        free(inside.data);
+    }
+    array_free(*levels);
     sort.sort(paths);
     return paths, ok;
 }
@@ -99,24 +130,58 @@ without_end :: (path: string) -> string {
     return path[0..<n];
 }
 
-// list_tree for the folder at path: adds its files to paths, in no order.
-// Each has shown in front, which is path as the caller of list_tree wrote it.
-add_tree :: (path: string, shown: string, paths: *[..]string) -> bool {
+// A folder that a loop over a tree is in. The loops have a list of these and do not
+// call themselves: a stack of 1 MB is too small for some thousand folders in each other.
+Level :: struct {
+    path: string;
+    other: string;      // the same folder in the copy, or as list_tree shows it
+    names: []string;    // what is in it
+    next: s64;          // the place in names where the loop is
+}
+
+// Puts the folder at path at the end of levels, which then own path and other.
+// Gives whether the folder could be read.
+enter :: (levels: *[..]Level, path: string, other: string) -> bool {
     names, ok := list_directory(path);
-    for name in names {
-        inside := child_path(path, name);
-        if !is_directory(inside) {
-            array_add(paths, join(shown, name, paths.allocator));
-        } else if (attributes(inside) & LINK) == 0 {
-            folder := join(shown, name);
-            if !add_tree(inside, folder, paths) { ok = false; }
-            free(folder.data);
-        }
-        free(inside.data);
-        free(name.data);
-    }
-    free(cast(*u8) names.data);
+    array_add(levels, Level{path, other, names, 0});
     return ok;
+}
+
+// The path of the next file or folder in the last folder of levels, in new memory, its
+// name and true; or false when there is none.
+next_inside :: (levels: *[..]Level) -> string, string, bool {
+    top := *levels.data[levels.count - 1];
+    if top.next == top.names.count { return "", "", false; }
+    name := top.names[top.next];
+    top.next += 1;
+    return child_path(top.path, name), name, true;
+}
+
+// Takes the last folder off levels and frees what is in it.
+leave :: (levels: *[..]Level) {
+    top := levels.data[levels.count - 1];
+    levels.count -= 1;
+    for name in top.names { free(name.data); }
+    free(cast(*u8) top.names.data);
+    free(top.path.data);
+    free(top.other.data);
+}
+
+// Deletes the file or link at path, which has attributes a.
+remove_one :: (path: string, a: u32) -> bool {
+    link := (a & LINK) != 0;
+    if (link && remove_directory(path)) || remove_file(path) { return true; }
+    // Only on Windows a link has its own mark; elsewhere this changes its target.
+    if link && TARGET_OS != .WINDOWS { return false; }
+    return make_writable(path) && ((link && remove_directory(path)) || remove_file(path));
+}
+
+// copy_file for a file in a tree. A pipe fails: it would wait for another program.
+copy_inside :: (from: string, to: string) -> bool {
+    #if TARGET_OS == .LINUX || TARGET_OS == .MACOS {
+        if is_pipe(from) { return false; }
+    }
+    return copy_file(from, to);
 }
 
 // The path of name, which list_directory(path) gave, in new memory. On Windows

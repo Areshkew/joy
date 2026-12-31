@@ -109,6 +109,16 @@ def talk(port, x, line, name):
     finish(c)
     check(name + ", finish", line(), "NONE NONE")
 
+    if sys.platform == "linux":
+        c = connect(port, x)
+        c.sendall(b"l")
+        c.sendall(b"x")
+        check(name + ", a receive that cannot send", line(), "NONE 1 NONE")
+        # Not as TLS: that would break off at the bytes that are missing.
+        with socket.socket(fileno=c.detach()) as raw:
+            read(raw)
+        check(name + ", the send after it", line(), "TIMED_OUT")
+
     c = connect(port, x)
     c.sendall(b"b")
     c.settimeout(None)
@@ -163,7 +173,7 @@ def flip(data, k):
     return data[:k] + bytes([data[k] ^ 1]) + data[k + 1:]
 
 
-def broken(port, x, root, line):
+def broken(port, short, x, root, line):
     """Clients that the server has to refuse, or that break the connection."""
     by_hand(port, x, lambda a, b: a + b)
     check("no end from the client", line(), "NONE 50 RESET")
@@ -190,7 +200,7 @@ def broken(port, x, root, line):
     check("no TLS", line(), "BAD_TLS")
     connect(port).close()
     check("nothing", line(), "RESET")
-    c = connect(port)
+    c = connect(short)
     c.sendall(b"\x16\x03\x01")
     check("a client that is slow", line(), "TIMED_OUT")
     c.close()
@@ -365,6 +375,7 @@ def main():
         ("", good.key, "BAD_CERTIFICATE"),
         (good.pem, good.key.replace("M", "N", 1), "BAD_CERTIFICATE"),
         (good.pem.replace("M", "N", 1), good.key, "BAD_CERTIFICATE"),
+        (chain, good.key, "NONE"),      # the one with a short time limit
     ]
     args = []
     for k, (certificates, key, _) in enumerate(pairs):
@@ -394,7 +405,7 @@ def main():
                 check("identity %d" % k, read(c), (b"bye", "end"))
                 c.close()
                 check("identity %d" % k, line(), "NONE")
-            broken(ports[0], x, root, line)
+            broken(ports[0], ports[-1], x, root, line)
             web(int(port), x, other)
             check("a second start without use_https", line(), "BAD_CERTIFICATE")
             said, _, port = line().partition(" ")
@@ -404,9 +415,13 @@ def main():
         except (OSError, subprocess.TimeoutExpired) as e:
             problems.append("%s: %s, line %d" % (type(e).__name__, e, e.__traceback__.tb_next.tb_lineno))
     p.kill()
-    errors = p.communicate()[1].decode()
-    if sys.platform == "win32":     # where std/tls keeps it, for SChannel
-        subprocess.run(["certutil", "-user", "-delstore", "CA", hashlib.sha1(middle.der).hexdigest()], capture_output=True)
+    rest, errors = (text.decode() for text in p.communicate())
+    if problems and rest:
+        problems.append("the server said: " + rest[-300:])
+    if sys.platform == "win32":
+        # The chain must not come from the store of Windows: SChannel sees late what is new in it.
+        words = ["certutil", "-user", "-store", "CA", hashlib.sha1(middle.der).hexdigest()]
+        check("the store has the certificate", subprocess.run(words, capture_output=True).returncode == 0, False)
     if errors:
         problems.append(errors[-1500:])
     for problem in problems[:20]:

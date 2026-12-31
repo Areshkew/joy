@@ -40,11 +40,14 @@ Format :: struct {
     size: s64;          // what it has of that
     used: s64;
     crlf: bool;         // a line ends with a carriage return too
-    line: s64;          // where the line that it writes starts in out
-    line_indent: s64;   // and its indentation
-    line_column: s64;   // and that of its line in the source
+    column_out: s64;    // the column after what is written
+    line_indent: s64;   // the indentation of the line that it writes
+    line_shift: s64;    // how many columns that line is moved to the right from the source
     note: s64;          // the column of the comment at its end, or -1
     note_column: s64;   // and in the source
+    seen: s64;          // the byte of the source that fm_seen_column was asked for last
+    seen_column: s64;
+    case_column: s64;   // the column of the line in the source that the next "case" is in
 
     open: *FmOpen;      // the brackets that are open, the outermost first
     depth: s64;
@@ -78,7 +81,6 @@ main_format :: () -> s64 {
     for i in 0..<main_file_count {
         paths, count := list_joy_files(main_files[i]);
         if count <= 0 && fm_is_folder(main_files[i]) {
-            out_flush(*o);
             write_error(main_files[i]);
             write_error(": error: this folder has no .joy files; joyc fmt does not look in the folders inside it\n");
             return EXIT_FILE_ERROR;
@@ -90,7 +92,6 @@ main_format :: () -> s64 {
             if fm_file(paths[k], check, show, *o) { changed += 1; }
         }
     }
-    out_flush(*o);
     if error_count > 0 || (check && changed > 0) { return EXIT_COMPILE_ERROR; }
     return 0;
 }
@@ -146,6 +147,7 @@ fm_file :: (path: *u8, check: bool, show: bool, o: *Out) -> bool {
             error_count += 1;
         }
     }
+    out_flush(o);       // the next file can stop joyc
     return differs;
 }
 
@@ -240,6 +242,7 @@ fm_write :: (m: *Format) {
         start := cast(s64) tokens[t].start;
         last := t == m.stop - 1;
         if last { start = m.len; }
+        if tk_kinds[t] == .CASE { m.case_column = fm_case_column(m, end, start); }
         lines := 0;     // line ends since what was written
         i := end;
         while i < start {
@@ -266,6 +269,22 @@ fm_write :: (m: *Format) {
         fm_after(m, t);
     }
     if m.used > 0 { fm_line_end(m); }
+}
+
+// The column of the line with the "case" at byte start of the source, which is after
+// byte end. A line end in a comment starts no line: what is after it is not moved.
+fm_case_column :: (m: *Format, end: s64, start: s64) -> s64 {
+    line := end;
+    i := end;
+    while i < start {
+        if m.text[i] == #char "/" {
+            i = fm_comment_end(m, i);
+        } else {
+            i += 1;
+            if m.text[i - 1] == 10 { line = i; }
+        }
+    }
+    return fm_column(m, line);
 }
 
 // The end of the comment at byte i of the source.
@@ -307,9 +326,9 @@ fm_comment :: (m: *Format, t: s64, start: s64, stop: s64, lines: s64) {
     } else {
         // In a line of code it stays in its column, if there is room.
         gap := 1;
-        width := fm_width(m.out, m.line, m.used);
-        from := fm_width(m.text, fm_line_start(m, start), start);
-        if m.text[start + 1] == #char "/" { gap = from - m.line_column - (width - m.line_indent); }
+        width := m.column_out;
+        from := fm_seen_column(m, start);
+        if m.text[start + 1] == #char "/" { gap = from + m.line_shift - width; }
         if gap < 1 { gap = 1; }
         m.note = width + gap;
         m.note_column = from;
@@ -318,14 +337,23 @@ fm_comment :: (m: *Format, t: s64, start: s64, stop: s64, lines: s64) {
     fm_bytes(m, start, stop);
 }
 
-// How many columns the bytes from ..< to of p take: a character of several bytes
-// is one, a tab FM_INDENT.
-fm_width :: (p: *u8, from: s64, to: s64) -> s64 {
-    n := 0;
-    for i in from..<to {
-        if p[i] == 9 { n = (n / FM_INDENT + 1) * FM_INDENT; } else if (p[i] & 0xC0) != 0x80 { n += 1; }
+// The column after byte c, which is at column n: a character of several bytes takes
+// one, a tab goes to the next multiple of FM_INDENT.
+fm_next_column :: (n: s64, c: u8) -> s64 {
+    if c == 10 { return 0; }
+    if c == 9 { return (n / FM_INDENT + 1) * FM_INDENT; }
+    if (c & 0xC0) == 0x80 { return n; }
+    return n + 1;
+}
+
+// The column of byte i of the source. No call asks for a byte before the last one, so
+// a long line is read once.
+fm_seen_column :: (m: *Format, i: s64) -> s64 {
+    while m.seen < i {
+        m.seen_column = fm_next_column(m.seen_column, m.text[m.seen]);
+        m.seen += 1;
     }
-    return n;
+    return m.seen_column;
 }
 
 // Where the line of byte i of the source starts.
@@ -342,10 +370,9 @@ fm_line :: (m: *Format, lines: s64, start: s64, indent: s64) {
         fm_line_end(m);
         if lines > 1 { fm_line_end(m); }
     }
-    m.line = m.used;
     m.note = -1;
     m.line_indent = indent;
-    m.line_column = fm_column(m, fm_line_start(m, start));
+    m.line_shift = indent - fm_column(m, fm_line_start(m, start));
     for i in 0..<indent { fm_byte(m, #char " "); }
 }
 
@@ -364,11 +391,16 @@ fm_byte :: (m: *Format, c: u8) {
     }
     m.out[m.used] = c;
     m.used += 1;
+    m.column_out = fm_next_column(m.column_out, c);
 }
 
-// Writes the bytes from ..< to of the source.
+// Writes the bytes from ..< to of the source. After a line end in them, the line is
+// where it is in the source.
 fm_bytes :: (m: *Format, from: s64, to: s64) {
-    for i in from..<to { fm_byte(m, m.text[i]); }
+    for i in from..<to {
+        fm_byte(m, m.text[i]);
+        if m.text[i] == 10 { m.line_shift = 0; }
+    }
 }
 
 // The size of token t in the source.
@@ -439,7 +471,7 @@ fm_comment_indent :: (m: *Format, t: s64, start: s64, lines: s64) -> s64 {
     if lines == 1 && m.note >= 0 && column == m.note_column { return m.note; }
     if !m.fresh { return fm_go_on(m, column); }
     // One in the column of the next case is about that one.
-    if tk_kinds[t] == .CASE && m.depth > 0 && column == fm_column(m, fm_line_start(m, cast(s64) tokens[t].start)) {
+    if tk_kinds[t] == .CASE && m.depth > 0 && column == m.case_column {
         return m.open[m.depth].base;
     }
     return fm_content(m);

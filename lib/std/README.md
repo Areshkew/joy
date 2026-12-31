@@ -221,7 +221,7 @@ Parameters:
 | `use_https` | Makes a server speak `https` in place of `http`, with a certificate and its key as PEM text; gives an error. Call it before each `serve`, and again for a new certificate. | `error := http.use_https(*s, certificates, key)` |
 | `ask_stop` | Ends `serve`. A handler can call it. When no `serve` runs, the next one ends at once. | `http.ask_stop(*s)` |
 | `start_server` | Answers requests in other threads, and returns; gives an error. | `error := http.start_server(*s, a)` |
-| `stop_server` | Ends a server that `start_server` started, after the requests it works on. It can start again. | `http.stop_server(*s)` |
+| `stop_server` | Ends a server that `start_server` started, after the requests it works on. A client that does not take its answer can hold it up for `timeout_ms`, with 0 without end. It can start again. | `http.stop_server(*s)` |
 | `form_value` | Gives a value of a query or a form, and whether it is there. | `name, ok := http.form_value(q.query, "name")` |
 | `status_text` | Gives the usual text for a status. | `http.status_text(404)` |
 | `Error` | Why a call failed: the errors of `tls`, and some more. | `if error == .TIMED_OUT { }` |
@@ -250,7 +250,7 @@ Parameter: `BUFFER_SIZE` (65,536), the bytes that a writer keeps and that a read
 | `print` | Adds formatted text to a writer. | `io.print(*w, "%", 1)` |
 | `flush` | Writes a writer's bytes out. | `io.flush(*w)` |
 | `free_writer` | Flushes a writer and frees its memory. | `io.free_writer(*w)` |
-| `Reader` | A buffered reader on a handle. | `rd: io.Reader;` |
+| `Reader` | A buffered reader on a handle. A read that fails, as on a broken disk, looks like the end of the file; `rd.failed` then says so. | `rd: io.Reader;` |
 | `reader` | Makes a reader for a handle. | `io.reader(h_in)` |
 | `read_line` | Reads the next line and whether there was one. | `io.read_line(*r)` |
 | `read` | Reads bytes into a buffer: how many, or 0 at the end. | `io.read(*r, buffer)` |
@@ -441,9 +441,9 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `remove_directory` | Removes an empty directory. | `os.remove_directory("d")` |
 | `list_directory` | Lists a directory's names and a bool. | `os.list_directory("d")` |
 | `make_directories` | Makes a folder and the missing ones above it. | `os.make_directories("d/e")` |
-| `copy_tree` | Copies a folder with everything in it. | `ok := os.copy_tree("d", "f")` |
-| `remove_tree` | Deletes a file or a folder with everything in it. | `os.remove_tree("f")` |
-| `list_tree` | Lists the paths of all files in a folder and those below it, sorted, and a bool. | `os.list_tree("d")` |
+| `copy_tree` | Copies a folder with everything in it. Links to folders inside it are left out, but a link given as the folder itself is followed. A named pipe is left out, and the bool is then false. | `ok := os.copy_tree("d", "f")` |
+| `remove_tree` | Deletes a file or a folder with everything in it. Of a link only the link goes. | `os.remove_tree("f")` |
+| `list_tree` | Lists the paths of all files in a folder and those below it, sorted, and a bool. It goes through links as `copy_tree` does. | `os.list_tree("d")` |
 | `needs_rebuild` | Says whether a file is missing, or older than one of the files that it is made from. | `os.needs_rebuild("a.txt", words)` |
 | `current_directory` | Gives the current directory; always empty on WASI. | `os.current_directory()` |
 | `is_separator` | Says whether a byte is a path separator: `\` or `/` on Windows, `/` on Linux and WASI. | `os.is_separator(#char "\\")` |
@@ -453,7 +453,7 @@ On WASI a program reaches files only through the folders that the host opened fo
 | `join` | Joins two path parts. | `os.join("a", "b")` |
 | `ProcessResult` | What a process did: `started`, `exit_code` (-1 when it could not start), `timed_out`, `output`, `errors`, `wall_ns`, `cpu_ns` and `peak_memory`. | `pr: os.ProcessResult;` |
 | `Command` | One process for `run_processes`: `words`, `input`, `directory`, `timeout_ms` and `show`. After `timeout_ms` milliseconds the process is killed, and so are those that it started. With 0 there is no limit. | `cmd: os.Command;` |
-| `run_process` | Runs a program and gives its result and a bool. It also takes the other members of a `Command`, such as `timeout_ms = 5000`. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. With `show = true` it writes the command and lets the program use the terminal. On Windows a batch file (`.bat`, `.cmd`) gets each argument as plain text, in quotes if it needs them; it does not start when a word has a `"`, a `%` or a control character other than a tab, because `cmd.exe` cannot get them safely. | `os.run_process(words2)` |
+| `run_process` | Runs a program and gives its result and a bool. It also takes the other members of a `Command`, such as `timeout_ms = 5000`. On Linux a program that signal n ends has the exit code 128 + n. On WASI no program starts: the bool is false. With `show = true` it writes the command and lets the program use the terminal. On Windows a batch file (`.bat`, `.cmd`) gets each argument as plain text, in quotes if it needs them; it does not start when a word has a `"`, a `%` or a control character other than a tab, because `cmd.exe` cannot get them safely. No program starts when a word has a zero byte. | `os.run_process(words2)` |
 | `run_processes` | Runs several programs and gives their results in order: some at a time, or as many as there are processors. On WASI none starts. | `os.run_processes(cmds, 4)` |
 | `to_wide` | Converts UTF-8 to zero-terminated UTF-16. | `os.to_wide("a")` |
 | `from_wide` | Converts UTF-16 to UTF-8. | `os.from_wide(wide, 1)` |
@@ -675,7 +675,7 @@ A monotonic clock, the wall clock, and UTC dates.
 | `date_utc` | Gives the UTC date of nanoseconds since the epoch. | `time.date_utc(0)` |
 | `date_local` | Gives the date in the time zone of the user; UTC on WASI. | `time.date_local(0)` |
 | `date_ns` | Gives the nanoseconds since the epoch of a date and a bool. | `time.date_ns(d)` |
-| `date_text` | Writes a date as RFC 3339 text. | `time.date_text(d)` |
+| `date_text` | Writes a date as RFC 3339 text. An offset with seconds, which that text cannot have, becomes one of whole minutes with the time of the same moment. | `time.date_text(d)` |
 | `parse_date` | Reads a date from RFC 3339 text; gives the date and a bool. | `time.parse_date("2026-12-22T09:30:00Z")` |
 
 ## tls
@@ -710,7 +710,7 @@ The system does the work: SChannel on Windows, OpenSSL 3 on Linux, and on macOS 
 
 - On Linux, a program with a client of `tls`, `http` or `websocket`, or with a server that has TLS, uses the C library. It looks for `libssl.so.3` at the first use, and gives the error `NOT_SUPPORTED` when it is not there.
 - On WASI every call gives this error, and on macOS a client with `joyc run`: build the program there.
-- On Windows the system keeps the key of a server in a file of the user until `free_identity`. When a program ends without it, the next `load_identity` of the same user deletes the file. The certificates between the own one and the root go to the store "Intermediate Certification Authorities" of the user, and stay there.
+- On Windows the system keeps the key of a server in a file of the user until `free_identity`. When a program ends without it, the next `load_identity` of the same user deletes the file.
 - A client does not find out that a certificate was revoked before its end.
 
 | Procedure or type | What it does | Example |
@@ -783,7 +783,7 @@ Available to every program without an import.
 | `resize` | Gives a block another size, and its new address. | `p = resize(p, 100, 200)` |
 | `free` | Gives memory back. | `free(p)` |
 | `temp_alloc` | Gives temporary memory, which `reset_temp` takes back. | `p := temp_alloc(100)` |
-| `reset_temp` | Takes back all temporary memory of this thread. | `reset_temp()` |
+| `reset_temp` | Takes back all temporary memory of this thread. The `#c_abi` procedures in a thread of `thread` have memory of their own, which only they take back. | `reset_temp()` |
 | `array_add` | Adds an item at the end of a list, a `[..]T`. | `array_add(*list, 5)` |
 | `array_reserve` | Makes room for a number of items. | `array_reserve(*list, 1000)` |
 | `array_remove` | Takes an item out of a list, and keeps the order of the others. | `array_remove(*list, 0)` |

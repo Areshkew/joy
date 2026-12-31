@@ -85,6 +85,7 @@ ir_ct_stdin: *u8;
 ir_ct_stdout: *u8;
 ir_ct_stderr: *u8;
 ir_ct_gl_arena: Arena;  // the globals of compile-time code
+ir_ct_gl_copies: Arena; // the globals of each #run that waits for one that it started
 ir_ct_gl_list: Arena;   // the declarations of those globals, as u32
 ir_ct_ngl: s64;
 
@@ -126,7 +127,7 @@ ck_run_type_ok :: (ty: u32, t: s64) -> bool {
     if k == .SLICE && !ck_complete(ty_table[ty].elem, t) { return false; }
     if k == .SLICE && ck_run_plain(ty_table[ty].elem) {
         if !is_raised(ty_table[ty].elem) { return true; }
-        ck_fail_type(t, 806, "the result of a #run cannot be of type ", ty, ": its values have #align, and the bytes of a constant slice are at any address");
+        ck_fail_type(t, 806, "the result of a #run cannot be of type ", ty, ": its values have #align, which a constant slice does not keep");
         return false;
     }
     if ck_run_plain(ty) { return true; }
@@ -135,12 +136,14 @@ ck_run_type_ok :: (ty: u32, t: s64) -> bool {
 }
 
 // A new string of the string table with the n bytes at p, and a zero
-// after them. Returns its index.
-ck_run_blob :: (p: *u8, n: s64) -> u32 {
+// after them, at a multiple of align. Returns its index.
+ck_run_blob :: (p: *u8, n: s64, align: s64) -> u32 {
+    work_main.str_bytes.used = round_up(work_main.str_bytes.used, align);
     bytes := arena_alloc(*work_main.str_bytes, n + 1);
     for i in 0..<n { bytes[i] = p[i]; }
-    if work_main.str_count * size_of(Str) >= work_main.str_arena.committed { arena_commit(*work_main.str_arena, (work_main.str_count + 1) * size_of(Str)); }
-    strings[work_main.str_count] = Str{bytes, n};
+    if p == null { bytes = null; }      // an empty slice whose data is null keeps that
+    arena_commit(*work_main.str_arena, (work_main.str_count + 1) * size_of(Str));
+    strings[work_main.str_count] = Str{bytes, n, align};
     work_main.str_count += 1;
     return cast(u32) (work_main.str_count - 1);
 }
@@ -172,7 +175,9 @@ ck_run_result :: (e: u32, ty: u32, buf: u64) -> bool {
     if is_aggregate(ty) || is_vector(ty) {
         b := buf;
         n := ty_table[ty].size;
+        align := 1;
         if ty_table[ty].kind == .SLICE {
+            align = cast(s64) ty_table[ty_table[ty].elem].align;
             b = ir_peek_ptr(buf);
             count := cast(s64) ir_peek(buf + 8, .I64);
             n = 0;
@@ -183,7 +188,7 @@ ck_run_result :: (e: u32, ty: u32, buf: u64) -> bool {
             }
         }
         ck_set_flag(e, F_CK_BLOB);
-        node_ref[e] = ck_run_blob(cast(*u8) cast(s64) b, n);
+        node_ref[e] = ck_run_blob(cast(*u8) cast(s64) b, n, align);
     } else {
         bits := ir_peek(buf, ir_mem_ty(ir_ty_of(ty)));
         if ty_table[ty].kind == .POINTER && bits != 0 {
@@ -292,6 +297,7 @@ ir_ct_init :: () {
     ir_ct_ready = true;
     ir_interp_init();
     arena_init_low(*ir_ct_gl_arena, 0x10000000);
+    arena_init(*ir_ct_gl_copies);
     arena_init(*ir_ct_gl_list);
     ir_ct_ngl = 0;
     arena_init(*ir_ct_heap.a);
@@ -335,7 +341,7 @@ ir_ct_run :: (rd: u32, t: s64) -> bool {
     saved_used := ir_ct_gl_arena.used;
     copy: *u8 = null;
     if was_ct {
-        copy = arena_alloc(*misc, saved_used);
+        copy = arena_alloc(*ir_ct_gl_copies, saved_used);
         for i in 0..<saved_used { copy[i] = ir_ct_gl_arena.base[i]; }
     }
     ir_ct_mode = true;
@@ -357,6 +363,7 @@ ir_ct_run :: (rd: u32, t: s64) -> bool {
     ty := ck_decls[rd].ty;
     if ty != 0 && ty_table[ty].size > size { size = ty_table[ty].size; }
     // The result goes where compile-time code may write.
+    ngl := ir_ct_ngl;
     buf := cast(u64) cast(s64) arena_alloc(*ir_ct_gl_arena, size);
     no_args: u64 = 0;
     ir_exec(ck_rt_init, *no_args);
@@ -366,8 +373,11 @@ ir_ct_run :: (rd: u32, t: s64) -> bool {
     ir_exec(rd, *args[0]);
     // Before the globals are put back: a slice may point into them.
     ok := ty == 0 || ck_run_result(ck_decls[rd].node, ty, buf);
+    // The room of the result is free again, if no new global lies behind it.
+    if ir_ct_ngl == ngl { arena_clear(*ir_ct_gl_arena, cast(s64) buf - cast(s64) ir_ct_gl_arena.base); }
     if was_ct {
         for i in 0..<saved_used { ir_ct_gl_arena.base[i] = copy[i]; }
+        ir_ct_gl_copies.used -= round_up(saved_used, 8);
         ir_ct_reset_globals(saved_ngl);
     }
     ir_ct_mode = was_ct;

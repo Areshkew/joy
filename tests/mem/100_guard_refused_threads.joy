@@ -1,0 +1,49 @@
+// exit: 125
+// build: --guard
+// target: linux-x64
+// When the system refuses to protect pages in several threads at the same time, the message of
+// --guard comes once.
+
+atomic :: #import "std/atomic";
+thread :: #import "std/thread";
+
+prctl :: (what: s64, a: s64, b: s64, c: s64, d: s64) -> s64 #foreign linux "prctl";
+linux :: #library "linux";
+
+Filter :: struct { count: u16; code: *u64; }
+
+THREADS :: 16;
+ready: s64;
+
+// From here on the kernel refuses each mprotect of this thread with ENOMEM, as at the limit of
+// maps: a seccomp filter. Each number is an instruction of the filter.
+refuse_mprotect :: () -> bool {
+    code: [4]u64;
+    code[0] = 0x20;                             // load the number of the system call
+    code[1] = 10 << 32 | 1 << 24 | 0x15;        // skip one when it is not 10, mprotect
+    code[2] = 0x5000C << 32 | 6;                // give the error 12, ENOMEM
+    code[3] = 0x7FFF0000 << 32 | 6;             // allow it
+    f: Filter;
+    f.count = 4;
+    f.code = *code[0];
+    return prctl(38, 1, 0, 0, 0) == 0 && prctl(22, 2, cast(s64) *f, 0, 0) == 0;
+}
+
+work :: (data: *s64) {
+    if !refuse_mprotect() { return; }
+    atomic.add(*ready, 1);
+    while atomic.load(*ready) < THREADS { }
+    data.* = cast(s64) alloc(8);
+}
+
+main :: () -> s64 {
+    data: [THREADS]s64;
+    t: [THREADS]*thread.Thread;
+    for i in 0..<THREADS {
+        one, ok := thread.start(work, *data[i]);
+        assert(ok, "a thread");
+        t[i] = one;
+    }
+    for i in 0..<THREADS { thread.join(t[i]); }
+    return 2;
+}
