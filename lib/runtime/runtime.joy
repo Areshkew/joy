@@ -14,6 +14,7 @@
 // of the program, the walk of the stack and crashes. joyc takes the one of
 // the build's target. Each declares:
 //   rt_exit(code)                    ends the program
+//   rt_thread_id()                   the number of this thread, not 0
 //   runtime_write(p, n)              n bytes on standard error
 //   rt_out(p, n)                     n bytes on standard output
 //   runtime_heap_proc                the heap as an allocator (but for
@@ -631,11 +632,13 @@ rt_track_locked :: (mode: AllocatorMode, size: s64, old_memory: *u8) -> *u8 {
 rt_track_end :: (old: *u8, p: *u8, size: s64, frees: bool, frames: *RtTrackStack) #wrap {
     b := rt_track_find(old);
     if b == null {
+        rt_end_begin(125);
         runtime_write_text("free of memory that is not allocated (not from this allocator)\n");
         runtime_trace_print();
         rt_exit(125);
     }
     if b.order < 0 {
+        rt_end_begin(125);
         runtime_write_text("double free\n");
         runtime_trace_print();
         runtime_write_text("freed before at\n");
@@ -791,6 +794,7 @@ rt_track_fences :: (b: *RtTrackBlock) #wrap {
 // Writes "<what><at> of <size> bytes, allocated at" and the stack of the
 // allocation of block b.
 rt_track_bad :: (what: string, at: s64, b: *RtTrackBlock) {
+    rt_end_begin(125);
     runtime_write_text(what);
     runtime_write_number(cast(u64) at, 10);
     runtime_write_text(" of ");
@@ -808,6 +812,7 @@ rt_track_grow :: () #wrap {
     while cap < (rt_track_live + rt_track_held + 1) * 4 { cap *= 2; }
     rt_track_table = cast(*RtTrackBlock) runtime_heap_proc(.ALLOCATE, cap * size_of(RtTrackBlock), 0, null, null);
     if rt_track_table == null {
+        rt_end_begin(125);
         runtime_write_text("out of memory for the table of the tracking allocator\n");
         rt_exit(125);
     }
@@ -839,6 +844,7 @@ runtime_track_report :: (code: s64) -> s64 #c_abi {
         e := *rt_track_table[k];
         if cast(s64) e.p > 1 && e.order > 0 { rt_track_fences(e); }
     }
+    rt_end_begin(0);
     if rt_track_live == 0 { return code; }
     runtime_write_text("leak: ");
     runtime_write_number(cast(u64) rt_track_live, 10);
@@ -862,6 +868,37 @@ runtime_track_report :: (code: s64) -> s64 #c_abi {
     return code;
 }
 
+// --- The end by a failure ---
+
+rt_atomic :: #library "atomic";
+rt_compare_swap :: (p: *u64, old: u64, v: u64) -> u64 #foreign rt_atomic "compare_swap8";
+
+rt_end_thread: u64;             // the thread that ends the program (rt_thread_id), or 0
+rt_end_code: u32;               // the exit code of its failure, or 0 for none
+rt_end_wait: *u8;               // a lock that no thread gives back
+
+// This thread is about to write the message of a failure and end the program with
+// exit code code, or, for code 0, to end it with no failure. Only the first thread
+// returns from here: the others wait until the program has ended, so nothing gets into
+// the message. A failure while it writes the message ends the program at once.
+rt_end_begin :: (code: u32) {
+    if #is_compile_time { return; }
+    me := rt_thread_id();
+    first := rt_compare_swap(*rt_end_thread, 0, me);
+    if first != 0 && first != me {
+        while true { rt_lock(*rt_end_wait); }       // one thread gets it, and waits the second time
+    }
+    if rt_end_code != 0 { rt_exit(rt_end_code); }
+    rt_end_code = code;
+}
+
+// Run by the start code when main returns, with its result: a thread that writes the
+// message of a failure ends the program, not this one.
+runtime_main_end :: (code: s64) -> s64 #c_abi {
+    rt_end_begin(0);
+    return code;
+}
+
 // The default logger: the message and a line end on standard error.
 runtime_log_proc :: (message: string, data: *u8) {
     runtime_write(message.data, message.count);
@@ -872,6 +909,7 @@ runtime_log_proc :: (message: string, data: *u8) {
 // The default assert handler: "<file>:<line>: assertion failed: <message>"
 // on standard error, and exit code 125.
 runtime_assert_proc :: (message: string, file: string, line: s64) {
+    rt_end_begin(125);
     if file.count > 0 {
         runtime_write(file.data, file.count);
         colon: *u8 = ":";
@@ -894,6 +932,7 @@ runtime_assert_proc :: (message: string, file: string, line: s64) {
 // host calls that work only in compile-time code. The program calls this
 // instead (and "joyc run" too): it stops with exit code 125.
 runtime_host_only :: () #c_abi {
+    rt_end_begin(125);
     message := "a procedure of the library \"joyc\" works only at compile time\n";
     runtime_write(message.data, message.count);
     rt_exit(125);
@@ -1017,6 +1056,7 @@ rt_cstr_len :: (p: *u8) -> s64 {
 // its low 3 bits what failed (joyc's ir_fail_kind). When all of it has 32 bits,
 // the line is from bit 12 up (joyc's cg_short_place).
 runtime_fail :: (file: *u8, at: u64) #c_abi {
+    rt_end_begin(124);
     place := at;
     if at >> 32 == 0 { place = at >> 12 << 32 | (at & 0xFFF); }
     runtime_write(file, rt_cstr_len(file));
