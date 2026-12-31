@@ -104,7 +104,7 @@ For another target than this machine, name the folders of its headers with `-I`.
 | A variable of the library | `name: T #foreign c_lib;`, the same variable |
 | `struct` and `union` | The same, with every member in the same place. One with no name gets a name made from its member. |
 | A struct whose members the header does not give | A struct with the member `opaque`, for use through a pointer |
-| Bit fields | Integers `bits1`, `bits2` and so on, with a comment that says which bits are which |
+| Bit fields | Integers `bits1`, `bits2` and so on, with a comment that says which bits are which. Their struct can have a smaller alignment than in C; its size and the places are the same |
 | A member of a packed struct that Joy cannot put there | An array of its bytes |
 | A struct with `_Alignas`, `__declspec(align(n))` or `aligned` | A struct with `#align n`, for use through a pointer |
 | `enum` | A name for its integer type, and a constant for each value |
