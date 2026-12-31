@@ -31,7 +31,7 @@ Probable mistakes:
 | `literal-result` | A procedure with an `allocator` parameter that returns a string literal, which the caller then frees |
 | `unread-error` | A result that says if the call worked, and that nothing reads |
 | `dead-store` | A value that is replaced or dropped before anything reads it |
-| `repeated-condition` | The same condition twice in `&&` and `\|\|`, where the second one changes nothing |
+| `repeated-condition` | The same condition twice in `&&` and `\|\|`, where the second one changes nothing. Not with a call between the two, which could change it |
 | `missing-must-use` | A procedure that returns an error, or a value and a `bool`, with no `#must_use` |
 
 Code that nothing uses:
