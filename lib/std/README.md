@@ -675,7 +675,7 @@ A monotonic clock, the wall clock, and UTC dates.
 | `date_utc` | Gives the UTC date of nanoseconds since the epoch. | `time.date_utc(0)` |
 | `date_local` | Gives the date in the time zone of the user; UTC on WASI. | `time.date_local(0)` |
 | `date_ns` | Gives the nanoseconds since the epoch of a date and a bool. | `time.date_ns(d)` |
-| `date_text` | Writes a date as RFC 3339 text. | `time.date_text(d)` |
+| `date_text` | Writes a date as RFC 3339 text. An offset with seconds, which that text cannot have, becomes one of whole minutes with the time of the same moment. | `time.date_text(d)` |
 | `parse_date` | Reads a date from RFC 3339 text; gives the date and a bool. | `time.parse_date("2026-12-22T09:30:00Z")` |
 
 ## tls
