@@ -1374,29 +1374,69 @@ ck_image_copy :: (ty: u32, p: *u8) {
 
 // Does struct ty, or the struct ty points at, have a member called
 // name, also through its "using" members (Joy-2)? depth stops structs
-// that reach each other through pointers.
-ck_type_has :: (ty: u32, name: u32, depth: s64, t: s64) -> bool {
+// that reach each other through pointers. search is from ck_new_search.
+ck_type_has :: (ty: u32, name: u32, depth: s64, search: s64, t: s64) -> bool {
     st := ty;
     if ty_table[st].kind == .POINTER { st = ty_table[st].elem; }
-    if ty_table[st].kind != .STRUCT || depth > 32 || !ck_complete(st, t) { return false; }
-    if ck_find_field(ty_table[st].fields, name) != 0 { return true; }
-    return ck_using_way(st, name, depth + 1, t) != 0;
+    if ty_table[st].kind != .STRUCT || depth > CK_USING_DEPTH { return false; }
+    bit := cast(u64) 1 << cast(u64) depth;
+    seen := ck_seen_in(st, search);
+    if (seen.done & bit) != 0 { return (seen.has & bit) != 0; }
+    if !ck_complete(st, t) { return false; }
+    has := ck_find_field(ty_table[st].fields, name) != 0 || ck_using_way(st, name, depth + 1, search, t) != 0;
+    // The layout of a struct may need another search, which takes the entry.
+    seen = ck_seen_in(st, search);
+    seen.done |= bit;
+    if has { seen.has |= bit; }
+    return has;
+}
+
+CK_USING_DEPTH :: 32;       // below 64: CkSeen has a bit for each depth
+
+// What a search for a name found in a struct. Many ways can lead to one struct,
+// so without this the steps double with each level. The answer is kept per
+// depth, because the depth limit is a part of it.
+CkSeen :: struct {
+    search: s64;            // the search that the bits are of
+    done: u64;              // bit d: the answer at depth d is known
+    has: u64;               // and it is yes
+}
+
+// The number of a new search for one name.
+ck_new_search :: () -> s64 {
+    w := cast(*Work) context.user_data;
+    w.ck_search += 1;
+    return w.ck_search;
+}
+
+// The entry of struct st, empty when another search used it last.
+ck_seen_in :: (st: u32, search: s64) -> *CkSeen {
+    w := cast(*Work) context.user_data;
+    if w.ck_seen_arena.base == null { arena_init(*w.ck_seen_arena); }
+    arena_commit(*w.ck_seen_arena, (cast(s64) st + 1) * size_of(CkSeen));
+    seen := *(cast(*CkSeen) w.ck_seen_arena.base)[st];
+    if seen.search != search {
+        seen.search = search;
+        seen.done = 0;
+        seen.has = 0;
+    }
+    return seen;
 }
 
 // The "using" member of struct st through which it has a member called
 // name, or 0. Two such members are E0546; then ck_silent is set. In Context
 // the #add_context struct of the module is such a member.
-ck_using_way :: (st: u32, name: u32, depth: s64, t: s64) -> u32 {
+ck_using_way :: (st: u32, name: u32, depth: s64, search: s64, t: s64) -> u32 {
     w := cast(*Work) context.user_data;
     if ty_table[st].decl == ck_rt_context {
         own := ck_ctx_field(cast(s64) w.ck_module);
-        if own != 0 && !ck_type_has(ty_fields[own].ty, name, depth, t) { own = 0; }
+        if own != 0 && !ck_type_has(ty_fields[own].ty, name, depth, search, t) { own = 0; }
         return own;
     }
     found: u32 = 0;
     f := ty_table[st].fields;
     while f != 0 && !w.ck_silent {
-        if ty_fields[f].using_ && ck_type_has(ty_fields[f].ty, name, depth, t) {
+        if ty_fields[f].using_ && ck_type_has(ty_fields[f].ty, name, depth, search, t) {
             if found != 0 {
                 ck_begin(t, 546);
                 err_text("'");
