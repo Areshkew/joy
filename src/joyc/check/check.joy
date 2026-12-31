@@ -38,7 +38,7 @@
 //     413 not a #library                  414 no main
 //     415 wrong main                      416 empty struct
 //     417 struct contains itself          418 enum depends on itself
-//     419 constant depends on itself      421 locals over 4096 bytes
+//     419 value depends on itself         421 locals over 4096 bytes
 //     422 aggregate global initialized    423 global initial value
 //     424 member default value            425 default value in a union
 //     426 using on a wrong type           428 second #add_context
@@ -1606,7 +1606,8 @@ ck_fail_contains :: (t: s64, ty: u32) {
 
 // Kind :: enum u8 { A; B :: 10; C; } (joy1.md section 7). A value with
 // no "::" is the previous one plus 1; the first is 0. In an enum_flags
-// (Joy-2) it is the previous one times 2, or 1 after 0; the first is 1.
+// (Joy-2) it is the previous one times 2; the first, and one after 0 or a
+// negative value, is 1.
 ck_complete_enum :: (ty: u32) {
     n := ck_decls[ty_table[ty].decl].node;
     name := ty_table[ty].name;
@@ -2461,7 +2462,8 @@ ck_foreign_library :: (n: u32) -> bool {
 }
 
 // Parameter types, return types and the library of a foreign procedure,
-// worked out once. False if they failed.
+// worked out once, and then the default values. These may use d: its type
+// is known by then. False if something failed.
 ck_signature :: (d: u32) -> bool {
     lib_need(d);
     if ck_decls[d].state == 2 { return true; }
@@ -2474,7 +2476,7 @@ ck_signature :: (d: u32) -> bool {
     ck_decls[d].state = 1;
     ck_signature_now(d);
     if ck_decls[d].state == 1 { ck_decls[d].state = 2; }
-    return ck_leave(saved);
+    return ck_leave(saved) && ck_defaults(d);
 }
 
 // The type of parameter p of a procedure or, with foreign, of a #foreign declaration. False
@@ -2498,6 +2500,28 @@ ck_param_type :: (p: u32, foreign: bool) -> u32, bool {
     return ty, true;
 }
 
+// The names of the parameters from p on, which are not compile-time ones:
+// not reserved, and no two the same (E0412). False if they are not right.
+// The types come later: a type can need another procedure, whose names
+// then use the same marks.
+ck_param_names :: (first: u32) -> bool {
+    ck_param_stamp += 1;
+    p := first;
+    while p != 0 {
+        name := ck_nm(p);
+        if !ck_flag(p, F_CT_PARAM) {
+            if !ck_not_reserved(name, ck_tok(p)) { return false; }
+            if ck_param_mark[name] == ck_param_stamp && name != ck_name_blank {
+                ck_fail_name(ck_tok(p), 412, "two parameters are named '", name, "'");
+                return false;
+            }
+            ck_param_mark[name] = ck_param_stamp;
+        }
+        p = nodes[p].next;
+    }
+    return true;
+}
+
 // The type of procedure or #foreign declaration d, from its signature.
 // The parameters become declarations.
 ck_signature_now :: (d: u32) {
@@ -2511,26 +2535,19 @@ ck_signature_now :: (d: u32) {
     first: u32 = 0;
     last: u32 = 0;
     foreign := ck_decls[d].kind == .FOREIGN;
-    ck_param_stamp += 1;
+    if !ck_param_names(nodes[n].a) { return; }
     p := nodes[n].a;
     while p != 0 {
         // A compile-time parameter of an instance is a binding, not a
         // parameter (check_poly.joy).
         while p != 0 && ck_flag(p, F_CT_PARAM) { p = nodes[p].next; }
         if p == 0 { break; }
-        name := ck_nm(p);
-        if !ck_not_reserved(name, ck_tok(p)) { return; }
-        if ck_param_mark[name] == ck_param_stamp && name != ck_name_blank {
-            ck_fail_name(ck_tok(p), 412, "two parameters are named '", name, "'");
-            return;
-        }
-        ck_param_mark[name] = ck_param_stamp;
         ty, ok := ck_param_type(p, foreign);
         if !ok { return; }
         f := ty_new_field(0, ty, ck_tok(p));
         if first == 0 { first = f; } else { ty_fields[last].next = f; }
         last = f;
-        pd := ck_new_decl(.PARAM, name, p, ck_decls[d].module);
+        pd := ck_new_decl(.PARAM, ck_nm(p), p, ck_decls[d].module);
         ck_decls[pd].ty = ty;
         node_ref[p] = pd;
         p = nodes[p].next;
@@ -2540,8 +2557,8 @@ ck_signature_now :: (d: u32) {
     ck_decls[d].ty = proc_type(first, ret, foreign || ck_flag(n, F_C_ABI));
     if ty_table[ck_decls[d].ty].c_abi { ck_c_by_value(ck_decls[d].ty, ck_tok(n)); }
     if foreign && !ck_foreign_library(n) { return; }
-    // Default values and varargs, and overloads (check_args.joy).
-    if !ck_check_defaults(n, foreign) { return; }
+    // Varargs and overloads (check_args.joy).
+    if !ck_check_varargs(n, foreign) { return; }
     op := ck_operator_of(n);
     if op != .EOF && !ck_operator_rules(d, op) { return; }
     ck_overload_same(d);

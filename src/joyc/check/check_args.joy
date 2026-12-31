@@ -14,7 +14,7 @@
 // default values after them (ir_call_args_written).
 //
 // A default value is checked once, with the procedure's signature, in the
-// procedure's module and with no locals (ck_check_defaults); every call
+// procedure's module and with no locals (ck_default); every call
 // that leaves it out builds it again. "#caller_location" as a default
 // value is the place of the call (a SourceLocation of the runtime).
 //
@@ -314,11 +314,17 @@ ck_apply_args :: (e: u32, n: u32) {
     nodes[e].b = first;
 }
 
-// Puts the arguments of call e of the procedure with node n in parameter
-// order. False after an error.
-ck_arrange :: (e: u32, n: u32, proc_name: u32) -> bool {
+// Puts the arguments of call e of procedure d, named proc_name, in
+// parameter order. False after an error.
+ck_arrange :: (e: u32, d: u32, proc_name: u32) -> bool {
+    n := ck_decls[d].node;
     if !ck_plan_args(e, n, proc_name, true) { return false; }
     ck_apply_args(e, n);
+    a := nodes[e].b;
+    while a != 0 {
+        if nodes[a].kind == .ARG_DEFAULT && !ck_default(d, node_ref[a], ck_tok(e)) { return false; }
+        a = nodes[a].next;
+    }
     return true;
 }
 
@@ -391,9 +397,9 @@ ck_expect_arg :: (a: u32, ty: u32) -> bool {
     return ck_expect(a, ty);
 }
 
-// The default values of the parameters of procedure node n, against
-// their types (from ck_signature_now). False after an error.
-ck_check_defaults :: (n: u32, foreign: bool) -> bool {
+// The varargs parameter of procedure node n: its type and its place (from
+// ck_signature_now). False after an error.
+ck_check_varargs :: (n: u32, foreign: bool) -> bool {
     p := nodes[n].a;
     while p != 0 {
         if ck_flag(p, F_VARARGS) {
@@ -411,23 +417,82 @@ ck_check_defaults :: (n: u32, foreign: bool) -> bool {
                 return false;
             }
         }
-        dv := nodes[p].a;
-        if dv != 0 {
-            ty := ck_decls[node_ref[p]].ty;
-            if nodes[dv].kind == .CALLER_LOCATION {
-                lt := ck_decl_type(ck_rt_location);
-                if ty != lt {
-                    ck_fail_type(ck_tok(dv), 545, "#caller_location is a SourceLocation; this parameter is of type ", ty, "");
-                    return false;
-                }
-                node_type[dv] = lt;
-            } else if !ck_expect(dv, ty) {
-                return false;
-            }
-        }
         p = nodes[p].next;
     }
     return true;
+}
+
+ck_in_default: bool;        // a default value is being checked
+ck_waits_arena: Arena;
+ck_waits: *u32;             // procedures whose default values are checked after that
+ck_waits_count: s64;
+
+// Checks the default values of procedure d, whose type is known. If d is
+// first used in another default value, they wait until that one is done:
+// one of them can need it, and then the order of the declarations would
+// decide which program is right. False after an error.
+ck_defaults :: (d: u32) -> bool {
+    if ck_in_default {
+        if ck_waits_arena.base == null {
+            arena_init(*ck_waits_arena);
+            ck_waits = cast(*u32) ck_waits_arena.base;
+        }
+        arena_commit(*ck_waits_arena, (ck_waits_count + 1) * 4);
+        ck_waits[ck_waits_count] = d;
+        ck_waits_count += 1;
+        return true;
+    }
+    ok := ck_defaults_now(d);
+    while ck_waits_count > 0 {
+        ck_waits_count -= 1;
+        if !ck_defaults_now(ck_waits[ck_waits_count]) { ok = false; }
+    }
+    return ok;
+}
+
+// The same, now.
+ck_defaults_now :: (d: u32) -> bool {
+    saved := ck_enter(d);
+    p := nodes[ck_decls[d].node].a;
+    while p != 0 {
+        if nodes[p].a != 0 && !ck_default(d, node_ref[p], ck_tok(p)) { break; }
+        p = nodes[p].next;
+    }
+    return ck_leave(saved);
+}
+
+// Checks the default value of parameter pd of procedure d against its type,
+// once: for ck_defaults, or for a call at token t that leaves it out. False
+// after an error.
+ck_default :: (d: u32, pd: u32, t: s64) -> bool {
+    w := cast(*Work) context.user_data;
+    dd := *ck_decls[pd];
+    if dd.state == 2 { return true; }
+    if dd.state == 3 {
+        ck_failed();
+        return false;
+    }
+    if !ck_may_change() { return false; }
+    if dd.state == 1 {
+        ck_fail_name(t, 419, "the default value of '", dd.name, "' depends on itself");
+        return false;
+    }
+    saved := ck_enter(pd);
+    w.ck_inst_cur = ck_inst_of(d);
+    inside := ck_in_default;
+    ck_in_default = true;
+    dd.state = 1;
+    v := nodes[dd.node].a;
+    if nodes[v].kind != .CALLER_LOCATION {
+        ck_expect(v, dd.ty);
+    } else if dd.ty != ck_decl_type(ck_rt_location) {
+        ck_fail_type(ck_tok(v), 545, "#caller_location is a SourceLocation; this parameter is of type ", dd.ty, "");
+    } else {
+        node_type[v] = dd.ty;
+    }
+    if dd.state == 1 { dd.state = 2; }
+    ck_in_default = inside;
+    return ck_leave(saved);
 }
 
 // --- Overloading ---
@@ -654,7 +719,7 @@ ck_call_overload_now :: (e: u32, s: u32, nargs: s64) -> u32 {
     node_ref[callee] = chosen;
     pt := ck_decls[chosen].ty;
     node_type[callee] = pt;
-    if !ck_arrange(e, ck_decls[chosen].node, set_name) { return ty_err; }
+    if !ck_arrange(e, chosen, set_name) { return ty_err; }
     f := ty_table[pt].fields;
     a := nodes[e].b;
     ok := true;
