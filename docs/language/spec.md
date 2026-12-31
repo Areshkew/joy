@@ -695,6 +695,8 @@ enum_union  = NAME "::" "enum" "union" [ "(" params ")" [ "where" expr ] ] "{" {
 
 **31.20** Text of a program is UTF-8. When its standard output, standard error or standard input is a console of Windows, the program changes it to and from the UTF-16 of the console, so the console shows every letter, whatever its code page is. This holds for `print`, `std/io` and the messages of the runtime. A file and a pipe get the bytes as they are. Tests: `tests/cli/check_cli.joy`
 
+**31.21** `joyc build` and `joyc test` never write over a file that the program is made from: a source file, `build.joy`, the file of `--rules`, a static library or the icon. When the output, its PDB or the file of `--map` is one of them, or when two of these outputs are one file, `joyc` writes a message and no file (exit code 2). It compares the files and not the names, so another name of the same file, such as one through a link, is found too. Tests: `tests/cli/check_cli.joy`
+
 ## 32. Tests
 
 **32.1** `joyc test <input.joy> ...` builds the program made of the files and of `lib/test/runner/runner.joy`, which joins the files' module. The program starts at `joy_test_main` instead of `main`; a `main` of the files is an ordinary procedure. `runner.joy` imports `lib/test/` as `joy_test` and inserts the body of `joy_test_main`, made at compile time from `notes.procedures_with("test")` (28.14): it calls the procedures noted `@test` in that order. A test procedure must be declared in the files' own module and take no arguments; a result it returns is not used. Otherwise its call is an error, reported in the inserted text (`runner.joy@8`). The names `joy_test`, `joy_test_main` and `joy_test_which` are taken in the files' module. Tests: `tests/cli/check_cli.joy`
