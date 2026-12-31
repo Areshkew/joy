@@ -19,6 +19,8 @@ IR_INLINE_SIZE :: 16;       // the most nodes that the body of a small procedure
 IR_INLINE_LOOP :: 40;       // the same for a call in a loop
 IR_INLINE_DEPTH :: 6;       // calls in place inside calls in place
 IR_INLINE_ROOM :: 20000;    // no more calls in place when a procedure has so many instructions
+IR_INLINE_BYTES :: 256;     // the most bytes of large values that calls in place add to the frame of a procedure
+IR_INLINE_LARGE :: 64;      // a value of more bytes is large: most others become variables (opt_scalars.joy)
 
 // What the builder knows of the procedure that it is in, kept while it builds
 // another one in place of a call.
@@ -50,15 +52,49 @@ ir_inline_wanted :: (d: u32, pt: u32) -> bool {
     if ck_flag(ck_decls[d].node, F_NO_INLINE) || w.ir_nins > IR_INLINE_ROOM { return false; }
     most := IR_INLINE_SIZE;
     if w.ir_loop_top > 0 { most = IR_INLINE_LOOP; }
-    return ir_inline_left(nodes[ck_decls[d].node].c, most) >= 0;
+    // A large local would be in the frame of the caller for as long as that runs,
+    // so a caller that calls itself would need much more stack.
+    bytes := w.ir_inline_bytes;
+    if ir_inline_left(nodes[ck_decls[d].node].c, most) >= 0 && w.ir_inline_bytes <= IR_INLINE_BYTES { return true; }
+    w.ir_inline_bytes = bytes;
+    return false;
+}
+
+// Adds size, the bytes of a value in the frame, to ir_inline_bytes if it is large.
+ir_inline_count :: (size: s64) {
+    w := cast(*Work) context.user_data;
+    if size > IR_INLINE_LARGE { w.ir_inline_bytes += size; }
+}
+
+// Counts the locals and the temporary values that node n itself makes.
+ir_inline_values :: (n: u32) {
+    k := nodes[n].kind;
+    if k == .S_VAR {
+        d := node_ref[n];
+        ir_inline_count(ty_table[ck_decls[d].ty].size + ck_decl_align(d) - 8);      // as in ir_frame
+    } else if k == .S_MULTI {
+        ir_inline_count(ty_table[node_type[nodes[n].a]].size);
+    } else if k == .VARARGS {
+        ir_inline_count(ty_table[node_ref[n]].size);
+    } else if k == .CALL || k == .LITERAL || k == .ENUM_DOT || (k == .FIELD && ck_flag(n, F_CK_MEMBER)) {
+        ir_inline_count(ty_table[node_type[n]].size);
+    }
+    if k != .CALL { return; }
+    f := ty_table[node_type[nodes[n].a]].fields;    // the copies of its arguments
+    while f != 0 {
+        ir_inline_count(ty_table[ty_fields[f].ty].size);
+        f = ty_fields[f].next;
+    }
 }
 
 // left less the nodes of n and below it, or a number below 0 when there are
 // more. A loop is more than any number: its calls cost little next to it.
+// Counts their large values too.
 ir_inline_left :: (n: u32, left: s64) -> s64 {
     if n == 0 || left < 0 { return left; }
     k := nodes[n].kind;
     if k == .S_WHILE || k == .S_FOR || k == .S_WITH { return -1; }
+    ir_inline_values(n);
     if ck_flag(n, F_CK_CONST) { return left; }
     if k == .NAME || k == .INT { return left - 1; }
     rest := left;

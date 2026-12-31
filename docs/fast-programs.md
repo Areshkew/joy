@@ -24,7 +24,7 @@ main :: () -> s64 {
 
 ## What the compiler does itself
 
-- It puts small procedures in place of their calls. `#inline` before the body of a procedure orders that for one of any size, and `#no_inline` forbids it.
+- It puts small procedures in place of their calls, but not those with large locals, such as a buffer of 1000 bytes. `#inline` before the body of a procedure orders that for one of any size, and `#no_inline` forbids it.
 - It moves what is the same in every pass out of a loop.
 - It leaves out the check of an index that cannot be out of range, as in `for i in 0..<list.count { list[i] = 0; }`.
 - It does loops over arrays with the vector instructions of the processor: 16 bytes at a time in place of one element.
