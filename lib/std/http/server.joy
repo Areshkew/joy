@@ -48,13 +48,15 @@ KEEP_MOST :: 0x40000;       // bytes of an answer that wait for a slow client wi
 // Answers requests to address a until ask_stop is called, or gives why it cannot.
 serve :: (s: *Server, a: net.Address) -> Error #must_use {
     error := start_server(s, a);
-    if error == .NONE { thread.join(s.keeper); }
+    if error == .NONE { join_keeper(s); }
     return error;
 }
 
 // Starts to answer requests to address a, in threads. With port 0 the system picks
-// a free one, which is then in s.address.
+// a free one, which is then in s.address. After a stop s can start again. One with https needs
+// use_https again before that: without it this gives BAD_CERTIFICATE.
 start_server :: (s: *Server, a: net.Address) -> Error #must_use {
+    if s.secure.start != null && s.secure.identity == null { return .BAD_CERTIFICATE; }
     error: net.Error;
     s.listener, error = net.listen(a, 1024);
     if error != .NONE { return net_error(error); }
@@ -76,14 +78,15 @@ start_server :: (s: *Server, a: net.Address) -> Error #must_use {
 }
 
 // Stops the server s that start_server started: waits until the requests that it works on are
-// answered. A handler must not call this.
+// answered. It does nothing when s does not run. A handler must not call this.
 stop_server :: (s: *Server) {
+    if s.keeper == null { return; }
     ask_stop(s);
-    thread.join(s.keeper);
+    join_keeper(s);
 }
 
 // Tells the server s that runs in serve to stop, and does not wait for it. A handler
-// can call this.
+// can call this. When s does not run, the next serve ends at once.
 ask_stop :: (s: *Server) { atomic.store(*s.stops, true); }
 
 #private
@@ -145,6 +148,14 @@ Turn :: enum u8 {
     CLOSE;
 }
 
+// Waits until the keeper of s has ended. All that was asked to stop has stopped then, so the
+// next start does not see it.
+join_keeper :: (s: *Server) {
+    thread.join(s.keeper);
+    s.keeper = null;
+    atomic.store(*s.stops, false);
+}
+
 // Watches the listener of server s in its poller for the next connection.
 watch_listener :: (s: *Server) -> net.Error #must_use { return net.watch(*s.poller, s.listener, LISTENER); }
 
@@ -181,6 +192,9 @@ keep :: (s: *Server) {
     net.wake_poller(*s.poller);
     for x in s.workers { free_worker(x); }
     end_server(s);
+    // The functions stay: they tell start_server that s had https.
+    if s.secure.identity != null { s.secure.free(s.secure.identity); }
+    s.secure.identity = null;
     free_buffers(*w);
 }
 
@@ -227,7 +241,7 @@ keeper_sleep :: (s: *Server, ms: s64) {
     }
 }
 
-// Closes what the threads have left.
+// Closes what the threads have left, and makes s ready for another start.
 end_server :: (s: *Server) {
     for p in s.peers[0..<s.peer_count] {
         if p.state % 4 == WAITS {
@@ -240,9 +254,11 @@ end_server :: (s: *Server) {
         release(cast(*u8) p);
     }
     release(cast(*u8) s.peers.data);
-    if s.secure.identity != null { s.secure.free(s.secure.identity); }
-    none: SecureServer;
-    s.secure = none;
+    s.peers = []*Peer{null, 0};
+    s.peer_count = 0;
+    s.unused = null;
+    s.full = false;
+    s.tired = false;
     array_free(*s.workers);
     net.close_poller(*s.poller);
     net.close(s.listener);

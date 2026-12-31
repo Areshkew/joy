@@ -317,6 +317,10 @@ def web(port, x, second):
         request(one, "/after")
         check("https, after a new certificate", answer(one)[0], b"/after")
         one.close()
+    stop(port, x)
+
+
+def stop(port, x):
     h = http.client.HTTPSConnection("localhost", port, context=x, timeout=20)
     h.request("GET", "/stop")
     check("https, stop", h.getresponse().read(), b"/stop")
@@ -376,6 +380,10 @@ def main():
                 check("identity %d" % k, line(), "NONE")
             broken(ports[0], x, root, line)
             web(int(port), x, other)
+            check("a second start without use_https", line(), "BAD_CERTIFICATE")
+            said, _, port = line().partition(" ")
+            check("a second start", said, "NONE")
+            stop(int(port), x)
             check("the exit code", p.wait(20), 0)
         except (OSError, subprocess.TimeoutExpired) as e:
             problems.append("%s: %s, line %d" % (type(e).__name__, e, e.__traceback__.tb_next.tb_lineno))
